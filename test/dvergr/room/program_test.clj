@@ -2,6 +2,7 @@
   (:require [clojure.test :refer [deftest is]]
             [dvergr.room.effect :as effect]
             [dvergr.room.program :as program]
+            [dvergr.room.sci-speaker :as speaker]
             [org.replikativ.spindel.core :as sp]
             [org.replikativ.spindel.savepoint :as sv]))
 
@@ -37,7 +38,7 @@
     (try
       (let [{:keys [events start]}
             (program/prepare world
-              (options "(sp/task (let [[x _] (sp/await inbox)]
+                             (options "(sp/task (let [[x _] (sp/await inbox)]
                                    (room/checkpoint :desk/plan (:id x) x)))" {}))]
         (sp/append! events {:id 42})
         (is (not (realized? cut)))
@@ -87,3 +88,17 @@
                             (program/execute! (assoc opts :timeout-ms 10) []))))
     (is (sp/complete? (:world @opened)))
     (is (true? (sp/await-joined (:task @opened) 1000 false)))))
+
+(deftest a-bounded-decision-can-only-request-the-next-step-or-pause
+  (let [decision (fn [value]
+                   (speaker/gap-decision! (str imports "(sp/task " (pr-str value) ")")
+                                          :desk :worker 3))]
+    (is (= :dvergr.room.speaker/request (decision [:request 4])))
+    (is (= :dvergr.room.speaker/paused (decision :pause)))
+    (doseq [bad [:complete :continue [:request 3] [:request 5]]]
+      (is (thrown-with-msg? Exception #"Invalid bounded speaker decision" (decision bad))))))
+
+(deftest a-closed-speaker-cannot-reopen-an-activation
+  (let [{:keys [program! close!]} (speaker/open! {} {:limit 1 :exchange! identity})]
+    (close!)
+    (is (thrown-with-msg? Exception #"Closed speaker session" (program! {:model "stub"})))))

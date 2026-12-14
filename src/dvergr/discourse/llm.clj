@@ -64,6 +64,7 @@
             [dvergr.participant.context :as pctx]
             [dvergr.agent.process :as proc]
             [dvergr.room.store :as rstore]
+            [dvergr.room.speaker :as speaker]
             [dvergr.runtime.preparation :as preparation]
             [dvergr.system.rooms :as srooms]
             [dvergr.model.registry :as model-registry]
@@ -563,6 +564,13 @@
     (d/consume! p message))
   (:preempt arbitration))
 
+(defn- native-result [result]
+  (cond
+    (turn-outcome/needs-admission? result) ::speaker/request
+    (#{::speaker/request ::speaker/paused} result)
+    (throw (ex-info "Unexpected speaker control from native exchange" {}))
+    :else result))
+
 (defn- turn-session
   "A trusted, lazy host resource per admitted Run. Open on first demand.
    Closing before publication and the joined fallback share one result."
@@ -571,15 +579,33 @@
     (let [cleanup (volatile! nil)
           exchange (delay
                      (when-not run-id (throw (ex-info "A turn session requires a room Run" {})))
-                     (let [{:keys [exchange! close!]}
+                     (let [{:keys [exchange! program! close!]}
                            (open! {:room room :actor id :message msg :run-id run-id :chat-ctx chat-ctx})]
                        (when (fn? close!) (vreset! cleanup close!))
-                       (when-not (and (fn? exchange!) (fn? close!))
+                       (when-not (and (fn? close!) (or (and (fn? exchange!) (nil? program!))
+                                                       (and (fn? program!) (nil? exchange!))))
                          (throw (ex-info "Invalid turn session" {})))
-                       exchange!))
+                       (if program!
+                         (fn [opts]
+                           (let [result (program! opts)]
+                             (when (= :continue result)
+                               (throw (ex-info "A program must request its next exchange" {})))
+                             result))
+                         (fn [opts] (native-result (exchange! opts))))))
           closed (delay (when-let [close! @cleanup] (close!)))]
       {:exchange! (fn [_ opts] (@exchange opts))
        :close! (fn [] @closed)})))
+
+(defn- listener-end [result]
+  (cond
+    (gen/error-result? result) {:error (or (::gen/error result) "Generation failed")}
+    (#{::paused ::speaker/paused} result) {:wait-reason :speaker-paused :paused? true}
+    :else (case (turn-outcome/disposition result)
+            :complete nil
+            :cancelled {:stopped? true}
+            :stopped {:error (turn-outcome/as-error result)}
+            :error {:error "Model exchange failed"}
+            {:error "Unknown model exchange outcome"})))
 
 (defn- turn-task
   "One execution of `id`'s turn for `msg`: a task (the handler's child) that
@@ -652,117 +678,113 @@
          ;; Read ahead while the participant awaits this handler. Keep
          ;; deferred messages at their positions for the next execution.
          (let [end
-               (loop [turn 0 cursor start]
+               (speaker/drive
+                [turn 0 cursor start]
                  ;; Both paths use the same snapshot, including a room-local /model.
-                 (let [admitted-spec
-                       (host/blocking
-                        (let [override (when room (commands/model-override (:id room) id))]
-                          (admit-model-spec (cond-> @spec-atom override (assoc :model override)))))
-                       window (when (and race-compaction? (:auto? compaction-opts true))
-                                (host/blocking (ca/turn-window (:model admitted-spec))))
+                (let [admitted-spec
+                      (host/blocking
+                       (let [override (when room (commands/model-override (:id room) id))]
+                         (admit-model-spec (cond-> @spec-atom override (assoc :model override)))))
+                      window (when (and race-compaction? (:auto? compaction-opts true))
+                               (host/blocking (ca/turn-window (:model admitted-spec))))
                        ;; When the current request needs space, run compaction
                        ;; synchronously so the candidate observes its result.
-                       capacity (when window (host/blocking (ca/racing-capacity chat-ctx window turn-opts)))
+                      capacity (when window (host/blocking (ca/racing-capacity chat-ctx window turn-opts)))
                        ;; A tool result or model switch can change the fit.
                        ;; Join before a second summary and recheck the updated
                        ;; history. The budget check below sees its charge.
-                       sync-required?
-                       (when (and window (nil? capacity))
-                         (if-let [pending @compaction]
-                           (do (spindel/await pending)
-                               (nil? (host/blocking (ca/racing-capacity chat-ctx window turn-opts))))
-                           true))]
-                   (when (and capacity (nil? @compaction)
-                              (not (host/blocking (cc/budget-exceeded? chat-ctx)))
-                              (host/blocking (compaction/should-compact? chat-ctx :context-window capacity)))
-                     (reset! compaction
-                             (spindel/task
-                              (host/blocking
-                               (try
-                                 (let [{:keys [model provider]} (ca/summary-route admitted-spec (:model compaction-opts))]
-                                   (compaction/maybe-compact!
-                                    chat-ctx :model model :provider provider :context-window capacity
-                                    :on-response (ca/summary-accounting chat-ctx model)))
-                                 (catch Exception e
-                                   (tel/log! {:level :warn :id :compaction/race-failed :error e}
-                                             "Background compaction failed")))))))
-                   (if (host/blocking (cc/budget-exceeded? chat-ctx))
+                      sync-required?
+                      (when (and window (nil? capacity))
+                        (if-let [pending @compaction]
+                          (do (spindel/await pending)
+                              (nil? (host/blocking (ca/racing-capacity chat-ctx window turn-opts))))
+                          true))]
+                  (when (and capacity (nil? @compaction)
+                             (not (host/blocking (cc/budget-exceeded? chat-ctx)))
+                             (host/blocking (compaction/should-compact? chat-ctx :context-window capacity)))
+                    (reset! compaction
+                            (spindel/task
+                             (host/blocking
+                              (try
+                                (let [{:keys [model provider]} (ca/summary-route admitted-spec (:model compaction-opts))]
+                                  (compaction/maybe-compact!
+                                   chat-ctx :model model :provider provider :context-window capacity
+                                   :on-response (ca/summary-accounting chat-ctx model)))
+                                (catch Exception e
+                                  (tel/log! {:level :warn :id :compaction/race-failed :error e}
+                                            "Background compaction failed")))))))
+                  (if (host/blocking (cc/budget-exceeded? chat-ctx))
                      ;; A charge from a racing summary also stops new calls.
-                     (do
-                       (host/blocking (end-on-budget! room id chat-ctx run-id msg))
-                       {:wait-reason :budget-exhausted})
-                     (let [h (gen/future-handle
-                              turn-ctx
-                              #(run-turn-fn chat-ctx (call-options turn-opts admitted-spec turn run-id sync-required?)))
+                    (do
+                      (host/blocking (end-on-budget! room id chat-ctx run-id msg))
+                      (speaker/finish {:wait-reason :budget-exhausted}))
+                    (let [h (gen/future-handle
+                             turn-ctx
+                             #(run-turn-fn chat-ctx (call-options turn-opts admitted-spec turn run-id sync-required?)))
                            ;; The cursor belongs to this turn. Only read-ahead
                            ;; marks are shared with the outer participant.
-                           [decision next-pos]
-                           (if-not cursor
-                             [{:tag :llm-done :result (spindel/await (:done h))} nil]
-                             (let [done (spindel/spin {::llm-done (spindel/await (:done h))})]
-                               (loop [pos cursor]
-                                 (let [r (spindel/await-any [pos done])]
-                                   (cond
-                                     (nil? r) [{:tag :llm-done :result (spindel/await (:done h))} nil]
-                                     (and (map? r) (contains? r ::llm-done))
-                                     [{:tag :llm-done :result (::llm-done r)} pos]
-                                     :else
-                                     (let [[m nx] r
-                                           preempt
-                                           (when-not (= ::d/consumed (d/inbox-mark p m))
-                                             (if-let [control (take-control! p room id chat-ctx spec-atom m)]
-                                               (do (when-let [apply! (:host control)] (host/blocking (apply!)))
-                                                   (:preempt control))
-                                               (mark-attention!
-                                                p m (host/blocking
-                                                     (classify-attention! (assoc attention-context :incoming m))))))]
-                                       (if preempt [preempt nx] (recur nx))))))))]
-                       (when room
-                         (host/blocking (turn/post-turn-activity! room id chat-ctx posted run-id msg)))
-                       (if (not= :llm-done (:tag decision))
-                         (do
+                          [decision next-pos]
+                          (if-not cursor
+                            [{:tag :llm-done :result (spindel/await (:done h))} nil]
+                            (let [done (spindel/spin {::llm-done (spindel/await (:done h))})]
+                              (loop [pos cursor]
+                                (let [r (spindel/await-any [pos done])]
+                                  (cond
+                                    (nil? r) [{:tag :llm-done :result (spindel/await (:done h))} nil]
+                                    (and (map? r) (contains? r ::llm-done))
+                                    [{:tag :llm-done :result (::llm-done r)} pos]
+                                    :else
+                                    (let [[m nx] r
+                                          preempt
+                                          (when-not (= ::d/consumed (d/inbox-mark p m))
+                                            (if-let [control (take-control! p room id chat-ctx spec-atom m)]
+                                              (do (when-let [apply! (:host control)] (host/blocking (apply!)))
+                                                  (:preempt control))
+                                              (mark-attention!
+                                               p m (host/blocking
+                                                    (classify-attention! (assoc attention-context :incoming m))))))]
+                                      (if preempt [preempt nx] (recur nx))))))))]
+                      (when room
+                        (host/blocking (turn/post-turn-activity! room id chat-ctx posted run-id msg)))
+                      (if (not= :llm-done (:tag decision))
+                        (do
                            ;; A cancel interrupts owned work. Steering asks
                            ;; the provider to stop cooperatively so tool calls
                            ;; keep their results. Both must settle before reuse.
-                           (if (= :cancel (:tag decision))
-                             ((:cancel! h))
-                             (host/blocking (cc/set-status! chat-ctx :cancelled)))
-                           (spindel/await (:done h))
-                           (host/blocking
-                            (cc/set-status! chat-ctx :active)
+                          (if (= :cancel (:tag decision))
+                            ((:cancel! h))
+                            (host/blocking (cc/set-status! chat-ctx :cancelled)))
+                          (spindel/await (:done h))
+                          (host/blocking
+                           (cc/set-status! chat-ctx :active)
                             ;; Include earlier safe-boundary messages before restarting.
-                            (drain-inclusions! pending-safe-inclusions))
-                           (case (:tag decision)
-                             :cancel {:stopped? true}
-                             :switch (recur turn next-pos)
-                             :attention
-                             (let [{:keys [control plan decision-id]
-                                    attention-decision :decision} decision
-                                   incoming (:msg decision)]
-                               (host/blocking
-                                (when (and (= :include (:memory attention-decision))
-                                           (not= :now (:at attention-decision)))
-                                  (fold-inbound! incoming))
-                                (record-attention-applied!
-                                 room id incoming plan run-id decision-id))
-                               (case control
-                                 :restart (recur (inc turn) next-pos)
-                                 :suspend {:wait-reason :attention-suspended}
-                                 :cancel {:stopped? true}))))
-                         (let [result (:result decision)]
-                           (cond
-                             (gen/error-result? result) {:error (or (::gen/error result) "Generation failed")}
-                             (= ::paused result) {:wait-reason :speaker-paused :paused? true}
-                             :else
-                             (case (turn-outcome/disposition result)
-                               :complete nil
-                               :cancelled {:stopped? true}
-                               :stopped {:error (turn-outcome/as-error result)}
-                               :error {:error "Model exchange failed"}
-                               :invalid {:error "Unknown model exchange outcome"}
-                               :readmit
-                               (do (host/blocking (drain-inclusions! pending-safe-inclusions))
-                                   (recur (inc turn) next-pos))))))))))
+                           (drain-inclusions! pending-safe-inclusions))
+                          (case (:tag decision)
+                            :cancel (speaker/finish {:stopped? true})
+                            :switch (speaker/retry-step next-pos)
+                            :attention
+                            (let [{:keys [control plan decision-id]
+                                   attention-decision :decision} decision
+                                  incoming (:msg decision)]
+                              (host/blocking
+                               (when (and (= :include (:memory attention-decision))
+                                          (not= :now (:at attention-decision)))
+                                 (fold-inbound! incoming))
+                               (record-attention-applied!
+                                room id incoming plan run-id decision-id))
+                              (case control
+                                :restart (speaker/again next-pos)
+                                :suspend (speaker/finish {:wait-reason :attention-suspended})
+                                :cancel (speaker/finish {:stopped? true})))))
+                        (let [result (:result decision)]
+                          (case result
+                            ::speaker/request
+                            (do (host/blocking (drain-inclusions! pending-safe-inclusions))
+                                (speaker/again next-pos))
+                            :budget-exhausted
+                            (do (host/blocking (end-on-budget! room id chat-ctx run-id msg))
+                                (speaker/finish {:wait-reason :budget-exhausted}))
+                            (speaker/finish (listener-end result)))))))))
                ;; A racing summary can exhaust the budget after the final call.
                wait-reason
                (do
@@ -842,6 +864,8 @@
    :open-turn!  — Optional trusted host factory for a room Run. Receives
                   {:room :actor :message :run-id :chat-ctx} on first call.
                   Return {:exchange! (fn [opts] ...) :close! (fn [] ...)}.
+                  Alternatively return :program! in place of :exchange!
+                  for a demand-driven speaker (dvergr.room.sci-speaker/open!).
                   Each invocation handles one exchange. Close joins work
                   before publication or on cancellation after task join.
                   Mutually exclusive with :run-turn-fn.
@@ -947,7 +971,9 @@
                                           :runtime runtime :turn-ctx turn-ctx :spec-atom spec-atom
                                           :compaction-opts compaction :race-compaction? race-compaction?
                                           :session session
-                                          :run-turn-fn (or (:exchange! session) run-turn-fn default-run-turn)
+                                          :run-turn-fn (or (:exchange! session)
+                                                           (fn [ctx opts]
+                                                             (native-result ((or run-turn-fn default-run-turn) ctx opts))))
                                           :on-reply on-reply
                                           :attention-policy attention-policy})]
                      ;; before `work` runs: it starts after this slice

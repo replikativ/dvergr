@@ -135,12 +135,15 @@
   [op value]
   (let [world (sp/current-world)
         ticket (:ticket (get @installations world))
+        model? (some? (get-in @installations [world :table op :model]))
         ;; Only the offloaded worker dereferences this handle. The world
         ;; never waits for the cancellation hook or the native call.
         self (promise)
         task (sp/task
               (when-not (identical? world (sp/current-world))
                 (throw (ex-info "Foreign room continuation" {:type ::denied})))
-              (host/cancellable (invoke! world ticket op value @self)))]
+              (if model?
+                (host/stall-bounded (invoke! world ticket op value @self))
+                (host/cancellable (invoke! world ticket op value @self))))]
     (deliver self task)
     [:await task]))

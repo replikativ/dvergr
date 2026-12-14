@@ -10,6 +10,7 @@
         (if (= :advance decision)
           (let [result (room/perform :exchange [id step])]
             (if (= :again result)
-              (recur tail (inc step))
+              (do (room/perform :request [id (inc step)])
+                  (recur tail (inc step)))
               result))
           :paused)))))

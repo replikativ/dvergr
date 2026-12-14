@@ -14,7 +14,7 @@
             [dvergr.model.chat :as model-chat]
             [dvergr.room.effect :as effect]
             [dvergr.room.program :as program]
-            [dvergr.room.speaker-support :as speaker]
+            [dvergr.room.sci-speaker :as speaker]
             [dvergr.runtime.ctx :as runtime]
             [org.replikativ.spindel.core :as spindel]))
 
@@ -239,11 +239,11 @@
 
 (defn- speaker-grant [ctx id limit exchange]
   (let [activity (volatile! {})
-        {:keys [invoke]} (speaker/supervisor ctx id limit
-                                             (fn [step]
-                                               (binding [agent/*run-activity* activity]
-                                                 (exchange step))))]
-    {:room :example :actor :speaker :operations {:exchange {:invoke invoke}}}))
+        {:keys [invoke request!]} (speaker/supervisor ctx id limit
+                                                      (fn [step]
+                                                        (binding [agent/*run-activity* activity]
+                                                          (exchange step))))]
+    {:room :example :actor :speaker :operations {:exchange {:invoke invoke} :request {:invoke request!}}}))
 
 (deftest room-speaker-drives-the-turn-harness
   (let [source (slurp (io/resource "dvergr/room/examples/speaker.sci"))

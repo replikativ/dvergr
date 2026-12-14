@@ -116,7 +116,7 @@ can span many provider calls. An effect requests one consequence. The
 payer and the request's caller can differ. A checkpoint makes a decision
 observable. Recovering that decision requires retained evidence.
 
-The [executable speaker example](../test/dvergr/room/examples/speaker.sci)
+The [executable speaker example](../resources/dvergr/room/examples/speaker.sci)
 waits for the listener to open each decision by sending the current
 trigger ID. Each event represents a new opportunity to act on the same
 message. The program samples a signal and publishes a checkpoint at
@@ -158,12 +158,12 @@ using `:run-turn-fn`.
 
 | Boundary | Contract |
 |---|---|
-| Open | On first demand the host receives `:room`, `:actor`, `:message`, `:run-id` and `:chat-ctx`. It returns `:exchange!` and `:close!`. It must unwind a partially failed open. |
-| Exchange | The listener passes the current options for **one** exchange. A readmission result returns control to the listener, which records activity, applies pending attention and checks limits again. |
+| Open | On first demand the host receives `:room`, `:actor`, `:message`, `:run-id` and `:chat-ctx`. It returns `:close!` and exactly one of `:program!` or `:exchange!`. It must unwind a partially failed open. |
+| Exchange | The listener passes the current options for **one** exchange. The program must request another admission. Legacy exchanges use the native continuation policy. The listener records activity, applies pending attention and checks limits again. |
 | Close | Join outstanding work and settle grants before returning. Successful cleanup precedes reply publication. The Run finisher handles interrupted turns after physical join. Both paths share one close result. |
 
 The [conformance host](../test/dvergr/room/speaker_support.clj) starts the
-[SCI program](../test/dvergr/room/examples/speaker.sci) in a dedicated
+[SCI program](../resources/dvergr/room/examples/speaker.sci) in a dedicated
 world. A request for the next exchange waits for the listener's permission.
 Only the listener applies attention. The program cannot ask another agent
 to pay by editing its request. The host claims each step, checks the
@@ -188,37 +188,65 @@ still owns steering and reply settlement.
 
 ### Which native code can the speaker replace?
 
-Today the [listener](../src/dvergr/discourse/llm.clj) drives its own
-turn loop. The example is an opt-in experiment nested inside that loop.
-After a tool round, `:again` means another decision is possible. The
-program suspends on its inbox. The listener applies pending corrections,
-the host updates the preference signal and only then opens the next
-decision. The test for `:correct-and-pause` sees one correction, one
-provider call and a waiting Run without a conversational reply.
+The [shared loop](../src/dvergr/room/speaker.clj) runs inside the existing
+Spindel task. It advances the absolute step, retries the same logical
+step after a switch or finishes. The listener owns the inbox and races
+the active request against incoming attention. The bounded host owns
+checkpoints and evaluation. Neither passes provider credentials or a
+wallet into the program.
 
-The intended replacement has a single owner for each decision.
+For the [listener adapter](../src/dvergr/room/sci_speaker.clj), the
+program stays alive across ordinary tool rounds. After an exchange,
+`:again` means a request is possible. At that point the program can
+return `:paused` or perform `:request [id (inc step)]` and wait on its
+inbox. Only the accepted request opens another admission. A repeated,
+skipped or out-of-order step fails. The next inbox event arrives after
+pending corrections have been applied. The program can still pause
+before the next call. The host validates completion against the actual
+exchange, so substituting a simulated result for the entire operation
+cannot certify a reply. To simulate a model, supply a stub **inside**
+the exchange. The model task owns the stream stall watch.
 
-1. **The listener owns time and delivery.** It admits triggers, handles
-   new messages while work runs, joins cancelled work and exposes a safe
-   point. It must also work when the program never asks for another call.
-2. **The program owns the conversation strategy.** Move the decision
-   to repeat, wait, ask for help or finish here. The current example
-   supports repeat and pause. Richer decisions require explicit granted
-   effects and evidence for their outcomes. A signal expresses a
-   preference. A mandatory stop must revoke or withhold authority.
-3. **The host owns consequences.** Verify the requested step and its
-   actual outcome, enforce the wallet and deadline, execute the exchange
-   and settle the reply exactly once. A claim of completion from SCI
-   cannot turn an intermediate tool call into a final answer.
+The [paired exercise](../test/dvergr/resource/wallet_closure_test.clj)
+runs identical scripted inputs in separate rooms under both policies.
+It compares delivery, activity, Run attribution, usage, dispatch debits
+and step numbers. Never run two drivers against one live obligation.
 
-Delete automatic native repetition for programmable listeners only
-when the program can request a fresh admission itself and the host
-can wait for either that request or new input without a second policy
-loop. Compare delivery, activity, debits and final replies against
-the native path using identical scripted inputs. Do not run both drivers
-against one live obligation. A bounded hire also needs absolute step
-numbers after resume, its required-output retry and evaluation evidence.
-Keep its driver until those behaviors are covered.
+### Programming a bounded hire
+
+The [bounded example](../resources/dvergr/room/examples/hire.sci) is a
+finite Spindel task evaluated at each eligible gap. It receives only
+`{:step n :next-step (inc n)}` and has no granted operations. It can
+return `[:request (inc n)]` or `:pause`. The first exchange is the
+hire itself. Budget and step limits take precedence at subsequent gaps.
+The host verifies the source identity before opening a world or claiming
+a checkpoint. For a roster built with this AgentDef program, call the
+following from the owning world with reviewed source in `source`.
+
+```clojure
+;; AgentDef :program
+{:kind :llm :max-model-steps 3 :speaker-id (program/speaker-id source)}
+
+;; program aliases dvergr.agent.program
+(def h (program/hire-in! room room roster :worker {:task "calculate"}
+                         {:speaker-source source}))
+;; After the paused Run has joined and settled
+(program/resume! room room (program/run-id h) {:speaker-source source})
+```
+
+The [resume tests](../test/dvergr/agent/run_resume_test.clj) exercise
+the entire path. Each decision gets a fresh world. The checkpoint
+retains the program identity, conversation, limits, absolute step and
+whether the required-output reminder was already issued. It carries
+no live SCI continuation. A pause requires a current checkpoint and
+ends the hire as `:cancelled` with reason `:speaker-paused`. A deferred
+evaluation records a failure instead. Single-use agents cannot install
+this policy. Ordinary hires retain automatic continuation.
+
+These are opt-in host APIs for reviewed source. The funded listener
+fixture remains test-only. Switching every participant to SCI, recovering
+a live listener after a process crash and migrating the desktop remain
+separate work.
 
 A separate storage issue surfaced in the paid fixture. Strict Datahike
 rejects the optional `:compaction-snapshot/id` write in

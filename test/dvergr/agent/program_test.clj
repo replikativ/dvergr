@@ -1693,6 +1693,40 @@
           (is (empty? (run/active-runs (:id room))))))
       (finally (d/close-room! room)))))
 
+(deftest missing-output-reminder-uses-one-ordinary-readmission
+  (let [room (test-room :bounded-reminder)
+        team (roster/make-agent
+              (roster/make-roster)
+              {:id :worker :tools #{} :model-policy {:provider :test :model "stub"}
+               :program {:kind :llm :max-model-steps 4 :auto-compact? false}})]
+    (try
+      (doseq [limit [1 4]]
+        (let [seen (atom [])]
+          (with-redefs [providers/ensure-initialized! (constantly nil)
+                        chat-agent/run-agent-turn!
+                        (fn [ctx {:keys [turn-number]}]
+                          (let [notes (filter #(and (= :system (:message/role %))
+                                                    (:message/important? %)
+                                                    (re-find #"/out/missing" (:message/content %)))
+                                              (chat-context/get-messages ctx))]
+                            (swap! seen conj [turn-number (count notes)]))
+                          (chat-context/add-message! ctx {:role :assistant :content (str "answer " turn-number)})
+                          :complete)]
+            (let [h (spindel/with-world (:ctx room)
+                      (program/hire! room team :worker
+                                     {:task "write a file" :settlement :discard
+                                      :limits {:max-model-steps limit :required-outputs ["/out/missing"]}}))
+                  result (spindel/with-world (:ctx room) @h)]
+              (is (= (count @seen) (get-in result [:run/metrics :model-steps])))
+              (if (= 1 limit)
+                (do (is (= [[0 0]] @seen))
+                    (is (= :failed (:run/status result)))
+                    (is (= :max-model-steps (get-in result [:run/metrics :failure :limit]))))
+                (do (is (= [[0 0] [1 1]] @seen))
+                    (is (= :completed (:run/status result)))
+                    (is (= "answer 1" (:run/value result)))))))))
+      (finally (d/close-room! room)))))
+
 (deftest llm-program-lifts-the-native-turn-loop
   (let [room (test-room :program-llm)
         team (roster/make-agent

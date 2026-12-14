@@ -44,7 +44,7 @@
             [dvergr.room.registry :as rreg]
             [dvergr.substrate.load :as load]))
 
-(def version 1)
+(def version 2)
 
 (def record-keys
   #{:checkpoint/version :checkpoint/run :checkpoint/control-room :checkpoint/step
@@ -83,10 +83,17 @@
   "Return `record` when it is a well-formed checkpoint record whose id
    hashes; else throw `::invalid-checkpoint`."
   [record]
-  (when-not (and (map? record) (= record-keys (set (keys record))))
+  (when-not (and (map? record)
+                 (= (if (= version (:checkpoint/version record))
+                      (conj record-keys :checkpoint/outputs-nudged?)
+                      record-keys)
+                    (set (keys record))))
     (invalid! "Checkpoint record keys" {:keys (when (map? record) (set (keys record)))}))
   (let [{:checkpoint/keys [run control-room step agent task limits conversation bases id]} record]
-    (when-not (= version (:checkpoint/version record))
+    (when (and (= version (:checkpoint/version record))
+               (not (true? (:checkpoint/outputs-nudged? record))))
+      (invalid! "Invalid output reminder state" {}))
+    (when-not (#{1 2} (:checkpoint/version record))
       (invalid! "Unsupported checkpoint version" {:version (:checkpoint/version record)}))
     (when-not (and (uuid? run) (keyword? control-room) (uuid? id))
       (invalid! "Checkpoint identity" {}))
@@ -109,8 +116,8 @@
 (defn make-record
   "A validated checkpoint record of the gap after model step `step` (0-based)
    of Run `run`, recorded by `control-room`."
-  [{:keys [run control-room step agent task limits conversation bases]}]
-  (let [record {:checkpoint/version version
+  [{:keys [run control-room step agent task limits conversation bases outputs-nudged?]}]
+  (let [record {:checkpoint/version 1
                 :checkpoint/run run
                 :checkpoint/control-room control-room
                 :checkpoint/step step
@@ -119,6 +126,10 @@
                 :checkpoint/limits (or limits {})
                 :checkpoint/conversation conversation
                 :checkpoint/bases bases}
+        ;; Keep ordinary checkpoints readable by older hosts. Only the
+        ;; one-shot output reminder needs additional continuation state.
+        record (cond-> record outputs-nudged?
+                       (assoc :checkpoint/version version :checkpoint/outputs-nudged? true))
         record (assoc record :checkpoint/id (record-id record))]
     (validate! record)
     (when-not (= record (edn/read-string (artifact/canonical-edn record)))
@@ -604,7 +615,7 @@
    Returns `{:status :written :record r}` or `{:status :skipped :reason k}`;
    throws when a pin or the write fails (the caller logs it: the Run goes on)."
   [{:keys [control-room work-world run-id step agent task limits messages tools family-quiescent?
-           text-cache]}]
+           text-cache outputs-nudged?]}]
   (host/refuse-in-body! "checkpoint/write!" {})
   (let [room-store (:store control-room)]
     (cond
@@ -626,7 +637,7 @@
               (if (seq inexact)
                 {:status :skipped :reason :inexact :systems inexact}
                 (let [record (make-record {:run run-id :control-room (:id control-room) :step step
-                                           :agent agent :task task :limits limits
+                                           :agent agent :task task :limits limits :outputs-nudged? outputs-nudged?
                                            :conversation (capture/manifest prepared) :bases bases})
                       room-id (store/conversation-id control-room)
                       current (run-record (store/-load-run room-store room-id run-id))]

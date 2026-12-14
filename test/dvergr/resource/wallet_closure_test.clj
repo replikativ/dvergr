@@ -16,7 +16,9 @@
             [dvergr.discourse :as d]
             [dvergr.discourse.attention :as attention]
             [dvergr.discourse.llm :as llm]
+            [dvergr.effects :as effects]
             [dvergr.jobs :as jobs]
+            [dvergr.runtime.host-scope :as host-scope]
             [dvergr.model.api.openai :as openai]
             [dvergr.model.providers :as providers]
             [dvergr.model.chat :as model-chat]
@@ -206,7 +208,7 @@
         (> (System/currentTimeMillis) deadline) (throw (ex-info "Steering was not observed" {}))
         :else (do (Thread/sleep 5) (recur))))))
 
-(defn- exercise-speaker! [scenario expected-status expected-count]
+(defn- run-speaker! [driver scenario expected-status expected-count]
   (let [units (if (= :empty scenario) 1M 3M)
         [room conn] (ledger-room {dispatch 4M})
         trigger (d/message :human :speaker "verify")
@@ -215,13 +217,16 @@
         interrupted (promise)
         release (promise)
         calls (atom [])
+        perform! effects/perform!
         source (case scenario
-                 (:forged :repeat :pause-after-tool)
+                 (:forged :repeat :pause-after-tool :skip-request :wrong-request)
                  (str "(require '[org.replikativ.spindel.core :as sp] '[room :as room])
                        (sp/task (let [[id _] (sp/await inbox)]
                          (room/perform :exchange [id 0]) "
                       (case scenario
                         :repeat "(room/perform :exchange [id 0])"
+                        :skip-request "(room/perform :exchange [id 1])"
+                        :wrong-request "(room/perform :request [id 2])"
                         :forged ":complete"
                         :pause-after-tool ":paused") "))")
                  (slurp (io/resource "dvergr/room/examples/speaker.sci")))
@@ -230,8 +235,10 @@
         sessions (atom 0)
         reply d/reply
         samples (atom [])
+        turns (atom [])
         mode (case scenario
                :pause :pause
+               :late-budget (fn [ctx] (swap! (:budget-signal ctx) assoc :total 0) :advance)
                :correct-and-pause
                (fn [ctx]
                  (let [corrections (count (filter #(re-find #"use the correction" (str (:message/content %)))
@@ -239,7 +246,7 @@
                    (swap! samples conj corrections)
                    (if (pos? corrections) :pause :advance)))
                :advance)
-        drive (speaker/funded-turn room source mode
+        drive (speaker/funded-turn room (when (= driver :sci) source) mode
                                    {dispatch units} (if (#{:limit :switch-limit} scenario) 1 4))
         request! (fn [_]
                    (let [id (:run-id resource/*model-scope*)]
@@ -259,7 +266,11 @@
                        (fn [{:keys [type run]}]
                          (when (and (= :run/finished type) (= (:id trigger) (:run/trigger run)))
                            (deliver finished run))))
-      (with-redefs [d/reply (fn [from to & args]
+      (with-redefs [effects/perform! (fn [boundary effect invoke]
+                                       (if (and (= scenario :substitute) (= :model/call (:effect effect)))
+                                         :complete
+                                         (perform! boundary effect invoke)))
+                    d/reply (fn [from to & args]
                               (when (and (= :post-failure scenario) (= :speaker from) (= :human to))
                                 (throw (ex-info "Reply emission refused" {})))
                               (apply reply from to args))
@@ -267,6 +278,8 @@
                     tools/execute (fn [& _] {:type :success :content "verified"})
                     model-chat/chat
                     (fn [messages {:keys [model cancel?]}]
+                      (when-not host-scope/*watch*
+                        (throw (ex-info "Missing provider stall watch" {})))
                       (swap! requests conj {:model model :messages messages})
                       (binding [gateway/*request-fn* request!] (gateway/request! request))
                       (when (and (= 1 (count @calls)) (#{:include :correct-and-pause :restart :switch :switch-limit} scenario))
@@ -287,7 +300,13 @@
                                        :open-turn! (fn [opts]
                                                      (swap! sessions inc)
                                                      (deliver context (:chat-ctx opts))
-                                                     (drive opts))})))
+                                                     (let [session (drive opts)
+                                                           key (if (= driver :sci) :program! :exchange!)]
+                                                       (update session key
+                                                               (fn [step!]
+                                                                 (fn [options]
+                                                                   (swap! turns conj (:turn-number options))
+                                                                   (step! options))))))})))
         (d/post! room trigger)
         (when (= scenario :cancel)
           (try
@@ -334,18 +353,40 @@
                    (mapv (juxt :content #(get-in % [:metadata :run-id]) :in-reply-to) replies)))
             (is (empty? replies)))
           (when (= expected-status :waiting)
-            (is (= :speaker-paused (:run/reason record))))
+            (is (= (if (= scenario :late-budget) :budget-exhausted :speaker-paused) (:run/reason record))))
           (case scenario
             :silent (is (= :silent (:run/reason record)))
             :post-failure (is (= :reply-emission-failed (:run/reason record)))
             (:limit :switch-limit) (is (re-find #"Speaker step limit" (str (:run/error record))))
-            :forged (is (re-find #"Unconfirmed speaker result" (str (:run/error record))))
-            :repeat (is (re-find #"Unadmitted speaker step" (str (:run/error record))))
-            nil)))
+            (:forged :substitute) (is (re-find #"Unconfirmed speaker result" (str (:run/error record))))
+            (:repeat :skip-request) (is (re-find #"Unadmitted speaker step" (str (:run/error record))))
+            :wrong-request (is (re-find #"Unadmitted speaker request" (str (:run/error record))))
+            nil)
+          {:status (:run/status record) :reason (:run/reason record)
+           :models (mapv :model @requests)
+           :messages (mapv (fn [m] [(:to m) (:content m)
+                                    (= id (get-in m [:metadata :run-id]))])
+                           (filter #(= :speaker (:from %)) (d/messages room)))
+           :usage (some-> (deref context 0 nil) chat/get-budget :by-type)
+           :debits (consumed room)
+           :turns @turns}))
       (finally
         (deliver release true)
         (run/unwatch-runs! (:id trigger))
         (close! room conn)))))
+
+(defn- exercise-speaker! [scenario status calls]
+  (run-speaker! :sci scenario status calls))
+
+(deftest speaker-program-matches-native-delivery-and-charges
+  ;; Separate rooms, grants and Runs. Compare observations, never replay a
+  ;; second driver against a live obligation.
+  (doseq [[scenario status n] [[:success :completed 2] [:silent :completed 1]
+                               [:include :completed 2] [:switch :completed 2]
+                               [:post-failure :failed 2]]]
+    (testing (name scenario)
+      (is (= (run-speaker! :native scenario status n)
+             (run-speaker! :sci scenario status n))))))
 
 (defn- paid-stream [text final?]
   (let [sse (str "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"" text "\"}}]}\n\n"
@@ -454,6 +495,7 @@
   (doseq [[scenario status n] [[:success :completed 2] [:silent :completed 1]
                                [:pause :waiting 0] [:pause-after-tool :waiting 1]
                                [:forged :failed 1] [:repeat :failed 1]
+                               [:substitute :failed 0] [:late-budget :waiting 0] [:skip-request :failed 1] [:wrong-request :failed 1]
                                [:empty :failed 1] [:limit :failed 1]
                                [:post-failure :failed 2] [:cancel :cancelled 1]]]
     (testing (name scenario) (exercise-speaker! scenario status n))))
