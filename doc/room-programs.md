@@ -93,12 +93,57 @@ obligations, approvals and tool groups through bounded compaction. Refuse
 when they cannot fit. A summary is a scoped projection. It cannot advance
 the cursor, replace a receipt or grant access to its sources.
 
-**Integration boundary.** The experiments use Spindel SCI effects, host
-futures and temporary operation registries. They validate semantics for
-reviewed source. A native port must use Dvergr's tail-resumptive effects,
-admission fence and owned blocking work under O1, K4 and E4. Foerster or
-the outer host owns any savepoint session under B5. No experiment establishes
-containment of arbitrary third-party code.
+### RP2 host adapter
+
+[Dvergr's opt-in adapter](../src/dvergr/room/effect.clj) interprets named
+operations for reviewed Spindel SCI programs. A host installs a table in a
+dedicated world. Only the operation name and input cross from authored code.
+For example, given a live funded Run and an assessment function owned by the
+host, the host can expose the following binding.
+
+~~~clojure
+(require '[dvergr.room.effect :as effect]
+         '[org.replikativ.spindel.core :as sp])
+
+(sp/defeffect perform [[op input] _]
+  (effect/operation op input))
+
+(defn bind-desk! [world control run-id workflow assess!]
+  (effect/install! world
+    {:room :desk :actor :worker
+     :operations {:assess {:control control :run run-id :scope workflow
+                           :revision :v1 :invoke assess!}}}))
+~~~
+
+Expose only the Spindel effect to SCI. Install each additional operation
+explicitly. The returned sink holds bounded receipts. Host callbacks enforce
+domain validation and charge actual work. A lease protects an allocation
+during execution. It does not debit it. A callback that waits for a domain
+lock calls `effect/check!` again before charging or dispatching. Keep
+`:accept!` and stream output callbacks local and nonblocking.
+
+* An operation starts a child task and awaits its result. Native work runs
+  inside `host/cancellable`. A funded operation checks the original live Run,
+  room incarnation, store and admission. Cancelling the payer also cancels
+  the child. The lease lasts through native exit, including when an
+  interrupted handler needs time to finish.
+* Dvergr composes the control and executing worlds' policies. A named model
+  uses `:model/call`. Other operations use the conservative `:tool/call`
+  classification. Host-only tools without a Run rely on the trusted host's
+  fixed address and domain permissions. They cannot declare a model.
+* A fork needs its own installation. Replacement fences later dispatch and
+  handoff. It cannot undo an already-started action. For shutdown call
+  `effect/close!` on the dedicated world and wait for completion before
+  relinquishing the workflow. A noncooperative handler can delay shutdown.
+* Process-local replay keys include subject, operation, workflow or Run,
+  revision and input. Replay obeys current filters and skips the executor.
+  A saved business answer still requires the workflow's durable operation
+  identity and input checks under RP4. Keep replay away from real publication
+  targets unless the host verifies the evidence independently.
+
+Foerster or the outer host owns the savepoint session under B5. Sampling and
+grading stay in the inference task. This adapter supplies no isolation for
+untrusted source and no cross-process lease.
 
 ## RP3. Conserve resources through delegation and branching
 
@@ -278,7 +323,11 @@ join and separately checks execution, world settlement, wallet closure and
 the balance after release. [Resume funding](../test/dvergr/agent/resume_funding_test.clj)
 covers pending closure and the previous grant's return after recovery.
 
-Open work includes a native owned effect adapter, durable multi-owner fencing,
+The [adapter checks](../test/dvergr/room/effect_test.clj) exercise exact-world
+admission, cancellation, physical join, stale output and replacement. A
+caller waiting for a result and the Run funding it can have different owners.
+
+Open work includes durable multi-owner fencing,
 cross-store reconciliation, general checkpoint migration and authenticated
 whole-room review. The examples exercise continuation resampling and
 organizational design selection separately.
