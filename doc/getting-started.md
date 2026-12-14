@@ -4,6 +4,13 @@ This guide walks you through your first dvergr session: a room with one
 LLM agent, then a multi-room scenario, then a substrate-isolated
 proposal. No prior dvergr experience assumed.
 
+## Try a room without provider access
+
+With JDK 22 and the Clojure CLI, run `clojure -M examples/room_review.clj`
+from the checkout. It creates an in-memory room, steers a coordinator and
+checks its replies. The [cookbook](room-cookbook.md) explains the loop.
+The following walkthrough adds a real model.
+
 ## Prerequisites
 
 - A JDK, 22 or newer (CI builds on `cimg/openjdk:22.0`).

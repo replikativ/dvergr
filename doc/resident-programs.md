@@ -1,4 +1,7 @@
-# Versioned residents
+# Versioned query policies
+
+Use this interface for deterministic observations and queries. For an
+effectful agent that waits on events, see [continuous programs](room-cookbook.md#keeping-a-program-alive-across-messages).
 
 An opt-in extension to [local participants](local-participants.md) for trusted controllers. Use the existing Geschichte repository registered in the room world and its existing Datahike room store. Other addresses can remain session-local.
 

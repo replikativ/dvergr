@@ -5,8 +5,27 @@ composes through tagged messages. This page is the working reference: first
 the core model (Rooms, Participants, the Bus), then the primitives and how
 they compose, and at the end why it is called a *discourse*.
 
-See [programmable rooms](room-programs.md) for the proposed Spindel composition,
-external effect interpretation, handoff and review contract.
+## Choosing a participant
+
+For a running coordinator, write a Spindel task. It awaits events, samples
+signals and requests named effects. Use `communication/join!` with
+`:continuous? true` to let the room own that task. For direct hosting,
+`resident/open!` gives the supervisor a handle for delivery, observation,
+replacement and close. The [cookbook](room-cookbook.md) starts with an
+executable two-reviewer example.
+
+For a query such as “which assignment is next?”, a [policy](local-participants.md)
+can fold observations and answer synchronously. It has no effect handlers.
+The [versioned policy loader](resident-programs.md) can replay those facts
+through a reviewed Geschichte revision. A coordinator may ask that policy,
+perform authorized work, then acknowledge it. The two roles can evolve
+independently.
+
+Use an [AgentDef](agent-programs.md) for a bounded hire with its own Run.
+A speaker can decide whether to request another exchange. The host decides
+whether it may dispatch. The [room contract](room-programs.md) defines
+the proposed guarantees and [storage guide](room-recovery.md) explains
+which ones each implementation supports.
 
 ## Rooms and agents
 
@@ -411,7 +430,7 @@ Addressing selects a recipient but does not make the room log private.
 Use probes only in trusted rooms whose readers may inspect working memory.
 
 See [turn settlement](runs.md#how-a-turn-ends) for reply handling and
-[programmable rooms](room-programs.md#what-owns-a-speaking-turn) for
+[programmable rooms](room-cookbook.md#what-owns-a-speaking-turn) for
 the boundary between the listening participant and the exchange.
 
 ## Compaction as race-arm (optional)

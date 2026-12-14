@@ -1,4 +1,7 @@
-# Local SCI participants
+# Local SCI query policies
+
+Use this interface for deterministic observations and queries. For an
+effectful agent that waits on events, see [continuous programs](room-cookbook.md#keeping-a-program-alive-across-messages).
 
 Experimental, opt-in host API. A trusted author can install a resident, fold observations, ask questions and replace the resident with a child-room representative. Normal agent sessions receive no additional grants.
 

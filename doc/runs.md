@@ -127,7 +127,7 @@ When a turn stops at a resumable boundary, posting or withholding its
 reply preserves the waiting reason. Silence and withholding complete an
 otherwise successful turn. A failed post still fails the Run.
 
-A [listener session](room-programs.md#exercising-the-sci-speaker)
+A [listener session](room-cookbook.md#exercising-the-sci-speaker)
 opens lazily once per Run. Closing it is host work. The default task owner
 can register `:before-finish` for cleanup after join and before the durable
 end. Only the winning finisher invokes this function. A retry of the
@@ -153,7 +153,7 @@ Run status each becomes.
 
 ## Resuming a Run
 
-A [programmed hire](room-programs.md#programming-a-bounded-hire) can
+A [programmed hire](room-cookbook.md#programming-a-bounded-hire) can
 stop at a durable gap with `:cancelled` and `:speaker-paused`. Pass
 the same reviewed `:speaker-source` to `resume!`. Missing or changed
 source is refused before the claim. The successor uses the next absolute
