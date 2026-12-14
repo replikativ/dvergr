@@ -571,6 +571,7 @@
                       provenance))
          entry      {:run run
                      :execution-context (:ctx room)
+                     :room-incarnation (:incarnation room)
                      :native-owner (Object.)
                      :family (family/empty-family)
                      :family-signal (promise)
@@ -1020,6 +1021,25 @@
    execution lease not released."
   [run-id]
   (contains? @active run-id))
+
+(defn effect-owner
+  "Host only. Capture a live Run's identity and a guard for later dispatch.
+   A new Run under the same UUID or a reopened Room cannot reuse this grant."
+  [room id]
+  (let [entry (family-entry! room id)
+        owner (:native-owner entry)
+        check! (fn []
+                 (let [current (get @active id)]
+                   (when-not (and owner (identical? owner (:native-owner current))
+                                  (= (:incarnation room) (:room-incarnation current))
+                                  (identical? (:store room) (:store current))
+                                  (= :open (admission room))
+                                  (= :running (get-in current [:run :run/status]))
+                                  (not (cancel-requested-entry? current)))
+                     (throw (ex-info "Room effect owner is no longer admitted"
+                                     {:type ::effect-owner-closed :run/id id})))))]
+    (check!)
+    {:actor (get-in entry [:run :run/actor]) :check! check!}))
 
 (defn cancel-requested?
   "True when targeted cancellation has been requested for this live Run. The

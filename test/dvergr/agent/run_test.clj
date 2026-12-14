@@ -548,3 +548,20 @@
       (finally
         (run/finish! id :cancelled)
         (d/close-room! room)))))
+
+(deftest room-effects-require-the-original-admitted-run
+  (let [[room _] (run-room :effect-owner)
+        id (:run/id (run/start! room :researcher (d/message :alice :researcher "go") nil))]
+    (try
+      (let [{:keys [actor check!]} (run/effect-owner room id)]
+        (is (= :researcher actor))
+        (is (nil? (check!)))
+        (is (thrown? Exception (run/effect-owner (assoc room :incarnation (random-uuid)) id)))
+        (is (thrown? Exception (run/effect-owner (assoc room :store (memory/make)) id)))
+        (run/close-room-admission! room)
+        (is (thrown? Exception (check!)))
+        (run/finish! id :completed)
+        (is (thrown? Exception (check!))))
+      (finally
+        (run/finish! id :completed)
+        (d/close-room! room)))))
