@@ -148,31 +148,44 @@ continuation checkpoints between steps.
 
 ### Exercising the SCI speaker
 
-The [single-message supervisor](../test/dvergr/room/speaker_support.clj)
-claims each `[trigger step]` before execution. Only a readmission outcome
-opens the next step. After the SCI world joins, the supervisor checks the
-returned value against the exchange it actually observed. A pause is
-valid only at an open gap. A fabricated completion cannot publish a tool
-round as an answer.
+The listener keeps its inbox open across messages. Each admitted trigger
+gets its own Run. A trusted host may install `:open-turn!` on
+[`llm-agent`](../src/dvergr/discourse/llm.clj) when the interpreter must
+keep state between exchanges. Existing stateless adapters can continue
+using `:run-turn-fn`.
 
-The [scripted harness](../test/dvergr/chat/agent_test.clj) checks model
-and tool rounds, changing a signal between steps and repeated tool calls.
+| Boundary | Contract |
+|---|---|
+| Open | On first demand the host receives `:room`, `:actor`, `:message`, `:run-id` and `:chat-ctx`. It returns `:exchange!` and `:close!`. It must unwind a partially failed open. |
+| Exchange | The listener passes the current options for **one** exchange. A readmission result returns control to the listener, which records activity, applies pending attention and checks limits again. |
+| Close | Join outstanding work and settle grants before returning. Successful cleanup precedes reply publication. The Run finisher handles interrupted turns after physical join. Both paths share one close result. |
+
+The [conformance host](../test/dvergr/room/speaker_support.clj) starts the
+[SCI program](../test/dvergr/room/examples/speaker.sci) in a dedicated
+world. A request for the next exchange waits for the listener's permission.
+Only the listener applies attention. The program cannot ask another agent
+to pay by editing its request. The host claims each step, checks the
+returned value against the actual exchange and permits a pause only at
+an open gap. A fabricated completion cannot publish a tool round as an
+answer.
+
 The [funded exercise](../test/dvergr/resource/wallet_closure_test.clj)
-runs the same example inside the listener's `:run-turn-fn`. The trigger,
-Run, allocation, gateway admissions, ledger, room log and reply obligation
-are real. A stub transport and tool keep the exercise offline. The host
-transfers dispatch units from a synthetic room wallet. The program cannot
-set the price, choose its payer or grant itself another step. A completed
-exchange still needs successful publication or intentional withholding.
-Cancellation must keep the wallet open until the provider exits.
+uses a Datahike room, real dispatch units, a scripted transport and a
+stub tool. Each Run gets one grant. An ordinary correction at the next
+boundary preserves the SCI world. Restarting after a cancelled exchange
+or changing the model can replace that world. The activation ordinal
+and provider policy distinguish the new effects. The wallet and step
+allowance remain those of the original Run. A new trigger after reopening
+uses durable conversation history and a fresh Run. Joining a listener
+never dispatches old messages by itself.
 
-This is a test host for reviewed source. It allows one entry per Run and
-disables automatic compaction. It accounts for dispatches only. A switch
-or restart cannot enter the same Run again. The outer listener drains
-queued attention after the nested driver returns. A pause ends the Run
-without retaining an SCI continuation. Keep the native drivers until a
-replacement handles steering at each exchange, paid compaction, provider
-usage and recovery across restart.
+The funding policy remains test-only. A fork needs its own adapter.
+Sessions currently require synchronous or disabled compaction because
+a racing summary could start outside the grant. The exercise measures
+dispatches and synthetic token usage. It does not restore in-flight
+continuations, recover unacknowledged provider calls, or demonstrate
+monetary settlement. The native listener still owns steering and reply
+settlement.
 
 ### Identities that must remain separate
 

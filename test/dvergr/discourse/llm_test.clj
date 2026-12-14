@@ -1687,3 +1687,35 @@
             (is (= :context-limit (:run/reason record)))
             (is (zero? @calls))))
         (finally (run/unwatch-runs! key) (d/close-room! room))))))
+
+(deftest listener-session-failures-do-not-publish-or-repeat-cleanup
+  (doseq [phase [:open :close]]
+    (let [r (test-room :session-failure {:store (memory/make)})
+          trigger (d/message :human :worker "go")
+          calls (atom [])
+          finished (promise)
+          open! (fn [{:keys [chat-ctx]}]
+                  (swap! calls conj :open)
+                  (when (= phase :open) (throw (ex-info "open failed" {})))
+                  {:exchange! (fn [_]
+                                (swap! calls conj :exchange)
+                                (cc/add-message! chat-ctx {:role :assistant :content "do not publish"})
+                                :complete)
+                   :close! (fn [] (swap! calls conj :close) (throw (ex-info "close failed" {})))})]
+      (try
+        (run/watch-runs! (:id trigger)
+                         (fn [{:keys [type run]}]
+                           (when (and (= :run/finished type) (= (:id trigger) (:run/trigger run)))
+                             (deliver finished run))))
+        (spindel/with-world (:ctx r)
+          (d/join r (llm/llm-agent {:id :worker :spec {:provider :mock :model "mock"}
+                                    :open-turn! open!})))
+        (d/post! r trigger)
+        (let [record (deref finished wait-ms nil)]
+          (is (= :failed (:run/status record)))
+          (is (= (if (= :open phase) :error :cleanup-error) (:run/reason record)))
+          (is (= (if (= :open phase) [:open] [:open :exchange :close]) @calls))
+          (is (not-any? #(= "do not publish" (:content %)) (d/messages r))))
+        (finally
+          (run/unwatch-runs! (:id trigger))
+          (d/close-room! r))))))

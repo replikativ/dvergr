@@ -563,6 +563,24 @@
     (d/consume! p message))
   (:preempt arbitration))
 
+(defn- turn-session
+  "A trusted, lazy host resource per admitted Run. Open on first demand.
+   Closing before publication and the joined fallback share one result."
+  [open! room id msg run-id chat-ctx]
+  (when open!
+    (let [cleanup (volatile! nil)
+          exchange (delay
+                     (when-not run-id (throw (ex-info "A turn session requires a room Run" {})))
+                     (let [{:keys [exchange! close!]}
+                           (open! {:room room :actor id :message msg :run-id run-id :chat-ctx chat-ctx})]
+                       (when (fn? close!) (vreset! cleanup close!))
+                       (when-not (and (fn? exchange!) (fn? close!))
+                         (throw (ex-info "Invalid turn session" {})))
+                       exchange!))
+          closed (delay (when-let [close! @cleanup] (close!)))]
+      {:exchange! (fn [_ opts] (@exchange opts))
+       :close! (fn [] @closed)})))
+
 (defn- turn-task
   "One execution of `id`'s turn for `msg`: a task (the handler's child) that
    runs the provider/tool loop, with every provider call a child task of its
@@ -573,7 +591,7 @@
    (`emitted-outcome`, an atom: how a posted reply settles the Run, a turn that
    stopped at a resumable boundary `:waiting` with its reason)."
   [{:keys [p room id msg run-id obligation emitted-outcome chat-ctx turn-ctx spec-atom
-           compaction-opts race-compaction? run-turn-fn attention-policy] :as opts}]
+           compaction-opts race-compaction? run-turn-fn attention-policy session] :as opts}]
   (spindel/task
    (let [compaction (atom nil)]
      (let [posted   (atom (host/blocking (turn/tool-activity-count chat-ctx)))
@@ -754,6 +772,8 @@
                    (do (host/blocking (end-on-budget! room id chat-ctx run-id msg))
                        :budget-exhausted)
                    (:wait-reason end)))
+               ;; No answer leaves the listener before the adapter joins.
+               _ (when session (host/uninterrupted ((:close! session))))
                {:keys [reply outcome]}
                (host/blocking
                 (drain-inclusions! pending-safe-inclusions)
@@ -819,6 +839,12 @@
                   Override for testing or to inject per-turn behaviour
                   (e.g. usage logging). Default calls
                   `dvergr.chat.agent/run-agent-turn!`.
+   :open-turn!  — Optional trusted host factory for a room Run. Receives
+                  {:room :actor :message :run-id :chat-ctx} on first call.
+                  Return {:exchange! (fn [opts] ...) :close! (fn [] ...)}.
+                  Each invocation handles one exchange. Close joins work
+                  before publication or on cancellation after task join.
+                  Mutually exclusive with :run-turn-fn.
    :on-reply    — (fn [reply-content] → {:content str :notes [str…]}) optional
                   embedder hook threaded to `run-agent-turn!` — rewrites the
                   agent's outbound reply (e.g. resolve references) and returns
@@ -832,11 +858,10 @@
                   dvergr.discourse.attention.
    :ctx         — world for a room-less agent (defaults to the current world)"
   [{:keys [id spec tools sandbox db-conn budget compaction
-           chat-ctx participant-context tool-ctx run-turn-fn ctx room-safe? on-reply
+           chat-ctx participant-context tool-ctx run-turn-fn open-turn! ctx room-safe? on-reply
            attention-policy]
     :or   {budget      {:dollars 1.0}
            compaction  {:auto? true :strategy :sync-before-turn}
-           run-turn-fn default-run-turn
            attention-policy default-attention-policy
            room-safe?  true
            ;; Sane default toolbelt instead of the bare `#{:clojure_eval}` poverty
@@ -845,6 +870,10 @@
            ;; (:dev-toolbelt / :knowledge-worker) or an explicit tool set.
            tools       tools/minimal-coding-tools}}]
   {:pre [(keyword? id) (map? spec)]}
+  (when (and open-turn! run-turn-fn)
+    (throw (ex-info "Choose one listener exchange driver" {})))
+  (when (and open-turn! (:auto? compaction true) (= :race-with-turn (:strategy compaction)))
+    (throw (ex-info "A turn session requires synchronous or disabled compaction" {})))
   (let [ctx       (or ctx (spindel/current-world))
         sandbox   (some-> sandbox extensions/checked-ids)
         ;; Room-less FALLBACK working ctx (sidecar / tests). When the
@@ -909,6 +938,7 @@
                  (if-let [control (take-control! nil room id chat-ctx spec-atom msg)]
                    (when-let [apply! (:host control)] (host/blocking (apply!)))
                    (let [run-id (when room (:run/id (host/blocking (run/start! room id msg chat-ctx))))
+                         session (turn-session open-turn! room id msg run-id chat-ctx)
                          emitted-outcome (atom [:completed])
                          obligation (when run-id (turn-obligation! p run-id emitted-outcome))
                          work (turn-task {:p p :room room :id id :msg msg :run-id run-id
@@ -916,10 +946,12 @@
                                           :chat-ctx chat-ctx
                                           :runtime runtime :turn-ctx turn-ctx :spec-atom spec-atom
                                           :compaction-opts compaction :race-compaction? race-compaction?
-                                          :run-turn-fn run-turn-fn :on-reply on-reply
+                                          :session session
+                                          :run-turn-fn (or (:exchange! session) run-turn-fn default-run-turn)
+                                          :on-reply on-reply
                                           :attention-policy attention-policy})]
                      ;; before `work` runs: it starts after this slice
-                     (when run-id (run/own! run-id work))
+                     (when run-id (run/own! run-id work {:before-finish (:close! session)}))
                      (spindel/await work))))))
 
             :factory
@@ -939,6 +971,9 @@
                           :budget      budget
                           :compaction  compaction
                           :run-turn-fn run-turn-fn
+                          ;; A fork must explicitly install its own host authority.
+                          :open-turn! (when open-turn!
+                                        (fn [_] (throw (ex-info "Turn session is not granted in this fork" {}))))
                           :attention-policy attention-policy
                           :on-reply    on-reply
                           ;; Built bare: the room-safety wrappers below re-thread

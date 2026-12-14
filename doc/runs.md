@@ -86,6 +86,7 @@ failure). The reasons an `:agent-turn` Run ends with (`dvergr.discourse.llm`,
 | `:failed` | `:error` | An exchange returned `:error` or an invalid result, or the turn or its handler threw. |
 | `:failed` | `:context-limit` | The estimated request could not fit the model window. |
 | `:failed` | `:repeated-tool-call` | The turn repeated identical tool calls and results without progress. No placeholder is posted as an answer. |
+| `:failed` | `:cleanup-error` | The listener session could not close. A pending answer is withheld. |
 | `:failed` | `:reply-emission-failed` | Posting the reply failed. |
 | `:failed` | `:orphaned` | The process stopped while the Run was running (see below). |
 | `:cancelled` | `:cancel-requested` | The turn was cancelled (`cancel-run!`, `cancel-room-turn!`). |
@@ -125,6 +126,13 @@ so only new calls are attributed to the successor.
 When a turn stops at a resumable boundary, posting or withholding its
 reply preserves the waiting reason. Silence and withholding complete an
 otherwise successful turn. A failed post still fails the Run.
+
+A [listener session](room-programs.md#exercising-the-sci-speaker)
+opens lazily once per Run. Closing it is host work. The default task owner
+can register `:before-finish` for cleanup after join and before the durable
+end. Only the winning finisher invokes this function. A retry of the
+durable write never repeats cleanup. A custom `:on-joined` owner takes
+responsibility for its own cleanup instead.
 
 The handler of an LLM agent owns its turn's Run, but its reply passes through
 wrappers it does not know (silence filters, reply gating). So the Run is

@@ -6,6 +6,7 @@
    interleaving here is forced deterministically (redefs, latches); waits on
    the asynchronous seal are `await-closed!`."
   (:require [clojure.java.io :as io]
+            [clojure.string :as str]
             [clojure.test :refer [deftest is testing]]
             [datahike.api :as dh]
             [dvergr.agent.run :as run]
@@ -13,6 +14,7 @@
             [dvergr.chat.context :as chat]
             [dvergr.chat.schema :as chat-schema]
             [dvergr.discourse :as d]
+            [dvergr.discourse.attention :as attention]
             [dvergr.discourse.llm :as llm]
             [dvergr.jobs :as jobs]
             [dvergr.model.chat :as model-chat]
@@ -183,6 +185,25 @@
 (defn- sealed? [room wallet]
   (= :sealed (:state (lifecycle/await-closed! room wallet 10000))))
 
+(defn- speaker-steer! [room trigger scenario cancelled?]
+  (let [switch? (#{:switch :switch-limit} scenario)
+        message (if switch?
+                  (assoc (d/message :human :speaker "switch")
+                         :type :directive/switch-model :payload {:model "replacement"})
+                  (d/reply :human :speaker "use the correction" trigger))
+        ready? (fn []
+                 (some #(and (= (:id message) (:attention/message-id %))
+                             (= :ready (:attention/status %)))
+                       (room-store/-list-attention (:store room) (:id room) {:participant :speaker})))
+        deadline (+ (System/currentTimeMillis) 10000)]
+    (d/post! room message)
+    (loop []
+      (cond
+        (cancelled?) (throw (java.util.concurrent.CancellationException. "Steered"))
+        (and (= :include scenario) (ready?)) nil
+        (> (System/currentTimeMillis) deadline) (throw (ex-info "Steering was not observed" {}))
+        :else (do (Thread/sleep 5) (recur))))))
+
 (defn- exercise-speaker! [scenario expected-status expected-count]
   (let [units (if (= :empty scenario) 1M 3M)
         [room conn] (ledger-room {dispatch 4M})
@@ -203,9 +224,11 @@
                         :pause-after-tool ":paused") "))")
                  (slurp (io/resource "dvergr/room/examples/speaker.sci")))
         context (promise)
+        requests (atom [])
+        sessions (atom 0)
         reply d/reply
         drive (speaker/funded-turn room source (if (= :pause scenario) :pause :advance)
-                                   units (if (= :limit scenario) 1 4))
+                                   units (if (#{:limit :switch-limit} scenario) 1 4))
         request! (fn [_]
                    (let [id (:run-id resource/*model-scope*)]
                      (swap! calls conj id)
@@ -231,8 +254,11 @@
                     chat-agent/messages->api-format (fn [messages _ _] messages)
                     tools/execute (fn [& _] {:type :success :content "verified"})
                     model-chat/chat
-                    (fn [& _]
+                    (fn [messages {:keys [model cancel?]}]
+                      (swap! requests conj {:model model :messages messages})
                       (binding [gateway/*request-fn* request!] (gateway/request! request))
+                      (when (and (= 1 (count @calls)) (#{:include :restart :switch :switch-limit} scenario))
+                        (speaker-steer! room trigger scenario cancel?))
                       (if (and (= 1 (count @calls)) (not (#{:silent :cancel} scenario)))
                         {:content "intermediate" :usage {} :stop-reason :tool-use
                          :tool-calls [{:id "fixture-1" :name "fixture" :input {}}]}
@@ -241,9 +267,15 @@
         (spindel/with-world (:ctx room)
           (d/join room (llm/llm-agent {:id :speaker :spec {:provider :test :model "stub"}
                                        :tools #{} :compaction {:auto? false}
-                                       :run-turn-fn (fn [ctx opts]
-                                                      (deliver context ctx)
-                                                      (drive ctx opts))})))
+                                       :attention-policy (if (= :include scenario)
+                                                           (fn [_] (attention/decision
+                                                                    {:memory :include :control :continue
+                                                                     :at :next-safe-boundary :reason :test/correct}))
+                                                           llm/default-attention-policy)
+                                       :open-turn! (fn [opts]
+                                                     (swap! sessions inc)
+                                                     (deliver context (:chat-ctx opts))
+                                                     (drive opts))})))
         (d/post! room trigger)
         (when (= scenario :cancel)
           (try
@@ -266,22 +298,33 @@
                    (some-> (deref context 0 nil) chat/get-budget :by-type
                            (select-keys [:input-tokens :output-tokens])))
                 "A late answer still records usage in the listener world"))
+          (is (= 1 @sessions))
           (is (= (vec (repeat expected-count id)) @calls))
+          (when (#{:include :restart} scenario)
+            (is (= 1 (count (filter #(re-find #"use the correction" (str (:message/content %)))
+                                    (:messages (second @requests))))))
+            (is (= 1 (count (filter #(and (= :applied (:attention/status %))
+                                          (not= (:id trigger) (:attention/message-id %)))
+                                    (room-store/-list-attention (:store room) (:id room)
+                                                                {:participant :speaker}))))))
+          (when (= :switch scenario)
+            (is (= ["stub" "replacement"] (mapv :model @requests))))
           (is (= {dispatch (- 4M expected-count)} (resource/balance room)))
           (when id
             (is (sealed? room id))
             (is (= {} (resource/run-balance room id))))
           (is (empty? (stranded room)))
           (case scenario
-            :success (is (= [["answer" id (:id trigger)]]
-                            (mapv (juxt :content #(get-in % [:metadata :run-id]) :in-reply-to) replies)))
+            (:success :include :restart :switch)
+            (is (= [["answer" id (:id trigger)]]
+                   (mapv (juxt :content #(get-in % [:metadata :run-id]) :in-reply-to) replies)))
             (is (empty? replies)))
           (when (= expected-status :waiting)
             (is (= :speaker-paused (:run/reason record))))
           (case scenario
             :silent (is (= :silent (:run/reason record)))
             :post-failure (is (= :reply-emission-failed (:run/reason record)))
-            :limit (is (re-find #"Speaker step limit" (str (:run/error record))))
+            (:limit :switch-limit) (is (re-find #"Speaker step limit" (str (:run/error record))))
             :forged (is (re-find #"Unconfirmed speaker result" (str (:run/error record))))
             :repeat (is (re-find #"Unadmitted speaker step" (str (:run/error record))))
             nil)))
@@ -297,6 +340,66 @@
                                [:empty :failed 1] [:limit :failed 1]
                                [:post-failure :failed 2] [:cancel :cancelled 1]]]
     (testing (name scenario) (exercise-speaker! scenario status n))))
+
+(deftest funded-speaker-steers-between-exchanges
+  (doseq [scenario [:include :restart :switch :switch-limit]]
+    (testing (name scenario)
+      (if (= :switch-limit scenario)
+        (exercise-speaker! scenario :failed 1)
+        (exercise-speaker! scenario :completed 2)))))
+
+(deftest funded-speaker-queues-and-reopens-with-fresh-authority
+  (let [[room conn] (ledger-room {dispatch 5M})
+        source (slurp (io/resource "dvergr/room/examples/speaker.sci"))
+        messages (mapv #(d/message :human :speaker %) ["first" "queued" "reopened"])
+        finished (zipmap (map :id messages) (repeatedly 3 promise))
+        seen (atom [])
+        join! (fn [r]
+                (spindel/with-world (:ctx r)
+                  (d/join r (llm/llm-agent {:id :speaker :spec {:provider :test :model "stub"}
+                                            :tools #{} :compaction {:auto? false}
+                                            :open-turn! (speaker/funded-turn r source :advance 2M 3)}))))
+        await-run (fn [msg] (deref (get finished (:id msg)) 30000 nil))
+        key (random-uuid)]
+    (try
+      (run/watch-runs! key (fn [{:keys [type run]}]
+                             (when (= type :run/finished)
+                               (when-let [p (get finished (:run/trigger run))] (deliver p run)))))
+      (with-redefs [chat-agent/messages->api-format (fn [history _ _] history)
+                    model-chat/chat
+                    (fn [history _]
+                      (binding [gateway/*request-fn* (constantly {:status 200})]
+                        (gateway/request! request))
+                      (let [n (count (swap! seen conj [(:run-id resource/*model-scope*)
+                                                       (mapv :message/content history)]))]
+                        (when (= n 1) (d/post! room (second messages)))
+                        {:content (str "answered-" n) :usage {} :stop-reason :stop :tool-calls []}))]
+        (join! room)
+        (d/post! room (first messages))
+        (doseq [msg (take 2 messages)]
+          (is (= :completed (:run/status (await-run msg)))))
+        (is (= {dispatch 3M} (resource/balance room)))
+        (d/close-room! room)
+        (support/restart!)
+        (let [reopened (d/make-room {:id (:id room) :ctx (rctx/world) :store (datahike-store/make conn)})]
+          (try
+            (join! reopened)
+            (is (= {dispatch 3M} (resource/balance reopened)))
+            (d/post! reopened (last messages))
+            (is (= :completed (:run/status (await-run (last messages)))))
+            (let [ids (mapv (comp :run/id await-run) messages)
+                  history (second (last @seen))]
+              (is (= 3 (count (set ids))))
+              (is (= ids (mapv first @seen)))
+              (is (= 3 (count (run/runs reopened))))
+              (is (= {dispatch 2M} (resource/balance reopened)))
+              (is (empty? (stranded reopened)))
+              (doseq [text ["first" "queued" "answered-1" "answered-2" "reopened"]]
+                (is (= 1 (count (filter #(str/includes? (str %) text) history))) text)))
+            (finally (d/close-room! reopened)))))
+      (finally
+        (run/unwatch-runs! key)
+        (close! room conn)))))
 
 (defn- error-type [f]
   (try (f) nil
