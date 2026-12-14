@@ -219,7 +219,12 @@
    counted, not charged again. Returns `{part result}`
    (`chat-ctx/account-priced-usage!`)."
   [chat-ctx model {:keys [usage] :as response}]
-  (chat-ctx/mark-usage-incomplete! chat-ctx usage)
+  ;; Forfeiture replaces billable usage with zeros to prevent a second
+  ;; debit. Those zeros are not evidence of a complete provider report.
+  (chat-ctx/mark-usage-incomplete!
+   chat-ctx (when-not (or (:usage-incomplete? response)
+                          (contains? response :usage-forfeited)
+                          (false? (:usage-final? response))) usage))
   ;; the answer's one price (`dvergr.model.pricing`): carried from its
   ;; settlement, else priced once here; cached input (inside :input-tokens)
   ;; and the writes kept an hour at their own rates; an unpriced model's
@@ -394,6 +399,7 @@
                                          :model summarizer
                                          :provider summary-provider
                                          :context-window capacity
+                                         :cancel? (:cancel? opts)
                                          :on-response
                                          (fn [response]
                                            (vreset! summarized? true)
@@ -425,21 +431,12 @@
           ;; Call LLM using new model abstraction. :cancel? is polled
           ;; per SSE event inside model-chat/chat so Esc closes the
           ;; socket mid-stream and stops billed-token generation.
-        response (try
-                   (let [opts (merge model-opts
-                                     {:model model
-                                      :provider provider
-                                      :tools schemas
-                                      :on-text (or on-text (fn [_]))
-                                      :cancel? cancel?})]
-                     (binding [model-provider/*before-dispatch* before-dispatch]
-                       (model-chat/chat api-messages opts)))
-                   (catch Throwable error
-                       ;; A failed/partial exchange can have generated
-                       ;; tokens without delivering an authoritative report.
-                     (try (chat-ctx/mark-usage-incomplete! chat-ctx nil)
-                          (catch Throwable marking (.addSuppressed error marking)))
-                     (throw error)))
+        response (binding [model-provider/*before-dispatch* before-dispatch]
+                   (model-chat/tracked-chat
+                    api-messages
+                    (merge model-opts {:model model :provider provider :tools schemas
+                                       :on-text (or on-text (fn [_])) :cancel? cancel?})
+                    #(chat-ctx/mark-usage-incomplete! chat-ctx nil)))
 
           ;; Extract from new response format
         {:keys [content tool-calls usage stop-reason reasoning]} response

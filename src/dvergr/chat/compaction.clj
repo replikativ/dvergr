@@ -466,16 +466,15 @@ Summary:")
    Uses a cheap/fast model to minimize cost. `on-response` (optional) is
    given the model's answer before its content is returned: whoever pays for
    the summary accounts its usage there."
-  [messages {:keys [model provider on-response]
+  [messages {:keys [model provider on-response chat-ctx cancel?]
              :or {model "accounts/fireworks/models/minimax-m3"
                   provider :fireworks}}]
   (let [formatted (format-messages-for-summary messages)
         prompt (format summarization-prompt formatted)
-        response (model-chat/chat
+        response (model-chat/tracked-chat
                   [{:role "user" :content prompt}]
-                  {:model model
-                   :provider provider
-                   :tools []})]
+                  {:model model :provider provider :tools [] :cancel? cancel?}
+                  (when chat-ctx #(chat-ctx/mark-usage-incomplete! chat-ctx nil)))]
     (when on-response (on-response response))
     (:content response)))
 
@@ -529,7 +528,7 @@ Summary:")
    - :tokens-saved - Approximate tokens freed
    - :wiki-links - Extracted wiki-links
    - :summary - Generated summary"
-  [chat-ctx & {:keys [model provider summarizer on-wiki-links on-response context-window]
+  [chat-ctx & {:keys [model provider summarizer on-wiki-links on-response context-window cancel?]
                :or {model "accounts/fireworks/models/minimax-m3"
                     provider :fireworks
                     context-window 128000}}]
@@ -553,6 +552,7 @@ Summary:")
                       (summarizer compact-messages {:model model :provider provider})
                       (summarize-messages compact-messages
                                           {:model model :provider provider
+                                           :chat-ctx chat-ctx :cancel? cancel?
                                            :on-response on-response}))
 
             ;; Usage has already been accounted, even for unusable answers.

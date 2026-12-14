@@ -279,6 +279,8 @@
 
 (declare consume-stream)
 
+(def ^:private ^:dynamic *refusal* nil)
+
 (defn chat
   "Send a chat completion request and accumulate the full response.
 
@@ -399,6 +401,12 @@
                       (assoc (:response r) :model model-id))))
                 (catch Throwable e
                   (dispatch/settle-dispatches! nil)
+                  ;; Only governed calls have a complete gateway record.
+                  ;; One lost attempt defeats a later definite refusal.
+                  (when (and *refusal* resource/*model-scope*
+                             (every? #(= :release (get-in % [:settlement :kind]))
+                                     @dispatch/*dispatches*))
+                    (vreset! *refusal* true))
                   (throw e)))
               reserved? (some :reserve-command @dispatch/*dispatches*)
               ;; a wallet pays the settled answer: its settlement debits it,
@@ -415,12 +423,27 @@
               response (cond-> response priced (assoc :priced priced))
               cost (when (:priced? priced) (:microdollars priced))]
           (dispatch/settle-dispatches! cost)
-          (cond
-            (and reserved? (nil? cost)) (assoc response
-                                               :usage {:input-tokens 0 :output-tokens 0}
-                                               :usage-forfeited (:usage response))
-            (and paid? (some? cost)) (assoc response :usage-settled true)
-            :else response))))))
+          ;; A later answer settles only its own dispatch. A previous
+          ;; lost attempt still makes the aggregate usage incomplete.
+          (cond-> response
+            (some #(= :forfeit (get-in % [:settlement :kind])) (butlast @dispatch/*dispatches*))
+            (assoc :usage-incomplete? true)
+            (and reserved? (nil? cost))
+            (assoc :usage {:input-tokens 0 :output-tokens 0}
+                   :usage-forfeited (:usage response))
+            (and paid? (some? cost)) (assoc :usage-settled true)))))))
+
+(defn tracked-chat
+  "Call chat, preserving the original failure. Notify the caller when
+   a failed exchange may have incurred unreported usage."
+  [messages opts on-uncertain!]
+  (binding [*refusal* (volatile! false)]
+    (try (chat messages opts)
+         (catch Throwable error
+           (when (and on-uncertain! (not @*refusal*))
+             (try (on-uncertain!)
+                  (catch Throwable marking (.addSuppressed error marking))))
+           (throw error)))))
 
 (defn- consume-stream
   "Stream one response and accumulate it (see `chat`)."

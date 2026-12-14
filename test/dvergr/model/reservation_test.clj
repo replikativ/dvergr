@@ -9,6 +9,7 @@
             [dvergr.chat.context :as chat-ctx]
             [dvergr.discourse :as d]
             [dvergr.model.api.openai :as openai]
+            [dvergr.model.api.codex-subscription :as codex]
             [dvergr.model.chat :as chat]
             [dvergr.model.gateway :as gateway]
             [dvergr.model.provider :as provider]
@@ -663,6 +664,22 @@
                             @(:db-conn ctx) (:chat-id ctx)))))
           (is (= 3000M (consumed room)) "the settlement paid the usage; the turn did not pay it again")
           (finally (chat-ctx/close-chat! ctx)))))))
+
+(deftest final-usage-requires-both-reported-counts
+  (doseq [[adapter events]
+          [[(openai/create {:api-key "test"})
+            (fn [in out] [["message" {:usage {:prompt_tokens in :completion_tokens out}}]])]
+           [(codex/create {:credentials ::fake})
+            (fn [in out] [["response.completed" {:response {:usage {:input_tokens in :output_tokens out}}}]])]
+           [(dvergr.model.api.anthropic/create {:api-key "test"})
+            (fn [in out] [["message_start" {:message {:usage (if in {:input_tokens in} {})}}]
+                          ["message_delta" {:delta {:stop_reason "end_turn"}
+                                            :usage (if out {:output_tokens out} {})}]])]]
+          [in out final?] [[0 0 true] [nil 1 false] [1 nil false]]]
+    (let [state (reduce (fn [s [kind data]] (provider/accumulate-event adapter s kind data nil))
+                        (provider/create-accumulator adapter nil) (events in out))]
+      (is (= final? (:usage-final? (provider/extract-response adapter state)))
+          (str (type adapter) " " [in out])))))
 
 (deftest anthropic-usage-counts-cached-input-and-is-final-with-the-stop-reason
   (let [p (dvergr.model.api.anthropic/create {:api-key "test"})

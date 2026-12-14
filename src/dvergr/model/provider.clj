@@ -4,6 +4,11 @@
    Providers implement these protocols to integrate with the unified chat interface.
    This allows adding new providers without modifying core code.")
 
+(defn token-count?
+  "A reported zero is distinct from a missing token count."
+  [n]
+  (and (integer? n) (not (neg? n))))
+
 (def ^:dynamic *before-dispatch*
   "Trusted caller hook immediately before the model transport is invoked."
   nil)

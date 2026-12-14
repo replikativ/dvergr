@@ -52,17 +52,20 @@
         results (java.util.concurrent.LinkedBlockingQueue.)
         scope (or (resource/model-scope room run-id)
                   (throw (ex-info "Missing dispatch grant" {})))
-        exchange (fn [_]
+        payer (resource/spend-wallet room run-id)
+        exchange (fn [step]
                    (let [{:keys [cancel?] :as opts} (.take permits)
                          stopped? #(or (run/cancel-requested? run-id) (cancel?))]
                      (effect/check!)
                      (sp/with-world (:ctx room)
-                       (binding [resource/*spend-wallet* nil
-                                 resource/*model-scope* (assoc scope :dispatch-owner owner :cancel? stopped?)]
-                         (cond
-                           (stopped?) :cancelled
-                           (> (swap! attempts inc) limit) (throw (ex-info "Speaker step limit reached" {}))
-                           :else (agent/run-agent-turn! ctx (assoc opts :cancel? stopped?)))))))
+                       (binding [resource/*model-scope* (assoc scope :dispatch-owner owner :cancel? stopped?)]
+                         (resource/with-spend-scope (resource/spending payer [:speaker run-id activation step])
+                           (when-not (= (:wallet payer) (:wallet (resource/current-payer)))
+                             (throw (ex-info "Speaker cannot use another wallet" {})))
+                           (cond
+                             (stopped?) :cancelled
+                             (> (swap! attempts inc) limit) (throw (ex-info "Speaker step limit reached" {}))
+                             :else (agent/run-agent-turn! ctx (assoc opts :cancel? stopped?))))))))
         {:keys [invoke verify]} (supervisor ctx trigger limit exchange)
         grant {:room (:id room) :actor actor
                :operations {:exchange {:control room :run run-id :model (:model policy)
@@ -90,7 +93,7 @@
 (defn funded-turn
   "Conformance host only. One transfer per Run. A preempted exchange can
    restart its SCI activation but never replenishes the grant or step cap."
-  [room source preference units limit]
+  [room source preference allocation limit]
   (fn [{:keys [run-id] actual :room :as session}]
     (when-not (identical? room actual) (throw (ex-info "Foreign speaker room" {})))
     (let [owner (dispatch/make-dispatch-owner)
@@ -113,7 +116,7 @@
       (when-not (= :marked (store/-mark! (:store room) (hasch/uuid [::speaker run-id])))
         (throw (ex-info "Speaker Run already entered" {})))
       (try
-        (resource/allocate-run! room run-id nil {resource/model-dispatches units})
+        (resource/allocate-run! room run-id nil allocation)
         {:close! close!
          :exchange!
          (fn [opts]

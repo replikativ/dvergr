@@ -181,11 +181,44 @@ never dispatches old messages by itself.
 
 The funding policy remains test-only. A fork needs its own adapter.
 Sessions currently require synchronous or disabled compaction because
-a racing summary could start outside the grant. The exercise measures
-dispatches and synthetic token usage. It does not restore in-flight
-continuations, recover unacknowledged provider calls, or demonstrate
-monetary settlement. The native listener still owns steering and reply
-settlement.
+a racing summary could start outside the grant. The native listener
+still owns steering and reply settlement.
+
+### What did an exchange cost?
+
+One step can run a summary and a candidate. Either may retry. The host
+grants the Run dispatch admissions and optionally microdollars. Every
+attempt uses the [same gateway](../src/dvergr/model/gateway.clj) and
+[settlement protocol](../src/dvergr/resource/dispatch.clj). A model switch
+or an extra summary never replenishes the grant.
+
+| Evidence | Wallet | Usage report |
+|---|---|---|
+| Admission denied before egress | Return any reservation. | Preserve earlier measurements. |
+| Definite HTTP refusal | Keep the admission and release the money. | Preserve earlier measurements. |
+| Final input and output counts on a priced call | Consume the catalog price and release the difference. | Count each part once, including a reported zero. |
+| Lost response or missing final usage after entry | Consume the reservation. | Keep known amounts and mark totals incomplete, even if a retry succeeds. |
+
+The reservation limits concurrent liability. Its size is a poor estimate
+of the expected bill. A forfeiture records lost authority, not a provider
+invoice. A subscription may have zero incremental cost and substantial
+token use. Preserve its measured usage separately from its list-price
+equivalent.
+
+For context capacity count the whole prompt. For [pricing](../src/dvergr/model/pricing.clj)
+split it into uncached input, cache reads and cache writes. Reasoning is
+part of output. A missing cache breakdown supplies no evidence of a hit.
+Do not infer a discount from a repeated prefix or use a previous hit to
+authorize a larger grant. To reduce the amount held per call, prefer
+smaller enforced output limits where the task permits them. Record a
+provider charge separately from a catalog estimate if one becomes
+available. Current chat settlement uses registry rates.
+
+The paid exercise uses synthetic SSE responses through the OpenAI adapter,
+the real gateway and the Datahike ledger. It covers synchronous compaction,
+cache reads, admission exhaustion, interruption, refusal and retries.
+It does not restore in-flight continuations, reconcile a provider invoice
+after a crash or measure cache behavior on a live endpoint.
 
 ### Identities that must remain separate
 

@@ -17,6 +17,8 @@
             [dvergr.discourse.attention :as attention]
             [dvergr.discourse.llm :as llm]
             [dvergr.jobs :as jobs]
+            [dvergr.model.api.openai :as openai]
+            [dvergr.model.providers :as providers]
             [dvergr.model.chat :as model-chat]
             [dvergr.model.gateway :as gateway]
             [dvergr.resource :as resource]
@@ -228,7 +230,7 @@
         sessions (atom 0)
         reply d/reply
         drive (speaker/funded-turn room source (if (= :pause scenario) :pause :advance)
-                                   units (if (#{:limit :switch-limit} scenario) 1 4))
+                                   {dispatch units} (if (#{:limit :switch-limit} scenario) 1 4))
         request! (fn [_]
                    (let [id (:run-id resource/*model-scope*)]
                      (swap! calls conj id)
@@ -333,6 +335,109 @@
         (run/unwatch-runs! (:id trigger))
         (close! room conn)))))
 
+(defn- paid-stream [text final?]
+  (let [sse (str "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"" text "\"}}]}\n\n"
+                 "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n"
+                 (when final?
+                   (str "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":10,"
+                        "\"prompt_tokens_details\":{\"cached_tokens\":50}}}\n\n"))
+                 "data: [DONE]\n\n")]
+    {:status 200 :body (java.io.ByteArrayInputStream. (.getBytes sse "UTF-8"))}))
+
+(defn- paid-speaker! [scenario n reported uncertain? answer?]
+  (let [model "gpt-5.6-luna"
+        [room conn] (ledger-room {dispatch 4M usd 20000000M})
+        trigger (d/message :human :speaker "verify")
+        finished (promise)
+        entered (promise)
+        release (promise)
+        context (promise)
+        calls (atom [])
+        chat! model-chat/chat
+        drive (speaker/funded-turn room (slurp (io/resource "dvergr/room/examples/speaker.sci"))
+                                   :advance {dispatch (case scenario :one 1M :retry 3M 2M) usd 10000000M} 1)
+        request! (fn [_]
+                   (let [id (:run-id resource/*model-scope*)
+                         summary? (< (count @calls) (if (= scenario :retry) 2 1))]
+                     (swap! calls conj [id (get (resource/run-balance room id) usd)])
+                     (when (and (#{:retry :retry-refused} scenario) (= 1 (count @calls)))
+                       (throw (IOException. "Lost first attempt")))
+                     (when (= scenario :cancel)
+                       (deliver entered id)
+                       (deref release 30000 nil)
+                       (throw (java.util.concurrent.CancellationException. "Summary interrupted")))
+                     (when (and summary? (= scenario :lost))
+                       (throw (ex-info "Lost summary after dispatch" {})))
+                     (if (#{:refused :retry-refused} scenario)
+                       {:status 400 :body (java.io.ByteArrayInputStream. (.getBytes "{}" "UTF-8"))}
+                       (paid-stream (if summary? "summary" "answer")
+                                    (or (not summary?) (not= scenario :missing))))))]
+    (try
+      (run/watch-runs! (:id trigger)
+                       (fn [{:keys [type run]}]
+                         (when (and (= :run/finished type) (= (:id trigger) (:run/trigger run)))
+                           (deliver finished run))))
+      (with-redefs [providers/get-provider! (constantly (openai/create {:api-key "test" :base-url "https://model.test"}))
+                    providers/ensure-initialized! (constantly nil)
+                    chat-agent/turn-window (constantly 4096)
+                    model-chat/chat (fn [messages opts]
+                                      (when-not (fn? (:cancel? opts))
+                                        (throw (ex-info "Missing cancellation control" {})))
+                                      (binding [gateway/*request-fn* request!] (chat! messages opts)))]
+        (spindel/with-world (:ctx room)
+          (d/join room (llm/llm-agent
+                        {:id :speaker :spec {:provider :openai :model model}
+                         :tools #{} :compaction {:auto? true :model model}
+                         :open-turn! (fn [{ctx :chat-ctx :as session}]
+                                       (deliver context ctx)
+                                       (doseq [n [10000 1 1]]
+                                         (chat/add-message! ctx {:role :user :content "history" :tokens n}))
+                                       (drive session))})))
+        (d/post! room trigger)
+        (when (= scenario :cancel)
+          (let [id (deref entered 30000 nil)]
+            (is (uuid? id))
+            (when id (run/cancel-run! id))
+            (deliver release true)))
+        (let [record (deref finished 30000 nil)
+              id (:run/id record)
+              budget (some-> (deref context 0 nil) chat/get-budget)
+              ;; Luna fixture rates in microdollars. 50 uncached + 50 cached + 10 output.
+              price (+ 10M 1M 12M)
+              held (when (seq @calls) (- 10000000M (second (first @calls))))
+              known (* price reported)
+              cost (when held (+ known (if uncertain? held 0M)))]
+          (is (= (cond answer? :completed (= :cancel scenario) :cancelled :else :failed) (:run/status record)) (str (:run/error record)))
+          (is (= (vec (repeat n id)) (mapv first @calls)))
+          (is (and held (> held price)))
+          (is (= {dispatch (bigdec n) usd cost} (merge {usd 0M} (consumed room))))
+          (when cost (is (= {dispatch (- 4M n) usd (- 20000000M cost)} (resource/balance room))))
+          (is (= known (bigdec (:used budget))))
+          (is (= (if uncertain? #{:input-tokens :output-tokens} #{}) (set (:unreported-types budget))))
+          (when (= scenario :paid)
+            (is (= {:input-tokens 100 :cache-read-tokens 100 :output-tokens 20}
+                   (select-keys (:by-type budget) [:input-tokens :cache-read-tokens :output-tokens]))))
+          (is (= (if answer? ["answer"] [])
+                 (mapv :content (filter #(and (= :speaker (:from %)) (= :human (:to %))) (d/messages room)))))
+          (when id (is (sealed? room id)))
+          (is (empty? (stranded room)))))
+      (finally
+        (deliver release true)
+        (run/unwatch-runs! (:id trigger))
+        (close! room conn)))))
+
+(deftest paid-speaker-settles-summary-and-answer
+  (doseq [[scenario calls reported uncertain? answer?]
+          [[:paid 2 2 false true]
+           [:one 1 1 false false]
+           [:lost 1 0 true false]
+           [:cancel 1 0 true false]
+           [:missing 2 1 true true]
+           [:retry 3 2 true true]
+           [:refused 1 0 false false]
+           [:retry-refused 2 0 true false]]]
+    (testing (name scenario) (paid-speaker! scenario calls reported uncertain? answer?))))
+
 (deftest funded-speaker-publishes-only-confirmed-exchanges
   (doseq [[scenario status n] [[:success :completed 2] [:silent :completed 1]
                                [:pause :waiting 0] [:pause-after-tool :waiting 1]
@@ -358,7 +463,7 @@
                 (spindel/with-world (:ctx r)
                   (d/join r (llm/llm-agent {:id :speaker :spec {:provider :test :model "stub"}
                                             :tools #{} :compaction {:auto? false}
-                                            :open-turn! (speaker/funded-turn r source :advance 2M 3)}))))
+                                            :open-turn! (speaker/funded-turn r source :advance {dispatch 2M} 3)}))))
         await-run (fn [msg] (deref (get finished (:id msg)) 30000 nil))
         key (random-uuid)]
     (try

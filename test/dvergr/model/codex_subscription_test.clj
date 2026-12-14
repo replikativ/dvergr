@@ -239,6 +239,7 @@
                             (provider/create-accumulator codex-provider model-def)
                             events)
         response (provider/extract-response codex-provider final-state)]
+    (is (true? (:usage-final? response)))
     (is (= "I will create it." (:content response)))
     (is (= [{:id "call-room"
              :name "create_room"
