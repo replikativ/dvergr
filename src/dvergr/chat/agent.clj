@@ -346,6 +346,7 @@
                  nil return leaves the reply untouched.
    - :auto-compact? - Enable automatic compaction (default true)
    - :compaction-model - Model for summarization
+   - :summary-route - Host-resolved model and provider pinned for a bounded Run
    - :turn-number - Current turn number (for message grouping)
    - :before-dispatch - trusted Run hook at each summary or candidate transport handoff
    - :model-opts - further options of the model call, as `model.chat/chat`
@@ -371,7 +372,8 @@
         outcome/context-limit
         (do
           (when (and auto-compact? (not (chat-ctx/budget-exceeded? chat-ctx)))
-            (let [{summarizer :model summary-provider :provider} (summary-route opts compaction-model)
+            (let [{summarizer :model summary-provider :provider} (or (:summary-route opts)
+                                                                     (summary-route opts compaction-model))
                   account! (summary-accounting chat-ctx summarizer)]
               (binding [model-provider/*before-dispatch* (:before-dispatch opts)]
                 (compaction/maybe-compact! chat-ctx

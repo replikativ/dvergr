@@ -492,10 +492,15 @@
 
 (defn- compaction-spec
   "Record the same resolved summary route used at turn admission."
-  [agent model-spec]
+  [agent model-spec policy]
   (let [{:keys [auto-compact? compaction-model] :or {auto-compact? true}} (:agent/program agent)]
     (when auto-compact?
-      (chat-agent/summary-route model-spec compaction-model))))
+      (let [route (chat-agent/summary-route model-spec compaction-model)]
+        (when (and policy (not (contains? (:providers policy) (:provider route))))
+          (throw (ex-info "Summary provider exceeds the host delegation policy"
+                          {:type ::delegation/exceeds-policy :agent/id (:agent/id agent)
+                           :provider (:provider route)})))
+        route))))
 
 (defn- llm-inputs
   "The `run-inputs` of an LLM Run that starts with `instructions`, offers
@@ -585,7 +590,7 @@
      (= :llm (get-in agent [:agent/program :kind]))
      (let [tool-map (tools/normalize-tools (or (:agent/tools agent) #{}))
            spec (resolve-model-spec agent)]
-       (llm-inputs (llm-instructions agent tool-map) tool-map spec (compaction-spec agent spec) agent))
+       (llm-inputs (llm-instructions agent tool-map) tool-map spec (compaction-spec agent spec nil) agent))
 
      (= :sci (get-in agent [:agent/program :kind]))
      (cond-> {:inputs/kind :sci :program (:agent/program agent)
@@ -731,7 +736,7 @@
         sent (if resumed
                (some #(when (= :system (:message/role %)) (:message/content %)) resumed)
                instructions)
-        compaction (compaction-spec agent model-spec)
+        compaction (compaction-spec agent model-spec (:delegation-policy rc))
         inputs (with-experiment-inputs
                  (llm-inputs sent tool-map model-spec compaction agent)
                  rc)]
@@ -769,7 +774,7 @@
               :tools tool-map :tool-ctx tool-ctx
               :cancel? (turn/cancel?-fn chat-ctx (:ctx work-room) #(cancel-requested? rc))
               :auto-compact? (get-in agent [:agent/program :auto-compact?] true)
-              :compaction-model (:model compaction)
+              :summary-route compaction
               :run-id run-id :before-dispatch #(enter-provider! rc)
               ;; An external adapter enters the work room as this Run.
               :model-opts (cond-> {:room-id (if (keyword? room-id) (subs (str room-id) 1) (str room-id))
@@ -950,6 +955,7 @@
                             {:control-room control-room :work-world (:ctx work-room) :run-id run-id
                              :step model-step :agent (dissoc agent ::protocol ::resume ::limits) :task task
                              :outputs-nudged? (:outputs-nudged? @activity)
+                             :delegation-policy (:delegation-policy rc)
                              :limits (::limits agent)
                              :messages (chat-context/get-messages chat-ctx) :tools (:tools opts)
                              :family-quiescent? #(run/family-quiescent? run-id)
@@ -1719,6 +1725,10 @@
   (let [opts      (assoc raw-opts :from from)
         agent     (delegation/check-agent! (validate-hire! roster agent-ref opts) host-options)
         _ (check-speaker! (:agent/program agent) protocol (:speaker-source host-options))
+        _ (when (and (nil? protocol) (:delegation-policy host-options)
+                     (= :llm (get-in agent [:agent/program :kind]))
+                     (get-in agent [:agent/program :auto-compact?] true))
+            (compaction-spec agent (resolve-model-spec agent) (:delegation-policy host-options)))
         actor     (:agent/id agent)
         id        (or preset-id (random-uuid))
         chat-id   (run-chat-id id)
@@ -2007,6 +2017,8 @@
                         :step (:checkpoint/step record) :messages messages
                         :outputs-nudged? (:checkpoint/outputs-nudged? record)}
                :bases (:checkpoint/bases record)}
+        (:checkpoint/delegation-policy record)
+        (assoc :delegation-policy (:checkpoint/delegation-policy record))
         speaker-source (assoc :speaker-source speaker-source)
         deadline-nanos (assoc :deadline-nanos deadline-nanos))))))
 

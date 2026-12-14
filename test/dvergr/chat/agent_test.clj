@@ -528,3 +528,18 @@
           (is (= outcome/context-limit (agent/run-agent-turn! chat opts)))
           (is (some #(= "steer" (:message/content %)) (chat-ctx/get-messages chat)))))
       (finally (close-chat! ctx)))))
+
+(deftest a-pinned-summary-route-survives-turn-admission
+  (let [ctx (make-chat "pinned compaction")
+        route {:model "candidate" :provider :custom}
+        actual (atom nil)]
+    (try
+      (with-redefs [agent/summary-route (fn [& _] (throw (ex-info "unexpected second resolution" {})))
+                    agent/messages->api-format (fn [messages _ _] messages)
+                    dvergr.chat.compaction/maybe-compact!
+                    (fn [_ & {:as opts}] (reset! actual (select-keys opts [:model :provider])))
+                    model-chat/chat (fn [& _] (response "done"))]
+        (chat-ctx/add-message! ctx {:role :user :content "hi"})
+        (is (= :complete (agent/run-agent-turn! ctx (assoc route :summary-route route :tools {} :turn-number 0))))
+        (is (= route @actual)))
+      (finally (close-chat! ctx)))))

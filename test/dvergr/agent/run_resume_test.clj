@@ -407,3 +407,29 @@
             (is (= :completed (:run/status (await-handle room successor))))
             (is (= [0 1] @seen)))))
       (finally (d/close-room! room)))))
+
+(deftest a-delegated-resume-rechecks-the-summary-provider-before-claim
+  (let [room (durable-room :delegated-summary)
+        source (slurp (io/resource "dvergr/room/examples/hire.sci"))
+        roster (update-in team [:roster/agents :worker :agent/program] assoc
+                          :auto-compact? true :compaction-model "summary"
+                          :speaker-id (program/speaker-id source))
+        policy {:providers #{:codex-subscription} :tools #{:clojure_eval} :sandboxes #{#{}}}
+        provider (atom :codex-subscription)]
+    (try
+      (with-redefs [providers/ensure-initialized! (constantly nil)
+                    chat-agent/summary-route (fn [_ _] {:model "summary" :provider @provider})
+                    chat-agent/run-agent-turn! (fn [ctx opts]
+                                                 (if (zero? (:turn-number opts)) (tool-step! ctx 0) (answer! ctx)))]
+        (let [h (in-world room #(program/hire-in! room room roster :worker {:task "write"}
+                                                  {:speaker-source source :delegation-policy policy}))
+              id (program/run-id h)
+              resume (fn [] (in-world room #(program/resume! room room id {:speaker-source source})))]
+          (is (= :speaker-paused (:run/reason (await-handle room h))))
+          (is (= policy (:checkpoint/delegation-policy (checkpoint/run-record (run/run room id)))))
+          (reset! provider :other)
+          (is (= :dvergr.agent.authority/exceeds-policy (error-type resume)))
+          (is (nil? (:run/resumed-by (run/run room id))))
+          (reset! provider :codex-subscription)
+          (is (= :completed (:run/status (await-handle room (resume)))))))
+      (finally (d/close-room! room)))))
