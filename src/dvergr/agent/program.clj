@@ -523,6 +523,15 @@
     (throw (ex-info "Invalid speaker source" {:type ::invalid-speaker})))
   (hasch/uuid [:dvergr/bounded-speaker source]))
 
+(defn check-speaker!
+  "Check the host's reviewed source before granting or starting a bounded hire."
+  [program protocol source]
+  (when (or (contains? program :speaker-id) (some? source))
+    (when-not (and (nil? protocol) (= :llm (:kind program)) (not (:single-use? program))
+                   (uuid? (:speaker-id program))
+                   (= (:speaker-id program) (speaker-id source)))
+      (throw (ex-info "Hire requires matching reviewed speaker source" {:type ::invalid-speaker})))))
+
 (defn- with-experiment-inputs [inputs host-options]
   (cond-> inputs
     (and inputs (contains? host-options :experiment-capabilities))
@@ -1709,12 +1718,7 @@
                     {:type ::invalid-protocol})))
   (let [opts      (assoc raw-opts :from from)
         agent     (delegation/check-agent! (validate-hire! roster agent-ref opts) host-options)
-        _ (when-let [program (:agent/program agent)]
-            (when (or (contains? program :speaker-id) (some? (:speaker-source host-options)))
-              (when-not (and (nil? protocol) (= :llm (:kind program)) (not (:single-use? program))
-                             (uuid? (:speaker-id program))
-                             (= (:speaker-id program) (speaker-id (:speaker-source host-options))))
-                (throw (ex-info "Hire requires matching reviewed speaker source" {:type ::invalid-speaker})))))
+        _ (check-speaker! (:agent/program agent) protocol (:speaker-source host-options))
         actor     (:agent/id agent)
         id        (or preset-id (random-uuid))
         chat-id   (run-chat-id id)

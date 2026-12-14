@@ -1081,6 +1081,30 @@
                        :room-id (:id room)
                        :state (:state state)})))))
 
+(defn- supervised-participant
+  "A host resource spans the entire inbox loop. Arm cleanup before the
+   first input. Cancellation wakes the wait without interrupting cleanup. The participant
+   cannot physically join until close! returns."
+  [room p open!]
+  (spindel/task
+   (let [ready (spindel/deferred (:ctx room))
+         stopped (promise)
+         _lifetime (spindel/task
+                    (host/uninterrupted
+                     (spindel/on-cancel! #(deliver stopped true))
+                     (let [close! (try (open!)
+                                       (catch Throwable t
+                                         (spindel/deliver! ready t)
+                                         (throw t)))]
+                       (try (spindel/deliver! ready true)
+                            @stopped
+                            (finally (close!))))))]
+     (try
+       (let [started (spindel/await ready)]
+         (when (instance? Throwable started) (throw started))
+         (spindel/await (participant-task p room)))
+       (finally (deliver stopped true))))))
+
 (defn join
   "Register participant in room, open its inbox on the room log and start its
    task. Returns the participant with :inbox and :process set.
@@ -1098,6 +1122,8 @@
   (host/refuse-in-body! "join" {:room-id (:id room) :participant (:id p)})
   (with-room-lock room
     (ensure-room-work-admitted! room :join)
+    (when (and (::open! p) (:participant/incarnation p))
+      (throw (ex-info "Install a fresh supervised participant with its own grants" {:id (:id p)})))
     (let [;; Every join owns fresh lifecycle handles, even when callers reuse
           ;; the exact Participant value. A delayed leave must never close a
           ;; replacement incarnation's handler, inbox, or obligations.
@@ -1119,7 +1145,9 @@
                     ;; on-message, joined to a fork, must rehydrate/account
                     ;; against the FORK, not the parent it was built for.
                     :room room)
-          proc (spawn-in! room #(participant-task p' room))]
+          proc (spawn-in! room #(if-let [open! (::open! p')]
+                                  (supervised-participant room p' open!)
+                                  (participant-task p' room)))]
       (spindel/demand! proc
                        {:on-error
                         (fn [error]

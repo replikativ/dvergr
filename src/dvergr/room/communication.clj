@@ -5,6 +5,7 @@
             [dvergr.effects :as effects]
             [dvergr.room.effect :as effect]
             [dvergr.room.program :as program]
+            [dvergr.room.resident :as resident]
             [dvergr.runtime.host :as host]
             [org.replikativ.spindel.core :as sp]))
 
@@ -49,46 +50,85 @@
               (when-not (string? text)
                 (throw (ex-info "A room send requires text" {})))
               (effect/check!)
-              (let [out (if local?
-                          (d/reply actor to text message (when run-id {:run-id run-id}))
+              (let [parent (or message (effect/current-input))
+                    out (if local?
+                          (d/reply actor to text parent (when run-id {:run-id run-id}))
                           (d/message actor to text))]
                 (:id (d/post! target out))))}])))
 
 (defn- handle! [p msg source routes]
   (let [room (:room p)
         actor (:id p)
-        event (envelope msg)
-        result (program/execute!
-                {:source source :timeout-ms nil
-                 :grant {:room (:id room) :actor actor
-                         :operations (sends {:room room :actor actor :message msg} routes)}}
-                [event])]
-    (when (some? result)
-      (when-not (and (map? result) (= #{:reply} (set (keys result))) (string? (:reply result)))
-        (throw (ex-info "Expected nil or a text reply" {})))
-      ;; Let the participant pipeline construct and settle the actual reply.
-      {:to (:from msg) :content (:reply result)})))
+        event (envelope msg)]
+    (program/execute!
+     {:source source :timeout-ms nil
+      :grant {:room (:id room) :actor actor
+              :operations (sends {:room room :actor actor :message msg} routes)}}
+     [event])))
+
+(defn- validate-reply! [result]
+  (when-not (or (nil? result)
+                (and (map? result) (= #{:reply} (set (keys result))) (string? (:reply result))))
+    (throw (ex-info "Expected nil or a text reply" {}))))
+
+(defn- reply [msg result]
+  (validate-reply! result)
+  (when (some? result)
+    {:to (:from msg) :content (:reply result)}))
+
+(defn- join-program! [room {:keys [id source routes receive-from continuous? operations] :as opts} ready]
+  (let [p (d/participant
+           {:id id
+            :on-message
+            (fn [p msg]
+              (when (and (instance? dvergr.discourse.Message msg)
+                         (not= id (:from msg))
+                         (or (nil? receive-from) (contains? receive-from (:from msg))))
+                (sp/task
+                 (host/cancellable
+                  (reply msg (if continuous?
+                               (let [r @ready]
+                                 (resident/await-ready! r)
+                                 (resident/step! r (envelope msg)))
+                               (handle! p msg source routes)))))))})
+        open! (fn []
+                (let [grant {:room (:id room) :actor id
+                             :operations (merge operations (sends {:room room :actor id} routes))}
+                      settings (select-keys opts [:source :initial :storage :preference :revision :timeout-ms])
+                      r (try (resident/open! (assoc settings :grant grant :validate-result! validate-reply!))
+                             (catch Throwable t (deliver ready t) (throw t)))]
+                  (deliver ready r)
+                  #(resident/close! r)))]
+    (d/join room (cond-> p continuous? (assoc ::d/open! open!)))))
 
 (defn join!
-  "Join a reviewed program to one room. The native inbox serializes
-   deliveries. Each accepted message gets one finite task in a fresh world.
-   A fork must install its own routes. Leave via discourse/leave."
-  [room {:keys [id source routes receive-from]}]
+  "Join reviewed SCI to the native inbox. With :continuous? true the
+   returned :resident spans the participant lifetime. Commit once per
+   input with room/commit, yielding nil or {:reply text}. Finite handlers
+   return their reply directly. A fork must install its own grants."
+  [room {:keys [id source routes receive-from continuous? operations] :as opts}]
   (host/refuse-in-body! "Join room program" {})
   (when-not (and (keyword? id) (not (effects/full-reach? id))
                  (string? source) (or (nil? routes) (map? routes))
+                 (or (nil? continuous?) (boolean? continuous?))
+                 (or continuous? (not-any? #(contains? opts %) [:initial :storage :preference :revision :timeout-ms]))
+                 (or (nil? operations) (and continuous? (map? operations) (every? keyword? (keys operations))))
                  (or (nil? receive-from) (and (set? receive-from) (every? keyword? receive-from))))
     (throw (ex-info "Invalid room program participant" {})))
   (doseq [[alias destination] routes] (route room id alias destination))
-  (d/with-room-lock room
-    (when (contains? @(:participants room) id)
-      (throw (ex-info "Participant already joined" {:id id})))
-    (d/join room
-            (d/participant
-             {:id id
-              :on-message
-              (fn [p msg]
-                (when (and (instance? dvergr.discourse.Message msg)
-                           (not= id (:from msg))
-                           (or (nil? receive-from) (contains? receive-from (:from msg))))
-                  (sp/task (host/cancellable (handle! p msg source routes)))))}))))
+  (let [ready (promise)
+        joined (d/with-room-lock room
+                 (when (contains? @(:participants room) id)
+                   (throw (ex-info "Participant already joined" {:id id})))
+                 (join-program! room opts ready))]
+    (if continuous?
+      (let [withdraw (sp/on-joined (:process joined) #(deliver ready nil))]
+        (try
+          (if-let [r @ready]
+            (if (instance? Throwable r) (throw r) (assoc joined :resident r))
+            (throw (ex-info "Resident failed to start" {:id id})))
+          (catch Throwable t
+            (d/leave room id (:participant/incarnation joined))
+            (throw t))
+          (finally (withdraw))))
+      joined)))

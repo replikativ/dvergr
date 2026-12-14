@@ -1,10 +1,12 @@
 (ns dvergr.room.communication-test
   (:require [clojure.java.io :as io]
             [clojure.test :refer [deftest is]]
+            [datahike.api :as dh]
             [dvergr.discourse :as d]
             [dvergr.effects :as effects]
             [dvergr.room.communication :as comm]
             [dvergr.room.program :as program]
+            [dvergr.room.resident :as resident]
             [dvergr.room.store.memory :as memory]
             [dvergr.runtime.ctx :as ctx]
             [org.replikativ.spindel.core :as sp]))
@@ -111,3 +113,105 @@
                                                      {:report {:room parent :to :host}})}} [])))
       (is (= ["ignore" "file" "checked file"] (mapv :content (d/messages parent))))
       (finally (d/close-room! child) (d/close-room! parent)))))
+
+(defn- await-position [r n]
+  (let [state (:view r)
+        ready (promise)]
+    (add-watch state ready (fn [_ _ _ m] (when (= n (:position m)) (deliver ready true))))
+    (try (or (= n (:position @state)) (deref ready 10000 false))
+         (finally (remove-watch state ready)))))
+
+(deftest continuous-reviewer-handles-another-case-while-waiting
+  (let [room (make-room :continuous)
+        assignments (atom [])
+        reviews (atom [])
+        requested (promise)
+        reported (promise)
+        handler (fn [m] (when (= 2 (count (swap! assignments conj m))) (deliver requested true)))]
+    (try
+      (capture! room :host (fn [m] (when (= 4 (count (swap! reviews conj m))) (deliver reported true))))
+      (capture! room :first handler)
+      (capture! room :second handler)
+      (let [p (comm/join! room {:id :coordinator :continuous? true :initial {} :revision :v1
+                                :preference :first :receive-from #{:host :first :second}
+                                :routes {:first :first :second :second :host :host}
+                                :source (slurp (io/resource "dvergr/room/examples/resident.sci"))})
+            r (:resident p)
+            first-msg (d/message :host :coordinator "A")
+            second-msg (d/reply :host :coordinator "B" first-msg)]
+        (is (thrown? Exception (d/join room p)))
+        (d/post! room first-msg)
+        (is (await-position r 1))
+        (resident/prefer! r :second)
+        (d/post! room second-msg)
+        (is (true? (deref requested 10000 false)))
+        (is (await-position r 2))
+        (is (= (into {} (map (juxt :id :to)) @assignments) (:state (resident/observe r))))
+        (doseq [m (reverse (sort-by :content @assignments))]
+          (d/post! room (d/reply (:to m) :coordinator (str "ok " (:content m)) m)))
+        (is (true? (deref reported 10000 false)))
+        (is (await-position r 4))
+        (is (= ["Review requested" "Review requested" "Review: ok B" "Review: ok A"]
+               (mapv :content @reviews)))
+        (is (empty? (:state (resident/observe r))))
+        (d/leave room :coordinator)
+        (is (true? @(:released? (:owner r)))))
+      (finally (d/close-room! room)))))
+
+(deftest leaving-joins-native-work-before-releasing-the-resident
+  (let [room (make-room :shutdown)
+        entered (promise)
+        interrupted (promise)
+        release (promise)
+        block (fn [_]
+                (deliver entered true)
+                (try @release
+                     (catch InterruptedException _ (deliver interrupted true) @release)))]
+    (try
+      (let [p (comm/join! room {:id :worker :continuous? true
+                                :operations {:block {:invoke block}}
+                                :source (str imports "(sp/task (let [[m _] (sp/await inbox)]
+                                                       (room/perform :block nil)
+                                                       (room/commit (:id m) nil {:reply \"late\"})))")})]
+        (d/post! room (d/message :host :worker "go"))
+        (is (true? (deref entered 10000 false)))
+        (let [leaving (future (d/leave room :worker) :done)]
+          (is (true? (deref interrupted 10000 false)))
+          (is (not (realized? leaving)))
+          (deliver release true)
+          (is (= :done (deref leaving 10000 :timeout)))
+          (is @(:released? (:owner (:resident p))))
+          (is (= ["go"] (mapv :content (d/messages room))))))
+      (finally (deliver release true) (d/close-room! room)))))
+
+(deftest malformed-reply-pauses-the-live-inbox-until-reconciled
+  (let [cfg {:store {:backend :memory :id (random-uuid)} :value-caps :default
+             :keep-history? false :schema-flexibility :write}
+        _ (dh/create-database cfg)
+        conn (dh/connect cfg)
+        room (make-room :recovery)
+        answer (promise)
+        bad (d/message :host :worker "bad")
+        good (d/message :host :worker "good")]
+    (try
+      (capture! room :host #(deliver answer %))
+      (let [p (comm/join! room {:id :worker :continuous? true :revision :v1
+                                :storage {:conn conn :workflow (random-uuid)}
+                                :source (str imports "(sp/task (loop [cursor inbox]
+                                                       (when-let [[m tail] (sp/await cursor)]
+                                                         (room/commit (:id m) (:content m)
+                                                           (if (= \"bad\" (:content m)) :invalid {:reply \"ok\"}))
+                                                         (recur tail))))")})
+            r (:resident p)
+            paused (promise)]
+        (add-watch (:view r) paused (fn [_ _ _ v] (when (:pending v) (deliver paused true))))
+        (d/post! room bad)
+        (d/post! room good)
+        (is (true? (deref paused 10000 false)))
+        (is (zero? (:position (resident/observe r))))
+        (is (not (realized? answer)))
+        (resident/resolve! r (:id bad) {:action :abandon :evidence {:actor :operator :reason :invalid}})
+        (is (= (:id good) (:in-reply-to (deref answer 10000 nil))))
+        (is (= "good" (:state (resident/observe r))))
+        (is (= 2 (:position (resident/observe r)))))
+      (finally (d/close-room! room) (dh/release conn) (dh/delete-database cfg)))))

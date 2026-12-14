@@ -171,7 +171,7 @@ participant, the following installs the two other participants.
 
 The ordinary bus owns order, direct and broadcast delivery, subscriptions
 and history. The joined participant stays alive until `d/leave` or room
-close. Each accepted message runs a fresh task with a one-event `inbox`.
+close. By default each accepted message runs a fresh task with a one-event `inbox`.
 Transient SCI bindings end with that task. Return `{:reply text}` for the
 native threaded reply or nil for silence. A send returns the posted UUID,
 so explicitly return nil when a send is the last action. A local send
@@ -192,6 +192,71 @@ can cause work in another participant under that participant's own
 admission policy. Sending grants no model steps. A committed send survives
 a later failure of the source task. Crash-safe retry of the whole handler
 still requires a durable obligation and reconciliation of prior sends.
+
+### Keeping a program alive across messages
+
+A parent can host a [resident](../src/dvergr/room/resident.clj) at a normal
+room address. In this example the host and two reviewers already belong to
+the room. The supervisor retains the returned handle.
+
+~~~clojure
+(require '[dvergr.room.resident :as resident])
+
+(def lead
+  (comm/join! room
+    {:id :coordinator :continuous? true :initial {} :revision :v1
+     :receive-from #{:host :first :second}
+     :routes {:host :host :first :first :second :second}
+     :preference :first
+     :source (slurp (io/resource "dvergr/room/examples/resident.sci"))}))
+
+(def r (:resident lead))
+(d/post! room (d/message :host :coordinator "Check draft A"))
+;; After observing the first assignment
+(resident/prefer! r :second)
+(d/post! room (d/message :host :coordinator "Check draft B"))
+(resident/observe r)
+;; When the parent is finished
+(d/leave room :coordinator (:participant/incarnation lead))
+~~~
+
+The [whole SCI loop](../resources/dvergr/room/examples/resident.sci) samples
+a signal for each assignment. It saves the UUID returned by each
+`room/send` with the selected reviewer. A reply must name that UUID as
+its parent and come from that reviewer. B can finish before A, even if
+both assignments share a thread. A preference change leaves A with its
+original reviewer. Sending and processing are asynchronous. Wait for a
+committed assignment before switching if the distinction matters.
+
+A resident receives `initial`, `inbox`, `preference` and `latest`. Its
+ordinary Spindel loop calls `(room/commit (:id event) state result)` once
+per admitted event and recurs with the tail and state. The host checks
+correlation, requires running effects to have returned, and accepts
+portable EDN. The bus additionally requires nil or `{:reply text}`.
+Continue the loop to keep live bindings. Rebuild every fact needed after
+restart from committed state or explicit domain evidence. A
+`room/checkpoint` exposes a decision to a supervising interpreter.
+`room/commit` hands a completed step to its owner.
+
+| Supervisor action | Contract |
+|---|---|
+| `(resident/open! opts)`, `(resident/step! r event)` | For direct hosting, supply source and an explicit `:grant` containing room, actor and operations. Opening is passive. The first input starts a dedicated SCI world. Direct hosting owns `resident/close!` in `finally`. A joined participant owns its own delivery and cleanup. |
+| `(resident/observe r)`, `(resident/watch! r stream)` | Read a snapshot or follow views in a caller-owned Spindel stream. The return value of `watch!` removes the subscription. Treat views as projections. Reading one cannot admit work. |
+| `(resident/prefer! r value)` | Serialize a signal update between steps. The supervisor supplies the current value on reopen. |
+| `(resident/replace! r :v1 opts)` | Require the expected revision, a new revision, source and fresh grant for the same identity. Optionally supply a pure `:migrate` function. Join the previous task before installing the successor. Reissue any allowed routes explicitly. |
+| `(resident/fork! r {:workflow uuid :grant grant :preference pref})` | Start an independently owned resident at a committed state with its own authority. The caller owns its close. Use Dvergr room forks for branching room stores and Spindel savepoints for live inference. |
+
+To expose a funded child or a read tool, install the table produced by
+[capabilities/operations](../src/dvergr/room/capabilities.clj) as
+`:operations` on the continuous participant or inside a direct grant.
+For example, the supervisor can bind `:review` to a roster entry,
+resource transfer, step limit and settlement policy. For a pinned speaker,
+include matching reviewed `:speaker-source` in the alias specification. SCI calls
+`(room/perform :review draft)` and receives the child's portable result
+and settlement fields. The existing Run and wallet enforce the transfer.
+Direct tools are limited to approved registry reads. The host selects
+the controlling Run, and must manage review forks it retains. A new
+installation needs its own grants. A message route alone pays for no work.
 
 ### Exercising the SCI speaker
 
@@ -423,20 +488,22 @@ lock calls `effect/check!` again before charging or dispatching. Keep
 `:accept!` and stream output callbacks local and nonblocking.
 
 * An operation starts a child task and awaits its result. Native work runs
-  inside `host/cancellable`. A funded operation checks the original live Run,
+  inside `host/cancellable`, with `host/stall-bounded` for model calls.
+  A funded operation checks the original live Run,
   room incarnation, store and admission. Cancelling the payer also cancels
   the child. The lease lasts through native exit, including when an
   interrupted handler needs time to finish.
 * Dvergr composes the control and executing worlds' policies. A named model
-  uses `:model/call`. Other operations use the conservative `:tool/call`
-  classification. Host-only tools without a Run rely on the trusted host's
+  uses `:model/call`, a named hire uses `:run/start` and a route uses
+  `:room/post`. Other operations use `:tool/call`. Host-only tools without a Run rely on the trusted host's
   fixed address and domain permissions. They cannot declare a model.
 * A fork needs its own installation. Replacement fences later dispatch and
   handoff. It cannot undo an already-started action. For shutdown call
   `effect/close!` on the dedicated world and wait for completion before
   relinquishing the workflow. A noncooperative handler can delay shutdown.
 * Process-local replay keys include subject, operation, workflow or Run,
-  revision and input. Replay obeys current filters and skips the executor.
+  revision and input. Residents also bind the program, event and occurrence.
+  Replay obeys current filters and skips the executor.
   A saved business answer still requires the workflow's durable operation
   identity and input checks under RP4. Keep replay away from real publication
   targets unless the host verifies the evidence independently.
@@ -524,6 +591,39 @@ claim. Live handles, interpreter heaps, model credentials and grants are
 excluded from durable data. The serial stream and its durable
 workflow have different lifetimes. The first must be joined in its own
 process. The second can survive a process failure.
+
+### Optional resident journal
+
+Supply `:storage {:conn conn :workflow uuid}` and a non-nil `:revision` to
+enable [continuation storage](../src/dvergr/room/continuation.clj) on a
+single authoritative Datahike writer. Provide a stable event UUID.
+Opening checks the room, actor, source digest and revision. Each input
+is claimed before execution. A commit atomically publishes the receipt,
+state, position and link to the previous checkpoint. The same input under
+the same program returns its saved result. A conflicting input fails.
+A fork starts its own workflow with a link to the parent checkpoint.
+
+If execution fails after claim, the next live handler waits for explicit
+reconciliation. Direct callers see a conflict. Inspect `:pending` through
+`resident/observe`, join or stop old work and verify external evidence.
+Call `(resident/resolve! r id {:action :confirm :state state :result result
+:evidence {:actor actor :receipt ref}})` or record `:abandon` with an
+actor and reason. A stale generation cannot commit or pass a subsequent
+`effect/check!`. A generation change cannot recall a dispatch already
+in flight. Acquisition after process loss needs the exact previous
+generation as `:replace` in storage when the claim is still active.
+
+This journal covers the admitted step. The native participant still
+advances its own cursor before the handler and publishes any threaded
+reply after the step. Rejoining starts at the live bus tail. There is
+no atomic transaction across that cursor, a send, a provider and the
+journal. Applications needing catch-up must retain their durable inbox
+and evidence. Operation keys distinguish workflow, program, event and
+creation order within a step. Parallel scheduling can change that order.
+Use explicit stable domain operation IDs for replayable paid work.
+The [recovery tests](../test/dvergr/room/continuation_test.clj) and
+[resident tests](../test/dvergr/room/resident_test.clj) exercise these
+boundaries, including file-backed reopen and a takeover during a wait.
 
 ### Local serial delivery
 

@@ -9,6 +9,21 @@
             [org.replikativ.spindel.sci :as ssci]
             [sci.core :as sci]))
 
+(def ^:private ^:dynamic *output-ticket* nil)
+
+(defn emit!
+  "Inside a host effect, publish to the exact installation that started
+   this task. A finite or speculative run without a sink returns nil."
+  [op value]
+  (when *output-ticket*
+    (effect/emit! *output-ticket* op value)
+    true))
+
+(sp/defeffect commit [[id state result] _]
+  (when-not (emit! ::commit [id state result])
+    (throw (ex-info "No resident delivery" {})))
+  [:value nil])
+
 (sp/defeffect perform [[op value] _]
   (effect/operation op value))
 
@@ -20,6 +35,7 @@
 
 (def ^:private standard-effects
   {'room/perform 'dvergr.room.program/perform
+   'room/commit 'dvergr.room.program/commit
    'room/send 'dvergr.room.program/send-message
    'room/checkpoint 'dvergr.room.program/checkpoint})
 
@@ -27,18 +43,20 @@
   "Prepare in a caller-owned world without installing grants or running source.
    :effects replaces the standard SCI names. Call :start under the intended
    dynamic bindings. The caller owns the world even on failure."
-  [world {:keys [source preference effects messages?] :or {effects standard-effects}}]
+  [world {:keys [source preference effects messages? initial] :or {effects standard-effects}}]
   (sp/with-world world
     (let [events (sp/stream)
           messages (when messages? (sp/stream))
           signal (sp/signal preference)
           ctx (ssci/install!
                (sci/init {:runtime-mode :forkable
-                          :bindings (cond-> {'inbox (sp/position events)
+                          :bindings (cond-> {'initial initial
+                                             'inbox (sp/position events)
                                              'preference signal 'latest iv/get-new}
                                       messages (assoc 'messages (sp/position messages)))})
                {:effects effects})]
-      (cond-> {:events events :preference signal :start #(ssci/eval-string world ctx source)}
+      (cond-> {:events events :preference signal :start #(binding [*output-ticket* (effect/output-ticket world)]
+                                                           (ssci/eval-string world ctx source))}
         messages (assoc :messages messages)))))
 
 (defn open!

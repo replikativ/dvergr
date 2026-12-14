@@ -40,19 +40,26 @@
     (effect/close! world)
     (reset! worker nil)))
 
+(defn retire!
+  "At a delivery boundary, join the old stream before changing its program."
+  [{:keys [worker ^ReentrantLock delivery-lock]}]
+  (when-not (.isHeldByCurrentThread delivery-lock)
+    (throw (ex-info "Retirement requires exclusive access" {})))
+  (stop-stream! worker))
+
 (defn- stream! [worker open!]
   (or @worker
       (let [reply (atom nil)
             terminal (promise)
-            {:keys [world events task]} (open! (fn [value]
-                                                 (when-let [p @reply] (deliver p [:ok value]))))]
+            {:keys [world events task preference]} (open! (fn [value]
+                                                            (when-let [p @reply] (deliver p [:ok value]))))]
         (try
           (let [cancel (sp/value-async task
                                        (fn [value failed?]
                                          (let [error (if failed? value (ex-info "Stream ended" {:type ::ended}))]
                                            (deliver terminal error)
                                            (when-let [p @reply] (deliver p [:error error])))))]
-            (reset! worker {:world world :events events :reply reply :terminal terminal :cancel cancel}))
+            (reset! worker {:world world :events events :preference preference :reply reply :terminal terminal :cancel cancel}))
           (catch Throwable e (effect/close! world) (throw e))))))
 
 (defn exchange!
@@ -61,25 +68,28 @@
    commit! runs under the admission monitor after a final fence check.
    It verifies correlation and commits the domain result. Any failure
    retires the advanced continuation before the next delivery."
-  [{:keys [state worker ^ReentrantLock delivery-lock] :as owner} open! input timeout-ms commit!]
-  (when-not (.isHeldByCurrentThread delivery-lock)
-    (throw (ex-info "Delivery requires exclusive access" {})))
-  (let [{:keys [reply events terminal]} (stream! worker open!)
-        p (promise)]
-    (try
-      (locking state
-        (ensure-open! owner)
-        (reset! reply p)
-        (when (realized? terminal) (throw @terminal))
-        (sp/append! events input))
-      (let [[status value] (deref p timeout-ms [:timeout nil])]
-        (case status
-          :ok (locking state (ensure-open! owner) (commit! value))
-          :error (throw value)
-          :closed (throw (ex-info "closed" {:type ::closed}))
-          :timeout (throw (ex-info "timeout" {:type ::timeout}))))
-      (catch Throwable e (stop-stream! worker) (throw e))
-      (finally (reset! reply nil)))))
+  ([owner open! input timeout-ms commit!]
+   (exchange! owner open! input timeout-ms commit! nil))
+  ([{:keys [state worker ^ReentrantLock delivery-lock] :as owner} open! input timeout-ms commit! admit!]
+   (when-not (.isHeldByCurrentThread delivery-lock)
+     (throw (ex-info "Delivery requires exclusive access" {})))
+   (let [{:keys [reply events terminal]} (stream! worker open!)
+         p (promise)]
+     (try
+       (locking state
+         (ensure-open! owner)
+         (reset! reply p)
+         (when (realized? terminal) (throw @terminal))
+         (when admit! (admit!))
+         (sp/append! events input))
+       (let [[status value] (if timeout-ms (deref p timeout-ms [:timeout nil]) @p)]
+         (case status
+           :ok (locking state (ensure-open! owner) (commit! value))
+           :error (throw value)
+           :closed (throw (ex-info "closed" {:type ::closed}))
+           :timeout (throw (ex-info "timeout" {:type ::timeout}))))
+       (catch Throwable e (stop-stream! worker) (throw e))
+       (finally (reset! reply nil))))))
 
 (defn- serve! [{:keys [^ArrayBlockingQueue wake closed?]} step!]
   (loop []
