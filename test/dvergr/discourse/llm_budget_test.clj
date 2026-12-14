@@ -184,6 +184,7 @@
   (testing "a summary landing while the turn runs ends the turn loop at its next check"
     (let [calls (atom 0)
           summarized (promise)
+          threshold (atom nil)
           {:keys [budget exhausted route]}
           (racing-run :race-budget-1
                       (fn [chat-ctx _]
@@ -193,8 +194,13 @@
                           (cc/add-message! chat-ctx {:role :assistant :content "working"})
                           (if (= 1 n) :continue :complete)))
                       {:after #(deliver summarized true)
-                       :redefs {#'registry/context-window (constantly 32100)}})]
-      (is (= [(:id summarizer) :anthropic 32100] route))
+                       :redefs {#'registry/context-window (constantly 32100)
+                                #'compaction/should-compact?
+                                (fn [_ & {:keys [context-window]}]
+                                  (reset! threshold context-window)
+                                  true)}})]
+      (is (< 0 @threshold 32100) "reserve request overhead before racing")
+      (is (= [(:id summarizer) :anthropic @threshold] route))
       (is (= 20000 (:used budget)) "the summary's spend is the chat's")
       (is (= 20000 (get-in budget [:by-model (:id summarizer) :used])) "under its own model")
       (is (= 1 @calls) "no further turn once the summary spent what was left")

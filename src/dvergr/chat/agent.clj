@@ -281,12 +281,22 @@
        (compaction/estimate-tokens (pr-str (mapv #(dissoc % :input_schema) schemas)))
        0)))
 
-(defn fits-turn?
-  "A racing summary cannot make room for a candidate already in flight."
-  [chat-ctx window opts]
+(defn- turn-history
+  "History and usable capacity for one request, before provider formatting."
+  [chat-ctx window opts schemas]
   (let [messages (compaction/get-active-messages chat-ctx)]
-    (<= (compaction/total-context-tokens messages)
-        (history-window window messages opts (definitions (:tools opts))))))
+    {:messages messages :capacity (history-window window messages opts schemas)}))
+
+(defn racing-capacity
+  "A racing summary cannot make room for a candidate already in flight.
+   Return the same history allowance used for synchronous compaction, or
+   nil when the candidate must compact synchronously."
+  [chat-ctx window opts]
+  (let [{:keys [messages capacity]} (turn-history chat-ctx window opts (definitions (:tools opts)))]
+    (when (<= (compaction/total-context-tokens messages) capacity) capacity)))
+
+(defn fits-turn? [chat-ctx window opts]
+  (some? (racing-capacity chat-ctx window opts)))
 
 (defn- protected-overflow? [messages capacity]
   ;; Only construct compaction groups on the overflow path. Even removing
@@ -372,8 +382,7 @@
   (try
     (let [window (turn-window model)
           schemas (definitions (:tools opts))
-          before (compaction/get-active-messages chat-ctx)
-          capacity (history-window window before opts schemas)
+          {before :messages capacity :capacity} (turn-history chat-ctx window opts schemas)
           summarized? (volatile! false)]
       (if (protected-overflow? before capacity)
         outcome/context-limit

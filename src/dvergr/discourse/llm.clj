@@ -675,17 +675,18 @@
                           (host/blocking (ca/turn-window (:model admitted-spec))))
                  ;; When the current request needs space, run compaction
                  ;; synchronously so the candidate observes its result.
-                 sync-required? (and window (not (host/blocking (ca/fits-turn? chat-ctx window turn-opts))))]
-             (when (and window (not sync-required?)
+                 capacity (when window (host/blocking (ca/racing-capacity chat-ctx window turn-opts)))
+                 sync-required? (and window (nil? capacity))]
+             (when (and capacity
                         (not (host/blocking (cc/budget-exceeded? chat-ctx)))
-                        (host/blocking (compaction/should-compact? chat-ctx :context-window window)))
+                        (host/blocking (compaction/should-compact? chat-ctx :context-window capacity)))
                (reset! compaction
                        (spindel/task
                         (host/blocking
                          (try
                            (let [{:keys [model provider]} (ca/summary-route admitted-spec (:model compaction-opts))]
                              (compaction/maybe-compact!
-                              chat-ctx :model model :provider provider :context-window window
+                              chat-ctx :model model :provider provider :context-window capacity
                               :on-response (ca/summary-accounting chat-ctx model)))
                            (catch Exception e
                              (tel/log! {:level :warn :id :compaction/race-failed :error e}
