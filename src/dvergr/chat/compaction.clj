@@ -18,7 +18,9 @@
    - Wiki-links build project knowledge over time
    - Notes capture factual, invariant knowledge about entities
    - Summary maintains context continuity"
-  (:require [dvergr.chat.context :as chat-ctx]
+  (:require [clojure.edn :as edn]
+            [dvergr.artifact :as artifact]
+            [dvergr.chat.context :as chat-ctx]
             [dvergr.model.chat :as model-chat]
             [clojure.string :as str]
             [clojure.set :as set]
@@ -505,6 +507,44 @@ Summary:")
    :message/created-at (java.util.Date.)
    :db/doc "Summary covering exactly :message/compacted-message-ids"})
 
+(defn- save-snapshot!
+  "Optional audit copy. Publish the blob and its durable reference under
+   the artifact store's GC guard. The summary has its own persistence path."
+  [{:keys [db-conn chat-id]} messages summary tokens]
+  (when db-conn
+    (try
+      (let [id (random-uuid)
+            payload {:original-messages messages :summary summary}
+            prepared (artifact/prepare-value payload)]
+        ;; Reject unreadable host objects instead of recording a broken snapshot.
+        (when-not (= payload (edn/read-string (String. ^bytes (:bytes prepared) "UTF-8")))
+          (throw (ex-info "Compaction snapshot cannot round-trip as EDN" {})))
+        (artifact/publish-prepared!
+         (artifact/datahike-store db-conn) [prepared]
+         (fn [[ref]]
+           (dh/transact db-conn [{:compaction-snapshot/id id
+                                  :compaction-snapshot/chat-id chat-id
+                                  :compaction-snapshot/timestamp (java.util.Date.)
+                                  :compaction-snapshot/token-count (long tokens)
+                                  :compaction-snapshot/payload-ref ref}])))
+        id)
+      (catch Exception e
+        (tel/log! {:level :warn :id :compaction/ghost-snapshot-failed :error e}
+                  "Failed to save ghost snapshot")
+        nil))))
+
+(defn snapshot
+  "Read the original messages and summary for one audit copy in this chat.
+   Supports legacy inline rows. Return nil for an unknown snapshot or chat."
+  [{:keys [db-conn chat-id]} id]
+  (when-let [row (and db-conn (dh/entity @db-conn [:compaction-snapshot/id id]))]
+    (when (= chat-id (:compaction-snapshot/chat-id row))
+      (if-let [ref (:compaction-snapshot/payload-ref row)]
+        (or (artifact/get-value (artifact/datahike-store db-conn) ref)
+            (throw (ex-info "Missing compaction snapshot payload" {:id id})))
+        {:original-messages (edn/read-string (:compaction-snapshot/original-messages row))
+         :summary (:compaction-snapshot/summary row)}))))
+
 (defn compact!
   "Execute compaction on chat context.
 
@@ -527,7 +567,8 @@ Summary:")
    - :compacted-count - Number of messages compacted
    - :tokens-saved - Approximate tokens freed
    - :wiki-links - Extracted wiki-links
-   - :summary - Generated summary"
+   - :summary - Generated summary
+   - :snapshot-id - Present if the optional audit snapshot was persisted"
   [chat-ctx & {:keys [model provider summarizer on-wiki-links on-response context-window cancel?]
                :or {model "accounts/fireworks/models/minimax-m3"
                     provider :fireworks
@@ -572,25 +613,8 @@ Summary:")
             compaction-msg (create-compaction-message summary wiki-links compacted-ids)
 
             ;; Calculate tokens saved
-            tokens-saved (reduce + (map :tokens to-compact))]
-
-        ;; Persist ghost snapshot before marking as compacted
-        (when-let [conn (:db-conn chat-ctx)]
-          ;; Ghost snapshot: preserve original messages for audit/recovery
-          (try
-            (dh/transact conn
-                         [{:compaction-snapshot/id (java.util.UUID/randomUUID)
-                           :compaction-snapshot/chat-id (:chat-id chat-ctx)
-                           :compaction-snapshot/timestamp (java.util.Date.)
-                           :compaction-snapshot/original-messages (pr-str (mapv :msg to-compact))
-                           :compaction-snapshot/summary summary
-                           :compaction-snapshot/token-count (long tokens-saved)}])
-            (tel/log! {:level :debug :id :compaction/ghost-snapshot-saved
-                       :data {:messages (count to-compact) :tokens tokens-saved}}
-                      "Ghost snapshot saved")
-            (catch Exception e
-              (tel/log! {:level :warn :id :compaction/ghost-snapshot-failed :error e}
-                        "Failed to save ghost snapshot"))))
+            tokens-saved (reduce + (map :tokens to-compact))
+            snapshot-id (save-snapshot! chat-ctx compact-messages summary tokens-saved)]
 
         ;; Mark original messages as compacted in datahike (if they exist there)
         (when-let [conn (:db-conn chat-ctx)]
@@ -617,10 +641,11 @@ Summary:")
         (when (and on-wiki-links (seq all-links))
           (on-wiki-links all-links))
 
-        {:compacted-count (count to-compact)
-         :tokens-saved tokens-saved
-         :wiki-links all-links
-         :summary summary}))))
+        (cond-> {:compacted-count (count to-compact)
+                 :tokens-saved tokens-saved
+                 :wiki-links all-links
+                 :summary summary}
+          snapshot-id (assoc :snapshot-id snapshot-id))))))
 
 ;; ============================================================================
 ;; Automatic Compaction Hook

@@ -341,6 +341,21 @@
     :db/cardinality :db.cardinality/one
     :db/doc "When the message was last edited (nil if never)"}])
 
+(def compaction-snapshot-schema
+  "Optional compaction audit. New rows keep large payloads out of the index.
+   The original inline attributes remain readable on upgraded stores."
+  (mapv (fn [[ident type]]
+          (cond-> {:db/ident ident :db/valueType type :db/cardinality :db.cardinality/one}
+            (= ident :compaction-snapshot/id) (assoc :db/unique :db.unique/identity)
+            (= ident :compaction-snapshot/chat-id) (assoc :db/index true)))
+        [[:compaction-snapshot/id :db.type/uuid]
+         [:compaction-snapshot/chat-id :db.type/uuid]
+         [:compaction-snapshot/timestamp :db.type/instant]
+         [:compaction-snapshot/token-count :db.type/long]
+         [:compaction-snapshot/payload-ref :db.type/store-ref]
+         [:compaction-snapshot/original-messages :db.type/string]
+         [:compaction-snapshot/summary :db.type/string]]))
+
 ;; ============================================================================
 ;; Tool Call Schema
 ;; ============================================================================
@@ -1634,6 +1649,7 @@
    `:task/*` follow in their own S3/S4 slices."
   (let [attrs (concat chat-schema
                       message-schema
+                      compaction-snapshot-schema
                       run-schema
                       acquisition/schema
                       attempt-schema
