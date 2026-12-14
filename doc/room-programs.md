@@ -247,8 +247,18 @@ Simmis `f5e6f89` adds an authenticated desktop demonstration for revision-bound
 intake decisions. Its list operation also resumes pending assessments, which
 violates RP1 passive observation. It does not provide general room adoption.
 The cross-checkout acceptance suite is described in Simmis `doc/room-contracts.md`.
-Its separate gap checks cover observation, concurrent replay and bounded-work
-cancellation. A passing example alone does not certify this proposal.
+The [replay tests](../test/dvergr/replay_contract_test.clj) cover concurrent
+claims within one process. Durable occurrence identity and recovery remain open
+under RP4. Separate gap checks cover observation and bounded-work cancellation.
+
+The [batch checks](../test/dvergr/runtime/group_commit_bus_test.clj) cover
+positional results, including a missing tail. If a batch throws without
+reporting any results, the bus still assumes that every duplicate on retry
+was written by that batch. A duplicate already in the store before admission
+makes this assumption unsafe under M6. The [hydration checks](../test/dvergr/prepared_room_registration_test.clj)
+verify that orphan reconciliation runs before admission. Exceptions during
+reconciliation still produce warnings and allow startup to continue, so these
+checks do not establish R4 under a reconciliation failure.
 
 Open work includes a native owned effect adapter, durable multi-owner fencing,
 cross-store reconciliation, general checkpoint migration and authenticated
