@@ -452,11 +452,12 @@
    Returns `{:reply spec}` or `{:outcome [status opts]}`: how the turn's Run
    ends when no reply carries its obligation."
   [{:keys [room agent msg run-id chat-ctx error stopped?
-           wait-reason pre-turn-last-asst obligation]}]
+           wait-reason paused? pre-turn-last-asst obligation]}]
   ;; A previous tool round can have added assistant text even if the
   ;; current round was cancelled. Never publish it, or a seeded reply (#38).
   (let [cancelled? (or stopped? (= :cancelled (cc/get-status chat-ctx)))
-        latest (when-not (or cancelled? error) (last-assistant-message chat-ctx))
+        latest (when-not (or cancelled? error paused?)
+                 (last-assistant-message chat-ctx))
         fresh (when (not= pre-turn-last-asst latest) latest)
         text (some-> fresh assistant-text)
         fragment? (and text (quirks/code-fragment? text))
@@ -731,8 +732,10 @@
                                  :suspend {:wait-reason :attention-suspended}
                                  :cancel {:stopped? true}))))
                          (let [result (:result decision)]
-                           (if (gen/error-result? result)
-                             {:error (or (::gen/error result) "Generation failed")}
+                           (cond
+                             (gen/error-result? result) {:error (or (::gen/error result) "Generation failed")}
+                             (= ::paused result) {:wait-reason :speaker-paused :paused? true}
+                             :else
                              (case (turn-outcome/disposition result)
                                :complete nil
                                :cancelled {:stopped? true}
@@ -757,7 +760,7 @@
                 (drain-inclusions! pending-quiescent-inclusions)
                 (final-reply!
                  {:room room :agent id :msg msg :run-id run-id :chat-ctx chat-ctx
-                  :error (:error end) :stopped? (:stopped? end)
+                  :error (:error end) :stopped? (:stopped? end) :paused? (:paused? end)
                   :wait-reason wait-reason :pre-turn-last-asst pre-turn-last-asst
                   :obligation obligation}))]
            ;; Without a reply the turn takes back its obligation (R9).
@@ -812,6 +815,7 @@
    :run-turn-fn — (fn [chat-ctx opts] → exchange result). See
                   `dvergr.chat.outcome/disposition`. Errors and unknown
                   results fail the Run without publishing partial text.
+                  A host returning ::paused at a gap waits without replying.
                   Override for testing or to inject per-turn behaviour
                   (e.g. usage logging). Default calls
                   `dvergr.chat.agent/run-agent-turn!`.

@@ -137,7 +137,7 @@
    the Room before the ask, `redefs` more `with-redefs-fn` bindings. Returns
    `{:budget :exhausted :run :route}`: the chat's budget, the agents the turn loop
    said were out of money and the stored Run of the ask."
-  [id turn-fn {:keys [before after policy on-room redefs auto?] :or {auto? true}}]
+  [id turn-fn {:keys [before after policy on-room redefs auto? pause?] :or {auto? true}}]
   (let [room (d/make-room {:id id :ctx (ctx/world) :store (memory/make)})
         seen-ctx (atom nil)
         route (atom nil)
@@ -169,13 +169,24 @@
                                    :run-turn-fn turn-fn}
                             policy (assoc :attention-policy policy)))))
           (when on-room (on-room room))
-          (ask-and-wait room :racer 10000)
+          (if pause?
+            (let [finished (promise)
+                  msg (d/message :human :racer "go")]
+              (try
+                (run/watch-runs! (:id msg)
+                                 (fn [{:keys [type run]}]
+                                   (when (and (= type :run/finished) (= (:id msg) (:run/trigger run)))
+                                     (deliver finished true))))
+                (d/post! room msg)
+                (is (true? (deref finished 10000 false)))
+                (finally (run/unwatch-runs! (:id msg)))))
+            (ask-and-wait room :racer 10000))
           ;; the Run ends once its reply is posted
           (let [deadline (+ (System/currentTimeMillis) 10000)]
             (while (and (seq (run/active-runs (:id room))) (< (System/currentTimeMillis) deadline))
               (Thread/sleep 5)))))
       {:route @route :budget (some-> @seen-ctx cc/get-budget) :exhausted @exhausted
-       :run (first (run/runs room))}
+       :messages (d/messages room) :run (first (run/runs room))}
       (finally
         (d/close-room! room)
         (registry/unregister-model! (:id summarizer))))))
@@ -385,3 +396,16 @@
       (is (= 1 @summaries))
       (is (= 3 @capacities))
       (is (= [[false false] [(not fits-after?) true]] @modes)))))
+
+(deftest a-late-summary-charge-cannot-publish-a-paused-exchange
+  (let [paused (promise)
+        {:keys [run messages exhausted]}
+        (racing-run :paused-summary
+                    (fn [chat _]
+                      (cc/add-message! chat {:role :assistant :content "intermediate"})
+                      (deliver paused true)
+                      ::llm/paused)
+                    {:pause? true :before #(deref paused 5000 nil)})]
+    (is (= [:racer] exhausted))
+    (is (= [:waiting :budget-exhausted] [(:run/status run) (:run/reason run)]))
+    (is (not-any? #(= "intermediate" (:content %)) messages))))

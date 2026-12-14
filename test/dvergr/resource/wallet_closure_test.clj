@@ -5,30 +5,37 @@
    ledger's close worker, and the ledger's seal is the authority. Every
    interleaving here is forced deterministically (redefs, latches); waits on
    the asynchronous seal are `await-closed!`."
-  (:require [clojure.test :refer [deftest is testing]]
+  (:require [clojure.java.io :as io]
+            [clojure.test :refer [deftest is testing]]
             [datahike.api :as dh]
             [dvergr.agent.run :as run]
+            [dvergr.chat.agent :as chat-agent]
+            [dvergr.chat.context :as chat]
             [dvergr.chat.schema :as chat-schema]
             [dvergr.discourse :as d]
+            [dvergr.discourse.llm :as llm]
             [dvergr.jobs :as jobs]
+            [dvergr.model.chat :as model-chat]
             [dvergr.model.gateway :as gateway]
             [dvergr.resource :as resource]
             [dvergr.resource.dispatch :as dispatch]
+            [dvergr.resource.ledger :as ledger]
             [dvergr.resource.lifecycle :as lifecycle]
             [dvergr.resource.lifecycle-support :as support]
             [dvergr.resource.recovery :as recovery]
-            [dvergr.resource.ledger :as ledger]
             [dvergr.resource.seal :as seal]
             [dvergr.room.meter :as meter]
             [dvergr.room.ownership :as ownership]
             [dvergr.room.program :as program]
+            [dvergr.room.speaker-support :as speaker]
             [dvergr.room.store :as room-store]
-            [dvergr.room.store.governance :as governance]
             [dvergr.room.store.datahike :as datahike-store]
+            [dvergr.room.store.governance :as governance]
             [dvergr.runtime.ctx :as rctx]
+            [dvergr.tools :as tools]
             [kontor.governance :as kontor-governance]
-            [kontor.resource]
             [kontor.resource.identity :as kontor]
+            [kontor.resource]
             [org.replikativ.spindel.core :as spindel])
   (:import [java.io IOException]))
 
@@ -175,6 +182,121 @@
 
 (defn- sealed? [room wallet]
   (= :sealed (:state (lifecycle/await-closed! room wallet 10000))))
+
+(defn- exercise-speaker! [scenario expected-status expected-count]
+  (let [units (if (= :empty scenario) 1M 3M)
+        [room conn] (ledger-room {dispatch 4M})
+        trigger (d/message :human :speaker "verify")
+        finished (promise)
+        entered (promise)
+        interrupted (promise)
+        release (promise)
+        calls (atom [])
+        source (case scenario
+                 (:forged :repeat :pause-after-tool)
+                 (str "(require '[org.replikativ.spindel.core :as sp] '[room :as room])
+                       (sp/task (let [[id _] (sp/await inbox)]
+                         (room/perform :exchange [id 0]) "
+                      (case scenario
+                        :repeat "(room/perform :exchange [id 0])"
+                        :forged ":complete"
+                        :pause-after-tool ":paused") "))")
+                 (slurp (io/resource "dvergr/room/examples/speaker.sci")))
+        context (promise)
+        reply d/reply
+        drive (speaker/funded-turn room source (if (= :pause scenario) :pause :advance)
+                                   units (if (= :limit scenario) 1 4))
+        request! (fn [_]
+                   (let [id (:run-id resource/*model-scope*)]
+                     (swap! calls conj id)
+                     (when (= scenario :cancel)
+                       (deliver entered id)
+                       (loop []
+                         (when (= :interrupted
+                                  (try (deref release 30000 nil)
+                                       (catch InterruptedException _
+                                         (deliver interrupted true)
+                                         :interrupted)))
+                           (recur))))
+                     {:status 200}))]
+    (try
+      (run/watch-runs! (:id trigger)
+                       (fn [{:keys [type run]}]
+                         (when (and (= :run/finished type) (= (:id trigger) (:run/trigger run)))
+                           (deliver finished run))))
+      (with-redefs [d/reply (fn [from to & args]
+                              (when (and (= :post-failure scenario) (= :speaker from) (= :human to))
+                                (throw (ex-info "Reply emission refused" {})))
+                              (apply reply from to args))
+                    chat-agent/messages->api-format (fn [messages _ _] messages)
+                    tools/execute (fn [& _] {:type :success :content "verified"})
+                    model-chat/chat
+                    (fn [& _]
+                      (binding [gateway/*request-fn* request!] (gateway/request! request))
+                      (if (and (= 1 (count @calls)) (not (#{:silent :cancel} scenario)))
+                        {:content "intermediate" :usage {} :stop-reason :tool-use
+                         :tool-calls [{:id "fixture-1" :name "fixture" :input {}}]}
+                        {:content (if (= scenario :silent) "[SKIP]" "answer")
+                         :usage {:input-tokens 7 :output-tokens 2} :stop-reason :stop :tool-calls []}))]
+        (spindel/with-world (:ctx room)
+          (d/join room (llm/llm-agent {:id :speaker :spec {:provider :test :model "stub"}
+                                       :tools #{} :compaction {:auto? false}
+                                       :run-turn-fn (fn [ctx opts]
+                                                      (deliver context ctx)
+                                                      (drive ctx opts))})))
+        (d/post! room trigger)
+        (when (= scenario :cancel)
+          (try
+            (let [id (deref entered 30000 nil)]
+              (is (uuid? id))
+              (when id
+                (run/cancel-run! id)
+                (is (true? (deref interrupted 10000 false)))
+                (is (= :running (:run/status (run/run room id))))
+                (is (= {dispatch 2M} (resource/run-balance room id)))
+                (is (not (realized? finished)))))
+            (finally (deliver release true))))
+        (let [record (deref finished 30000 nil)
+              id (:run/id record)
+              replies (filter #(and (= :speaker (:from %)) (not= :_activity (:to %))) (d/messages room))]
+          (is (= expected-status (:run/status record)) (str (:run/error record)))
+          (is (= 1 (count (run/runs room))))
+          (when (#{:cancel :success :silent :post-failure} scenario)
+            (is (= {:input-tokens 7 :output-tokens 2}
+                   (some-> (deref context 0 nil) chat/get-budget :by-type
+                           (select-keys [:input-tokens :output-tokens])))
+                "A late answer still records usage in the listener world"))
+          (is (= (vec (repeat expected-count id)) @calls))
+          (is (= {dispatch (- 4M expected-count)} (resource/balance room)))
+          (when id
+            (is (sealed? room id))
+            (is (= {} (resource/run-balance room id))))
+          (is (empty? (stranded room)))
+          (case scenario
+            :success (is (= [["answer" id (:id trigger)]]
+                            (mapv (juxt :content #(get-in % [:metadata :run-id]) :in-reply-to) replies)))
+            (is (empty? replies)))
+          (when (= expected-status :waiting)
+            (is (= :speaker-paused (:run/reason record))))
+          (case scenario
+            :silent (is (= :silent (:run/reason record)))
+            :post-failure (is (= :reply-emission-failed (:run/reason record)))
+            :limit (is (re-find #"Speaker step limit" (str (:run/error record))))
+            :forged (is (re-find #"Unconfirmed speaker result" (str (:run/error record))))
+            :repeat (is (re-find #"Unadmitted speaker step" (str (:run/error record))))
+            nil)))
+      (finally
+        (deliver release true)
+        (run/unwatch-runs! (:id trigger))
+        (close! room conn)))))
+
+(deftest funded-speaker-publishes-only-confirmed-exchanges
+  (doseq [[scenario status n] [[:success :completed 2] [:silent :completed 1]
+                               [:pause :waiting 0] [:pause-after-tool :waiting 1]
+                               [:forged :failed 1] [:repeat :failed 1]
+                               [:empty :failed 1] [:limit :failed 1]
+                               [:post-failure :failed 2] [:cancel :cancelled 1]]]
+    (testing (name scenario) (exercise-speaker! scenario status n))))
 
 (defn- error-type [f]
   (try (f) nil

@@ -140,20 +140,39 @@ exchange. It has no authority to dispatch or settle a Run.
 | Exact controlled stop | Fail with the recorded reason and diagnostic. |
 | `:error`, transport failure or unknown result | Fail without publishing earlier text as an answer. A hire distinguishes an accounted model verdict from uncertain usage. |
 
-A pause or budget wait can carry a reply. It remains a waiting Run.
-The listening participant owns publication. A bounded hire returns its
-value to the caller and records continuation checkpoints between steps.
+A budget wait or attention suspension can carry a reply. An explicit
+speaker pause withholds intermediate text even if a late summary changes
+the waiting reason to budget exhaustion. The listening participant owns
+publication. A bounded hire returns its value to the caller and records
+continuation checkpoints between steps.
 
-The [conformance test](../test/dvergr/chat/agent_test.clj) runs the usual
-exchange with scripted model responses and a stub tool. It checks a tool
-round trip, a pause before dispatch, a preference change after tool use,
-a host limit and a repeated-call stop. The test
-supervisor uses a local counter. Its message ID is synthetic. It cannot
-dispatch paid work, resume after restart or settle a real reply.
-Keep the native drivers until a candidate also preserves steering during
-streaming, cancellation and join, compaction spending, failed publication,
-waiting versus completion and resumed Run accounting. A model reply hook
-runs before those checks and cannot stand in for publication.
+### Exercising the SCI speaker
+
+The [single-message supervisor](../test/dvergr/room/speaker_support.clj)
+claims each `[trigger step]` before execution. Only a readmission outcome
+opens the next step. After the SCI world joins, the supervisor checks the
+returned value against the exchange it actually observed. A pause is
+valid only at an open gap. A fabricated completion cannot publish a tool
+round as an answer.
+
+The [scripted harness](../test/dvergr/chat/agent_test.clj) checks model
+and tool rounds, changing a signal between steps and repeated tool calls.
+The [funded exercise](../test/dvergr/resource/wallet_closure_test.clj)
+runs the same example inside the listener's `:run-turn-fn`. The trigger,
+Run, allocation, gateway admissions, ledger, room log and reply obligation
+are real. A stub transport and tool keep the exercise offline. The host
+transfers dispatch units from a synthetic room wallet. The program cannot
+set the price, choose its payer or grant itself another step. A completed
+exchange still needs successful publication or intentional withholding.
+Cancellation must keep the wallet open until the provider exits.
+
+This is a test host for reviewed source. It allows one entry per Run and
+disables automatic compaction. It accounts for dispatches only. A switch
+or restart cannot enter the same Run again. The outer listener drains
+queued attention after the nested driver returns. A pause ends the Run
+without retaining an SCI continuation. Keep the native drivers until a
+replacement handles steering at each exchange, paid compaction, provider
+usage and recovery across restart.
 
 ### Identities that must remain separate
 

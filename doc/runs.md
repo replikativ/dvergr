@@ -82,6 +82,7 @@ failure). The reasons an `:agent-turn` Run ends with (`dvergr.discourse.llm`,
 | `:completed` | `:withheld` | A wrapper dropped the reply without giving a reason. |
 | `:completed` | another keyword | A wrapper dropped the reply and named its own reason (`withhold-reply!`). |
 | `:waiting` | `:budget-exhausted`, `:attention-suspended` | The turn stopped at a resumable boundary, also when it posted a reply. |
+| `:waiting` | `:speaker-paused` | The trusted listener adapter returned `:dvergr.discourse.llm/paused` at an exchange boundary. Intermediate text is withheld even when a late charge changes the reason to `:budget-exhausted`. |
 | `:failed` | `:error` | An exchange returned `:error` or an invalid result, or the turn or its handler threw. |
 | `:failed` | `:context-limit` | The estimated request could not fit the model window. |
 | `:failed` | `:repeated-tool-call` | The turn repeated identical tool calls and results without progress. No placeholder is posted as an answer. |

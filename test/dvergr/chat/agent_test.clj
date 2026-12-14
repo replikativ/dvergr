@@ -12,6 +12,7 @@
             [dvergr.model.chat :as model-chat]
             [dvergr.room.effect :as effect]
             [dvergr.room.program :as program]
+            [dvergr.room.speaker-support :as speaker]
             [dvergr.runtime.ctx :as runtime]
             [org.replikativ.spindel.core :as spindel]))
 
@@ -220,28 +221,13 @@
   [n]
   (assoc (response "") :tool-calls [{:id (str "call-" n) :name "fixture" :input {:n n}}]))
 
-(defn- speaker-grant
-  "Synthetic single-message supervisor. Claim the expected step before
-   dispatch. Errors, concurrent calls and terminal results leave it closed."
-  [ctx id limit exchange]
-  (let [next-step (atom 0)
-        activity (volatile! {})]
-    {:room :example :actor :speaker
-     :operations
-     {:exchange
-      {:invoke (fn [[_ step :as request]]
-                 (let [expected @next-step]
-                   (when-not (and (some? expected) (= [id expected] request)
-                                  (compare-and-set! next-step expected nil))
-                     (throw (ex-info "Unadmitted speaker step" {:request request})))
-                   (cond
-                     (chat-ctx/budget-exceeded? ctx) :budget-exhausted
-                     (>= step limit) :step-limit
-                     :else
-                     (let [result (binding [agent/*run-activity* activity] (exchange step))]
-                       (if (outcome/needs-admission? result)
-                         (do (reset! next-step (inc step)) :again)
-                         result)))))}}}))
+(defn- speaker-grant [ctx id limit exchange]
+  (let [activity (volatile! {})
+        {:keys [invoke]} (speaker/supervisor ctx id limit
+                                             (fn [step]
+                                               (binding [agent/*run-activity* activity]
+                                                 (exchange step))))]
+    {:room :example :actor :speaker :operations {:exchange {:invoke invoke}}}))
 
 (deftest room-speaker-drives-the-turn-harness
   (let [source (slurp (io/resource "dvergr/room/examples/speaker.sci"))
