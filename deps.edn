@@ -71,7 +71,7 @@
         ;; feat/sp-facade: the `sp` facade (with-world, current-world, Clojure sequence names).
         ;; 5cf3670b: the 0.2 API (combinators through the facade, commands
         ;; return a status, conditions classified by :type).
-        org.replikativ/spindel     {:mvn/version "0.2.212"
+        org.replikativ/spindel     {:mvn/version "0.2.214"
                                     :exclusions [org.replikativ/yggdrasil]}
         ;; probabilistic inference in forkable worlds, split out of spindel:
         ;; the sandbox's infer/ and dist/ namespaces (foerster.core, .dist).
@@ -87,7 +87,7 @@
         ;; d3bd13cc (#121): on Spindel 6d1210d3; a parked inference's cancel.
         ;; deps/sp-facade: on spindel feat/sp-facade (with-world).
         ;; foerster engine-v2 with #126 merged: on spindel's 0.2 API (5cf3670b).
-        org.replikativ/foerster    {:mvn/version "0.2.142"
+        org.replikativ/foerster    {:mvn/version "0.2.154"
                                     :exclusions [org.replikativ/spindel]}
 
         ;; muschel — bash → AST → safely runnable shell.
