@@ -306,7 +306,10 @@
             (is (every? zero? (vals (resource/balance room))))
             (is (= resources (resource/run-wallet-balance room (program/run-id h))))
             (deliver release true)
-            (is (= :cancelled (:run/status (deref result 25000 {}))))
+            (let [ended (deref result 25000 {})]
+              (is (= :cancelled (:run/status ended)))
+              (is (= :discarded (:run/settlement-status ended)))
+              (is (= :sealed (:run/wallet-closure ended))))
             (is (= :stopped (deref checked 1000 :missing)))
             (is (= resources (resource/balance room))))))
       (finally
