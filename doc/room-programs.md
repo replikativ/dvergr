@@ -2,13 +2,28 @@
 
 **Proposed extension to [the accepted v2 contract](spec-v2.md).** V2 governs deployed
 behavior. RP1–RP6 define requirements for adopting this extension. The example
-bindings live in the Simmis experiments. They are not installed by Dvergr.
-This document adds no executor, message path, ledger or settlement mechanism.
+bindings live in Simmis. Dvergr supplies opt-in effect and delivery adapters.
+Existing rooms keep the v2 executor, message path and ledger.
 
 A room program decides what to do over time. It can be a Clojure task serving
 a stream, a network of reactive computations, or both. A speaker is optional.
 A coordinator, including one written by an agent, is ordinary room code.
 Its host decides which consequences can occur.
+
+### Which code do I write?
+
+| Role | Responsibility | Example |
+|---|---|---|
+| Room author | Write a Spindel task over events, sample signals, ask for named effects and expose checkpoints. | The loop below. |
+| Supervisor | Select the program and interpretation, grant a payer, intervene at checkpoints and decide when to replace a worker. | The same source under a stub, replay or a Foerster session. |
+| Dvergr | Check grants and own effect execution, cancellation, physical joins and the lifecycle of an optional serial stream. | [Effects](../src/dvergr/room/effect.clj) and [delivery](../src/dvergr/room/delivery.clj). |
+| Application | Admit domain commands, store and interpret evidence, authorize decisions and project views. | Simmis checks that a reviewer is acting on the correct proposal. |
+
+Spindel supplies time, suspension, task ownership and forkable worlds. The
+program can use arbitrary control flow within its interpreter. Serial
+delivery is a host choice for durable inboxes. A coordinator can instead
+run a whole team or an inference session in one task. A checkpoint gives
+a supervisor an opportunity to intervene, never authority to spend.
 
 ## RP1. Compose time and work
 
@@ -202,6 +217,33 @@ new owner from portable records. A stopped LLM Run uses R11's successor
 claim. Live handles, interpreter heaps, model credentials and grants are
 excluded from durable data. The single-owner journal experiment needs a
 durable fencing mechanism before concurrent supervisors can take over.
+
+### Local serial delivery
+
+The [delivery adapter](../src/dvergr/room/delivery.clj) serves a dedicated
+stream that replies once per request. Use it when the next head depends on
+the preceding result. It holds no business data or durable cursor of its own.
+
+1. Rebuild facts and claim the workflow locally. Construct an owner with the
+   application's admission monitor. Opening and reading remain passive.
+2. Under that monitor, check admission, append the command durably, then
+   wake the service. A wakeup can coalesce. The journal retains every event.
+3. The supervisor starts the loop explicitly. A step selects the head under
+   `with-delivery` and calls `exchange!`. Other commands can be admitted
+   during a long evaluation. The host verifies the reply and commits the
+   result under the admission monitor after Dvergr rechecks the fence.
+4. A failed exchange retires the stream. A failed journal acknowledgement
+   also fences the owner. Close and reconstruct from the store before
+   retrying. A debit without a trusted answer requires reconciliation.
+5. The supervisor closes from outside the worker. Close wakes idle and
+   active waits, cancels the dedicated world and waits for physical exit
+   before releasing the claim. An operation starting a task in another world
+   must own that task through its join as well.
+
+The [lifecycle tests](../test/dvergr/room/delivery_test.clj) cover terminal
+streams, deadlines, rejected replies, self-join refusal and retryable cleanup.
+The local fence cannot exclude a second process. RP4 still requires a durable
+owner generation for that deployment.
 
 ## RP5. Search, review and activate
 
