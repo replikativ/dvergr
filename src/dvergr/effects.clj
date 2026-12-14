@@ -385,8 +385,8 @@
 
 (defn replay!
   "Start replaying `entries` (from `recorded`); `[:replay {:id id}]` answers
-   each effect with the next entry for its key, in order, and never reaches
-   the world. Returns the id."
+   each effect with the next entry for its key, in claim order, and never
+   reaches the world. Concurrent callers share one cursor per key. Returns the id."
   [entries]
   (let [id (random-uuid)]
     (swap! states assoc id (atom (reduce (fn [qs e] (update qs (:key e) (fnil conj []) e))
@@ -435,11 +435,19 @@
   (fn [effect _next]
     (let [queues (state id)
           k (effect-key effect)
-          [entry] (get @queues k)]
+          ;; A competing claim can retry the swap. Only the winning transition's
+          ;; prior state identifies our answer, including a recorded error.
+          [before _] (swap-vals! queues
+                                 (fn [qs]
+                                   (if-let [entries (get qs k)]
+                                     (if (= 1 (count entries))
+                                       (dissoc qs k)
+                                       (assoc qs k (subvec entries 1)))
+                                     qs)))
+          [entry] (get before k)]
       (when-not entry
         (throw (ex-info (str "Replay diverged: nothing recorded for " (pr-str k))
                         {:type :effect/replay-divergence :key k})))
-      (swap! queues update k subvec 1)
       (if (contains? entry :error)
         (do (answer :replay nil)
             (throw (ex-info (str "Replayed error: " (:error entry))
