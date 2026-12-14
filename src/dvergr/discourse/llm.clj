@@ -855,7 +855,7 @@
                      ;; (`:budget-exhausted`: the turn's own summary spent
                      ;; the budget before its model call; the next
                      ;; admission ends it)
-                       (not (#{:continue :budget-exhausted} result)) nil
+                       (not (turn-outcome/needs-admission? result)) nil
 
                                ;; :continue → the next call, if it is admitted
                        :else (do

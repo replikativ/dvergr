@@ -1,5 +1,6 @@
 (ns dvergr.chat.agent-test
-  (:require [clojure.string :as str]
+  (:require [clojure.java.io :as io]
+            [clojure.string :as str]
             [clojure.test :refer [deftest is testing]]
             [dvergr.chat.agent :as agent]
             [dvergr.chat.context :as chat-ctx]
@@ -9,6 +10,8 @@
             [dvergr.tools :as tools]
             [dvergr.model.registry :as model-registry]
             [dvergr.model.chat :as model-chat]
+            [dvergr.room.effect :as effect]
+            [dvergr.room.program :as program]
             [dvergr.runtime.ctx :as runtime]
             [org.replikativ.spindel.core :as spindel]))
 
@@ -191,10 +194,7 @@
       (finally
         (close-chat! ctx)))))
 
-(defn- scripted-turns!
-  "Runs `ctx`'s turns against `responses` in order (a tool call executes as a
-   success), returning each turn's outcome."
-  [ctx responses & {:keys [run-id] :or {run-id (random-uuid)}}]
+(defn- with-scripted-steps! [ctx responses run-id drive]
   (let [left (atom (vec responses))]
     (with-redefs [agent/messages->api-format (fn [messages _ _] messages)
                   model-chat/chat (fn [& _]
@@ -204,17 +204,94 @@
                   tools/execute (fn [_ _ _]
                                   {:type :success :content "written"
                                    :authorization {:decision :authorized :sources #{:test}}})]
-      (mapv (fn [turn]
-              (agent/run-agent-turn! ctx {:provider :test :model "stub" :tools {}
-                                          :auto-compact? false :turn-number turn
-                                          :run-id run-id}))
-            (range (count responses))))))
+      (drive (fn [turn]
+               (agent/run-agent-turn! ctx {:provider :test :model "stub" :tools {}
+                                           :auto-compact? false :turn-number turn
+                                           :run-id run-id}))))))
+
+(defn- scripted-turns!
+  "Drive the scripted exchanges directly, including any steps after a stop."
+  [ctx responses & {:keys [run-id] :or {run-id (random-uuid)}}]
+  (with-scripted-steps! ctx responses run-id #(mapv % (range (count responses)))))
 
 (defn- acting
   "A reply that calls a tool; `n` keeps calls distinct (the doom-loop guard
    ends a turn that repeats one)."
   [n]
   (assoc (response "") :tool-calls [{:id (str "call-" n) :name "fixture" :input {:n n}}]))
+
+(defn- speaker-grant
+  "Synthetic single-message supervisor. Claim the expected step before
+   dispatch. Errors, concurrent calls and terminal results leave it closed."
+  [ctx id limit exchange]
+  (let [next-step (atom 0)
+        activity (volatile! {})]
+    {:room :example :actor :speaker
+     :operations
+     {:exchange
+      {:invoke (fn [[_ step :as request]]
+                 (let [expected @next-step]
+                   (when-not (and (some? expected) (= [id expected] request)
+                                  (compare-and-set! next-step expected nil))
+                     (throw (ex-info "Unadmitted speaker step" {:request request})))
+                   (cond
+                     (chat-ctx/budget-exceeded? ctx) :budget-exhausted
+                     (>= step limit) :step-limit
+                     :else
+                     (let [result (binding [agent/*run-activity* activity] (exchange step))]
+                       (if (outcome/needs-admission? result)
+                         (do (reset! next-step (inc step)) :again)
+                         result)))))}}}))
+
+(deftest room-speaker-drives-the-turn-harness
+  (let [source (slurp (io/resource "dvergr/room/examples/speaker.sci"))
+        repeated (acting 1)]
+    (doseq [[mode limit responses expected steps]
+            [[:advance 2 [(acting 1) (response "verified")] :complete [0 1]]
+             [:advance 1 [(acting 1) (response "unreachable")] :step-limit [0]]
+             [:pause 2 [(response "unreachable")] :paused []]
+             [:pause-after-tool 2 [(acting 1) (response "unreachable")] :paused [0]]
+             [:advance 4 [repeated repeated repeated (response "unreachable")]
+              outcome/repeated-tool-call [0 1 2]]]]
+      (let [ctx (make-chat "room speaker")
+            id (random-uuid)
+            run-id (random-uuid)
+            calls (atom [])]
+        (try
+          (chat-ctx/add-message! ctx {:role :user :content "check"})
+          (with-scripted-steps! ctx responses run-id
+            (fn [exchange]
+              (let [signal (promise)
+                    grant (speaker-grant ctx id limit
+                                         (fn [step]
+                                           (swap! calls conj step)
+                                           (let [result (exchange step)]
+                                             (when (= :pause-after-tool mode)
+                                               (reset! @signal :pause))
+                                             result)))
+                    invoke (get-in grant [:operations :exchange :invoke])
+                    initial (if (= :pause-after-tool mode) :advance mode)
+                    {:keys [world preference events task]}
+                    (program/open! {:source source :preference initial :grant grant})]
+                (try
+                  (deliver signal preference)
+                  (is (thrown? Exception (invoke [run-id 0])))
+                  (is (thrown? Exception (invoke [id 1])))
+                  (spindel/append! events id)
+                  (spindel/close! events)
+                  (is (= expected (spindel/value task 10000 ::timeout)))
+                  (when (seq steps)
+                    (is (thrown? Exception (invoke [id 0]))))
+                  (when (not= :paused expected)
+                    (is (thrown? Exception (invoke [id (count steps)]))))
+                  (is (= steps @calls))
+                  (finally (effect/close! world))))))
+          (let [messages (chat-ctx/get-messages ctx)]
+            (is (= (count (filter (comp seq :tool-calls) (take (count steps) responses)))
+                   (count (filter #(= :tool-result (:message/role %)) messages))))
+            (when (= :complete expected)
+              (is (= "verified" (:message/content (last messages))))))
+          (finally (close-chat! ctx)))))))
 
 (defn- called
   "An assistant message calling `code` and its tool result."

@@ -105,6 +105,41 @@ This API does not provide isolation for arbitrary agent submissions.
 The [runner tests](../test/dvergr/room/program_test.clj) cover addressed
 intervention, isolation and startup cleanup.
 
+### What owns a speaking turn?
+
+A room names a shared history and its participants. A world executes
+computations. A fork can copy the latter while the supervisor still has
+to decide which history, installations and authority to give the child.
+An address selects a participant. Its installed program can change without
+changing that address. A [Run](runs.md) owns one admitted execution and
+can span many provider calls. An effect requests one consequence. The
+payer and the request's caller can differ. A checkpoint makes a decision
+observable. Recovering that decision requires retained evidence.
+
+The [executable speaker example](../test/dvergr/room/examples/speaker.sci)
+takes one admitted message ID, samples a signal before each exchange and
+publishes a checkpoint at `[message-id step]`. The host admits the next
+step only once. The program can pause or ask to continue. It never receives
+the chat context, provider, tools, wallet or reply obligation.
+
+| Layer | Responsibility |
+|---|---|
+| [Exchange](../src/dvergr/chat/agent.clj) | Format context, compact when enabled, call the model, record usage, pair tools with results and classify the outcome. |
+| [Shared outcome](../src/dvergr/chat/outcome.clj) | Both `:continue` and `:budget-exhausted` require a new admission decision. A controlled stop ends the loop. |
+| [Listening participant](../src/dvergr/discourse/llm.clj) | Arbitrate steering and running calls. Carry the reply obligation through durable posting or withholding. A waiting Run can still have a reply. |
+| [Bounded hire](../src/dvergr/agent/program.clj) | Check the step limit and spend scope, capture resumable gaps and settle the hired world before returning its result. |
+
+The [conformance test](../test/dvergr/chat/agent_test.clj) runs the usual
+exchange with scripted model responses and a stub tool. It checks a tool
+round trip, a pause before dispatch, a preference change after tool use,
+a host limit and a repeated-call stop. The test
+supervisor uses a local counter. Its message ID is synthetic. It cannot
+dispatch paid work, resume after restart or settle a real reply.
+Keep the native drivers until a candidate also preserves steering during
+streaming, cancellation and join, compaction spending, failed publication,
+waiting versus completion and resumed Run accounting. A model reply hook
+runs before those checks and cannot stand in for publication.
+
 ### Identities that must remain separate
 
 | Identity | What survives |

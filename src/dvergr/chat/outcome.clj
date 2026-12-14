@@ -5,6 +5,12 @@
 (def context-limit {:status :stopped :reason :context-limit})
 (def stop-diagnostic "Stopped after repeated identical tool calls produced no progress.")
 
+(defn needs-admission?
+  "The exchange reached a gap where the driver must check budget and
+   other limits again. Neither outcome authorizes another provider call."
+  [result]
+  (or (= :continue result) (= :budget-exhausted result)))
+
 (defn diagnostic [result]
   (cond
     (= repeated-tool-call result) stop-diagnostic

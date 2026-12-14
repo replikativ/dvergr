@@ -218,6 +218,11 @@ into clean benchmark fixtures, or certify the returned answer's correctness.
 
 ## Native model and tool programs
 
+For the division of responsibility between a listening participant and a
+bounded hire, see [the speaking turn](room-programs.md#what-owns-a-speaking-turn).
+The experimental SCI example drives individual exchanges using scripted
+responses. It leaves native Run ownership and settlement in place.
+
 An `:llm` program lifts Dvergr's existing single-exchange model/tool core directly behind
 the same Run boundary:
 

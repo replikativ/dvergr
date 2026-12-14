@@ -106,7 +106,7 @@
 
 (deftest measured-model-failure-is-not-an-unmeasured-provider-call
   (let [known {:used 10 :by-type {:input-tokens 500 :output-tokens 0}}]
-    (doseq [outcome [:continue :complete :error turn-outcome/repeated-tool-call]]
+    (doseq [outcome [:continue :budget-exhausted :complete :error turn-outcome/repeated-tool-call]]
       (is (= known (#'program/completed-model-step-usage known outcome false {:kind :model}))))
     (doseq [outcome [:cancelled ::program/worker-cancelled {::program/worker-error (Exception.)}]]
       (is (= #{:input-tokens :output-tokens}
