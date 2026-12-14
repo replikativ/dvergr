@@ -288,13 +288,18 @@ from its `runtime` directory with the sibling Dvergr checkout and JDK 22.
 | Inference | Reversing the grader changes suggestions, preserves plans and consumes no provider grant. | `./resident/run.sh programs` |
 | Organization | Two generations retain the rejected design and charge the shared deterministic evaluation once. | `./resident/run.sh programs` |
 
-Simmis `f5e6f89` adds an authenticated desktop demonstration for revision-bound
-intake decisions. Its list operation also resumes pending assessments, which
-violates RP1 passive observation. It does not provide general room adoption.
+Simmis `60a83a7` separates desktop intake observation from assessment.
+The host starts recovered queues before serving clients. Opening the view
+and listing a pending case leave the cursor, journal and balance unchanged.
+The programs group forces a commit between snapshot and history reads and
+checks that both show the same position. Shutdown retains local ownership
+through native exit. This is a single-process synthetic example. It does
+not provide general room adoption or cross-process fencing.
+
 The cross-checkout acceptance suite is described in Simmis `doc/room-contracts.md`.
 The [replay tests](../test/dvergr/replay_contract_test.clj) cover concurrent
 claims within one process. Durable occurrence identity and recovery remain open
-under RP4. Separate gap checks cover observation and bounded-work cancellation.
+under RP4. The remaining separate gap check covers bounded-work cancellation.
 
 The [batch checks](../test/dvergr/runtime/group_commit_bus_test.clj) cover
 pre-existing IDs, lost acknowledgements, failed writes and short responses.
