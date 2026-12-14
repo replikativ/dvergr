@@ -10,7 +10,7 @@
         id (effects/replay! (mapv #(hash-map :key k :value %) answers))
         boundary (constantly {:handlers (effects/handlers [[:replay {:id id}]])})
         read! #(try (effects/perform! boundary effect
-                                     (fn [] (throw (AssertionError. "Replay reached the world"))))
+                                      (fn [] (throw (AssertionError. "Replay reached the world"))))
                     (catch clojure.lang.ExceptionInfo e (:type (ex-data e))))
         both (CountDownLatch. 2)]
     (try
