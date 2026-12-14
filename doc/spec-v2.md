@@ -4,7 +4,7 @@ Status: **accepted 2026-11-18** (the proposed answers of §14 are decided). Norm
 documents listed in §13.
 Engine terms (world, family, scope, task, computation, source, stream, position, run, handle,
 release, completion, join, seal, merge) are those of the spindel v2 spec
-(`spindel/docs/engine-v2-spec.md`); this spec does not redefine them. "MUST" is normative; items
+(`spindel/docs/engine-spec.md`). This spec does not redefine them. "MUST" is normative; items
 marked **[Q n]** refer to the decisions of §14.
 
 Contracts are numbered (O, M, L, R, J, K, F, B, H, E, S); tests cite them. Each contract states what

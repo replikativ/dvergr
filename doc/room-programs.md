@@ -243,7 +243,14 @@ from its `runtime` directory with the sibling Dvergr checkout and JDK 22.
 | Inference | Reversing the grader changes suggestions, preserves plans and consumes no provider grant. | `./resident/run.sh programs` |
 | Organization | Two generations retain the rejected design and charge the shared deterministic evaluation once. | `./resident/run.sh programs` |
 
+Simmis `f5e6f89` adds an authenticated desktop demonstration for revision-bound
+intake decisions. Its list operation also resumes pending assessments, which
+violates RP1 passive observation. It does not provide general room adoption.
+The cross-checkout acceptance suite is described in Simmis `doc/room-contracts.md`.
+Its separate gap checks cover observation, concurrent replay and bounded-work
+cancellation. A passing example alone does not certify this proposal.
+
 Open work includes a native owned effect adapter, durable multi-owner fencing,
 cross-store reconciliation, general checkpoint migration and authenticated
-review in the Simmis desktop. The current examples separately exercise
-continuation resampling and organizational design selection.
+whole-room review. The examples exercise continuation resampling and
+organizational design selection separately.
