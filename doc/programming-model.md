@@ -5,6 +5,28 @@ composes through tagged messages. This page is the working reference: first
 the core model (Rooms, Participants, the Bus), then the primitives and how
 they compose, and at the end why it is called a *discourse*.
 
+## Choosing a participant
+
+For a running coordinator, write a Spindel task. It awaits events, samples
+signals and requests named effects. Use `communication/join!` with
+`:continuous? true` to let the room own that task. For direct hosting,
+`resident/open!` gives the supervisor a handle for delivery, observation,
+replacement and close. The [cookbook](room-cookbook.md) starts with an
+executable two-reviewer example.
+
+For a query such as “which assignment is next?”, a [policy](local-participants.md)
+can fold observations and answer synchronously. It has no effect handlers.
+The [versioned policy loader](resident-programs.md) can replay those facts
+through a reviewed Geschichte revision. A coordinator may ask that policy,
+perform authorized work, then acknowledge it. The two roles can evolve
+independently.
+
+Use an [AgentDef](agent-programs.md) for a bounded hire with its own Run.
+A speaker can decide whether to request another exchange. The host decides
+whether it may dispatch. The [room contract](room-programs.md) defines
+the proposed guarantees and [storage guide](room-recovery.md) explains
+which ones each implementation supports.
+
 ## Rooms and agents
 
 Dvergr's core model is **Rooms + Participants on a Bus**. Every conversation —
@@ -197,15 +219,24 @@ or widens its tools, sandbox, provider or program-kind policy.
 ## The Room + Bus
 
 A `Room` is a substrate where participants exchange messages. Under the
-hood it's a `dvergr.runtime.bus.Bus` — a stream of messages in the room's Spindel world — keyed on two routing dimensions:
+hood, `dvergr.runtime.bus.Bus` records an ordered session history. It routes
+messages along two dimensions.
 
 ```
 [:to   <participant-id>]   — direct routing to a participant
 [:type <tag>]              — capability routing by message tag
 ```
 
-Subscribers read filtered views of the same stream. A subscription starts at
-the tail and advances independently of other readers.
+Subscribers read filtered views of that history. A subscription starts at
+the tail and advances independently of other readers. A successful post
+means the message is recorded. It does not wait for a participant to read
+or process it. A retry during a write shares the outcome of that write.
+
+A room with a store persists conversation messages before making them
+visible. A reopened transcript seeds from the store, then follows new
+messages from a position taken with that read. Reopening a room does not
+send old messages to agents again. Transient events such as ticks stay
+local to the session.
 
 ```clojure
 (require '[dvergr.core :as d])
@@ -221,7 +252,10 @@ also read every match by default, with three exceptions. A tick reader sees
 the newest tick. Source and telemetry readers see batches of up to the latest
 8 and 32 messages respectively. To choose explicitly, pass `:policy` to
 `dvergr.runtime.bus/subscribe!` with `:all`, `:latest`, or `[:take-latest n]`.
-The room log retains its history independently of each reader's position.
+The bus coalesces wakeups when the world is busy. Each reader resumes from
+its own offset. The session history and message IDs grow with the number
+of posts, even in a room with no readers. The wakeup limit does not bound
+the memory used by history or by concurrent posters.
 
 ## Dynamic subscriptions
 
@@ -380,18 +414,24 @@ changing the decision algebra.
 
 | Tag | Effect |
 |---|---|
-| message with no `:type` (the default branch) | run a generation turn |
-| `:directive/raise-budget` | raise the dollar budget by `:payload.dollars` (default 0.25) |
-| `:directive/cancel` | flip a cancelled flag; current generation aborts at next race point |
-| `:directive/switch-model` | merge `:payload` into the spec atom (live) |
-| `:directive/system-message` | inject a `:system` message into chat-ctx |
-| `:probe/memory` | reply with the chat-ctx message list |
+| Conversational input | Start a turn when idle. During a call apply the participant's attention policy. |
+| `:directive/raise-budget` | Raise the chat threshold by `:payload.dollars` (default 0.25). Wallet balances and grants stay unchanged. |
+| `:directive/cancel` | Cancel and join a running call. Ignore when idle. |
+| `:directive/switch-model` | Merge the new spec. In flight, settle the old call before retrying the same step. |
+| `:directive/system-message` | Add a system note without restarting the provider. |
+| `:probe/memory` | Post a typed `:probe/memory-response` to the sender. Ignore requests without a return address. |
+| `:probe/memory-response` | An observation for the requester. A listening LLM consumes it without starting or steering a turn. |
 
-Every directive is a tag the agent **chooses** to handle. Add a new
-directive = add a new branch to the case-dispatch. No subclassing, no
-overriding the "policy". And nothing about it is specific to LLMs — a
-human participant could handle `:directive/cancel` just as well
-(e.g., show a "stop" control in their UI).
+The [listener](../src/dvergr/discourse/llm.clj) handles the same controls
+at rest and during generation. When reading ahead it marks a control
+consumed before applying it. A deferred conversational message keeps its
+position and decision for the next execution. A probe is a room event.
+Addressing selects a recipient but does not make the room log private.
+Use probes only in trusted rooms whose readers may inspect working memory.
+
+See [turn settlement](runs.md#how-a-turn-ends) for reply handling and
+[programmable rooms](room-cookbook.md#what-owns-a-speaking-turn) for
+the boundary between the listening participant and the exchange.
 
 ## Compaction as race-arm (optional)
 
@@ -409,8 +449,12 @@ next generation:
    ...})
 ```
 
-The current turn uses pre-compaction context; the next turn picks up
-the compacted state. Saves ~2-3s on the boundary turn.
+A listener starts at most one background summary per turn. Before each
+exchange it checks the current model window against the active history
+and request overhead. If the history no longer fits after a tool result
+or model switch, it waits for that summary and checks again. A remaining
+overflow enables synchronous compaction. The budget check includes the
+finished summary before another call can start.
 
 ## Substrate forks (yggdrasil)
 

@@ -19,6 +19,7 @@
             [taoensso.telemere :as tel]
             [datahike.api :as dh]
             [dvergr.model.pricing :as pricing]
+            [dvergr.model.provider :as provider]
             [dvergr.resource :as resource]))
 
 ;; ============================================================================
@@ -269,6 +270,22 @@
     (when (seq missing)
       (swap! (selected chat-ctx :budget-signal) update :unreported-types (fnil into #{}) missing))))
 
+(defn account-answer!
+  "Account one model answer's usage in `chat-ctx` under `model`. A governed
+   call's settlement already paid it (`:usage-settled`): recorded and
+   counted, not charged again. Returns `{part result}`
+   (`account-priced-usage!`)."
+  [chat-ctx model {:keys [usage] :as response}]
+  (mark-usage-incomplete! chat-ctx (when-not (provider/incomplete-usage? response) usage))
+  ;; the answer's one price (`dvergr.model.pricing`): carried from its
+  ;; settlement, else priced once here; cached input (inside :input-tokens)
+  ;; and the writes kept an hour at their own rates; an unpriced model's
+  ;; usage is recorded without a price
+  (account-priced-usage!
+   chat-ctx model (or (:priced response) (pricing/priced-usage model usage))
+   {:settled? (boolean (:usage-settled response)) :prompt-tokens (:input-tokens usage)
+    :parts (cond-> [] (:input-tokens usage) (conj :input) (:output-tokens usage) (conj :output))}))
+
 (defn add-message!
   "Add a message to the chat.
 
@@ -313,13 +330,18 @@
 
 (defn replace-messages!
   "Replace all messages in the chat context.
-   Used by pruning to swap in pruned message versions without adding new messages.
+   For restoring a complete history. Use compare-and-set-messages! for edits.
 
    Args:
      chat-ctx - ChatContext
      new-messages - Complete replacement message vector"
   [chat-ctx new-messages]
   (reset! (selected chat-ctx :messages-signal) (vec new-messages)))
+
+(defn compare-and-set-messages!
+  "Commit an edit only if the selected history is still the snapshot read."
+  [chat-ctx snapshot edited]
+  (compare-and-set! (selected chat-ctx :messages-signal) snapshot edited))
 
 (defn set-status!
   "Set chat status.

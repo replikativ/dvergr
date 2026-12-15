@@ -213,7 +213,8 @@
             (cond-> (get-in usage [:prompt_tokens_details :cached_tokens])
               (assoc-in [:usage :cache-read-tokens] (get-in usage [:prompt_tokens_details :cached_tokens])))
             ;; with `include_usage` the usage comes once, after the last choice
-            (assoc :usage-final? true)
+            (assoc :usage-final? (and (p/token-count? (:prompt_tokens usage))
+                                      (p/token-count? (:completion_tokens usage))))
             (cond-> (:model event-data) (assoc :model (:model event-data)))
             (cond-> (:id event-data) (assoc :id (:id event-data))))
         state)))

@@ -9,7 +9,8 @@
             [datahike.gc-guard :as guard]
             [datahike.store :as ds]
             [konserve.core :as k]
-            [dvergr.drive.blobs :as blobs])
+            [dvergr.drive.blobs :as blobs]
+            [dvergr.portable :as portable])
   (:import [java.nio.charset StandardCharsets CodingErrorAction]
            [java.io InputStream PushbackReader StringReader]))
 
@@ -20,19 +21,9 @@
     "Load the value named by `ref`, or nil when the content is unavailable."))
 
 (defn canonical-edn
-  "`pr-str` of `value` under fixed printer settings: the EDN that content
-   ids, hashes and stored bytes are made of, whatever printer vars the calling
-   thread binds (a REPL's, or ones conveyed into host work). Unbound length
-   and level (never truncated), no metadata, no print-dup, readable strings,
-   no namespace-map syntax."
+  "Render the fixed EDN representation used by hashes and stored artifact bytes."
   ^String [value]
-  (binding [*print-length* nil
-            *print-level* nil
-            *print-meta* false
-            *print-dup* false
-            *print-readably* true
-            *print-namespace-maps* false]
-    (pr-str value)))
+  (portable/canonical-edn value))
 
 (defn- encode [value]
   (.getBytes (canonical-edn value) StandardCharsets/UTF_8))

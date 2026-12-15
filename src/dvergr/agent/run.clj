@@ -571,6 +571,7 @@
                       provenance))
          entry      {:run run
                      :execution-context (:ctx room)
+                     :room-incarnation (:incarnation room)
                      :native-owner (Object.)
                      :family (family/empty-family)
                      :family-signal (promise)
@@ -1021,6 +1022,25 @@
   [run-id]
   (contains? @active run-id))
 
+(defn effect-owner
+  "Host only. Capture a live Run's identity and a guard for later dispatch.
+   A new Run under the same UUID or a reopened Room cannot reuse this grant."
+  [room id]
+  (let [entry (family-entry! room id)
+        owner (:native-owner entry)
+        check! (fn []
+                 (let [current (get @active id)]
+                   (when-not (and owner (identical? owner (:native-owner current))
+                                  (= (:incarnation room) (:room-incarnation current))
+                                  (identical? (:store room) (:store current))
+                                  (= :open (admission room))
+                                  (= :running (get-in current [:run :run/status]))
+                                  (not (cancel-requested-entry? current)))
+                     (throw (ex-info "Room effect owner is no longer admitted"
+                                     {:type ::effect-owner-closed :run/id id})))))]
+    (check!)
+    {:actor (get-in entry [:run :run/actor]) :check! check!}))
+
 (defn cancel-requested?
   "True when targeted cancellation has been requested for this live Run. The
   private token disappears with the live entry; durable cancellation is the
@@ -1121,7 +1141,13 @@
 
 (defn- end-if-ready! [run-id]
   (when-let [[status opts] (claim-end! run-id)]
-    (finish-durably! run-id status opts)))
+    ;; Only the winning finisher runs host cleanup, after physical join.
+    ;; Retrying a refused durable write must not repeat the cleanup.
+    (let [cleanup-error (when-let [close! (:before-finish (get @active run-id))]
+                          (try (close!) nil (catch Throwable t t)))]
+      (if cleanup-error
+        (finish-durably! run-id :failed {:reason :cleanup-error :error cleanup-error})
+        (finish-durably! run-id status opts)))))
 
 (defn- joined!
   "Under the lifecycle lock: live Run `run-id`'s task `h` has joined. Records
@@ -1138,17 +1164,22 @@
   "The work of live Run `run-id` is task `h` (a task handle), started for
    it. Cancelling the Run cancels `h` (R7); a request made before is applied
    at once (sticky). The Run ends once `h` has joined and its outcome is
-   known (`settle!`, R9). With `:on-joined`, the caller's owner ends the Run
+   known (`settle!`, R9). An optional `:before-finish` host function runs
+   once before the default finisher persists the outcome, including on
+   cancellation. With `:on-joined`, the caller's owner ends the Run
    itself instead: `(on-joined)` runs on the host once `h` has joined (a Job's
    cleanup stages). Call it before the work can end. Returns true when the Run
    is live."
   ([run-id h] (own! run-id h nil))
-  ([run-id h {:keys [on-joined]}]
+  ([run-id h {:keys [on-joined before-finish]}]
+   (when (and before-finish on-joined)
+     (throw (ex-info "A custom Run owner must handle its own cleanup" {})))
    (let [entry (locking lifecycle-lock
                  (when-let [entry (get @active run-id)]
                    (when (:task entry)
                      (throw (ex-info "A Run is owned by one task" {:type ::already-owned :run/id run-id})))
-                   (swap! active assoc-in [run-id :task] h)
+                   (swap! active assoc run-id (cond-> (assoc entry :task h)
+                                                before-finish (assoc :before-finish before-finish)))
                    entry))]
      (when entry
        (when (cancel-requested-entry? entry)
@@ -1398,15 +1429,17 @@
         (let [now (java.util.Date.)]
           (->> (store/-list-runs room-store key {:status :running :limit 100000})
                (remove #(contains? @active (:run/id %)))
-               (keep (fn [r]
-                       (let [failed (assoc r
-                                           :run/status :failed
-                                           :run/updated-at now
-                                           :run/ended-at now
-                                           :run/reason orphaned-reason
-                                           :run/error "The process stopped while this Run was running")]
-                         (when (store/-store-run! room-store key failed)
-                           failed))))
+               (map (fn [r]
+                      (let [failed (assoc r
+                                          :run/status :failed
+                                          :run/updated-at now
+                                          :run/ended-at now
+                                          :run/reason orphaned-reason
+                                          :run/error "The process stopped while this Run was running")]
+                        (when-not (store/-store-run! room-store key failed)
+                          (throw (ex-info "Orphaned Run update was not acknowledged"
+                                          {:type ::orphan-write-failed :run/id (:run/id r)})))
+                        failed)))
                vec))))
     []))
 

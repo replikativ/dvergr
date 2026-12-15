@@ -27,7 +27,7 @@
             [datahike.api :as dh]
             [datahike.versioning :as dv]
             [dvergr.agent.conversation-capture :as capture]
-            [dvergr.artifact :as artifact]
+            [dvergr.portable :as portable]
             [dvergr.room.store :as store]
             [dvergr.runtime.byte-pool :as byte-pool]
             [dvergr.runtime.host :as host]
@@ -44,7 +44,7 @@
             [dvergr.room.registry :as rreg]
             [dvergr.substrate.load :as load]))
 
-(def version 1)
+(def version 3)
 
 (def record-keys
   #{:checkpoint/version :checkpoint/run :checkpoint/control-room :checkpoint/step
@@ -53,16 +53,6 @@
 
 (defn- invalid! [message data]
   (throw (ex-info message (assoc data :type ::invalid-checkpoint))))
-
-(defn- data-value?
-  "Portable plain data, as `dvergr.agent.roster/data-value?` (kept here so the
-   store's writer does not load the roster)."
-  [x]
-  (cond
-    (or (nil? x) (boolean? x) (string? x) (number? x) (keyword? x) (symbol? x) (uuid? x)) true
-    (map? x) (every? (fn [[k v]] (and (data-value? k) (data-value? v))) x)
-    (or (vector? x) (set? x) (list? x)) (every? data-value? x)
-    :else false))
 
 (defn record-id
   "The checkpoint id of `record`: the content hash of the record without it."
@@ -83,20 +73,30 @@
   "Return `record` when it is a well-formed checkpoint record whose id
    hashes; else throw `::invalid-checkpoint`."
   [record]
-  (when-not (and (map? record) (= record-keys (set (keys record))))
-    (invalid! "Checkpoint record keys" {:keys (when (map? record) (set (keys record)))}))
+  (let [v (:checkpoint/version record)
+        required (case v
+                   1 record-keys
+                   2 (conj record-keys :checkpoint/outputs-nudged?)
+                   3 (conj record-keys :checkpoint/outputs-nudged? :checkpoint/delegation-policy)
+                   (invalid! "Unsupported checkpoint version" {:version v}))]
+    (when-not (and (map? record) (= required (set (keys record))))
+      (invalid! "Checkpoint record keys" {:keys (when (map? record) (set (keys record)))}))
+    (when (and (= v 3) (not (and (map? (:checkpoint/delegation-policy record))
+                                 (portable/data-value? (:checkpoint/delegation-policy record)))))
+      (invalid! "Invalid delegation policy" {}))
+    (when (or (and (= v 2) (not (true? (:checkpoint/outputs-nudged? record))))
+              (and (= v 3) (not (boolean? (:checkpoint/outputs-nudged? record)))))
+      (invalid! "Invalid output reminder state" {})))
   (let [{:checkpoint/keys [run control-room step agent task limits conversation bases id]} record]
-    (when-not (= version (:checkpoint/version record))
-      (invalid! "Unsupported checkpoint version" {:version (:checkpoint/version record)}))
     (when-not (and (uuid? run) (keyword? control-room) (uuid? id))
       (invalid! "Checkpoint identity" {}))
     (when-not (and (integer? step) (not (neg? step)))
       (invalid! "Checkpoint step must be a non-negative integer" {:step step}))
-    (when-not (and (map? agent) (data-value? agent))
+    (when-not (and (map? agent) (portable/data-value? agent))
       (invalid! "Checkpoint AgentDef must be plain data" {}))
-    (when-not (data-value? task)
+    (when-not (portable/data-value? task)
       (invalid! "Checkpoint task must be plain data" {}))
-    (when-not (and (map? limits) (data-value? limits))
+    (when-not (and (map? limits) (portable/data-value? limits))
       (invalid! "Checkpoint limits must be a plain map" {}))
     (try (capture/validate-manifest! conversation)
          (catch Throwable t (invalid! "Checkpoint conversation manifest" {:error (ex-message t)})))
@@ -109,8 +109,8 @@
 (defn make-record
   "A validated checkpoint record of the gap after model step `step` (0-based)
    of Run `run`, recorded by `control-room`."
-  [{:keys [run control-room step agent task limits conversation bases]}]
-  (let [record {:checkpoint/version version
+  [{:keys [run control-room step agent task limits conversation bases outputs-nudged? delegation-policy]}]
+  (let [record {:checkpoint/version 1
                 :checkpoint/run run
                 :checkpoint/control-room control-room
                 :checkpoint/step step
@@ -119,9 +119,17 @@
                 :checkpoint/limits (or limits {})
                 :checkpoint/conversation conversation
                 :checkpoint/bases bases}
+        ;; Preserve existing encodings for unrestricted runs. Older
+        ;; readers must refuse a delegated resume they cannot constrain.
+        record (cond
+                 delegation-policy (assoc record :checkpoint/version version
+                                          :checkpoint/delegation-policy delegation-policy
+                                          :checkpoint/outputs-nudged? (boolean outputs-nudged?))
+                 outputs-nudged? (assoc record :checkpoint/version 2 :checkpoint/outputs-nudged? true)
+                 :else record)
         record (assoc record :checkpoint/id (record-id record))]
     (validate! record)
-    (when-not (= record (edn/read-string (artifact/canonical-edn record)))
+    (when-not (= record (edn/read-string (portable/canonical-edn record)))
       (invalid! "Checkpoint record does not round-trip through EDN" {}))
     record))
 
@@ -129,7 +137,7 @@
   "The durable form of `record` (`:run/checkpoint`): canonical EDN, the same
    whatever printer vars the calling thread binds."
   [record]
-  (artifact/canonical-edn record))
+  (portable/canonical-edn record))
 
 (defn decode
   "The record of durable `:run/checkpoint` string `s`, or nil."
@@ -604,7 +612,7 @@
    Returns `{:status :written :record r}` or `{:status :skipped :reason k}`;
    throws when a pin or the write fails (the caller logs it: the Run goes on)."
   [{:keys [control-room work-world run-id step agent task limits messages tools family-quiescent?
-           text-cache]}]
+           text-cache outputs-nudged? delegation-policy]}]
   (host/refuse-in-body! "checkpoint/write!" {})
   (let [room-store (:store control-room)]
     (cond
@@ -626,7 +634,8 @@
               (if (seq inexact)
                 {:status :skipped :reason :inexact :systems inexact}
                 (let [record (make-record {:run run-id :control-room (:id control-room) :step step
-                                           :agent agent :task task :limits limits
+                                           :agent agent :task task :limits limits :outputs-nudged? outputs-nudged?
+                                           :delegation-policy delegation-policy
                                            :conversation (capture/manifest prepared) :bases bases})
                       room-id (store/conversation-id control-room)
                       current (run-record (store/-load-run room-store room-id run-id))]

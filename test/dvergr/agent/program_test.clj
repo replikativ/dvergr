@@ -106,11 +106,11 @@
 
 (deftest measured-model-failure-is-not-an-unmeasured-provider-call
   (let [known {:used 10 :by-type {:input-tokens 500 :output-tokens 0}}]
-    (doseq [outcome [:continue :complete :error turn-outcome/repeated-tool-call]]
-      (is (= known (#'program/completed-model-step-usage known outcome false {:kind :model}))))
+    (doseq [outcome [:continue :budget-exhausted :complete :error turn-outcome/repeated-tool-call]]
+      (is (= known (#'program/completed-model-step-usage known (turn-outcome/disposition outcome) false {:kind :model}))))
     (doseq [outcome [:cancelled ::program/worker-cancelled {::program/worker-error (Exception.)}]]
       (is (= #{:input-tokens :output-tokens}
-             (:unreported-types (#'program/completed-model-step-usage known outcome false nil)))))
+             (:unreported-types (#'program/completed-model-step-usage known (turn-outcome/disposition outcome) false nil)))))
     (doseq [failure [nil {:kind :infrastructure}]]
       (is (= #{:input-tokens :output-tokens}
              (:unreported-types (#'program/completed-model-step-usage known :error false failure)))))
@@ -1693,6 +1693,40 @@
           (is (empty? (run/active-runs (:id room))))))
       (finally (d/close-room! room)))))
 
+(deftest missing-output-reminder-uses-one-ordinary-readmission
+  (let [room (test-room :bounded-reminder)
+        team (roster/make-agent
+              (roster/make-roster)
+              {:id :worker :tools #{} :model-policy {:provider :test :model "stub"}
+               :program {:kind :llm :max-model-steps 4 :auto-compact? false}})]
+    (try
+      (doseq [limit [1 4]]
+        (let [seen (atom [])]
+          (with-redefs [providers/ensure-initialized! (constantly nil)
+                        chat-agent/run-agent-turn!
+                        (fn [ctx {:keys [turn-number]}]
+                          (let [notes (filter #(and (= :system (:message/role %))
+                                                    (:message/important? %)
+                                                    (re-find #"/out/missing" (:message/content %)))
+                                              (chat-context/get-messages ctx))]
+                            (swap! seen conj [turn-number (count notes)]))
+                          (chat-context/add-message! ctx {:role :assistant :content (str "answer " turn-number)})
+                          :complete)]
+            (let [h (spindel/with-world (:ctx room)
+                      (program/hire! room team :worker
+                                     {:task "write a file" :settlement :discard
+                                      :limits {:max-model-steps limit :required-outputs ["/out/missing"]}}))
+                  result (spindel/with-world (:ctx room) @h)]
+              (is (= (count @seen) (get-in result [:run/metrics :model-steps])))
+              (if (= 1 limit)
+                (do (is (= [[0 0]] @seen))
+                    (is (= :failed (:run/status result)))
+                    (is (= :max-model-steps (get-in result [:run/metrics :failure :limit]))))
+                (do (is (= [[0 0] [1 1]] @seen))
+                    (is (= :completed (:run/status result)))
+                    (is (= "answer 1" (:run/value result)))))))))
+      (finally (d/close-room! room)))))
+
 (deftest llm-program-lifts-the-native-turn-loop
   (let [room (test-room :program-llm)
         team (roster/make-agent
@@ -2724,3 +2758,24 @@
               (is (= (if entered? 1 0) (count @calls)) (pr-str result))
               (is (false? (claim! room (program/run-id handle))) "its one entry is claimed")))
           (finally (close-resource-test-room! room conn)))))))
+
+(deftest oversized-hire-reports-context-limit-without-a-provider-call
+  (let [room (test-room :context-limit-hire)
+        team (roster/make-agent
+              (roster/make-roster)
+              {:id :worker :tools #{} :model-policy {:provider :test :model "codex-subscription-luna-6"}
+               :program {:kind :llm :auto-compact? true}})
+        calls (atom 0)]
+    (try
+      (with-redefs [providers/ensure-initialized! (constantly nil)
+                    chat-agent/turn-window (constantly 1)
+                    model-chat/chat (fn [& _] (swap! calls inc) (throw (ex-info "unexpected call" {})))]
+        (let [handle (spindel/with-world (:ctx room)
+                       (program/hire! room team :worker {:task "a task larger than one token"}))
+              result (spindel/with-world (:ctx room) @handle)
+              durable (run/run room (program/run-id handle))]
+          (is (= :failed (:run/status result) (:run/status durable)))
+          (is (= :context-limit (:run/reason result) (:run/reason durable)))
+          (is (= (turn-outcome/diagnostic turn-outcome/context-limit) (:run/error durable)))
+          (is (zero? @calls))))
+      (finally (d/close-room! room)))))

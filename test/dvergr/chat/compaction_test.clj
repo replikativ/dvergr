@@ -1,6 +1,7 @@
 (ns dvergr.chat.compaction-test
   "Tests for memory compaction functionality."
   (:require [clojure.test :refer [deftest is testing]]
+            [dvergr.artifact :as artifact]
             [dvergr.chat.compaction :as compaction]
             [dvergr.chat.context :as chat-ctx]
             [dvergr.chat.schema :as schema]
@@ -351,3 +352,105 @@
                          (meta (compaction/get-active-messages {})))))))
           (finally (dh/release conn))))
       (finally (dh/delete-database config)))))
+
+(deftest strict-compaction-snapshot-survives-upgrade-and-reopen
+  (let [dir (java.nio.file.Files/createTempDirectory "compaction-" (make-array java.nio.file.attribute.FileAttribute 0))
+        cfg {:store {:backend :file :path (str (.resolve dir "chat")) :id (random-uuid)}
+             :schema-flexibility :write :value-caps :default :keep-history? false}
+        chat-id (random-uuid)
+        legacy-id (random-uuid)
+        originals (mapv #(schema/create-message-entity
+                          {:chat-id chat-id :role :assistant :content (apply str (repeat 3000 %)) :tokens 100})
+                        ["a" "b"])
+        tail (mapv #(fixture-message % "recent" 1) [:user :assistant :user :assistant])]
+    (try
+      (dh/create-database cfg)
+      (let [conn (dh/connect cfg)
+            ctx {:db-conn conn :chat-id chat-id :messages-signal (atom (into originals tail))}
+            snapshot-id
+            (try
+              ;; Start with the pre-upgrade chat and message schema.
+              (dh/transact conn (into schema/chat-schema schema/message-schema))
+              (dh/transact conn [{:chat/id chat-id}])
+              (dh/transact conn originals)
+              (schema/ensure-full-schema! conn)
+              (dh/transact conn [{:compaction-snapshot/id legacy-id
+                                  :compaction-snapshot/chat-id chat-id
+                                  :compaction-snapshot/original-messages (pr-str [(first originals)])
+                                  :compaction-snapshot/summary "earlier"}])
+              (let [result (with-redefs [compaction/compaction-needed-tokens (constantly 200)]
+                             (binding [*print-length* 1 *print-level* 1]
+                               (compaction/compact! ctx :summarizer (constantly "checkpoint"))))]
+                (is (= 2 (:compacted-count result)))
+                (is (uuid? (:snapshot-id result)))
+                (:snapshot-id result))
+              (finally (dh/release conn)))
+            reopened (dh/connect cfg)
+            restored (assoc ctx :db-conn reopened)]
+        (try
+          (let [row (dh/entity @reopened [:compaction-snapshot/id snapshot-id])]
+            (is (uuid? (:compaction-snapshot/payload-ref row)))
+            (is (= 200 (:compaction-snapshot/token-count row)))
+            (is (inst? (:compaction-snapshot/timestamp row))))
+          (is (= {:original-messages originals :summary "checkpoint"}
+                 (compaction/snapshot restored snapshot-id)))
+          (is (= {:original-messages [(first originals)] :summary "earlier"}
+                 (compaction/snapshot restored legacy-id)))
+          (is (nil? (compaction/snapshot (assoc restored :chat-id (random-uuid)) snapshot-id)))
+          (is (nil? (compaction/snapshot restored (random-uuid))))
+          (finally (dh/release reopened))))
+      (finally
+        (when (dh/database-exists? cfg) (dh/delete-database cfg))
+        (java.nio.file.Files/deleteIfExists dir)))))
+
+(deftest failed-snapshot-does-not-certify-audit-or-stop-compaction
+  (with-chat [ctx {:title "snapshot" :with-sci? false}]
+    (let [before (chat-ctx/add-message! ctx {:role :assistant :content "old" :tokens 100})]
+      (doseq [role [:user :assistant :user :assistant]]
+        (chat-ctx/add-message! ctx {:role role :content "recent"}))
+      (with-redefs [compaction/compaction-needed-tokens (constantly 50)
+                    artifact/publish-prepared! (fn [& _] (throw (ex-info "store unavailable" {})))]
+        (let [result (compaction/compact! ctx :summarizer (constantly "checkpoint"))]
+          (is (= 1 (:compacted-count result)))
+          (is (nil? (:snapshot-id result)))
+          (is (= [(:message/id before)]
+                 (:message/compacted-message-ids (peek (chat-ctx/get-messages ctx))))))))))
+
+(deftest tool-arguments-contribute-to-estimated-size
+  (let [msg {:message/content ""
+             :message/tool-uses [{:tool-use/input (apply str (repeat 4000 "x"))}]}]
+    (is (<= 1000 (compaction/message-tokens msg)))
+    (is (= 42 (compaction/message-tokens (assoc msg :message/tokens 42))))))
+
+(deftest pruning-keeps-pins-and-concurrent-steering
+  (with-chat [ctx {:title "prune" :with-sci? false}]
+    (let [chat (assoc ctx :db-conn nil :durable? false)
+          pinned (assoc (fixture-message :tool-result "pinned" 800) :message/important? true)
+          old (fixture-message :tool-result "eligible" 26000)
+          prune compaction/prune-tool-outputs
+          once (atom true)]
+      (chat-ctx/replace-messages! chat
+                                  (into [pinned old] (repeatedly 5 #(fixture-message :user "recent" 10))))
+      (with-redefs [compaction/prune-tool-outputs
+                    (fn [messages]
+                      (let [result (prune messages)]
+                        (when (compare-and-set! once true false)
+                          (chat-ctx/add-message! chat {:role :user :content "steer"}))
+                        result))]
+        (is (:pruning-only (compaction/maybe-compact! chat :context-window 30000
+                                                      :summarizer (fn [& _] "offline")))))
+      (let [messages (chat-ctx/get-messages chat)]
+        (is (= pinned (first messages)))
+        (is (:message/pruned? (second messages)))
+        (is (= "steer" (:message/content (peek messages))))))))
+
+(deftest unusable-summary-does-not-cover-originals
+  (let [history (mapv #(fixture-message :user (str %) 5000) (range 7))]
+    (doseq [bad [nil " " ""]]
+      (let [messages (atom history)]
+        (with-redefs [chat-ctx/get-messages (fn [_] @messages)
+                      chat-ctx/add-message! (fn [_ opts] (append-fixture-message! messages opts))]
+          (is (thrown-with-msg? clojure.lang.ExceptionInfo #"Invalid compaction summary"
+                                (compaction/compact! {} :context-window 40000
+                                                     :summarizer (fn [& _] bad))))
+          (is (= history (compaction/get-active-messages {}))))))))

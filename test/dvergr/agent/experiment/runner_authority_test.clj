@@ -111,7 +111,7 @@
       (finally (discourse/close-room! room)))))
 
 (deftest llm-resume-inputs-track-execution-semantics-without-native-owners
-  (let [inputs #(@#'program/llm-inputs "Fixed instructions" {} {:provider :test :model "fixed"} nil #{})
+  (let [inputs #(@#'program/llm-inputs "Fixed instructions" {} {:provider :test :model "fixed"} nil {})
         before (inputs)
         after (with-redefs [program/interpreter-version (inc program/interpreter-version)] (inputs))]
     (is (= program/interpreter-version (:interpreter-version before)))

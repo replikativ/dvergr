@@ -218,6 +218,11 @@ into clean benchmark fixtures, or certify the returned answer's correctness.
 
 ## Native model and tool programs
 
+For the division of responsibility between a listening participant and a
+bounded hire, see [the speaking turn](room-cookbook.md#what-owns-a-speaking-turn).
+The experimental SCI example drives individual exchanges using scripted
+responses. It leaves native Run ownership and settlement in place.
+
 An `:llm` program lifts Dvergr's existing single-exchange model/tool core directly behind
 the same Run boundary:
 
@@ -271,8 +276,53 @@ stop (`:stopped-by :budget`,
 [evaluation-model.md](evaluation-model.md#what-is-certified)). The summary an
 automatic compaction asks for is one of the Run's model calls: its bill counts
 against the budget once, and a summary that spends what was left ends the step
-before the candidate's model is called again. Connecting measured provider usage
-to the Run's conserved wallet is a separate next contract.
+before the candidate's model is called again. A Run funded in `microUSD` also charges
+measured spend to its wallet. The chat threshold, dispatch admissions
+and monetary debits are separate checks.
+
+### Automatic compaction
+
+Set `:auto-compact? false` on an LLM program to disable automatic compaction.
+For a room speaker the equivalent setting is `:compaction {:auto? false}`,
+including when the strategy is `:race-with-turn`.
+
+An explicit `:compaction-model` (room setting `{:compaction {:model id}}`) selects
+that model's registered provider and may incur charges there. Otherwise
+the registry default is used when it belongs to the turn's provider.
+When the default belongs to another provider, the turn model also summarizes.
+This can change summary cost and the recorded inputs of a resumed experiment.
+Both strategies measure pressure against the turn model's window.
+
+Old tool outputs marked important survive pruning. If another message arrives
+during pruning, the edit is retried once against the new history. A blank
+summary leaves the originals active. The synchronous turn reports an error,
+while a background failure is logged and the running turn continues.
+Reported summary usage counts in either case.
+
+### Context admission
+
+A standard LLM turn stops with `{:status :stopped :reason :context-limit}`
+when its estimated request exceeds the candidate model's context window.
+The room driver and hired programs record a failed Run with reason
+`:context-limit`. A caller can narrow the input or choose a permitted model
+with a larger window. A stopped turn does not retry itself.
+
+If protected history alone exceeds the available space, the turn skips the
+summary and the candidate. Otherwise an oversized history can trigger one
+synchronous compaction attempt even with few messages. A room configured
+to race a summary uses this synchronous path when the current request needs
+the space and no background summary has started. Disabling compaction still
+leaves the size checks in force. A summary already made counts toward the
+budget even if the candidate cannot fit afterwards.
+
+The estimate reserves space for tool definitions, transient instructions
+and an explicit `:model-opts :max-tokens` allowance. It checks the active
+snapshot again after compaction and checks formatted message text and tool
+arguments before calling the model. The estimate uses stored counts and
+character lengths. Provider-specific envelope costs, implicit output
+defaults and media tokenization can differ. A provider can still reject a
+request. This check covers standard candidate turns. A custom turn function,
+a direct model call and the summarizer itself have separate admission needs.
 
 ## Conserved resource delegation
 

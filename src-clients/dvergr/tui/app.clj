@@ -55,6 +55,7 @@
             [dvergr.orchestration.stats :as stats]
             [dvergr.rooms.tree :as rooms-tree]
             [org.replikativ.spindel.core :as spindel]
+            [org.replikativ.spindel.work :as work]
             [clojure.string :as str]
             [dvergr.rooms :as rooms]
             [dvergr.tools :as tools]
@@ -1012,20 +1013,21 @@
       (= state :recording)
       (let [room (rreg/lookup rid)]
         (reset! rsig {:state :transcribing})
-        (submit!
-         (fn []
-           (let [bytes (stop-recording! recording)
-                 text (when bytes (stt/transcribe {:bytes bytes :mime "audio/wav"}))]
-             (cond
-               (and text room)
-               (do
-                 (room-post! room (str "🎤 " text)
-                             #(when (= rid (spindel/value (:current-room signals) 5000 nil))
-                                (publish! (fn [] (reset! (:status signals) :running)))))
-                 (publish! #(reset! rsig nil)))
+        (when-not (submit!
+                   (fn []
+                     (let [bytes (stop-recording! recording)
+                           text (when bytes (stt/transcribe {:bytes bytes :mime "audio/wav"}))]
+                       (cond
+                         (and text room)
+                         (do
+                           (room-post! room (str "🎤 " text)
+                                       #(when (= rid (spindel/value (:current-room signals) 5000 nil))
+                                          (publish! (fn [] (reset! (:status signals) :running)))))
+                           (publish! #(reset! rsig nil)))
 
-               (nil? bytes) (flash! "no audio captured — check mic / DVERGR_RECORD_CMD")
-               :else (flash! "no speech recognized"))))))
+                         (nil? bytes) (flash! "no audio captured — check mic / DVERGR_RECORD_CMD")
+                         :else (flash! "no speech recognized")))))
+          (reset! rsig {:state :recording :msg "Busy, retry transcription"})))
 
       (and rid (not= state :transcribing))
       (if-let [handle (rec/start!)]
@@ -1131,18 +1133,19 @@
               (do
                 (reset! (:fork-confirm signals) {:msg (str "⟳ merging " (:slug room) "…")})
                 (let [{:keys [submit! publish!]} controls]
-                  (submit!
-                   (fn []
-                     (let [res (try
-                                 (spindel/with-world (:ctx room) (forks/reconcile-merge! room))
-                                 (catch Exception t {:ok? false :error (.getMessage t)}))
-                           msg (cond
-                                 (and (:ok? res) (:reconciled res))
-                                 (str "✓ reconciled " (:slug room) " · "
-                                      (:reconciled res) " field conflict(s) resolved")
-                                 (:ok? res) (str "✓ merged " (:slug room))
-                                 :else (str "merge failed: " (:error res)))]
-                       (publish! #(reset! (:fork-confirm signals) {:msg msg})))))))
+                  (when-not (submit!
+                             (fn []
+                               (let [res (try
+                                           (spindel/with-world (:ctx room) (forks/reconcile-merge! room))
+                                           (catch Exception t {:ok? false :error (.getMessage t)}))
+                                     msg (cond
+                                           (and (:ok? res) (:reconciled res))
+                                           (str "✓ reconciled " (:slug room) " · "
+                                                (:reconciled res) " field conflict(s) resolved")
+                                           (:ok? res) (str "✓ merged " (:slug room))
+                                           :else (str "merge failed: " (:error res)))]
+                                 (publish! #(reset! (:fork-confirm signals) {:msg msg})))))
+                    (reset! (:fork-confirm signals) {:msg "Busy, retry merge"}))))
               (reset! (:fork-confirm signals)
                       {:action :merge :room-id (:id room)
                        :label (str "Merge " (:slug room) " (conversational) into parent?  y / n")}))))
@@ -1449,7 +1452,9 @@
         current-id (atom ::uninitialized)
         selection-watch (Object.)
         unobserve (atom nil)
-        retargets (spindel/mailbox world)
+        ;; While a retarget is offloaded only the latest selection matters.
+        pending-target (atom nil)
+        retargets (spindel/mailbox world {:capacity 1})
         watch-key (random-uuid)
         show! (fn [token rid messages]
                 (publish!
@@ -1494,7 +1499,8 @@
       (own-task! own!
                  (spindel/task-with {:fork-local? true}
                                     (loop []
-                                      (let [target (spindel/take! retargets)]
+                                      (spindel/take! retargets)
+                                      (let [target (first (reset-vals! pending-target nil))]
                                         (spindel/offload #(retarget! target)))
                                       (recur))))
       (let [selection (spindel/spin (iv/get-new (spindel/track current-room)))]
@@ -1504,7 +1510,8 @@
                                   (when-not error?
                                     (let [token (Object.)]
                                       (reset! selected token)
-                                      (spindel/post! retargets [token rid]))))))))))
+                                      (when-not (first (reset-vals! pending-target [token rid]))
+                                        (spindel/post! retargets true)))))))))))
 
 (defn- room-view-data [rid expanded?]
   (when-let [room (rreg/lookup rid)]
@@ -1597,24 +1604,22 @@
                                                           (when @latest (refresh!))))
                                       (recur)))))))
 
-(defn- start-background-work! [world publish! own!]
-  (let [jobs (spindel/mailbox world)]
-    (own! #(spindel/release! jobs))
-    (spindel/with-world world
-      (own-task! own!
-                 (spindel/task-with {:fork-local? true}
-                                    (loop []
-                                      (let [job (spindel/take! jobs)]
-                                        (spindel/release!
-                                         (spindel/task
-                                          (try
-                                            (spindel/offload job)
-                                            (catch InterruptedException e (throw e))
-                                            (catch Exception e
-                                              (tel/log! {:level :warn :id ::background-failed :error e}
-                                                        "TUI background operation failed"))))))
-                                      (recur)))))
-    (fn [job] (publish! #(spindel/post! jobs job)))))
+(defn- start-background-work! [world own!]
+  (let [jobs (spindel/with-world world
+               (work/start! {:concurrency 4 :max-outstanding 32}
+                            (fn [job]
+                              (spindel/task
+                               (try (spindel/offload job)
+                                    (catch InterruptedException e (throw e))
+                                    (catch Exception e
+                                      (tel/log! {:level :warn :id ::background-failed :error e}
+                                                "TUI background operation failed")))))))]
+    (own! #(spindel/with-world world
+             (work/cancel! jobs)
+             (when-not (spindel/await-joined (work/completion jobs) shutdown-timeout-ms false)
+               (throw (ex-info "TUI worker did not join" {})))))
+    (fn [job]
+      (= :accepted (spindel/with-world world (work/offer! jobs job))))))
 
 (defn run
   "Run the dashboard until the user quits. Dvergr owns its UI world because
@@ -1630,7 +1635,7 @@
         publish! #(publish-to-ui! world accepting? %)]
     (try
       (own! #(stop-recording! recording))
-      (let [submit! (start-background-work! world publish! own!)
+      (let [submit! (start-background-work! world own!)
             controls (atom {:submit! submit! :publish! publish! :recording recording})
             app (tui/start!
                  {:world world

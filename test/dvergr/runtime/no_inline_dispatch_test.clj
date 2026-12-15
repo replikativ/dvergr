@@ -5,6 +5,7 @@
    spawn request leaves no unowned task."
   (:require [clojure.test :refer [deftest is]]
             [dvergr.discourse :as d]
+            [dvergr.runtime.room-scope :as scope]
             [dvergr.runtime.ctx :as rctx]
             [org.replikativ.spindel.core :as spindel]))
 
@@ -51,3 +52,17 @@
       (finally
         (Thread/interrupted)
         (d/close-room! room)))))
+
+(deftest a-refused-control-request-does-not-wait-for-the-owner
+  (let [w (rctx/world)
+        owner (scope/start! w)
+        ;; No reader on this stream. Keep the real owner alive so a join
+        ;; cannot accidentally answer the refused request.
+        full (spindel/stream w {:capacity 1})]
+    (try
+      (is (true? (spindel/append! full :occupied)))
+      (let [result (future
+                     (try (scope/spawn! w (assoc owner :control full) (fn [] nil))
+                          (catch clojure.lang.ExceptionInfo e (:status (ex-data e)))))]
+        (is (= :full (deref result 3000 ::timeout))))
+      (finally (spindel/release-world! w)))))

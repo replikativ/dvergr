@@ -39,13 +39,13 @@
                (mapv (constantly :inserted) msgs))]
     (reset! b (new-bus {:durable-append! (fn [m] (first (hook [m])))
                         :durable-append-batch! hook}))
-    (let [msgs (mapv #(hash-map :id (random-uuid) :to :x :content %) (range 32))
+    (let [msgs (mapv #(hash-map :id (random-uuid) :to :x :content %) (range 96))
           errors (post-at-once! @b msgs)]
       (is (every? nil? errors))
-      (is (= 32 (count (bus/log @b))) "every post is on the log once post! returns")
+      (is (= 96 (count (bus/log @b))) "every post is on the log once post! returns")
       (is (= @durable (mapv :id (bus/log @b))) "log order is durable order")
       (is (zero? @visible-early) "no message was visible before its durable write")
-      (is (< (count @batches) 32) "concurrent posts shared durable writes")
+      (is (< (count @batches) 96) "concurrent posts shared durable writes")
       (is (some #(> % 1) @batches)))))
 
 (deftest a-failing-message-fails-only-its-post
@@ -85,14 +85,113 @@
     (try
       (rstore/-store-room! st room-id {:slug "batch-room" :title "T"})
       (rstore/-store-message! st room-id (msg a))
-      (let [tx (:max-tx @conn)]
+      (let [tx (:max-tx @conn)
+            prior (rstore/message-id-snapshot st room-id [(msg a) (msg b)])]
         (is (= [:duplicate :inserted :inserted :duplicate]
                (rstore/store-messages! st room-id [(msg a) (msg b) (msg c) (msg b)]))
             "an existing id and a repeated one are duplicates")
+        (is (prior a))
+        (is (not (prior b)))
         (is (= (inc tx) (:max-tx @conn)) "one transaction for the batch"))
       (is (= #{(str a) (str b) (str c)}
              (set (map :content (rstore/-list-messages st room-id {})))))
+      (let [transact dh/transact
+            attempts (atom 0)
+            fresh (msg (random-uuid))]
+        (with-redefs [dh/transact (fn [conn tx]
+                                    (let [report (transact conn tx)]
+                                      (when (= 1 (swap! attempts inc))
+                                        (throw (ex-info "acknowledgement lost" {})))
+                                      report))]
+          (is (= [:duplicate :inserted]
+                 (rstore/store-messages! st room-id [(msg a) fresh])))
+          (is (= 2 @attempts))
+          (reset! attempts 0)
+          (let [single (msg (random-uuid))]
+            (is (= :inserted (rstore/-store-message! st room-id single)))
+            (is (= 2 @attempts))
+            (is (= :duplicate (rstore/-store-message! st room-id single))))))
       (finally (dh/release conn)))))
+
+(deftest an-authoritative-duplicate-wins-over-the-preflight-snapshot
+  (let [b (new-bus {:durable-id-snapshot (constantly #{})
+                    :durable-append-batch! (constantly [:duplicate :inserted])})
+        msgs (mapv #(d/message :human nil %) ["other writer" "ours"])]
+    (doseq [done (bus/enqueue-all! b msgs)]
+      (bus/await-post! b done))
+    (is (= [(:id (second msgs))] (mapv :id (bus/log b))))))
+
+(deftest room-batch-statuses-follow-event-positions
+  (let [store (memory/make)
+        room (d/make-room {:id :mixed-batch :ctx (rctx/world) :store store})
+        {:keys [durable-append! durable-append-batch!]} (:bus room)
+        notice {:type :system/notice :id (random-uuid) :content "transient"}
+        a (d/message :human nil "first")
+        b (d/message :human nil "second")]
+    (try
+      (is (nil? (durable-append! notice)))
+      (is (= [nil :inserted nil :duplicate :inserted nil]
+             (durable-append-batch! [notice a notice a b notice])))
+      (is (= :duplicate (durable-append! b)))
+      (is (= [(:id a) (:id b)] (mapv :id (d/messages room))))
+      (finally (d/close-room! room)))))
+
+(deftest lost-acknowledgement-distinguishes-history-from-a-committed-prefix
+  (let [room (d/make-room {:id :lost-ack :ctx (rctx/world) :store (memory/make)})
+        b (:bus room)
+        [prior fresh tail :as msgs] (mapv #(d/message :human nil %) ["old" "new" "tail"])
+        write! rstore/store-messages!]
+    (try
+      (rstore/-store-message! (:store room) (:id room) prior)
+      (with-redefs [rstore/store-messages!
+                    (fn [store id batch]
+                      (write! store id (take 2 batch))
+                      (throw (ex-info "lost acknowledgement" {})))]
+        (doseq [done (bus/enqueue-all! b msgs)]
+          (bus/await-post! b done)))
+      (is (= (mapv :id msgs) (mapv :id (d/messages room))))
+      (is (= [(:id fresh) (:id tail)] (mapv :id (d/log room))))
+      (finally (d/close-room! room)))))
+
+(deftest lost-status-after-a-failed-or-short-reply
+  (doseq [mode [:short :failed]]
+    (let [room (d/make-room {:id mode :ctx (rctx/world) :store (memory/make)})
+          b (:bus room)
+          [old fresh :as msgs] (mapv #(d/message :human nil %) ["old" "fresh"])
+          write! rstore/store-messages!]
+      (try
+        (rstore/-store-message! (:store room) mode old)
+        (with-redefs [rstore/store-messages!
+                      (fn [store id batch]
+                        (let [results (write! store id batch)]
+                          (case mode
+                            :short (pop results)
+                            :failed [:failed :failed])))]
+          (doseq [done (bus/enqueue-all! b msgs)]
+            (bus/await-post! b done)))
+        (is (= [(:id fresh)] (mapv :id (d/log room))) (name mode))
+        (finally (d/close-room! room))))))
+
+(deftest a-short-status-vector-cannot-publish-an-unwritten-message
+  (let [room (d/make-room {:id :short-batch :ctx (rctx/world) :store (memory/make)})
+        prior (d/message :human nil "already durable")
+        a (d/message :human nil "first")
+        b (d/message :human nil "second")
+        attempts (atom 0)]
+    (try
+      (rstore/-store-message! (:store room) (:id room) prior)
+      ;; Keep the reported duplicate and insert. Retry only the unreported tail.
+      (with-redefs [rstore/store-messages!
+                    (fn [store id msgs]
+                      (swap! attempts inc)
+                      (mapv #(rstore/-store-message! store id %) (take 2 msgs)))]
+        (let [bus (:bus room)]
+          (doseq [done (bus/enqueue-all! bus [prior a b])]
+            (bus/await-post! bus done))))
+      (is (= 1 @attempts))
+      (is (= [(:id prior) (:id a) (:id b)] (mapv :id (d/messages room))))
+      (is (= [(:id a) (:id b)] (mapv :id (d/log room))))
+      (finally (d/close-room! room)))))
 
 (defn- held-store
   "A durable hook like a store's (a second write of an id is :duplicate)
@@ -275,7 +374,8 @@
   ;; process never put on the log, so they are published (review item 3)
   (let [written (atom #{}) entered (promise) release (promise) first? (atom true)
         one (fn [m] (if (contains? @written (:id m)) :duplicate (do (swap! written conj (:id m)) :inserted)))
-        b (new-bus {:durable-append! (fn [m] (when (compare-and-set! first? true false) (deliver entered true) @release) (one m))
+        b (new-bus {:durable-id-snapshot (fn [_] @written)
+                    :durable-append! (fn [m] (when (compare-and-set! first? true false) (deliver entered true) @release) (one m))
                     :durable-append-batch! (fn [msgs] (run! one msgs) (throw (ex-info "acknowledgement lost" {})))})
         msgs (mapv #(hash-map :id (random-uuid) :to :x :content %) (range 4))
         errors (post-behind-a-held-commit! b entered release msgs)
@@ -314,3 +414,60 @@
         (is (= @written log-ids) "every durable message is on the log, in durable order")
         (is (some #{body-id} log-ids) "the cancelled poster's message too")
         (is (= (count log-ids) (count (set log-ids))) "once")))))
+
+(deftest a-pending-duplicate-shares-the-store-failure
+  (let [write? (atom false)
+        b (new-bus {:durable-append! (fn [_] @write?)})
+        msg {:id (random-uuid)}]
+    (try
+      (let [[a retry] (bus/enqueue-all! b [msg msg])]
+        (is (identical? a retry))
+        (doseq [receipt [a retry]]
+          (is (thrown? Exception (bus/await-post! b receipt)))))
+      (is (empty? (bus/log b)))
+      (reset! write? true)
+      (bus/post! b msg)
+      (is (= [msg] (bus/log b)))
+      (finally (spindel/release-world! (:world b))))))
+
+(deftest ambiguous-batches-reconcile-writes-around-transients-and-duplicates
+  (doseq [mode [:short :interior :retry]]
+    (let [room (d/make-room {:id mode :ctx (rctx/world) :store (memory/make)})
+          b (:bus room)
+          old (d/message :human nil "already there")
+          fresh (d/message :human nil "first")
+          notice {:type :system/notice :id (random-uuid) :content "transient"}
+          later (d/message :human nil "last")
+          write! rstore/store-messages!]
+      (try
+        (rstore/-store-message! (:store room) mode old)
+        (with-redefs [rstore/store-messages!
+                      (fn [store id msgs]
+                        (case mode
+                          :short (do (write! store id msgs) [])
+                          :interior (assoc (write! store id msgs) 0 :failed)
+                          :retry [:failed :duplicate]))]
+          (doseq [done (bus/enqueue-all! b (case mode
+                                             :short [fresh notice]
+                                             :interior [fresh notice later]
+                                             :retry [fresh notice old]))]
+            (bus/await-post! b done)))
+        (is (= (cond-> [fresh notice] (= mode :interior) (conj later)) (vec (d/log room))))
+        (is (= (mapv :id (cond-> [old fresh] (= mode :interior) (conj later)))
+               (mapv :id (d/messages room))))
+        (finally (d/close-room! room))))))
+
+(deftest a-batch-only-hook-must-report-one-status-for-a-singleton
+  (doseq [statuses [[] [:inserted :inserted]]]
+    (let [b (new-bus {:durable-append-batch! (constantly statuses)})]
+      (is (thrown? Exception (bus/post! b {:id (random-uuid) :to :x :content "alone"})))
+      (is (empty? (bus/log b))))))
+
+(deftest a-failed-snapshot-lookup-does-not-hide-a-reported-insert
+  (let [b (new-bus {:durable-id-snapshot (fn [_] (fn [_] (throw (ex-info "lookup failed" {}))))
+                    :durable-append-batch! (fn [_] [:failed :inserted])})
+        posts (mapv (fn [text] {:id (random-uuid) :to :x :content text}) ["missing" "saved"])
+        [failed saved] (bus/enqueue-all! b posts)]
+    (is (thrown? Exception (bus/await-post! b failed)))
+    (bus/await-post! b saved)
+    (is (= [(second posts)] (vec (bus/log b))))))

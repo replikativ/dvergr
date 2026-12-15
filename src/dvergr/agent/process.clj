@@ -338,13 +338,9 @@
    counted down: every budget exhaustion took the whole grace period, every
    time.
 
-   Worse, the block made its own remedy unreachable. The room row telling a
-   human to raise the budget within 60s cannot be delivered to anyone until the
-   drain loop resumes — i.e. until after the 60s have elapsed. And the in-band
-   `:directive/raise-budget` message cannot be received mid-turn by
-   construction, because `participant-spin` awaits `on-message` to completion.
-   A parked agent has no in-room channel. That is the whole argument for not
-   parking on a human.
+   That blocked drain could not deliver the room row asking a human to
+   raise the budget. The current listener can read an in-band raise while
+   a provider call runs. It still must not park the turn for a human.
 
    So: no latch, no stopwatch, no guess. We mark the process
    `:awaiting-decision` (the Processes pane and the room row show it), and the

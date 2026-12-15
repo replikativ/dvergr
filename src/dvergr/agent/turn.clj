@@ -247,15 +247,17 @@
 ;; ----------------------------------------------------------------------------
 ;; Tool-activity play-by-play
 ;; ----------------------------------------------------------------------------
+(defn- tool-messages [messages]
+  (filter #(and (= :assistant (or (:role %) (:message/role %)))
+                (seq (or (:message/tool-uses %) (:tool-uses %))))
+          messages))
+
 (defn tool-activity-count
   "Number of assistant messages in `chat-ctx` that already contain tool uses.
    A new Run initializes its watermark here so rehydrated historical activity is
    never reposted or attributed to the new Run."
   [chat-ctx]
-  (->> (chat-ctx/get-messages chat-ctx)
-       (filter #(= :assistant (or (:role %) (:message/role %))))
-       (filter #(seq (or (:message/tool-uses %) (:tool-uses %))))
-       count))
+  (count (tool-messages (chat-ctx/get-messages chat-ctx))))
 
 (defn- activity-message [agent-id content run-id trigger metadata]
   (let [metadata (cond-> metadata run-id (assoc :run-id run-id))]
@@ -274,10 +276,7 @@
    (post-turn-activity! room agent-id chat-ctx posted nil nil))
   ([room agent-id chat-ctx posted run-id trigger]
    (let [messages (chat-ctx/get-messages chat-ctx)
-         tool-msgs (->> messages
-                        (filter #(= :assistant (or (:role %) (:message/role %))))
-                        (filter #(seq (or (:message/tool-uses %) (:tool-uses %))))
-                        vec)
+         tool-msgs (vec (tool-messages messages))
          outcomes (into {}
                         (keep (fn [message]
                                 (when (= :tool-result

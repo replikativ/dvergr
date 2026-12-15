@@ -18,7 +18,9 @@
    - Wiki-links build project knowledge over time
    - Notes capture factual, invariant knowledge about entities
    - Summary maintains context continuity"
-  (:require [dvergr.chat.context :as chat-ctx]
+  (:require [clojure.edn :as edn]
+            [dvergr.artifact :as artifact]
+            [dvergr.chat.context :as chat-ctx]
             [dvergr.model.chat :as model-chat]
             [clojure.string :as str]
             [clojure.set :as set]
@@ -48,10 +50,13 @@
 
 (defn message-tokens
   "Get token count for a message.
-   Uses stored value if available, otherwise estimates from content."
+   Uses stored value if available, otherwise estimates from content and tool calls."
   [msg]
   (or (:message/tokens msg)
-      (estimate-tokens (:message/content msg))))
+      (+ (estimate-tokens (:message/content msg))
+         (if-let [calls (seq (:message/tool-uses msg))]
+           (estimate-tokens (pr-str calls))
+           0))))
 
 (defn total-context-tokens
   "Sum token count for all messages."
@@ -173,6 +178,7 @@
        (fn [i msg]
          (if (and (< i turn-boundary)
                   (= :tool-result (:message/role msg))
+                  (not (:message/important? msg))
                   (not (:message/pruned? msg))
                   (> (message-tokens msg) prune-threshold-tokens))
            (let [orig-tokens (message-tokens msg)
@@ -226,7 +232,7 @@
 (defn should-compact?
   "Check if chat context needs compaction.
 
-   Returns true when:
+   Always try to recover an overflowing history. Below the limit require:
    - Context tokens > threshold * context-window
    - Tokens to remove > prune-minimum (avoid tiny compactions)
    - There are enough messages to compact
@@ -238,9 +244,10 @@
         current-tokens (total-context-tokens active-messages)
         threshold-tokens (* context-window compaction-threshold)
         tokens-to-remove (- current-tokens (* context-window target-after-compaction))]
-    (and (> current-tokens threshold-tokens)
-         (> tokens-to-remove prune-minimum)  ; Only compact if enough to remove
-         (> (count messages) 6))))  ; Need at least 6 to have something to compact
+    (or (> current-tokens context-window)
+        (and (> current-tokens threshold-tokens)
+             (> tokens-to-remove prune-minimum)
+             (> (count messages) 6)))))
 
 (defn compaction-needed-tokens
   "Calculate how many tokens need to be removed.
@@ -461,16 +468,15 @@ Summary:")
    Uses a cheap/fast model to minimize cost. `on-response` (optional) is
    given the model's answer before its content is returned: whoever pays for
    the summary accounts its usage there."
-  [messages {:keys [model provider on-response]
+  [messages {:keys [model provider on-response chat-ctx cancel?]
              :or {model "accounts/fireworks/models/minimax-m3"
                   provider :fireworks}}]
   (let [formatted (format-messages-for-summary messages)
         prompt (format summarization-prompt formatted)
-        response (model-chat/chat
+        response (model-chat/tracked-chat
                   [{:role "user" :content prompt}]
-                  {:model model
-                   :provider provider
-                   :tools []})]
+                  {:model model :provider provider :tools [] :cancel? cancel?}
+                  (when chat-ctx #(chat-ctx/mark-usage-incomplete! chat-ctx nil)))]
     (when on-response (on-response response))
     (:content response)))
 
@@ -501,6 +507,44 @@ Summary:")
    :message/created-at (java.util.Date.)
    :db/doc "Summary covering exactly :message/compacted-message-ids"})
 
+(defn- save-snapshot!
+  "Optional audit copy. Publish the blob and its durable reference under
+   the artifact store's GC guard. The summary has its own persistence path."
+  [{:keys [db-conn chat-id]} messages summary tokens]
+  (when db-conn
+    (try
+      (let [id (random-uuid)
+            payload {:original-messages messages :summary summary}
+            prepared (artifact/prepare-value payload)]
+        ;; Reject unreadable host objects instead of recording a broken snapshot.
+        (when-not (= payload (edn/read-string (String. ^bytes (:bytes prepared) "UTF-8")))
+          (throw (ex-info "Compaction snapshot cannot round-trip as EDN" {})))
+        (artifact/publish-prepared!
+         (artifact/datahike-store db-conn) [prepared]
+         (fn [[ref]]
+           (dh/transact db-conn [{:compaction-snapshot/id id
+                                  :compaction-snapshot/chat-id chat-id
+                                  :compaction-snapshot/timestamp (java.util.Date.)
+                                  :compaction-snapshot/token-count (long tokens)
+                                  :compaction-snapshot/payload-ref ref}])))
+        id)
+      (catch Exception e
+        (tel/log! {:level :warn :id :compaction/ghost-snapshot-failed :error e}
+                  "Failed to save ghost snapshot")
+        nil))))
+
+(defn snapshot
+  "Read the original messages and summary for one audit copy in this chat.
+   Supports legacy inline rows. Return nil for an unknown snapshot or chat."
+  [{:keys [db-conn chat-id]} id]
+  (when-let [row (and db-conn (dh/entity @db-conn [:compaction-snapshot/id id]))]
+    (when (= chat-id (:compaction-snapshot/chat-id row))
+      (if-let [ref (:compaction-snapshot/payload-ref row)]
+        (or (artifact/get-value (artifact/datahike-store db-conn) ref)
+            (throw (ex-info "Missing compaction snapshot payload" {:id id})))
+        {:original-messages (edn/read-string (:compaction-snapshot/original-messages row))
+         :summary (:compaction-snapshot/summary row)}))))
+
 (defn compact!
   "Execute compaction on chat context.
 
@@ -523,8 +567,9 @@ Summary:")
    - :compacted-count - Number of messages compacted
    - :tokens-saved - Approximate tokens freed
    - :wiki-links - Extracted wiki-links
-   - :summary - Generated summary"
-  [chat-ctx & {:keys [model provider summarizer on-wiki-links on-response context-window]
+   - :summary - Generated summary
+   - :snapshot-id - Present if the optional audit snapshot was persisted"
+  [chat-ctx & {:keys [model provider summarizer on-wiki-links on-response context-window cancel?]
                :or {model "accounts/fireworks/models/minimax-m3"
                     provider :fireworks
                     context-window 128000}}]
@@ -548,7 +593,12 @@ Summary:")
                       (summarizer compact-messages {:model model :provider provider})
                       (summarize-messages compact-messages
                                           {:model model :provider provider
+                                           :chat-ctx chat-ctx :cancel? cancel?
                                            :on-response on-response}))
+
+            ;; Usage has already been accounted, even for unusable answers.
+            _ (when (or (not (string? summary)) (str/blank? summary))
+                (throw (ex-info "Invalid compaction summary" {:type ::invalid-summary})))
 
             ;; Extract wiki-links from compacted messages
             wiki-links (extract-all-wiki-links compact-messages)
@@ -563,25 +613,8 @@ Summary:")
             compaction-msg (create-compaction-message summary wiki-links compacted-ids)
 
             ;; Calculate tokens saved
-            tokens-saved (reduce + (map :tokens to-compact))]
-
-        ;; Persist ghost snapshot before marking as compacted
-        (when-let [conn (:db-conn chat-ctx)]
-          ;; Ghost snapshot: preserve original messages for audit/recovery
-          (try
-            (dh/transact conn
-                         [{:compaction-snapshot/id (java.util.UUID/randomUUID)
-                           :compaction-snapshot/chat-id (:chat-id chat-ctx)
-                           :compaction-snapshot/timestamp (java.util.Date.)
-                           :compaction-snapshot/original-messages (pr-str (mapv :msg to-compact))
-                           :compaction-snapshot/summary summary
-                           :compaction-snapshot/token-count (long tokens-saved)}])
-            (tel/log! {:level :debug :id :compaction/ghost-snapshot-saved
-                       :data {:messages (count to-compact) :tokens tokens-saved}}
-                      "Ghost snapshot saved")
-            (catch Exception e
-              (tel/log! {:level :warn :id :compaction/ghost-snapshot-failed :error e}
-                        "Failed to save ghost snapshot"))))
+            tokens-saved (reduce + (map :tokens to-compact))
+            snapshot-id (save-snapshot! chat-ctx compact-messages summary tokens-saved)]
 
         ;; Mark original messages as compacted in datahike (if they exist there)
         (when-let [conn (:db-conn chat-ctx)]
@@ -608,10 +641,11 @@ Summary:")
         (when (and on-wiki-links (seq all-links))
           (on-wiki-links all-links))
 
-        {:compacted-count (count to-compact)
-         :tokens-saved tokens-saved
-         :wiki-links all-links
-         :summary summary}))))
+        (cond-> {:compacted-count (count to-compact)
+                 :tokens-saved tokens-saved
+                 :wiki-links all-links
+                 :summary summary}
+          snapshot-id (assoc :snapshot-id snapshot-id))))))
 
 ;; ============================================================================
 ;; Automatic Compaction Hook
@@ -629,14 +663,20 @@ Summary:")
   [chat-ctx & opts]
   (when (apply should-compact? chat-ctx opts)
     ;; Phase 1: Try pruning tool outputs first (free, no LLM call)
-    (let [messages (chat-ctx/get-messages chat-ctx)
-          [pruned-msgs tokens-recovered] (prune-tool-outputs messages)]
+    (let [tokens-recovered
+          (loop [retry? true]
+            (let [messages (chat-ctx/get-messages chat-ctx)
+                  [edited recovered] (prune-tool-outputs messages)]
+              (cond
+                (zero? recovered) 0
+                (chat-ctx/compare-and-set-messages! chat-ctx messages edited) recovered
+                ;; Replan once on contention, then let the normal pressure check decide.
+                retry? (recur false)
+                :else 0)))]
       (when (pos? tokens-recovered)
         (tel/log! {:level :info :id :compaction/pruned
                    :data {:tokens-recovered tokens-recovered}}
-                  "Pruned old tool outputs")
-        ;; Replace messages in chat context with pruned versions
-        (chat-ctx/replace-messages! chat-ctx pruned-msgs))
+                  "Pruned old tool outputs"))
 
       ;; Phase 2: Check if pruning was enough
       (if (apply should-compact? chat-ctx opts)

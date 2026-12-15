@@ -524,11 +524,12 @@
    (`settled?`, the response's `:usage-settled`) is recorded, not charged
    again."
   ([model usage] (charge-usage! model usage nil))
-  ([model usage {:keys [settled? priced]}]
-   (when (map? usage)
-     (let [priced (or priced (pricing/priced-usage model usage))]
+  ([model usage {:keys [settled? priced usage-incomplete?]}]
+   (when (or (map? usage) usage-incomplete?)
+     (let [priced (or priced (when (map? usage) (pricing/priced-usage model usage)))]
        (when-let [{:keys [calls]} *spend-wallet*]
-         (swap! calls conj {:model model :usage usage :priced priced}))
+         (swap! calls conj (cond-> {:model model :usage usage :priced priced}
+                             usage-incomplete? (assoc :usage-incomplete? true))))
        ;; charged where no scope is bound too: in a world with its own wallet
-       (when-not settled?
+       (when (and (map? usage) (not settled?))
          (charge-spend! (or (:microdollars priced) 0)))))))

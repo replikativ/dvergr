@@ -222,6 +222,12 @@ fork-and-merge proposal pattern, see
   REPL + CLI paths
 - **[Programming Model](doc/programming-model.md)** — bus, tagged
   routing, GenerationHandle, the distributive law λ
+- **[Room cookbook](doc/room-cookbook.md)** — run `clojure -M examples/room_review.clj`
+  without credentials, then add effects, speakers or nested rooms
+- **[Programmable rooms](doc/room-programs.md)** — proposed runtime contract
+  for reactive workflows, effect authority, recovery and inference
+- **[Storage and migration](doc/room-recovery.md)** — choose a journal,
+  restore a program and check the acceptance evidence
 - **[Runs](doc/runs.md)** — durable agent-turn identity, activity/output
   correlation, lifecycle observation, and targeted cancellation
 - **[Agent programs](doc/agent-programs.md)** — immutable specialized-agent

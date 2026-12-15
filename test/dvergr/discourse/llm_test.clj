@@ -486,6 +486,26 @@
         (finally
           (d/close-room! r))))))
 
+(deftest a-silent-turn-at-a-budget-boundary-still-waits
+  (let [r (test-room :silent-budget {:store (memory/make)})
+        calls (atom 0)
+        turn (fn [chat _]
+               (swap! calls inc)
+               (spindel/with-world (:spindel-ctx chat)
+                 (swap! (:budget-signal chat) #(assoc % :used (:total %))))
+               (cc/add-message! chat {:role :assistant :content "[SKIP]"})
+               :continue)]
+    (try
+      (d/join r (llm/llm-agent {:id :worker :spec {:provider :mock :model "mock"}
+                                :run-turn-fn turn}))
+      (d/post! r (d/message :alice :worker "go"))
+      (is (await-condition #(some? (:run/reason (first (run/runs r)))) wait-ms))
+      (is (= [:waiting :budget-exhausted]
+             ((juxt :run/status :run/reason) (first (run/runs r)))))
+      (is (= 1 @calls))
+      (is (not-any? #(= "[SKIP]" (:content %)) (d/log r)))
+      (finally (d/close-room! r {:deadline-ms wait-ms})))))
+
 (deftest a-reply-withheld-by-a-wrapper-completes-its-run
   (testing "any wrapper that drops the reply settles the Run, not only silence"
     (let [st (memory/make)
@@ -732,18 +752,30 @@
           (is (empty? (run/active-runs (:id r))))))
       (finally (run/unwatch-runs! key) (d/close-room! r)))))
 
-(deftest error-turn-terminates-cleanly
-  (testing "Agent returns last assistant message even if a turn errors"
-    (let [r (test-room :t)
-          script (atom [[:continue "partial work"]
-                        [:error nil]])]
-      (spindel/with-world (:ctx r)
-        (d/join r (llm/llm-agent
-                   {:id :flaky
-                    :spec {:provider :mock :model "mock"}
-                    :run-turn-fn (make-mock-turn-fn script)})))
-      (let [reply (await-spin r #(d/ask % :flaky {:content "go"}))]
-        (is (= "partial work" (:content reply)))))))
+(deftest failed-exchanges-never-publish-intermediate-work
+  (doseq [result [:error nil :unknown {:dvergr.discourse.generation/error nil}
+                  (assoc turn-outcome/context-limit :extra true)]]
+    (testing (pr-str result)
+      (let [r (test-room :failed-exchange {:store (memory/make)})
+            script (atom [[:continue "partial work"] [result nil] [:complete "recovered"]])
+            finished (promise)
+            key (random-uuid)]
+        (try
+          (run/watch-runs! key (fn [{:keys [type run]}]
+                                 (when (and (= :run/finished type) (= (:id r) (:run/room run)))
+                                   (deliver finished run))))
+          (spindel/with-world (:ctx r)
+            (d/join r (llm/llm-agent {:id :worker :spec {:provider :mock :model "mock"}
+                                      :run-turn-fn (make-mock-turn-fn script)})))
+          (d/post! r (d/message :human :worker "first"))
+          (let [record (deref finished wait-ms ::timeout)]
+            (is (= :failed (:run/status record)))
+            (is (= :error (:run/reason record)))
+            (is (not-any? #(= "partial work" (:content %)) (d/messages r)))
+            (is (some #(and (= :_activity (:to %))
+                            (re-find #"turn failed" (str (:content %)))) (d/messages r))))
+          (is (= "recovered" (:content (await-spin r #(d/ask % :worker {:content "again"})))))
+          (finally (run/unwatch-runs! key) (d/close-room! r)))))))
 
 (deftest silent-failure-does-not-repost-stale-reply
   (testing "a turn that ends with NO error tag and NO new assistant message
@@ -1314,27 +1346,77 @@
           (is (= ::timeout reply))
           (is (= 1 (count @calls)) "no second call after cancel"))))))
 
-(deftest raise-budget-does-not-preempt
-  (testing "a raise-budget directive mid-turn applies inline and the SAME call
-            completes (never cancelled)"
-    (let [r       (test-room :budget-room)
-          gate    (promise)
-          steps   (atom [(gated-reply-step gate "done under new budget")])
-          calls   (atom [])]
-      (spindel/with-world (:ctx r)
-        (d/join r (llm/llm-agent {:id :budget-worker
-                                  :spec {:provider :mock :model "mock"}
-                                  :budget {:dollars 1.0}
-                                  :run-turn-fn (make-queued-turn-fn steps calls)})))
-      (let [reply-f (future (await-spin r #(d/ask % :budget-worker {:content "go"}) wait-ms))]
-        ;; give the turn a moment to start, then raise budget mid-call
-        (Thread/sleep 100)
-        (d/post! r {:to :budget-worker :type :directive/raise-budget :payload {:dollars 2.0}})
-        (Thread/sleep 100)
+(defn- probes [r]
+  (filterv #(and (= :worker (:from %)) (= :probe/memory-response (:type %))) (d/log r)))
+
+(deftest controls-are-applied-once-across-the-turn-boundary
+  (let [r (test-room :control-room {:store (memory/make)})
+        gate (promise)
+        entered (promise)
+        calls (atom 0)
+        send! (fn [type payload]
+                (d/post! r {:from :observer :to :worker :type type :payload payload}))
+        probe! (fn [n]
+                 (send! :probe/memory nil)
+                 (is (await-condition #(>= (count (probes r)) n) wait-ms))
+                 (last (probes r)))
+        notes (fn [reply]
+                (filterv #{"before" "during"}
+                         (map #(or (:message/content %) (:content %))
+                              (get-in reply [:payload :messages]))))]
+    (try
+      (d/join r (llm/llm-agent
+                 {:id :worker :spec {:provider :mock :model "mock"}
+                  :budget {:dollars 1.0}
+                  :run-turn-fn (fn [chat opts]
+                                 (swap! calls inc)
+                                 (deliver entered chat)
+                                 ((gated-reply-step gate "done") chat opts))}))
+      (send! :probe/memory-response {:messages []})
+      (send! :directive/system-message {:content "before"})
+      (is (= ["before"] (notes (probe! 1))))
+      (is (empty? (run/runs r)))
+      (let [answer (ask-promise r #(d/ask % :worker {:content "go"}))
+            chat (deref entered wait-ms nil)]
+        (is (some? chat))
+        (send! :probe/memory-response {:messages []})
+        (send! :directive/raise-budget {:dollars 2.0})
+        (send! :directive/system-message {:content "during"})
+        (d/post! r {:type :probe/memory :to :worker})
+        (is (= ["before" "during"] (notes (probe! 2))))
+        (is (= 3000000 (:total (cc/get-budget chat))))
+        (is (not (realized? answer)))
         (deliver gate true)
-        (let [reply @reply-f]
-          (is (= "done under new budget" (:content reply)))
-          (is (= 1 (count @calls)) "the call was NOT restarted"))))))
+        (is (= "done" (:content (deref answer wait-ms nil))))
+        ;; The idle probe is a barrier after the participant passed every mark.
+        (is (= ["before" "during"] (notes (probe! 3))))
+        (is (= 3000000 (:total (cc/get-budget chat))))
+        (is (= [[:worker :observer] [:worker :observer] [:worker :observer]]
+               (mapv (juxt :from :to) (probes r))))
+        (is (= 1 @calls (count (run/runs r)))))
+      (finally
+        (deliver gate true)
+        (d/close-room! r {:deadline-ms wait-ms})))))
+
+(deftest cancellation-never-publishes-an-intermediate-round
+  (let [r (test-room :cancel-partial {:store (memory/make)})
+        entered (promise)
+        steps (atom [(fn [chat _]
+                       (cc/add-message! chat {:role :assistant :content "partial"})
+                       :continue)
+                     (block-until-cancelled-step entered wait-ms)
+                     (reply-step "next")])]
+    (try
+      (d/join r (llm/llm-agent {:id :worker :spec {:provider :mock :model "mock"}
+                                :run-turn-fn (make-queued-turn-fn steps (atom []))}))
+      (d/post! r (d/message :tester :worker "go"))
+      (is (true? (deref entered wait-ms false)))
+      (d/post! r {:to :worker :type :directive/cancel})
+      (is (await-condition #(empty? (run/active-runs (:id r))) wait-ms))
+      (is (= [:cancelled] (mapv :run/status (run/runs r))))
+      (is (= "next" (:content (await-spin r #(d/ask % :worker {:content "again"})))))
+      (is (not-any? #(and (= :worker (:from %)) (= "partial" (:content %))) (d/log r)))
+      (finally (d/close-room! r {:deadline-ms wait-ms})))))
 
 (deftest switch-model-mid-turn-restarts-call
   (testing ":directive/switch-model cancels the in-flight call and restarts it
@@ -1583,3 +1665,57 @@
           (is (= expected (:content (await-spin r #(d/ask % :cl {:content "go"}) 10000)))
               (str "room-safe? " safe?))
           (finally (d/close-room! r)))))))
+
+(deftest context-limit-reaches-room-in-both-strategies
+  (doseq [strategy [:race-with-turn :sync-before-turn]]
+    (let [room (test-room-opts {:id strategy :store (memory/make)})
+          stopped (promise)
+          key (random-uuid)
+          calls (atom 0)]
+      (try
+        (run/watch-runs! key (fn [{:keys [type run]}]
+                               (when (and (= :run/finished type) (= (:id room) (:run/room run)))
+                                 (deliver stopped run))))
+        (with-redefs [chat-agent/turn-window (constantly 1)
+                      model-chat/chat (fn [& _] (swap! calls inc) (throw (ex-info "unexpected call" {})))]
+          (spindel/with-world (:ctx room)
+            (d/join room (llm/llm-agent {:id :worker :spec {:provider :mock :model "mock"}
+                                         :compaction {:auto? true :strategy strategy}})))
+          (d/post! room (d/message :human :worker "a task larger than one token"))
+          (let [record (deref stopped wait-ms ::timeout)]
+            (is (= :failed (:run/status record)))
+            (is (= :context-limit (:run/reason record)))
+            (is (zero? @calls))))
+        (finally (run/unwatch-runs! key) (d/close-room! room))))))
+
+(deftest listener-session-failures-do-not-publish-or-repeat-cleanup
+  (doseq [phase [:open :close]]
+    (let [r (test-room :session-failure {:store (memory/make)})
+          trigger (d/message :human :worker "go")
+          calls (atom [])
+          finished (promise)
+          open! (fn [{:keys [chat-ctx]}]
+                  (swap! calls conj :open)
+                  (when (= phase :open) (throw (ex-info "open failed" {})))
+                  {:exchange! (fn [_]
+                                (swap! calls conj :exchange)
+                                (cc/add-message! chat-ctx {:role :assistant :content "do not publish"})
+                                :complete)
+                   :close! (fn [] (swap! calls conj :close) (throw (ex-info "close failed" {})))})]
+      (try
+        (run/watch-runs! (:id trigger)
+                         (fn [{:keys [type run]}]
+                           (when (and (= :run/finished type) (= (:id trigger) (:run/trigger run)))
+                             (deliver finished run))))
+        (spindel/with-world (:ctx r)
+          (d/join r (llm/llm-agent {:id :worker :spec {:provider :mock :model "mock"}
+                                    :open-turn! open!})))
+        (d/post! r trigger)
+        (let [record (deref finished wait-ms nil)]
+          (is (= :failed (:run/status record)))
+          (is (= (if (= :open phase) :error :cleanup-error) (:run/reason record)))
+          (is (= (if (= :open phase) [:open] [:open :exchange :close]) @calls))
+          (is (not-any? #(= "do not publish" (:content %)) (d/messages r))))
+        (finally
+          (run/unwatch-runs! (:id trigger))
+          (d/close-room! r))))))

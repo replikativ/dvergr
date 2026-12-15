@@ -4,7 +4,8 @@
    the latest one, caused by the old, which it resumes once. Ported from the
    savepoint-era tests onto claim-first resume and the seal model: the old
    wallet sealed at its end, the successor is granted its return again."
-  (:require [clojure.test :refer [deftest is testing]]
+  (:require [clojure.java.io :as io]
+            [clojure.test :refer [deftest is testing]]
             [datahike.api :as dh]
             [dvergr.agent.checkpoint :as checkpoint]
             [dvergr.agent.program :as program]
@@ -18,6 +19,7 @@
             [dvergr.model.providers :as providers]
             [dvergr.resource :as resource]
             [dvergr.resource.lifecycle :as lifecycle]
+            [dvergr.room.registry :as registry]
             [dvergr.room.store :as room-store]
             [dvergr.room.store.datahike :as datahike-store]
             [dvergr.runtime.ctx :as rctx]
@@ -97,7 +99,9 @@
                                 (swap! seen conj {:step (:turn-number opts)
                                                   :budget (:total (chat-context/get-budget chat-ctx))
                                                   :messages (mapv :message/role (chat-context/get-messages chat-ctx))})
-                                (answer! chat-ctx))]
+                                (if (= 1 (:turn-number opts))
+                                  (tool-step! chat-ctx 1)
+                                  (answer! chat-ctx)))]
                   (let [h (resume! room first-run)
                         result (await-handle room h)]
                     (is (= :completed (:run/status result)) (pr-str (select-keys result [:run/status :run/error])))
@@ -108,7 +112,15 @@
                     (program/run-id h)))
                 successor (run/run room second-run)]
             (is (= :candidate (:run/role successor)) "the successor plays the part its predecessor did")
-            (is (= [1] (mapv :step @seen)) "the steps count on from the checkpoint")
+            (is (= [[first-run "call-0"] [second-run "call-1"]]
+                   (->> (d/messages room)
+                        (filter #(= :_activity (:to %)))
+                        (mapcat (fn [{:keys [metadata]}]
+                                  (map #(vector (:run-id metadata) (:tool-use/id %))
+                                       (:tool-uses metadata))))
+                        vec))
+                "Each Run publishes only the tool work it performed")
+            (is (= [1 2] (mapv :step @seen)) "the steps count on from the checkpoint")
             (is (= 1000000 (:budget (first @seen)))
                 "unfunded, it gets its configured budget again: the wallet decides (D-7c)")
             (is (= [:system :user :assistant :tool-result] (:messages (first @seen)))
@@ -292,5 +304,132 @@
           (let [result (await-handle room (resume! room first-run))]
             (is (= :failed (:run/status result)) "it never completes: it keeps taking steps")
             (is (= [1 2] (mapv :step @seen)) "the step bound counts the chain's steps: 3 in all")
+            (is (= 3 (get-in result [:run/metrics :model-steps])))
+            (is (= {:limit :max-model-steps :model-step 2}
+                   (select-keys (get-in result [:run/metrics :failure]) [:limit :model-step])))
             (is (= 500000 (:budget (first @seen))) "the hire's dollar bound, not the AgentDef's"))))
+      (finally (d/close-room! room)))))
+
+(deftest programmed-hire-pauses-and-resumes-at-the-funded-step
+  (let [room (durable-room :programmed-hire)
+        source (slurp (io/resource "dvergr/room/examples/hire.sci"))
+        roster (assoc-in team [:roster/agents :worker :agent/program :speaker-id]
+                         (program/speaker-id source))
+        seen (atom [])]
+    (try
+      (with-redefs [providers/ensure-initialized! (constantly nil)
+                    chat-agent/run-agent-turn!
+                    (fn [ctx opts]
+                      (swap! seen conj [(:turn-number opts) (:total (chat-context/get-budget ctx))])
+                      (tool-step! ctx (:turn-number opts)))]
+        (let [h (in-world room #(program/hire-in! room room roster :worker
+                                                  {:task "calculate"
+                                                   :limits {:max-model-steps 3 :budget-dollars 0.5}}
+                                                  {:speaker-source source}))
+              paused (await-handle room h)
+              id (program/run-id h)
+              continue! (fn [s] (in-world room #(program/resume! room room id {:speaker-source s})))]
+          (is (= [:cancelled :speaker-paused] ((juxt :run/status :run/reason) paused)))
+          (is (= [[0 500000]] @seen))
+          (is (= 0 (:checkpoint/step (checkpoint/run-record (run/run room id)))))
+          (doseq [s [nil (str source " ")]]
+            (is (= ::program/invalid-speaker (error-type #(continue! s)))))
+          (is (nil? (:run/resumed-by (run/run room id))))
+          (let [result (await-handle room (continue! source))]
+            (is (= :failed (:run/status result)))
+            (is (= :max-model-steps (get-in result [:run/metrics :failure :limit])))
+            (is (= [[0 500000] [1 500000] [2 500000]] @seen)))))
+      (finally (d/close-room! room)))))
+
+(deftest resuming-a-speaker-does-not-buy-another-output-reminder
+  (let [room (durable-room :programmed-reminder)
+        source (slurp (io/resource "dvergr/room/examples/hire.sci"))
+        roster (assoc-in team [:roster/agents :worker :agent/program :speaker-id]
+                         (program/speaker-id source))
+        seen (atom [])]
+    (try
+      (with-redefs [providers/ensure-initialized! (constantly nil)
+                    chat-agent/run-agent-turn!
+                    (fn [ctx opts] (swap! seen conj (:turn-number opts)) (answer! ctx))]
+        (let [h (in-world room #(program/hire-in! room room roster :worker
+                                                  {:task "write" :limits {:required-outputs ["/out/missing"]}}
+                                                  {:speaker-source source}))
+              id (program/run-id h)]
+          (is (= :speaker-paused (:run/reason (await-handle room h))))
+          (is (true? (:checkpoint/outputs-nudged? (checkpoint/run-record (run/run room id)))))
+          (let [next-h (in-world room #(program/resume! room room id {:speaker-source source}))]
+            (is (= :completed (:run/status (await-handle room next-h))))
+            (is (= [0 1] @seen)))))
+      (finally (d/close-room! room)))))
+
+(deftest a-programmed-pause-cannot-certify-an-evaluation
+  (let [room (durable-room :programmed-verdict)
+        source (slurp (io/resource "dvergr/room/examples/hire.sci"))
+        roster (assoc-in team [:roster/agents :worker :agent/program :speaker-id]
+                         (program/speaker-id source))]
+    (try
+      (with-redefs [providers/ensure-initialized! (constantly nil)
+                    chat-agent/run-agent-turn! (fn [ctx opts] (tool-step! ctx (:turn-number opts)))]
+        (let [h (in-world room #(program/hire-in! room room roster :worker
+                                                  {:task "calculate" :settlement :deferred}
+                                                  {:speaker-source source}))
+              result (await-handle room h)]
+          (try
+            (is (= [:failed :speaker-paused] ((juxt :run/status :run/reason) result)))
+            (is (= 1 (get-in result [:run/metrics :model-steps])))
+            (is (nil? (:run/output result)))
+            (finally
+              (when-let [fork (registry/lookup (:run/world result))]
+                (in-world room #(d/discard-deferred fork)))))))
+      (finally (d/close-room! room)))))
+
+(deftest only-explicit-host-resume-can-pass-an-unanswered-gap
+  (let [room (durable-room :programmed-gap)
+        source "(require '[org.replikativ.spindel.core :as sp]) (sp/task :complete)"
+        roster (assoc-in team [:roster/agents :worker :agent/program :speaker-id]
+                         (program/speaker-id source))
+        seen (atom [])]
+    (try
+      (with-redefs [providers/ensure-initialized! (constantly nil)
+                    chat-agent/run-agent-turn!
+                    (fn [ctx {:keys [turn-number]}]
+                      (swap! seen conj turn-number)
+                      (if (zero? turn-number) (tool-step! ctx turn-number) (answer! ctx)))]
+        (let [h (in-world room #(program/hire-in! room room roster :worker {:task "calculate"}
+                                                  {:speaker-source source}))
+              result (await-handle room h)
+              id (program/run-id h)]
+          (is (= :failed (:run/status result)))
+          (is (nil? (:run/output result)))
+          (is (= [0] @seen))
+          (is (= 0 (:checkpoint/step (checkpoint/run-record (run/run room id)))))
+          (let [successor (in-world room #(program/resume! room room id {:speaker-source source}))]
+            (is (= :completed (:run/status (await-handle room successor))))
+            (is (= [0 1] @seen)))))
+      (finally (d/close-room! room)))))
+
+(deftest a-delegated-resume-rechecks-the-summary-provider-before-claim
+  (let [room (durable-room :delegated-summary)
+        source (slurp (io/resource "dvergr/room/examples/hire.sci"))
+        roster (update-in team [:roster/agents :worker :agent/program] assoc
+                          :auto-compact? true :compaction-model "summary"
+                          :speaker-id (program/speaker-id source))
+        policy {:providers #{:codex-subscription} :tools #{:clojure_eval} :sandboxes #{#{}}}
+        provider (atom :codex-subscription)]
+    (try
+      (with-redefs [providers/ensure-initialized! (constantly nil)
+                    chat-agent/summary-route (fn [_ _] {:model "summary" :provider @provider})
+                    chat-agent/run-agent-turn! (fn [ctx opts]
+                                                 (if (zero? (:turn-number opts)) (tool-step! ctx 0) (answer! ctx)))]
+        (let [h (in-world room #(program/hire-in! room room roster :worker {:task "write"}
+                                                  {:speaker-source source :delegation-policy policy}))
+              id (program/run-id h)
+              resume (fn [] (in-world room #(program/resume! room room id {:speaker-source source})))]
+          (is (= :speaker-paused (:run/reason (await-handle room h))))
+          (is (= policy (:checkpoint/delegation-policy (checkpoint/run-record (run/run room id)))))
+          (reset! provider :other)
+          (is (= :dvergr.agent.authority/exceeds-policy (error-type resume)))
+          (is (nil? (:run/resumed-by (run/run room id))))
+          (reset! provider :codex-subscription)
+          (is (= :completed (:run/status (await-handle room (resume)))))))
       (finally (d/close-room! room)))))

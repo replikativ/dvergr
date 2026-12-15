@@ -378,6 +378,50 @@ clojure -Sdeps '{:aliases {:rec {:extra-paths ["formal/gen"]
 (about a minute and a half). Regenerated fixtures differ from the committed ones in their dates and
 instants (real epoch milliseconds); both replay.
 
+## Room delivery
+
+The [delivery model](src/dvergr/formal/room/delivery.clj) covers one logical
+operation of the [programmable rooms proposal](../doc/room-programs.md).
+The existing ledger proves conservation of actual model accounts per
+commodity. This separate, smaller machine asks whether an operation can
+consume its admission more than once across handoffs and statistical copies.
+
+Start with a natural-number budget at the manager, an empty worker and no
+claim, answer or publication. An authorized manager can transfer a funded
+amount. The first permitted, matching request with sufficient funds costs
+one unit and sets a durable claim. Only matching evidence after a claim can
+set the answer flag. Only a current publication with an answer can set the
+publication flag. Handoff returns the worker's remainder, retaining the
+operation record. A successor needs a new transfer for fresh work.
+Resampling changes no account. The successor label and number of copies
+are arbitrary inputs that do not confer authority.
+
+| Kernel statements | Guarantee |
+|---|---|
+| `room-step-accounts` | One step preserves manager + worker + spent and spent + unclaimed right. The latter starts at one. |
+| `room-step-ordered` | Publication implies an answer, and an answer implies a claim. One step preserves this ordering. |
+| `room-trace`, `room-safe` | Induction over every finite event list preserves these invariants. From any starting budget the total equals that budget and spent is at most one. |
+| `room-replay`, `room-refusal`, `room-no-evidence` | A new request after a claim, a denied or conflicting request, stale publication and publication without evidence leave the state unchanged. |
+| `room-no-overdraft`, `room-handoff-unfunded` | An excessive transfer has no effect. A successor cannot spend directly after handoff. |
+
+The model assumes one serialized host record per immutable operation,
+correct permission, matching and freshness inputs, and quiescence before
+handoff. It abstracts away the store and provider. A publication flag
+records evidence of publication, without counting physical sends. There
+is no proof of pointer or digest identity, exactly-once external execution,
+multi-writer fencing, eventual progress or refinement to Dvergr. A missing
+answer can remain unresolved forever. The trajectory model below covers
+the separate question of shared event history.
+
+Run the [tests](test/dvergr/formal/room/delivery_test.clj) from `formal/`.
+They check theorem registration and execute a trace with denied requests,
+lost evidence, review, replacement, resampling and duplicate delivery.
+
+~~~bash
+clojure -M:test -n dvergr.formal.ledger.theorems-test \
+  -n dvergr.formal.agent.trajectory-test -n dvergr.formal.room.delivery-test
+~~~
+
 ## Trajectory observations and event accounting
 
 `dvergr.formal.agent.trajectory` models a binary fork from one causal parent.

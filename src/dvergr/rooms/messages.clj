@@ -98,7 +98,7 @@
              (into (map msg->view) (drop inherited-n own))))))
     (let [history (filterv #(= :user/message (:type %)) (:history (:bus room)))
           fork? (some-> room :meta deref :forked-from)]
-      [(:root (:bus room))
+      [(bus/start-position (:bus room))
        (cond-> (mapv msg->view history)
          (and fork? (seq history))
          (conj {:id       (str "::fork-divider/" (:id room))

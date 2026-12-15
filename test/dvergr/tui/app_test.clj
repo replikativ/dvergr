@@ -444,3 +444,20 @@
     (is (some? @captured))
     (when-let [world @captured]
       (is (spindel/await-complete world timeout-ms false)))))
+
+(deftest background-jobs-have-bounded-admission-and-join-on-cleanup
+  (let [world (spindel/world {:inline? false})
+        cleanups (atom [])
+        submit! (#'app/start-background-work! world #(swap! cleanups conj %))
+        release (promise)
+        ran (java.util.concurrent.CountDownLatch. 32)]
+    (try
+      (dotimes [_ 32]
+        (is (true? (submit! #(do (deref release 10000 nil) (.countDown ran))))))
+      (is (false? (submit! (fn [] :overflow))))
+      (deliver release true)
+      (is (.await ran 10 java.util.concurrent.TimeUnit/SECONDS))
+      (finally
+        (deliver release true)
+        (#'app/cleanup! (rseq @cleanups))
+        (spindel/release-world! world)))))

@@ -75,7 +75,8 @@
       "message_start"
       (let [msg (:message event-data)]
         (-> state
-            (assoc :id (:id msg))
+            (assoc :input-reported? (p/token-count? (get-in msg [:usage :input_tokens]))
+                   :id (:id msg))
             (assoc :model (:model msg))
             ;; `:input-tokens` counts cached input too, apart as well
             ;; (`dvergr.agent.spend`); Anthropic reports the parts
@@ -133,7 +134,8 @@
             (assoc :stop-reason (keyword (:stop_reason delta)))
             (assoc-in [:usage :output-tokens] (get usage :output_tokens 0))
             ;; the cumulative output count comes with the stop reason, last
-            (assoc :usage-final? true)))
+            (assoc :usage-final? (and (:input-reported? state)
+                                      (p/token-count? (:output_tokens usage))))))
 
       "message_stop"
       state

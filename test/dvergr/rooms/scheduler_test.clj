@@ -274,3 +274,17 @@
       (is (true? (spindel/await-joined reader 0 false)))
       (is (true? (spindel/await-joined (:ticker c) 0 false)))
       (finally (d/close-room! room)))))
+
+(deftest manual-ticks-report-a-full-clock-and-can-resume
+  (let [w (rctx/world)
+        c (clock/start! w #(spindel/with-world w (%)))
+        at (clock/minute-now)]
+    (try
+      (spindel/cancel-task! (:ticker c))
+      (is (true? (spindel/await-joined (:ticker c) 5000 false)))
+      (dotimes [_ 32] (clock/set-now! c at))
+      (is (= :full (try (clock/set-now! c at)
+                        (catch clojure.lang.ExceptionInfo e (:status (ex-data e))))))
+      (is (= at (first (spindel/value (:start c) 3000 nil))))
+      (is (= at (clock/set-now! c at)))
+      (finally (spindel/release-world! w)))))

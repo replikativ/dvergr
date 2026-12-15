@@ -352,18 +352,36 @@
   [room f]
   (if (spindel/in-run?) (f) (spawn-in! room f)))
 
+(defn- append-message! [store conversation-id msg]
+  (when (rstore/message-shape? msg)
+    (rstore/-store-message! store conversation-id msg)))
+
+(defn- append-messages! [store conversation-id msgs]
+  ;; The bus expects one result per position, including transient events.
+  ;; Repeated message IDs can have different statuses in the same batch.
+  (let [messages (filterv rstore/message-shape? msgs)
+        statuses (rstore/store-messages! store conversation-id messages)]
+    ;; Keep each reported status. An unreported write is a failure, never
+    ;; a transient event or a reason to forget a known duplicate (M6).
+    (loop [remaining (seq msgs) pending statuses out []]
+      (cond
+        (nil? remaining) out
+        (rstore/message-shape? (first remaining))
+        (recur (next remaining) (next pending) (conj out (or (first pending) :failed)))
+        :else (recur (next remaining) pending (conj out nil))))))
+
 (defn- bus-with-peer-relay
-  "Build a bus that mirrors every message to the daemon-wide peer-bus
-   (when one is registered). Falls back to a plain bus if not — keeps
-   tests / library use happy without daemon bootstrap. `:history` is the
-   log a `:none` fork starts with (its parent's, at the fork point).
-   `owner` is the room's scope (nil: the world's root scope)."
-  [ctx room-id scope owner & [{:keys [durable-append! durable-append-batch! history]}]]
+  "A fork starts with inherited history. Only new posts enter the durable
+   hooks and peer relay. A context fork writes to its own branch under the
+   root conversation ID. Only canonical rooms group writes."
+  [ctx room-id scope owner & [{:keys [store conversation-id history]}]]
   (let [peer (peer-bus/current)]
     (bus/create-bus
      (cond-> {:ctx ctx :spawn #(room-scope/spawn! ctx owner %)}
-       durable-append! (assoc :durable-append! durable-append!)
-       durable-append-batch! (assoc :durable-append-batch! durable-append-batch!)
+       store (assoc :durable-append! (partial append-message! store conversation-id))
+       (and store (= :room scope))
+       (assoc :durable-append-batch! (partial append-messages! store conversation-id)
+              :durable-id-snapshot (partial rstore/message-id-snapshot store conversation-id))
        (seq history) (assoc :history history)
        peer (assoc :relay-to  peer
                    :relay-tag {:dvergr/origin room-id
@@ -384,39 +402,8 @@
 (defn- build-room! [{:keys [id slug title parent-id ctx store meta]} owner]
   (let [slug  (or slug (name id))
         title (or title slug)
-        ;; Durability-first (durable-cursor bus): the bus persists each
-        ;; message-shaped event into the store INSIDE post!, before the
-        ;; message becomes visible anywhere. A store failure fails the
-        ;; post loudly — the inverse of the old persistence LISTENER,
-        ;; which observed the ephemeral pipeline downstream and could
-        ;; silently lose durability (or, if the pipeline lost the
-        ;; message, lose it entirely). The conversation id is resolved
-        ;; from :meta here (a fork persists under its chain root — same
-        ;; rule as `conversation-id`, computed pre-construction).
-        conv-id (or (:conversation-id meta) id)
-        durable-append! (when store
-                          (fn [msg]
-                            (when (rstore/message-shape? msg)
-                              (rstore/-store-message! store conv-id msg))))
-        ;; several posts in one write; messages that are not message-shaped
-        ;; take no durable write, as above
-        durable-append-batch! (when store
-                                (fn [msgs]
-                                  ;; statuses by position: a repeated id is :inserted
-                                  ;; once and :duplicate after
-                                  (let [shaped (filterv rstore/message-shape? msgs)
-                                        statuses (rstore/store-messages! store conv-id shaped)]
-                                    (first (reduce (fn [[out [s & more :as ss]] m]
-                                                     (if (rstore/message-shape? m)
-                                                       [(conj out s) more]
-                                                       [(conj out nil) ss]))
-                                                   [[] statuses] msgs)))))
-        ;; the room's runtime (F9): fork-local, so a fork of this world never
-        ;; runs it; the bus's relay is its first task
         b     (bus-with-peer-relay ctx id :room owner
-                                   (when durable-append!
-                                     {:durable-append! durable-append!
-                                      :durable-append-batch! durable-append-batch!}))
+                                   {:store store :conversation-id (or (:conversation-id meta) id)})
         room  (->Room id slug title parent-id (atom {}) b ctx 0 store
                       (atom (or meta {})) nil (random-uuid) nil (atom owner) (atom nil))]
     (agent-run/open-room-admission! id ctx)
@@ -1094,6 +1081,30 @@
                        :room-id (:id room)
                        :state (:state state)})))))
 
+(defn- supervised-participant
+  "A host resource spans the entire inbox loop. Arm cleanup before the
+   first input. Cancellation wakes the wait without interrupting cleanup. The participant
+   cannot physically join until close! returns."
+  [room p open!]
+  (spindel/task
+   (let [ready (spindel/deferred (:ctx room))
+         stopped (promise)
+         _lifetime (spindel/task
+                    (host/uninterrupted
+                     (spindel/on-cancel! #(deliver stopped true))
+                     (let [close! (try (open!)
+                                       (catch Throwable t
+                                         (spindel/deliver! ready t)
+                                         (throw t)))]
+                       (try (spindel/deliver! ready true)
+                            @stopped
+                            (finally (close!))))))]
+     (try
+       (let [started (spindel/await ready)]
+         (when (instance? Throwable started) (throw started))
+         (spindel/await (participant-task p room)))
+       (finally (deliver stopped true))))))
+
 (defn join
   "Register participant in room, open its inbox on the room log and start its
    task. Returns the participant with :inbox and :process set.
@@ -1111,6 +1122,8 @@
   (host/refuse-in-body! "join" {:room-id (:id room) :participant (:id p)})
   (with-room-lock room
     (ensure-room-work-admitted! room :join)
+    (when (and (::open! p) (:participant/incarnation p))
+      (throw (ex-info "Install a fresh supervised participant with its own grants" {:id (:id p)})))
     (let [;; Every join owns fresh lifecycle handles, even when callers reuse
           ;; the exact Participant value. A delayed leave must never close a
           ;; replacement incarnation's handler, inbox, or obligations.
@@ -1132,7 +1145,9 @@
                     ;; on-message, joined to a fork, must rehydrate/account
                     ;; against the FORK, not the parent it was built for.
                     :room room)
-          proc (spawn-in! room #(participant-task p' room))]
+          proc (spawn-in! room #(if-let [open! (::open! p')]
+                                  (supervised-participant room p' open!)
+                                  (participant-task p' room)))]
       (spindel/demand! proc
                        {:on-error
                         (fn [error]
@@ -2634,12 +2649,7 @@
           runtime-owner (room-scope/start! child-world)
           _ (vreset! owner runtime-owner)
           child-bus (bus-with-peer-relay child-world new-id :fork runtime-owner
-                                         (cond-> {:history parent-log}
-                                           fork-store
-                                           (assoc :durable-append!
-                                                  (fn [msg]
-                                                    (when (rstore/message-shape? msg)
-                                                      (rstore/-store-message! fork-store conv-id msg))))))
+                                         {:history parent-log :store fork-store :conversation-id conv-id})
           new-room (->Room new-id new-slug
                            (str (:title room) " · fork " short-uuid)
                            (:id room)

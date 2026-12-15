@@ -248,3 +248,14 @@
       (is (= "codex-subscription-sol-6.1@medium" (get-in medium [:model :model])))
       (is (= "medium" (get-in medium [:model :effort])))
       (is (not= (program/inputs-id medium) (program/inputs-id high))))))
+
+(deftest bounded-compaction-respects-delegation-and-pins-the-provider
+  (with-redefs [registry/resolve-alias identity
+                registry/get-default (constantly "other")
+                registry/get-model (fn [id] {:provider (if (= id "other") :paid :registered)})]
+    (let [turn {:model "candidate" :provider :custom}
+          policy {:providers #{:custom}}
+          choose (fn [program] (#'program/compaction-spec {:agent/program program} turn policy))]
+      (is (= turn (choose {})))
+      (is (nil? (choose {:auto-compact? false :compaction-model "other"})))
+      (is (thrown-with-msg? Exception #"Summary provider" (choose {:compaction-model "other"}))))))

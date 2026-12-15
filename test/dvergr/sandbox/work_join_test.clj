@@ -69,3 +69,37 @@
           (spindel/deliver! gate :borrowed-result)
           (is (= :borrowed-result (spindel/value borrowed 5000 ::timeout)))))
       (finally (d/close-room! room)))))
+
+(deftest a-full-ingress-still-admits-completion-close-and-cancel
+  (let [room (d/make-room {:id :full-ingress :ctx (rctx/world) :store (memory/make)})]
+    (try
+      (doseq [cancel? [false true]]
+        (let [ran (atom [])
+              c (work/create! (:id room) (:incarnation room) (:ctx room) {} :serial
+                              {:ingress-capacity 2} #(swap! ran conj %))]
+          (spindel/host-call!
+           (:ctx room)
+           (fn []
+             (is (= :a (work/submit! c :a 1)))
+             (is (= :b (work/submit! c :b 2)))
+             (is (nil? (work/submit! c :overflow 3)))
+             (work/close! c)
+             (when cancel? (dotimes [_ 20] (work/cancel! c)))
+             (is (nil? (work/submit! c :closed 4)))))
+          (is (true? (spindel/await-joined (work/completion c) 5000 false)))
+          (is (zero? (:work/queued (work/snapshot c))))
+          (when-not cancel? (is (= [1 2] @ran)))))
+      (finally (d/close-room! room)))))
+
+(deftest cancellation-after-ingress-retirement-still-joins-the-controller
+  (let [world (rctx/world)
+        room (d/make-room {:id (keyword (str "retired-ingress-" (random-uuid)))
+                           :ctx world :store (memory/make)})]
+    (try
+      (let [c (work/create! (:id room) (:incarnation room) world {} :serial {} identity)]
+        (work/close! c)
+        (spindel/release-world! world)
+        (is (true? (spindel/await-complete world 10000 false)))
+        (is (nil? (work/cancel! c)))
+        (is (true? (spindel/await-joined (work/completion c) 5000 false))))
+      (finally (d/close-room! room)))))

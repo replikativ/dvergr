@@ -329,6 +329,11 @@
         waiting (durable :waiting)
         live (run/start! room :live (d/message :alice :live "go") (live-ctx))]
     (try
+      (let [refusing (reify store/PRoomStore
+                       (-list-runs [_ _ _] [orphan])
+                       (-store-run! [_ _ _] false))]
+        (is (thrown-with-msg? Exception #"not acknowledged"
+                              (run/reconcile-orphaned-runs! (assoc room :store refusing)))))
       (let [failed (run/reconcile-orphaned-runs! room)]
         (is (= [(:run/id orphan)] (mapv :run/id failed)) "only the Run nothing owns")
         (let [stored (store/-load-run st :run-orphans (:run/id orphan))]
@@ -400,19 +405,20 @@
 (deftest cancelling-an-owned-run-cancels-its-task-and-ends-it-after-the-join
   (let [[room st] (run-room :owned-cancel)
         run-id (:run/id (run/start! room :agent (d/message :alice :agent "work") nil))
-        started (promise) exited (atom false)
+        started (promise) exited (atom false) cleanup (atom [])
         h (spindel/with-world (:ctx room)
             (spindel/task (host/blocking (deliver started true)
                                          (try (Thread/sleep 60000)
                                               (finally (Thread/sleep 100) (reset! exited true))))))]
     (try
-      (is (true? (run/own! run-id h)))
+      (is (true? (run/own! run-id h {:before-finish #(swap! cleanup conj @exited)})))
       (is (identical? h (run/task run-id)))
       (is (true? (deref started 5000 false)))
       (is (true? (run/cancel-run! run-id)) "R7: a request")
       (is (= :cancelling (:run/status (first (run/active-runs :owned-cancel)))))
       (is (true? (await-run-end run-id 5000)))
       (is (true? @exited) "R2: cancelled only after its host work exited")
+      (is (= [true] @cleanup) "cleanup ran once after host exit and before the durable end")
       (is (= [:cancelled :cancel-requested]
              ((juxt :run/status :run/reason) (store/-load-run st :owned-cancel run-id))))
       (finally (d/close-room! room)))))
@@ -542,4 +548,21 @@
       (is (= 1 @called))
       (finally
         (run/finish! id :cancelled)
+        (d/close-room! room)))))
+
+(deftest room-effects-require-the-original-admitted-run
+  (let [[room _] (run-room :effect-owner)
+        id (:run/id (run/start! room :researcher (d/message :alice :researcher "go") nil))]
+    (try
+      (let [{:keys [actor check!]} (run/effect-owner room id)]
+        (is (= :researcher actor))
+        (is (nil? (check!)))
+        (is (thrown? Exception (run/effect-owner (assoc room :incarnation (random-uuid)) id)))
+        (is (thrown? Exception (run/effect-owner (assoc room :store (memory/make)) id)))
+        (run/close-room-admission! room)
+        (is (thrown? Exception (check!)))
+        (run/finish! id :completed)
+        (is (thrown? Exception (check!))))
+      (finally
+        (run/finish! id :completed)
         (d/close-room! room)))))

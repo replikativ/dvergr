@@ -29,6 +29,8 @@
             [dvergr.agent.prompt :as prompt]
             [dvergr.agent.room-context :as room-context]
             [dvergr.room.run-traces :as run-traces]
+            [dvergr.room.speaker :as speaker]
+            [dvergr.room.sci-speaker :as sci-speaker]
             [dvergr.agent.run :as run]
             [dvergr.agent.turn :as turn]
             [dvergr.agent.world :as world]
@@ -82,6 +84,7 @@
            ;; LIFO; closed once the host finish runs them
            :cleanups (atom {:open? true :stack []})}
     deadline-nanos (assoc :deadline-nanos deadline-nanos)
+    (:speaker-source host-options) (assoc :speaker-source (:speaker-source host-options))
     (contains? host-options :experiment-capabilities)
     (assoc :experiment-capabilities (:experiment-capabilities host-options))
     (contains? host-options :delegation-policy)
@@ -488,18 +491,16 @@
         (finally (model-entry-changed! ~rc ~run-id ~before ~specs))))
 
 (defn- compaction-spec
-  "The model an LLM Run of `agent` compacts its conversation with, resolved,
-   as `chat.agent/run-agent-turn!` picks it (`:compaction-model`, else the
-   registry default), or nil when it does not compact."
-  [agent model-spec]
+  "Record the same resolved summary route used at turn admission."
+  [agent model-spec policy]
   (let [{:keys [auto-compact? compaction-model] :or {auto-compact? true}} (:agent/program agent)]
-    ;; the registry default comes from models.edn: loaded first, whoever asks
-    (registry/ensure-models-loaded!)
     (when auto-compact?
-      {:model (registry/resolve-alias (or compaction-model
-                                          (registry/get-default :compaction-model)
-                                          "accounts/fireworks/models/minimax-m3"))
-       :provider (or (:provider model-spec) :fireworks)})))
+      (let [route (chat-agent/summary-route model-spec compaction-model)]
+        (when (and policy (not (contains? (:providers policy) (:provider route))))
+          (throw (ex-info "Summary provider exceeds the host delegation policy"
+                          {:type ::delegation/exceeds-policy :agent/id (:agent/id agent)
+                           :provider (:provider route)})))
+        route))))
 
 (defn- llm-inputs
   "The `run-inputs` of an LLM Run that starts with `instructions`, offers
@@ -508,14 +509,33 @@
    AgentDef's `:sandbox` ids): what they resolve to in this process's
    registry (`extensions/refs`), since a changed extension changes what the
    candidate can call while its name, in the AgentDef, stays the same."
-  [instructions tool-map model-spec compaction sandbox]
+  [instructions tool-map model-spec compaction {sandbox :agent/sandbox {:keys [speaker-id execution-mode]} :agent/program}]
   (cond-> {:inputs/kind :llm
            :interpreter-version interpreter-version
            :prompt-id (prompt-id instructions)
            :tools (tool-inputs tool-map)
            :model (model-inputs model-spec)}
+    speaker-id (assoc :speaker-id speaker-id)
+    execution-mode (assoc :execution-mode execution-mode :provider-policy (claude-code/execution-policy))
     compaction (assoc :compaction (model-inputs compaction))
     (seq sandbox) (assoc :sandbox (extensions/refs sandbox))))
+
+(defn speaker-id
+  "Identity of reviewed bounded speaker source. The host supplies the source
+   separately at hire and resume. An AgentDef cannot install code by itself."
+  [source]
+  (when-not (and (string? source) (seq source))
+    (throw (ex-info "Invalid speaker source" {:type ::invalid-speaker})))
+  (hasch/uuid [:dvergr/bounded-speaker source]))
+
+(defn check-speaker!
+  "Check the host's reviewed source before granting or starting a bounded hire."
+  [program protocol source]
+  (when (or (contains? program :speaker-id) (some? source))
+    (when-not (and (nil? protocol) (= :llm (:kind program)) (not (:single-use? program))
+                   (uuid? (:speaker-id program))
+                   (= (:speaker-id program) (speaker-id source)))
+      (throw (ex-info "Hire requires matching reviewed speaker source" {:type ::invalid-speaker})))))
 
 (defn- with-experiment-inputs [inputs host-options]
   (cond-> inputs
@@ -568,13 +588,9 @@
                   inputs))))
 
      (= :llm (get-in agent [:agent/program :kind]))
-     (let [tool-map (tools/normalize-tools (or (:agent/tools agent) #{}))]
-       (let [spec (resolve-model-spec agent)]
-         (cond-> (llm-inputs (llm-instructions agent tool-map) tool-map spec (compaction-spec agent spec)
-                             (:agent/sandbox agent))
-           (get-in agent [:agent/program :execution-mode])
-           (assoc :execution-mode (get-in agent [:agent/program :execution-mode])
-                  :provider-policy (claude-code/execution-policy)))))
+     (let [tool-map (tools/normalize-tools (or (:agent/tools agent) #{}))
+           spec (resolve-model-spec agent)]
+       (llm-inputs (llm-instructions agent tool-map) tool-map spec (compaction-spec agent spec nil) agent))
 
      (= :sci (get-in agent [:agent/program :kind]))
      (cond-> {:inputs/kind :sci :program (:agent/program agent)
@@ -654,7 +670,7 @@
   (cond-> (select-keys budget [:used :by-type :by-model :unreported-types])
     uncertain? (update :unreported-types (fnil into #{}) [:input-tokens :output-tokens])))
 
-(defn- completed-model-step-usage [budget outcome cancelled? failure]
+(defn- completed-model-step-usage [budget disposition cancelled? failure]
   ;; :error is also a model-quality verdict after a measured response (e.g.
   ;; repeated empty output). Provider failures already mark the chat budget
   ;; incomplete at the call boundary. Only explicit :model verdicts occur
@@ -662,18 +678,31 @@
   ;; accounting (malformed usage). Never treat that as an acknowledged step.
   (model-step-usage budget
                     (or cancelled?
-                        (not (or (contains? #{:continue :complete :budget-exhausted} outcome)
-                                 (turn-outcome/stopped? outcome)
-                                 (and (= :error outcome) (= :model (:kind failure))))))))
+                        (case disposition
+                          (:complete :readmit :stopped) false
+                          :error (not= :model (:kind failure))
+                          true))))
 
 (defn- rethrow-cancelled
   "Rethrow `t` when it is the cancellation of the enclosing task, else nil."
   [t]
   (when (spindel/cancelled? t) (throw t)))
 
+(defn- candidate-max-model-steps
+  "The model-step bound of an LLM AgentDef's candidate: its program's (else
+   the default), lowered by the environment's `:max-model-steps` (`limits`)."
+  [agent limits]
+  (let [own (or (get-in agent [:agent/program :max-model-steps]) default-max-model-steps)]
+    (min own (or (:max-model-steps limits) own))))
+
+(defn- run-model-scope [control-room run-id rc]
+  (some-> (resource/model-scope control-room run-id)
+          (assoc :cancel? #(cancel-requested? rc)
+                 :dispatch-owner (:dispatch-owner rc))))
+
 (defn- init-llm-runtime!
   "Host work: build an LLM Run's working context, tools and model inputs."
-  [control-room work-room run-id chat-id agent task rc limits budget-dollars]
+  [control-room work-room run-id chat-id agent task rc limits budget-dollars spend-wallet]
   (when-let [expected (get-in agent [:agent/program :provider-policy])]
     (when-not (= expected (claude-code/execution-policy))
       (throw (ex-info "Admitted Claude Code policy changed" {:type ::provider-policy-drift}))))
@@ -681,7 +710,7 @@
     ;; The Run owns exactly ONE conserved admission, under one stable id per
     ;; Run, so a lost acknowledgement or a failure before the provider's
     ;; entry replays as the same debit (a duplicate), and initialization
-    ;; goes on. Only its entry is claimed once (`execute-llm-program`).
+    ;; goes on. Only its entry is claimed once (`bounded-exchange!`).
     (resource/consume! control-room run-id
                        {:id (resource/cli-admission-id run-id)
                         :resources {resource/cli-run-admissions 1M}}))
@@ -707,12 +736,9 @@
         sent (if resumed
                (some #(when (= :system (:message/role %)) (:message/content %)) resumed)
                instructions)
-        compaction (compaction-spec agent model-spec)
+        compaction (compaction-spec agent model-spec (:delegation-policy rc))
         inputs (with-experiment-inputs
-                 (cond-> (llm-inputs sent tool-map model-spec compaction (:agent/sandbox agent))
-                   (get-in agent [:agent/program :execution-mode])
-                   (assoc :execution-mode (get-in agent [:agent/program :execution-mode])
-                          :provider-policy (claude-code/execution-policy)))
+                 (llm-inputs sent tool-map model-spec compaction agent)
                  rc)]
     (update-llm-metrics!
      rc
@@ -732,17 +758,59 @@
       (chat-context/replace-messages! chat-ctx resumed)
       (do (chat-context/add-message! chat-ctx {:role :system :content instructions})
           (chat-context/add-message! chat-ctx {:role :user :content (result-content task)})))
-    {:chat-ctx chat-ctx
-     :tool-map tool-map
-     :tool-ctx tool-ctx
-     :compaction compaction
-     :model-inputs [(:model inputs) (:compaction inputs)]
-     :provider-policy (:provider-policy inputs)
-     :model-spec model-spec}))
+    ;; Pin the exchange inputs once. The dispatch and cancellation checks
+    ;; themselves run on every entry, even when the Run resumes.
+    (let [mode (get-in agent [:agent/program :execution-mode])
+          room-id (:id work-room)]
+      {:chat-ctx chat-ctx
+       :posted (atom (turn/tool-activity-count chat-ctx))
+       :control-room control-room :rc rc :activity (volatile! (select-keys (::resume agent) [:outputs-nudged?]))
+       :single-use? (get-in agent [:agent/program :single-use?])
+       :spend-wallet spend-wallet :required-outputs (seq (:required-outputs limits))
+       :inputs [(:model inputs) (:compaction inputs)]
+       :specs [model-spec compaction]
+       :provider-policy (:provider-policy inputs)
+       :opts {:provider (:provider model-spec) :model (:model model-spec)
+              :tools tool-map :tool-ctx tool-ctx
+              :cancel? (turn/cancel?-fn chat-ctx (:ctx work-room) #(cancel-requested? rc))
+              :auto-compact? (get-in agent [:agent/program :auto-compact?] true)
+              :summary-route compaction
+              :run-id run-id :before-dispatch #(enter-provider! rc)
+              ;; An external adapter enters the work room as this Run.
+              :model-opts (cond-> {:room-id (if (keyword? room-id) (subs (str room-id) 1) (str room-id))
+                                   :actor (:agent/id agent) :run-id run-id}
+                            mode (assoc :execution-mode mode
+                                        :expected-provider-policy (:provider-policy inputs)))}})))
+
+(defn- bounded-exchange!
+  "Host side of one step. Each charge uses the Run and absolute step,
+   including after resume. A correction still needs a new admission."
+  [{:keys [chat-ctx opts inputs specs provider-policy single-use? required-outputs
+           spend-wallet activity control-room rc]} model-step failure]
+  (let [run-id (:run-id opts)]
+    (when (and provider-policy (not= provider-policy (claude-code/execution-policy)))
+      (throw (ex-info "Claude Code execution policy changed" {:type ::provider-policy-drift})))
+    (when (and single-use? (zero? model-step) (not (resource/claim-cli-entry! control-room run-id)))
+      (throw (ex-info "A single-use Run is entered once" {:type ::single-use-entered :run/id run-id})))
+    (binding [chat-agent/*turn-failure* failure
+              chat-agent/*run-activity* activity
+              resource/*spend-wallet* (some-> spend-wallet (resource/spending [:llm-step run-id model-step]))
+              resource/*model-scope* (run-model-scope control-room run-id rc)]
+      (let [outcome (with-model-entry-checked rc run-id inputs specs
+                      (enter-candidate! rc)
+                      (chat-agent/run-agent-turn! chat-ctx (assoc opts :turn-number model-step)))]
+        (if-let [note (when (and (= :complete outcome) required-outputs
+                                 (not (:outputs-nudged? @activity)))
+                        (missing-outputs-note (:tool-ctx opts) required-outputs))]
+          (do (vswap! activity #(-> % (assoc :outputs-nudged? true) (dissoc :silent?)))
+              (chat-context/add-system-note! chat-ctx note :important? true)
+              :continue)
+          outcome)))))
 
 (defn- execute-llm-program
-  "Run a bounded Dvergr-native model/tool loop as a task (a child of the
-   Run's task). Each blocking model round-trip is host work of that task
+  "Run the shared speaker in a child of the Run's task. The bounded
+   host checks each readmission and records the evaluation outcome.
+   Each blocking model round-trip is host work of that task
    (`host/stall-bounded`: a stalled provider stream stops it, cancelling the
    Run interrupts it and closes its stream), so cancelling the Run stops the
    loop between and within steps.
@@ -752,12 +820,8 @@
    (`checkpoint/write!`); a resumed Run (`::resume`) starts from its
    predecessor's checkpoint: its conversation and the next step."
   [control-room work-room run-id chat-id agent task trigger rc limits]
-  (let [{:keys [max-model-steps budget-dollars auto-compact?]
-         :or {max-model-steps default-max-model-steps
-              budget-dollars 1.0
-              auto-compact? true}} (:agent/program agent)
-        max-model-steps (min max-model-steps
-                             (or (:max-model-steps limits) max-model-steps))
+  (let [max-model-steps (candidate-max-model-steps agent limits)
+        budget-dollars (get-in agent [:agent/program :budget-dollars] 1.0)
         budget-dollars (min (double budget-dollars)
                             (double (or (:budget-dollars limits)
                                         budget-dollars)))
@@ -767,208 +831,158 @@
         budget-dollars (cond-> budget-dollars
                          spend-wallet
                          (min (/ (double (resource/wallet-microdollars control-room run-id)) 1e6)))
-        ;; files the task is scored on: a turn that ends without them is
-        ;; told once and continues
-        required-outputs (seq (:required-outputs limits))
         limits (cond-> limits (seq limits) (assoc :max-model-steps max-model-steps))]
     (spindel/task
-     (let [{:keys [chat-ctx tool-map tool-ctx model-spec model-inputs compaction provider-policy]}
+     (let [{:keys [chat-ctx posted opts activity] :as runtime}
            (try
              (host/blocking
-              (init-llm-runtime! control-room work-room run-id chat-id agent task rc limits budget-dollars))
+              (init-llm-runtime! control-room work-room run-id chat-id agent task rc limits budget-dollars spend-wallet))
              (catch Throwable t
                (rethrow-cancelled t)
                (throw (ex-info "LLM runtime initialization failed"
                                {:type ::runtime-initialization-failed
                                 :agent/id (:agent/id agent)}
                                t))))
-           posted (atom 0)
-           ;; whether this Run's model called tools, and whether it then ended
-           ;; silently (`chat-agent/*run-activity*`)
-           activity (volatile! {})
-           ;; the gaps' captures hash an unchanged large text once per Run
-           text-cache (capture/text-cache)]
-       ;; a resumed Run counts on from its checkpoint's step
-       (loop [model-step (if-let [{:keys [step]} (::resume agent)] (inc step) 0)]
-         (let [failure (volatile! nil)
-               ;; An in-flight call has no complete usage report yet. If
-               ;; cancellation stops it, terminal metrics must not retain the
-               ;; previous step's known totals.
-               _ (update-llm-metrics! rc update :usage model-step-usage true)
-               outcome
-               (try
-                 (host/stall-bounded
-                  (when (and provider-policy (not= provider-policy (claude-code/execution-policy)))
-                    (throw (ex-info "Claude Code execution policy changed" {:type ::provider-policy-drift})))
-                  ;; a single-use Run's provider is entered once: a second
-                  ;; physical entry is refused
-                  (when (and (zero? model-step) (get-in agent [:agent/program :single-use?])
-                             (not (resource/claim-cli-entry! control-room run-id)))
-                    (throw (ex-info "A single-use Run is entered once" {:type ::single-use-entered :run/id run-id})))
-                  (binding [chat-agent/*turn-failure* failure
-                            chat-agent/*run-activity* activity
-                            ;; the step is the charge scope: its debits have ids
-                            ;; of this Run and step, so charging the step again
-                            ;; does not charge it twice
-                            resource/*spend-wallet*
-                            (some-> spend-wallet
-                                    (resource/spending [:llm-step run-id model-step]))
-                            resource/*model-scope*
-                            (some-> (resource/model-scope control-room run-id)
-                                    (assoc :cancel? #(cancel-requested? rc)
-                                           :dispatch-owner (:dispatch-owner rc)))]
-                    (let [outcome (with-model-entry-checked rc run-id model-inputs [model-spec compaction]
-                                    (enter-candidate! rc)
-                                    (chat-agent/run-agent-turn!
-                                     chat-ctx
-                                     {:provider (:provider model-spec)
-                                      :model (:model model-spec)
-                                      ;; The SAME normalized map defines both the
-                                      ;; model schema and execute-side authority.
-                                      :tools tool-map
-                                      :tool-ctx tool-ctx
-                                      :cancel? (turn/cancel?-fn
-                                                chat-ctx (:ctx work-room)
-                                                (fn [] (cancel-requested? rc)))
-                                      :auto-compact? auto-compact?
-                                      ;; the one its inputs id names
-                                      :compaction-model (:model compaction)
-                                      ;; The single-exchange core still calls this
-                                      ;; trace field `turn-number`; semantically it
-                                      ;; is a model integration step.
-                                      :turn-number model-step
-                                      :run-id run-id
-                                      :before-dispatch #(enter-provider! rc)
-                                      ;; The world this Run works in, for an adapter
-                                      ;; whose model is an external agent (claude -p):
-                                      ;; it invokes that agent INTO this room over MCP.
-                                      :model-opts (cond-> {:room-id (let [id (:id work-room)]
-                                                                      (if (keyword? id) (subs (str id) 1) (str id)))
-                                                           ;; whose run token it gets (dvergr.principal)
-                                                           :actor (:agent/id agent) :run-id run-id}
-                                                    (get-in agent [:agent/program :execution-mode])
-                                                    (assoc :execution-mode (get-in agent [:agent/program :execution-mode])
-                                                           :expected-provider-policy provider-policy))}))]
-                      ;; ended its turn without the files the environment
-                      ;; requires: say so once, and go on
-                      (if-let [note (when (and (= :complete outcome) required-outputs
-                                               (not (:outputs-nudged? @activity)))
-                                      (missing-outputs-note tool-ctx required-outputs))]
-                        ;; the turn's silent finish is superseded too
-                        (do (vswap! activity #(-> % (assoc :outputs-nudged? true) (dissoc :silent?)))
-                            (chat-context/add-system-note! chat-ctx note :important? true)
-                            :continue)
-                        outcome))))
-                 (catch Throwable e
-                   (rethrow-cancelled e)
-                   {::step-error e}))
-               budget (host/blocking (chat-context/get-budget chat-ctx))]
-           (update-llm-metrics!
-            rc merge {:model-steps (inc model-step)
-                      :usage (completed-model-step-usage budget outcome (cancel-requested? rc) @failure)})
-           ;; posting the turn's rows is a durable write: host work
-           (host/blocking
-            (turn/post-turn-activity! control-room (:agent/id agent) chat-ctx posted run-id trigger))
-           (cond
-             (and (map? outcome) (contains? outcome ::step-error))
-             (let [e (::step-error outcome)
-                   f {:kind :infrastructure
-                      :cause (str (ex-message e))
-                      :model-step model-step}]
-               (update-llm-metrics! rc assoc :failure f)
-               (throw (ex-info (str "LLM model step failed: " (:cause f))
-                               {:type ::llm-model-step-failed
-                                :agent/id (:agent/id agent)
-                                :model-step model-step
-                                :failure f}
-                               e)))
+           first-step (if-let [{:keys [step]} (::resume agent)] (inc step) 0)]
+       ;; Resume at the absolute step. Reuse the Run's text hashes across gaps.
+       (speaker/drive
+        [model-step first-step text-cache (capture/text-cache)]
+        (let [failure (volatile! nil)
+              ;; An in-flight call has no complete usage report yet. If
+              ;; cancellation stops it, terminal metrics must not retain the
+              ;; previous step's known totals.
+              _ (update-llm-metrics! rc update :usage model-step-usage true)
+              outcome
+              (try
+                (host/stall-bounded (bounded-exchange! runtime model-step failure))
+                (catch Throwable e
+                  (rethrow-cancelled e)
+                  {::step-error e}))
+              disposition (turn-outcome/disposition outcome)
+              budget (host/blocking (chat-context/get-budget chat-ctx))]
+          (update-llm-metrics!
+           rc merge {:model-steps (inc model-step)
+                     :usage (completed-model-step-usage budget disposition (cancel-requested? rc) @failure)})
+          ;; posting the turn's rows is a durable write: host work
+          (host/blocking
+           (turn/post-turn-activity! control-room (:agent/id agent) chat-ctx posted run-id trigger))
+          (cond
+            (and (map? outcome) (contains? outcome ::step-error))
+            (let [e (::step-error outcome)
+                  f {:kind :infrastructure
+                     :cause (str (ex-message e))
+                     :model-step model-step}]
+              (update-llm-metrics! rc assoc :failure f)
+              (throw (ex-info (str "LLM model step failed: " (:cause f))
+                              {:type ::llm-model-step-failed
+                               :agent/id (:agent/id agent)
+                               :model-step model-step
+                               :failure f}
+                              e)))
 
-             (= :cancelled outcome)
-             (cancelled! run-id)
+            (= :cancelled disposition)
+            (cancelled! run-id)
 
-             (= :error outcome)
-             ;; Why the turn failed, as the turn recorded it: the model's own
-             ;; failure is a verdict about the model, not a fault to retry.
-             (let [f (assoc (or @failure {:kind :infrastructure :cause "unknown turn error"})
-                            :model-step model-step)]
-               (update-llm-metrics! rc assoc :failure f)
-               (throw (ex-info (str "LLM model step failed (" (name (:kind f)) "): " (:cause f))
-                               {:type ::llm-model-step-failed
-                                :agent/id (:agent/id agent)
-                                :model-step model-step
-                                :failure f})))
+            (= :error disposition)
+            ;; Why the turn failed, as the turn recorded it: the model's own
+            ;; failure is a verdict about the model, not a fault to retry.
+            (let [f (assoc (or @failure {:kind :infrastructure :cause "unknown turn error"})
+                           :model-step model-step)]
+              (update-llm-metrics! rc assoc :failure f)
+              (throw (ex-info (str "LLM model step failed (" (name (:kind f)) "): " (:cause f))
+                              {:type ::llm-model-step-failed
+                               :agent/id (:agent/id agent)
+                               :model-step model-step
+                               :failure f})))
 
-             (turn-outcome/stopped? outcome)
-             (let [reason (:reason outcome)]
-               (update-llm-metrics! rc assoc :failure
-                                    {:kind :model :cause turn-outcome/stop-diagnostic
-                                     :reason reason :model-step model-step})
-               (program-result :failed nil reason turn-outcome/stop-diagnostic))
+            (= :stopped disposition)
+            (let [reason (:reason outcome)
+                  diagnostic (turn-outcome/diagnostic outcome)]
+              (update-llm-metrics! rc assoc :failure
+                                   {:kind :model :cause diagnostic
+                                    :reason reason :model-step model-step})
+              (speaker/finish (program-result :failed nil reason diagnostic)))
 
-             (= :complete outcome)
-             (if-let [value (if (:silent? @activity) "" (host/blocking (last-assistant-content chat-ctx)))]
-               (program-result :completed value)
-               (throw (ex-info "LLM program completed without an assistant result"
-                               {:type ::missing-llm-result
-                                :agent/id (:agent/id agent)})))
+            (= :complete disposition)
+            (if-let [value (if (:silent? @activity) "" (host/blocking (last-assistant-content chat-ctx)))]
+              (speaker/finish (program-result :completed value))
+              (throw (ex-info "LLM program completed without an assistant result"
+                              {:type ::missing-llm-result
+                               :agent/id (:agent/id agent)})))
 
-             ;; `:budget-exhausted`: the turn's compaction summary spent the
-             ;; budget before its model call (below)
-             (not (#{:continue :budget-exhausted} outcome))
-             (throw (ex-info "Unknown LLM model-step outcome"
-                             {:type ::unknown-model-step-outcome
-                              :outcome outcome
-                              :model-step model-step}))
+            ;; `:budget-exhausted`: the turn's compaction summary spent the
+            ;; budget before its model call (below)
+            (not= :readmit disposition)
+            (throw (ex-info "Unknown LLM model-step outcome"
+                            {:type ::unknown-model-step-outcome
+                             :outcome outcome
+                             :model-step model-step}))
 
-             (host/blocking (chat-context/budget-exceeded? chat-ctx))
-             ;; An interactive Run waits for more budget. A Run under
-             ;; verification (deferred settlement: an evaluation) has no one to
-             ;; extend it, and a waiting Run cannot be certified: running out of
-             ;; budget is then its verdict, scored like any failure.
-             (if (= :deferred (some-> work-room :meta deref :settlement-policy))
-               (let [f {:kind :model :cause "budget exhausted"
-                        ;; which limit stopped it, as data (`:limit`)
-                        :limit :budget-dollars :model-step model-step}]
-                 (update-llm-metrics! rc assoc :failure f)
-                 (throw (ex-info "LLM program exhausted its budget"
-                                 {:type ::budget-exhausted
-                                  :agent/id (:agent/id agent)
-                                  :failure f})))
-               (program-result :waiting nil :budget-exhausted))
+            (host/blocking (chat-context/budget-exceeded? chat-ctx))
+            ;; An interactive Run waits for more budget. A Run under
+            ;; verification (deferred settlement: an evaluation) has no one to
+            ;; extend it, and a waiting Run cannot be certified: running out of
+            ;; budget is then its verdict, scored like any failure.
+            (if (= :deferred (some-> work-room :meta deref :settlement-policy))
+              (let [f {:kind :model :cause "budget exhausted"
+                       ;; which limit stopped it, as data (`:limit`)
+                       :limit :budget-dollars :model-step model-step}]
+                (update-llm-metrics! rc assoc :failure f)
+                (throw (ex-info "LLM program exhausted its budget"
+                                {:type ::budget-exhausted
+                                 :agent/id (:agent/id agent)
+                                 :failure f})))
+              (speaker/finish (program-result :waiting nil :budget-exhausted)))
 
-             (>= (inc model-step) max-model-steps)
-             (do (update-llm-metrics! rc assoc :failure
-                                      {:kind :model :cause "model-step bound reached"
-                                       ;; which limit stopped it, as data: an
-                                       ;; evaluator may score it (`:stopped-by`)
-                                       :limit :max-model-steps
-                                       :model-step model-step})
-                 (throw (ex-info "LLM program exceeded its model-step bound"
-                                 {:type ::model-step-limit-exceeded
-                                  :agent/id (:agent/id agent)
-                                  :max-model-steps max-model-steps})))
+            (>= (inc model-step) max-model-steps)
+            (do (update-llm-metrics! rc assoc :failure
+                                     {:kind :model :cause "model-step bound reached"
+                                      ;; which limit stopped it, as data: an
+                                      ;; evaluator may score it (`:stopped-by`)
+                                      :limit :max-model-steps
+                                      :model-step model-step})
+                (throw (ex-info "LLM program exceeded its model-step bound"
+                                {:type ::model-step-limit-exceeded
+                                 :agent/id (:agent/id agent)
+                                 :max-model-steps max-model-steps})))
 
-             ;; the gap after this step: a checkpoint to resume the Run from
-             ;; (port step 7). A failed write costs resumability, not progress
-             :else
-             (do
-               (try
-                 (host/blocking
-                  (checkpoint/write!
-                   {:control-room control-room :work-world (:ctx work-room) :run-id run-id
-                    :step model-step :agent (dissoc agent ::protocol ::resume ::limits) :task task
-                    ;; the hire's limits bound this loop, and so its successors'
-                    :limits (::limits agent)
-                    :messages (chat-context/get-messages chat-ctx) :tools tool-map
-                    :family-quiescent? #(run/family-quiescent? run-id)
-                    :text-cache text-cache}))
-                 (catch Throwable t
-                   (rethrow-cancelled t)
-                   (tel/log! {:level :warn :id ::checkpoint/checkpoint-not-written
-                              :data {:run/id run-id :model-step model-step
-                                     :type (:type (ex-data t)) :error (ex-message t)}}
-                             "A Run checkpoint was not written; the Run goes on")))
-               (recur (inc model-step))))))))))
+            ;; the gap after this step: a checkpoint to resume the Run from
+            ;; (port step 7). A failed write costs resumability, not progress
+            :else
+            (let [saved (try
+                          (host/blocking
+                           (checkpoint/write!
+                            {:control-room control-room :work-world (:ctx work-room) :run-id run-id
+                             :step model-step :agent (dissoc agent ::protocol ::resume ::limits) :task task
+                             :outputs-nudged? (:outputs-nudged? @activity)
+                             :delegation-policy (:delegation-policy rc)
+                             :limits (::limits agent)
+                             :messages (chat-context/get-messages chat-ctx) :tools (:tools opts)
+                             :family-quiescent? #(run/family-quiescent? run-id)
+                             :text-cache text-cache}))
+                          (catch Throwable t
+                            (rethrow-cancelled t)
+                            (tel/log! {:level :warn :id ::checkpoint/checkpoint-not-written
+                                       :data {:run/id run-id :model-step model-step
+                                              :type (:type (ex-data t)) :error (ex-message t)}}
+                                      "A Run checkpoint was not written; the Run goes on")
+                            nil))
+                  decision (if-let [source (:speaker-source rc)]
+                             (host/cancellable
+                              (sci-speaker/gap-decision! source (:id control-room) (:agent/id agent) model-step))
+                             ::speaker/request)]
+              (case decision
+                ::speaker/request (speaker/again text-cache)
+                ::speaker/paused
+                (cond
+                  (= :deferred (some-> work-room :meta deref :settlement-policy))
+                  (do (update-llm-metrics! rc assoc :failure
+                                           {:kind :model :cause "speaker paused" :model-step model-step})
+                      (speaker/finish (program-result :failed nil :speaker-paused "Speaker paused during evaluation")))
+                  (= :written (:status saved))
+                  (speaker/finish (program-result :cancelled nil :speaker-paused))
+                  :else (throw (ex-info "Speaker pause requires a current checkpoint"
+                                        {:type ::missing-speaker-checkpoint :model-step model-step}))))))))))))
 
 (defrecord CandidateLimit [limit value])
 
@@ -987,13 +1001,6 @@
     (throw (ex-info "A candidate limit is :max-model-steps"
                     {:type ::invalid-candidate-limit :limit limit})))
   (->CandidateLimit limit value))
-
-(defn- candidate-max-model-steps
-  "The model-step bound of an LLM AgentDef's candidate: its program's (else
-   the default), lowered by the environment's `:max-model-steps` (`limits`)."
-  [agent limits]
-  (let [own (or (get-in agent [:agent/program :max-model-steps]) default-max-model-steps)]
-    (min own (or (:max-model-steps limits) own))))
 
 (defn- execute-protocol-program
   "Run an environment protocol as this Run's program: a task (a child of the
@@ -1040,9 +1047,7 @@
                   inputs (run-inputs pinned protocol rc)]
               ;; what the protocol presents, as `run-inputs` predicts it
               (update-llm-metrics! rc (constantly {:inputs-id (inputs-id inputs)}))
-              (let [scope (some-> (resource/model-scope control-room run-id)
-                                  (assoc :cancel? #(cancel-requested? rc)
-                                         :dispatch-owner (:dispatch-owner rc)))]
+              (let [scope (run-model-scope control-room run-id rc)]
                 (binding [resource/*model-scope* scope
                           ;; the protocol's model calls, the candidate's and its
                           ;; driver's, are paid from the Run's wallet
@@ -1163,7 +1168,7 @@
                   :scripted #{:kind :delay-ms :reply :result}
                   :echo #{:kind :delay-ms}
                   :sci #{:kind :source :entrypoint :args :timeout-ms}
-                  :llm #{:kind :max-model-steps :budget-dollars
+                  :llm #{:kind :speaker-id :max-model-steps :budget-dollars
                          :auto-compact? :compaction-model :execution-mode :single-use? :provider-policy}
                   nil)]
     (when-not allowed
@@ -1495,6 +1500,11 @@
                     (some? value) (assoc :run/value value))
           :finish-opts {:reason reason :error diagnostic}}
 
+         :cancelled
+         {:result {:run/id id :run/status :cancelled :run/reason reason}
+          :finish-opts {:reason reason}
+          ::stopped true}
+
          :waiting
          {:result {:run/id id :run/status :waiting :run/reason reason}
           :finish-opts {:reason reason}}
@@ -1714,6 +1724,11 @@
                     {:type ::invalid-protocol})))
   (let [opts      (assoc raw-opts :from from)
         agent     (delegation/check-agent! (validate-hire! roster agent-ref opts) host-options)
+        _ (check-speaker! (:agent/program agent) protocol (:speaker-source host-options))
+        _ (when (and (nil? protocol) (:delegation-policy host-options)
+                     (= :llm (get-in agent [:agent/program :kind]))
+                     (get-in agent [:agent/program :auto-compact?] true))
+            (compaction-spec agent (resolve-model-spec agent) (:delegation-policy host-options)))
         actor     (:agent/id agent)
         id        (or preset-id (random-uuid))
         chat-id   (run-chat-id id)
@@ -1849,7 +1864,7 @@
           ctx {:control-room control-room :work-room work-room :run-world run-world
                :agent (cond-> agent
                         protocol (assoc ::protocol protocol)
-                        resume (assoc ::resume (select-keys resume [:from :step :messages])))
+                        resume (assoc ::resume (select-keys resume [:from :step :messages :outputs-nudged?])))
                :task task :trigger trigger :id id :chat-id chat-id
                :parent-run parent-run :resources resources
                :rc (cond-> (assoc rc :phase phase :deadline-at deadline-at)
@@ -1967,12 +1982,13 @@
    was left to its grant source; the successor is an ordinary allocation from
    that source (its parent Run's wallet, or the Room root), by default asking
    for that return (`resume-request`). `:resources` replace the default.
-   `:deadline-nanos` is the successor's deadline; nothing is inherited.
+   `:deadline-nanos` is the successor's deadline. For a programmed hire,
+   supply the same reviewed `:speaker-source` before claiming its checkpoint.
 
    The step the predecessor stopped in is redone from the checkpoint; its
    `:once` effects are the caller's to reconcile."
   ([control-room world-parent run-id] (resume! control-room world-parent run-id {}))
-  ([control-room world-parent run-id {:keys [resources deadline-nanos]}]
+  ([control-room world-parent run-id {:keys [resources deadline-nanos speaker-source]}]
    (host/refuse-in-body! "program/resume!" {})
    (let [tail (resumable! (chain-tail control-room run-id))
          tail-id (:run/id tail)
@@ -1998,8 +2014,12 @@
         (seq resources) (assoc :resources resources))
       nil nil
       (cond-> {:resume {:from tail-id :checkpoint (:checkpoint/id record)
-                        :step (:checkpoint/step record) :messages messages}
+                        :step (:checkpoint/step record) :messages messages
+                        :outputs-nudged? (:checkpoint/outputs-nudged? record)}
                :bases (:checkpoint/bases record)}
+        (:checkpoint/delegation-policy record)
+        (assoc :delegation-policy (:checkpoint/delegation-policy record))
+        speaker-source (assoc :speaker-source speaker-source)
         deadline-nanos (assoc :deadline-nanos deadline-nanos))))))
 
 (defn hire-in!
@@ -2010,6 +2030,8 @@
    into. They are identical for a top-level hire and intentionally differ for
    recursive hires inside an already-isolated Run world.
 
+   For an LLM AgentDef with :speaker-id, supply matching reviewed source
+   as :speaker-source in host-options. Each gap runs a fresh decision task.
    `agent-ref` is a keyword id or versioned ref resolved against immutable
    `roster`. Options:
 
@@ -2026,7 +2048,7 @@
   ([control-room world-parent roster agent-ref opts]
    (hire-in! control-room world-parent roster agent-ref opts {}))
   ([control-room world-parent roster agent-ref opts host-options]
-   (when-let [unknown (seq (remove (conj (set delegation/host-option-keys) :checkpoints) (keys host-options)))]
+   (when-let [unknown (seq (remove (conj (set delegation/host-option-keys) :checkpoints :speaker-source) (keys host-options)))]
      (throw (ex-info "Unknown host hiring capabilities" {:unknown (set unknown)})))
    (hire-prepared-in! control-room world-parent roster agent-ref opts nil nil host-options)))
 

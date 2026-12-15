@@ -66,7 +66,7 @@ Durable statuses currently are:
 | Status | Meaning |
 |---|---|
 | `:running` | The execution was admitted and may have a live handle. |
-| `:waiting` | It stopped at a resumable product boundary, currently budget exhaustion. |
+| `:waiting` | It stopped at a resumable product boundary, such as budget exhaustion or attention suspension. |
 | `:completed` | It ended successfully, with or without a visible reply. |
 | `:failed` | The turn failed or stopped without progress, its reply could not be posted, or its process stopped while it ran. |
 | `:cancelled` | The executor acknowledged cancellation. |
@@ -82,8 +82,11 @@ failure). The reasons an `:agent-turn` Run ends with (`dvergr.discourse.llm`,
 | `:completed` | `:withheld` | A wrapper dropped the reply without giving a reason. |
 | `:completed` | another keyword | A wrapper dropped the reply and named its own reason (`withhold-reply!`). |
 | `:waiting` | `:budget-exhausted`, `:attention-suspended` | The turn stopped at a resumable boundary, also when it posted a reply. |
-| `:failed` | `:error` | The turn or its handler threw. |
+| `:waiting` | `:speaker-paused` | The listener or its verified SCI speaker paused at an exchange boundary. Intermediate text is withheld even when a late charge changes the reason to `:budget-exhausted`. |
+| `:failed` | `:error` | An exchange returned `:error` or an invalid result, or the turn or its handler threw. |
+| `:failed` | `:context-limit` | The estimated request could not fit the model window. |
 | `:failed` | `:repeated-tool-call` | The turn repeated identical tool calls and results without progress. No placeholder is posted as an answer. |
+| `:failed` | `:cleanup-error` | The listener session could not close. A pending answer is withheld. |
 | `:failed` | `:reply-emission-failed` | Posting the reply failed. |
 | `:failed` | `:orphaned` | The process stopped while the Run was running (see below). |
 | `:cancelled` | `:cancel-requested` | The turn was cancelled (`cancel-run!`, `cancel-room-turn!`). |
@@ -114,6 +117,23 @@ is the old one ([Resuming a Run](#resuming-a-run)).
 
 ## How a turn ends
 
+Cancellation and failed exchanges suppress intermediate assistant text
+from earlier rounds. Previously a listener could answer with that text
+after `:error` and settle as completed. A failed exchange now records a
+non-triggering activity row. Tool activity already recorded remains visible.
+A resumed hire starts its activity count after the restored conversation,
+so only new calls are attributed to the successor.
+When a turn stops at a resumable boundary, posting or withholding its
+reply preserves the waiting reason. Silence and withholding complete an
+otherwise successful turn. A failed post still fails the Run.
+
+A [listener session](room-cookbook.md#exercising-the-sci-speaker)
+opens lazily once per Run. Closing it is host work. The default task owner
+can register `:before-finish` for cleanup after join and before the durable
+end. Only the winning finisher invokes this function. A retry of the
+durable write never repeats cleanup. A custom `:on-joined` owner takes
+responsibility for its own cleanup instead.
+
 The handler of an LLM agent owns its turn's Run, but its reply passes through
 wrappers it does not know (silence filters, reply gating). So the Run is
 finished through a *reply obligation* (`dvergr.discourse`):
@@ -132,6 +152,25 @@ threw, and as `:abandoned` when the participant left; the table above shows the
 Run status each becomes.
 
 ## Resuming a Run
+
+A [programmed hire](room-cookbook.md#programming-a-bounded-hire) can
+stop at a durable gap with `:cancelled` and `:speaker-paused`. Pass
+the same reviewed `:speaker-source` to `resume!`. Missing or changed
+source is refused before the claim. The successor uses the next absolute
+step and a fresh allocation under the usual funding rules. A waiting
+listener follows its own inbox lifecycle.
+
+The host writes the gap **before** asking the speaker. A crash or invalid
+decision can therefore leave a checkpoint with no decision. No further
+exchange starts automatically. An explicit host `resume!` authorizes the
+next step from that checkpoint, including when the speaker paused or
+failed to answer. It does not repeat the previous decision. Enforce
+mandatory stops in host admission policy.
+
+Version 1 checkpoints remain readable. After the host issues a required
+output reminder it writes version 2 with `:checkpoint/outputs-nudged?`
+set to true. The successor cannot spend another call on that reminder.
+Older hosts cannot resume these version 2 records.
 
 An LLM Run checkpoints itself between model steps; a stopped Run that holds a checkpoint can
 be continued as a new Run, its successor (`program/resume!`, the `run_resume` op). The

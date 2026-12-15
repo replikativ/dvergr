@@ -89,7 +89,15 @@
         withdraw (spindel/on-joined task #(some-> @reply* (deliver [nil (ex-info "The room's owner is closed"
                                                                                  {:type ::closed})])))]
     (try
-      (spindel/append! control {:f f :reply reply :claim claim})
+      ;; A queued append can still be refused. Only the owner can answer
+      ;; an accepted request, but a refusal must settle the same promise.
+      (spindel/on-receipt
+       (spindel/submit! control {:f f :reply reply :claim claim})
+       (fn [status failed?]
+         (when (or failed? (not= :accepted status))
+           (deliver reply [nil (if failed? status
+                                   (ex-info "Room spawn refused"
+                                            {:type ::spawn-refused :status status}))]))))
       (let [[h t] (try @reply
                        (catch InterruptedException e
                          ;; interrupted while waiting (a no-inline caller waits

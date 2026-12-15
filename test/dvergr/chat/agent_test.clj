@@ -1,5 +1,6 @@
 (ns dvergr.chat.agent-test
-  (:require [clojure.string :as str]
+  (:require [clojure.java.io :as io]
+            [clojure.string :as str]
             [clojure.test :refer [deftest is testing]]
             [dvergr.chat.agent :as agent]
             [dvergr.chat.context :as chat-ctx]
@@ -7,8 +8,13 @@
             [dvergr.chat.accounting :as accounting]
             [datahike.api :as dh]
             [dvergr.tools :as tools]
+            [dvergr.tools.llm-call :as llm-call]
+            [dvergr.model.provider :as provider]
             [dvergr.model.registry :as model-registry]
             [dvergr.model.chat :as model-chat]
+            [dvergr.room.effect :as effect]
+            [dvergr.room.program :as program]
+            [dvergr.room.sci-speaker :as speaker]
             [dvergr.runtime.ctx :as runtime]
             [org.replikativ.spindel.core :as spindel]))
 
@@ -102,6 +108,20 @@
         (is (= {:input-tokens 10 :output-tokens 2} (:by-type (chat-ctx/get-budget ctx)))))
       (finally (close-chat! ctx)))))
 
+(deftest tool-usage-preserves-uncertainty
+  (doseq [result [{:usage {:input-tokens 0 :output-tokens 0} :usage-forfeited nil}
+                  {:usage {:input-tokens 10 :output-tokens 2} :usage-incomplete? true}
+                  :lost]]
+    (let [ctx (make-chat "uncertain tool")]
+      (try
+        (with-redefs [model-chat/chat (fn [& _]
+                                        (if (= :lost result) (throw (ex-info "lost" {})) result))]
+          (let [reply (llm-call/cheap-llm-call "question" "" {:model "gpt-5.6-luna"})]
+            (is (true? (:usage-incomplete? reply)))
+            (llm-call/account-response! ctx reply)
+            (is (= #{:input-tokens :output-tokens} (:unreported-types (chat-ctx/get-budget ctx))))))
+        (finally (close-chat! ctx))))))
+
 (deftest response-execution-id-determines-the-charge
   (let [ctx (make-chat "execution identity")
         old "accounts/fireworks/models/kimi-k2p5"
@@ -191,10 +211,7 @@
       (finally
         (close-chat! ctx)))))
 
-(defn- scripted-turns!
-  "Runs `ctx`'s turns against `responses` in order (a tool call executes as a
-   success), returning each turn's outcome."
-  [ctx responses & {:keys [run-id] :or {run-id (random-uuid)}}]
+(defn- with-scripted-steps! [ctx responses run-id drive]
   (let [left (atom (vec responses))]
     (with-redefs [agent/messages->api-format (fn [messages _ _] messages)
                   model-chat/chat (fn [& _]
@@ -204,17 +221,79 @@
                   tools/execute (fn [_ _ _]
                                   {:type :success :content "written"
                                    :authorization {:decision :authorized :sources #{:test}}})]
-      (mapv (fn [turn]
-              (agent/run-agent-turn! ctx {:provider :test :model "stub" :tools {}
-                                          :auto-compact? false :turn-number turn
-                                          :run-id run-id}))
-            (range (count responses))))))
+      (drive (fn [turn]
+               (agent/run-agent-turn! ctx {:provider :test :model "stub" :tools {}
+                                           :auto-compact? false :turn-number turn
+                                           :run-id run-id}))))))
+
+(defn- scripted-turns!
+  "Drive the scripted exchanges directly, including any steps after a stop."
+  [ctx responses & {:keys [run-id] :or {run-id (random-uuid)}}]
+  (with-scripted-steps! ctx responses run-id #(mapv % (range (count responses)))))
 
 (defn- acting
   "A reply that calls a tool; `n` keeps calls distinct (the doom-loop guard
    ends a turn that repeats one)."
   [n]
   (assoc (response "") :tool-calls [{:id (str "call-" n) :name "fixture" :input {:n n}}]))
+
+(defn- speaker-grant [ctx id limit exchange]
+  (let [activity (volatile! {})
+        {:keys [invoke request!]} (speaker/supervisor ctx id limit
+                                                      (fn [step]
+                                                        (binding [agent/*run-activity* activity]
+                                                          (exchange step))))]
+    {:room :example :actor :speaker :operations {:exchange {:invoke invoke} :request {:invoke request!}}}))
+
+(deftest room-speaker-drives-the-turn-harness
+  (let [source (slurp (io/resource "dvergr/room/examples/speaker.sci"))
+        repeated (acting 1)]
+    (doseq [[mode limit responses expected steps]
+            [[:advance 2 [(acting 1) (response "verified")] :complete [0 1]]
+             [:advance 1 [(acting 1) (response "unreachable")] :step-limit [0]]
+             [:pause 2 [(response "unreachable")] :paused []]
+             [:pause-after-tool 2 [(acting 1) (response "unreachable")] :paused [0]]
+             [:advance 4 [repeated repeated repeated (response "unreachable")]
+              outcome/repeated-tool-call [0 1 2]]]]
+      (let [ctx (make-chat "room speaker")
+            id (random-uuid)
+            run-id (random-uuid)
+            calls (atom [])]
+        (try
+          (chat-ctx/add-message! ctx {:role :user :content "check"})
+          (with-scripted-steps! ctx responses run-id
+            (fn [exchange]
+              (let [signal (promise)
+                    grant (speaker-grant ctx id limit
+                                         (fn [step]
+                                           (swap! calls conj step)
+                                           (let [result (exchange step)]
+                                             (when (= :pause-after-tool mode)
+                                               (reset! @signal :pause))
+                                             result)))
+                    invoke (get-in grant [:operations :exchange :invoke])
+                    initial (if (= :pause-after-tool mode) :advance mode)
+                    {:keys [world preference events task]}
+                    (program/open! {:source source :preference initial :grant grant})]
+                (try
+                  (deliver signal preference)
+                  (is (thrown? Exception (invoke [run-id 0])))
+                  (is (thrown? Exception (invoke [id 1])))
+                  (dotimes [_ (inc limit)] (spindel/append! events id))
+                  (spindel/close! events)
+                  (is (= expected (spindel/value task 10000 ::timeout)))
+                  (when (seq steps)
+                    (is (thrown? Exception (invoke [id 0]))))
+                  (when (not= :paused expected)
+                    (is (thrown? Exception (invoke [id (count steps)]))))
+                  (is (= steps @calls))
+                  (finally (effect/close! world))))))
+          (let [messages (chat-ctx/get-messages ctx)]
+            (is (= (count (filter (comp seq :tool-calls) (take (count steps) responses)))
+                   (count (filter #(= :tool-result (:message/role %)) messages))))
+            (when (= :complete expected)
+              (is (= "verified" (:message/content (last messages))))))
+          (finally (close-chat! ctx)))))))
 
 (defn- called
   "An assistant message calling `code` and its tool result."
@@ -382,4 +461,85 @@
                           @(:db-conn ctx) (:chat-id ctx)))))
         ;; Reading an old identity still uses its stored rate, never a successor's.
         (is (= 600 (accounting/calculate-cost :input-tokens 1000 {:model old}))))
+      (finally (close-chat! ctx)))))
+
+(deftest summary-routing-respects-the-turn-provider
+  (with-redefs [model-registry/resolve-alias #(if (= % "short") "other" %)
+                model-registry/get-default (constantly "other")
+                model-registry/get-model (fn [id] (get {"other" {:provider :paid}
+                                                        "local" {:provider :subscription}} id))]
+    (let [turn {:model "local" :provider :subscription}
+          other {:model "other" :provider :paid}]
+      (is (= turn (agent/summary-route turn nil)))
+      (is (= turn (agent/summary-route (dissoc turn :provider) nil)))
+      (is (= other (agent/summary-route turn "short")))
+      (is (= other (agent/summary-route {:model "large" :provider :paid} nil))))))
+
+(deftest context-limit-stops-before-dispatch
+  (let [ctx (make-chat "context admission")
+        calls (atom [])
+        opts {:provider :test :model "mock" :tools {}}
+        msg (fn [role n] {:message/id (random-uuid) :message/content "fixture"
+                          :message/role role :message/tokens n})
+        history [(msg :system 10) (msg :user 200) (msg :user 10) (msg :user 10)]
+        chat (assoc ctx :db-conn nil :durable? false)]
+    (try
+      (with-redefs [agent/turn-window (constantly 100)
+                    agent/messages->api-format (fn [messages _ _] messages)
+                    model-chat/chat (fn [_ opts]
+                                      (swap! calls conj (if (:on-text opts) :candidate :summary))
+                                      (response "ok"))]
+        (doseq [[messages options]
+                [[(assoc-in history [1 :message/important?] true) opts]
+                 [history (assoc opts :auto-compact? false)]
+                 [[(msg :system 100)] (assoc opts :system-suffix "note")]
+                 [[(msg :user 91)] (assoc opts :model-opts {:max-tokens 10})]
+                 [[(msg :user 99)] (assoc opts :tools {"read" {:name "read" :parameters {}}})]]]
+          (chat-ctx/replace-messages! chat messages)
+          (is (= outcome/context-limit (agent/run-agent-turn! chat options)))
+          (is (= messages (chat-ctx/get-messages chat))))
+        (chat-ctx/replace-messages! chat [(msg :user 1)])
+        (with-redefs [agent/messages->api-format (fn [& _] [{:arguments (apply str (repeat 401 "x"))}])]
+          (is (= outcome/context-limit (agent/run-agent-turn! chat opts))))
+        (is (empty? @calls))
+        (is (= :context-limit (outcome/error-stop-reason (outcome/as-error outcome/context-limit))))
+        (is (not (outcome/stopped? (assoc outcome/context-limit :extra true))))
+        (chat-ctx/replace-messages! chat [(msg :user 100)])
+        (is (= :complete (agent/run-agent-turn! chat opts)))
+        (is (= [:candidate] @calls))
+        (reset! calls [])
+        (chat-ctx/replace-messages! chat history)
+        (let [entries (atom 0)]
+          (with-redefs [model-chat/chat (fn [_ _]
+                                          (provider/before-dispatch!)
+                                          (throw (ex-info "Unexpected summary transport" {})))]
+            (is (= :cancelled (agent/run-agent-turn!
+                               chat (assoc opts :before-dispatch
+                                           #(do (swap! entries inc)
+                                                (throw (java.util.concurrent.CancellationException.)))))))
+            (is (= 1 @entries))
+            (is (= history (chat-ctx/get-messages chat)))))
+        (is (= :complete (agent/run-agent-turn! chat opts)))
+        (is (= [:summary :candidate] @calls))
+        (chat-ctx/replace-messages! chat history)
+        (with-redefs [model-chat/chat (fn [_ _]
+                                        (chat-ctx/add-message! chat {:role :user :content "steer" :tokens 120})
+                                        (response "ok"))]
+          (is (= outcome/context-limit (agent/run-agent-turn! chat opts)))
+          (is (some #(= "steer" (:message/content %)) (chat-ctx/get-messages chat)))))
+      (finally (close-chat! ctx)))))
+
+(deftest a-pinned-summary-route-survives-turn-admission
+  (let [ctx (make-chat "pinned compaction")
+        route {:model "candidate" :provider :custom}
+        actual (atom nil)]
+    (try
+      (with-redefs [agent/summary-route (fn [& _] (throw (ex-info "unexpected second resolution" {})))
+                    agent/messages->api-format (fn [messages _ _] messages)
+                    dvergr.chat.compaction/maybe-compact!
+                    (fn [_ & {:as opts}] (reset! actual (select-keys opts [:model :provider])))
+                    model-chat/chat (fn [& _] (response "done"))]
+        (chat-ctx/add-message! ctx {:role :user :content "hi"})
+        (is (= :complete (agent/run-agent-turn! ctx (assoc route :summary-route route :tools {} :turn-number 0))))
+        (is (= route @actual)))
       (finally (close-chat! ctx)))))

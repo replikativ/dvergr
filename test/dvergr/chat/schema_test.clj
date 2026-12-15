@@ -23,6 +23,7 @@
 
 (deftest older-chat-schema-is-upgraded-without-reasserting-installed-attributes
   (let [cfg {:store {:backend :memory :id (random-uuid)} :schema-flexibility :write}
+        old-message-id (random-uuid)
         old-chat-id {:db/ident :chat/id
                      :db/valueType :db.type/uuid
                      :db/cardinality :db.cardinality/one
@@ -31,13 +32,18 @@
     (d/create-database cfg)
     (let [conn (d/connect cfg)]
       (try
-        (d/transact conn [old-chat-id])
+        (d/transact conn [old-chat-id (first (filter #(= :message/id (:db/ident %)) schema/message-schema))])
+        (d/transact conn [{:message/id old-message-id}])
         (schema/ensure-full-schema! conn)
         (let [db @conn
               before (d/commit-id db)]
           (is (= (some #(when (= :chat/id (:db/ident %)) (:db/doc %)) schema/full-schema)
                  (:db/doc (d/entity db :chat/id))))
           (is (some? (d/entity db :message/id)))
+          (is (some? (d/entity db :message/write-id)))
+          (let [legacy (d/entity db [:message/id old-message-id])]
+            (is (= old-message-id (:message/id legacy)))
+            (is (nil? (:message/write-id legacy))))
           (schema/install-schema! conn)
           (is (= before (d/commit-id @conn))))
         (finally

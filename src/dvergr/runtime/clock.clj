@@ -40,16 +40,28 @@
         ticker (spawn #(spindel/task
                         (loop []
                           (spindel/sleep (ms-to-next-minute))
-                          (spindel/append! ticks (minute-now))
-                          (recur))))]
+                          (when (spindel/append! ticks (minute-now))
+                            (recur)))))]
     (->Clock ticks start ticker)))
 
 (defn set-now!
   "Append a tick for `d` (a `java.util.Date`) now, ahead of the ticker: tests
    and manual nudges drive the due-check to an arbitrary minute. Host only."
   [clock ^java.util.Date d]
-  (spindel/append! (:ticks clock) d)
-  d)
+  (host/refuse-in-body! "clock/set-now!" {})
+  (let [ticks (:ticks clock)
+        ;; A task ticker parks at capacity. A manual host nudge instead
+        ;; reports refusal so its caller can decide whether to retry.
+        status (if (spindel/processing-world)
+                 (spindel/offer! ticks d)
+                 (let [reply (promise)]
+                   (spindel/on-receipt (spindel/submit! ticks d)
+                                       (fn [result _] (deliver reply result)))
+                   @reply))]
+    (when (instance? Throwable status) (throw status))
+    (when-not (= :accepted status)
+      (throw (ex-info "Clock tick refused" {:type ::tick-refused :status status})))
+    d))
 
 (defn tick!
   "Append a tick for the current minute now. Host only."

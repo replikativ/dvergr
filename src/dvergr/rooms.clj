@@ -26,7 +26,6 @@
             [dvergr.runtime.ctx :as rctx]
             [org.replikativ.spindel.core :as spindel]
             [dvergr.agent.run :as agent-run]
-            [dvergr.chat.schema :as chat-schema]
             [taoensso.telemere :as tel]
             [dvergr.resource.recovery :as recovery]))
 
@@ -47,22 +46,46 @@
 ;; Room CRUD
 ;; ============================================================================
 
+(defn- registration-spec
+  "Map a control row to the same fields used by create-room!. Preserve
+   absent metadata on legacy rows until an explicit registration."
+  [{:room/keys [slug name type parent-slug telegram-chat-id agent-ids]}]
+  {:slug slug :title name :type type :parent-id (rstore/slug->room-id parent-slug)
+   :telegram-chat-id telegram-chat-id :agent-ids (seq agent-ids)})
+
+(defn- room-options
+  [{:keys [slug title type parent-id telegram-chat-id agent-ids]} ctx store]
+  {:id (rstore/slug->room-id slug) :slug slug :title (or title slug)
+   :parent-id parent-id :ctx ctx :store store
+   :meta (cond-> {:chat-id (srooms/msgs-chat-id slug)}
+           type (assoc :type type)
+           agent-ids (assoc :agent-ids (set agent-ids))
+           telegram-chat-id (assoc :telegram-chat-id telegram-chat-id))})
+
+(defn- reconcile-orphans! [{:keys [slug id store]}]
+  ;; Use the same connection that was prepared for admission. A failure
+  ;; leaves this room unloaded. A later hydration can retry both steps.
+  (schema/close-orphaned-tool-calls! (:conn store))
+  (let [orphans (agent-run/reconcile-orphaned-runs! {:id id :store store})]
+    (when (seq orphans)
+      (tel/log! {:level :info :id :rooms/orphaned-runs
+                 :data {:slug slug :runs (count orphans)}}
+                "Failed Runs the previous process left running"))))
+
 (defn- register-live-room!
-  [{:keys [title slug type telegram-chat-id agent-ids parent-id]} room-ctx]
-  (let [store (when room-ctx (room-store room-ctx slug))]
-    (when-not store
-      (throw (ex-info (str "Room " slug " has no "
-                           (if room-ctx "messages store" "execution context") " after provisioning")
-                      {:slug slug :room-ctx? (some? room-ctx)})))
-    (tel/log! {:id :rooms/created :data {:slug slug}} "Room created")
-    (let [room (d/make-room {:id (rstore/slug->room-id slug) :slug slug :title (or title slug)
-                             :parent-id parent-id :ctx room-ctx :store store
-                             :meta (cond-> {:type (or type :internal) :chat-id (srooms/msgs-chat-id slug)
-                                            :agent-ids (set agent-ids)}
-                                     telegram-chat-id (assoc :telegram-chat-id telegram-chat-id))})]
-      (doseq [aid (seq agent-ids)]
-        (discourse-join! room aid))
-      room)))
+  [{:keys [slug type agent-ids] :as spec} room-ctx store]
+  (when-not store
+    (throw (ex-info (str "Room " slug " has no "
+                         (if room-ctx "messages store" "execution context") " after provisioning")
+                    {:slug slug :room-ctx? (some? room-ctx)})))
+  (tel/log! {:id :rooms/created :data {:slug slug}} "Room created")
+  ;; Creation and targeted registration supply explicit defaults and join
+  ;; participants. Boot hydration only reconstructs what was stored.
+  (let [spec (assoc spec :type (or type :internal) :agent-ids (or agent-ids #{}))
+        room (d/make-room (room-options spec room-ctx store))]
+    (doseq [aid (seq agent-ids)]
+      (discourse-join! room aid))
+    room))
 
 ;; Process-native constructor coordination, never forkable application state.
 (defonce ^:private prepared-registration-lock (Object.))
@@ -108,6 +131,12 @@
                                 (identical? ctx (srooms/room-ctx-for room-id))
                                 (identical? conn (:conn (srooms/default-workspace current room-id)))))))))))))
 
+(defn- check-registration! [options operation]
+  (when-not (and (map? options) (every? #{:repository-profiles} (keys options)))
+    (throw (ex-info "Invalid host registration options" {:type ::invalid-registration-options})))
+  (when (spindel/in-run?)
+    (throw (ex-info (str operation " runs on a host thread") {:type ::requires-host}))))
+
 (defn register-prepared-room!
   "HOST ONLY: register ONE already-prepared persistent Room, without provisioning
    or rewriting control metadata. Returns its live Room. Reuses only an exact
@@ -120,10 +149,7 @@
    transport/authorization or migration API."
   ([room-id] (register-prepared-room! room-id {}))
   ([room-id options]
-   (when-not (and (map? options) (every? #{:repository-profiles} (keys options)))
-     (throw (ex-info "Invalid host registration options" {:type ::invalid-registration-options})))
-   (when (spindel/in-run?)
-     (throw (ex-info "Prepared Room registration runs on a host thread" {:type ::requires-host})))
+   (check-registration! options "Prepared Room registration")
    (when-not (uuid? room-id) (throw (ex-info "Persistent Room UUID required" {:type ::invalid-room-id})))
    (locking prepared-registration-lock
      (let [control @(sdb/get-conn)
@@ -158,20 +184,23 @@
        (if-let [existing (rreg/lookup id)]
          (if (same? existing) (srooms/bind-runtime-room! room-id existing)
              (throw (ex-info "Another Room incarnation is already registered" {:type ::foreign-registration :room/id room-id})))
-         (try
-           (let [room (register-live-room!
-                       {:slug slug :title (:room/name row) :type (:room/type row)
-                        :parent-id (some-> (:room/parent-slug row) rstore/slug->room-id)
-                        :telegram-chat-id (:room/telegram-chat-id row) :agent-ids (:room/agent-ids row)} ctx)]
-             (when-not (and (same? room) (identical? room (rreg/lookup id))
-                            (identical? ctx (srooms/room-ctx-for room-id)))
-               (throw (ex-info "Room registration did not preserve its canonical owner" {:type ::registration-mismatch})))
-             (srooms/bind-runtime-room! room-id room))
-           (catch Throwable error
-             (let [held (srooms/retain-room-registration-failure! room-id ctx error)]
-               (try (agent-run/close-room-admission! {:id id :ctx ctx})
-                    (catch Throwable fence-error (.addSuppressed held fence-error)))
-               (throw held)))))))))
+         ;; Before starting construction, recovery can safely be retried.
+         ;; Never reconcile an already live incarnation.
+         (let [store (room-store ctx slug)]
+           (when-not (identical? conn (:conn store))
+             (throw (ex-info "Prepared store changed" {:type ::invalid-messages :room/id room-id})))
+           (reconcile-orphans! {:id id :slug slug :store store})
+           (try
+             (let [room (register-live-room! (registration-spec row) ctx store)]
+               (when-not (and (same? room) (identical? room (rreg/lookup id))
+                              (identical? ctx (srooms/room-ctx-for room-id)))
+                 (throw (ex-info "Room registration did not preserve its canonical owner" {:type ::registration-mismatch})))
+               (srooms/bind-runtime-room! room-id room))
+             (catch Throwable error
+               (let [held (srooms/retain-room-registration-failure! room-id ctx error)]
+                 (try (agent-run/close-room-admission! {:id id :ctx ctx})
+                      (catch Throwable fence-error (.addSuppressed held fence-error)))
+                 (throw held))))))))))
 
 (defn create-room!
   "Create a new room: Datahike entity AND discourse.Room registration.
@@ -243,9 +272,13 @@
                                     "Room provisioning failed")
                           (throw (ex-info (str "Room " slug " could not be provisioned: " (ex-message t))
                                           {:slug slug :repo-source repo-source} t))))
-          room-ctx (:room-ctx prov)]
+          room-ctx (:room-ctx prov)
+          store (when room-ctx (room-store room-ctx slug))
+          id (rstore/slug->room-id slug)]
+      (when (and (:existing? prov) store (not (rreg/lookup id)))
+        (reconcile-orphans! {:id id :slug slug :store store}))
       (register-live-room! {:slug slug :title title :type type :parent-id parent-kw
-                            :telegram-chat-id telegram-chat-id :agent-ids agent-ids} room-ctx))
+                            :telegram-chat-id telegram-chat-id :agent-ids agent-ids} room-ctx store))
     (rstore/slug->room-id slug)))
 
 (defn- discard-forks!
@@ -331,87 +364,45 @@
         (keep (fn [[id ctx]] (some-> (srooms/room-msgs-conn ctx id) datahike-store/make rstore/-ledger-id)))
         (srooms/room-contexts)))
 
+(defn- prepared-context!
+  "Hydration must never substitute a daemon world for the room's own world."
+  [{:room/keys [slug name]} options]
+  (let [ctx (:room-ctx (srooms/provision-room! {:slug slug :name name}))
+        room-id (:room/id (sdb/room-by-slug slug))
+        canonical (srooms/room-ctx-for room-id)]
+    (when-not (and ctx (identical? ctx canonical) (rctx/world-token ctx))
+      (throw (ex-info "Canonical prepared Room context required"
+                      {:type ::not-prepared :room/id room-id})))
+    (when-not (registration-ready? @(sdb/get-conn) room-id options)
+      (throw (ex-info "Persistent Room is not ready for registration"
+                      {:type ::not-ready :room/id room-id})))
+    ctx))
+
+(defn- hydrate-one! [{:room/keys [slug] :as row} options]
+  (when-not (rreg/lookup (rstore/slug->room-id slug))
+    (try
+      (let [ctx (prepared-context! row options)
+            store (or (room-store ctx slug)
+                      (throw (ex-info "Room messages store is unavailable" {:slug slug})))
+            opts (room-options (registration-spec row) ctx store)]
+        (reconcile-orphans! opts)
+        (d/make-room opts))
+      (catch Throwable t
+        (tel/log! {:level :error :id :rooms/not-loaded
+                   :data {:slug slug :error (ex-message t)}}
+                  "Room not loaded during hydration")))))
+
 (defn hydrate-registry!
-  "For each room in the system-db registry (RF5 S4), build a discourse.Room
-   backed by its OWN per-room messages store and register it. Idempotent —
-   re-running just refreshes registry entries. Call once at daemon startup,
-   AFTER `srooms/hydrate-rooms!` has rebuilt each room's world + systems.
-   Host only."
+  "Register missing discourse Rooms after srooms/hydrate-rooms! restores
+   each room's world and systems. Existing live incarnations are left alone.
+   Host only, at daemon startup."
   ([] (hydrate-registry! {}))
   ([options]
-   (when-not (and (map? options) (every? #{:repository-profiles} (keys options)))
-     (throw (ex-info "Invalid host registration options" {:type ::invalid-registration-options})))
-   (when (spindel/in-run?)
-     (throw (ex-info "Room hydration runs on a host thread" {:type ::requires-host})))
-   (do
-     (let [rooms (sdb/all-rooms)]
-       (doseq [{:room/keys [slug name type telegram-chat-id agent-ids parent-slug]} rooms]
-         (let [id (rstore/slug->room-id slug)]
-           (when-not (rreg/lookup id)
-            ;; Ensure the room's systems (msgs/KB/repo) exist on its OWN ctx
-            ;; (idempotent — returns the existing room-ctx for hydrated rooms).
-            ;; A room whose hydration failed stays unloaded: a stand-in on the
-            ;; daemon ctx without its messages store would register, run and
-            ;; lose everything it was told.
-             (let [[prov error] (try
-                                  (let [prepared (srooms/provision-room! {:slug slug :name name})
-                                        room-id (:room/id (sdb/room-by-slug slug))
-                                        prepared-ctx (:room-ctx prepared)
-                                        canonical (srooms/room-ctx-for room-id)]
-                                    (when-not (and prepared-ctx (identical? prepared-ctx canonical)
-                                                   (rctx/world-token prepared-ctx))
-                                      (throw (ex-info "Canonical prepared Room context required"
-                                                      {:type ::not-prepared :room/id room-id})))
-                                    (when-not (registration-ready? @(sdb/get-conn) room-id options)
-                                      (throw (ex-info "Persistent Room is not ready for registration"
-                                                      {:type ::not-ready :room/id room-id})))
-                                    [prepared nil])
-                                  (catch Throwable t [nil t]))
-                   room-ctx (:room-ctx prov)
-                   store    (when room-ctx
-                              (room-store room-ctx slug))]
-               (if-not store
-                 (tel/log! {:level :error :id :rooms/not-loaded
-                            :data {:slug slug :error (some-> error ex-message)
-                                   :room-ctx? (some? room-ctx)}}
-                           "Room not loaded: its context or messages store is unavailable")
-                 ;; what the previous daemon left running has no owner now:
-                 ;; mark it before the Room is built and admits new work
-                 (let [_ (try (some-> (srooms/msgs-conn-for-slug room-ctx slug)
-                                      (chat-schema/close-orphaned-tool-calls!))
-                              (catch Throwable t
-                                (tel/log! {:level :warn :id :rooms/reconcile-tool-calls-failed
-                                           :data {:slug slug :error (ex-message t)}}
-                                          "Could not close orphaned tool calls")))
-                       orphans (try (agent-run/reconcile-orphaned-runs! {:id id :store store})
-                                    (catch Throwable t
-                                      (tel/log! {:level :warn :id :rooms/reconcile-failed
-                                                 :data {:slug slug :error (ex-message t)}}
-                                                "Could not reconcile orphaned Runs")
-                                      []))]
-                   (when (seq orphans)
-                     (tel/log! {:level :info :id :rooms/orphaned-runs
-                                :data {:slug slug :runs (count orphans)}}
-                               "Failed Runs the previous process left running"))
-                   (try
-                     (d/make-room {:id        id
-                                   :slug      slug
-                                   :title     (or name slug)
-                                   :parent-id (some-> parent-slug rstore/slug->room-id)
-                                   :ctx       room-ctx
-                                   :store     store
-                                   :meta      (cond-> {:chat-id (srooms/msgs-chat-id slug)}
-                                                type             (assoc :type type)
-                                                (seq agent-ids)  (assoc :agent-ids (set agent-ids))
-                                                telegram-chat-id (assoc :telegram-chat-id telegram-chat-id))})
-                     (catch Throwable t
-                                   ;; its ledger did not recover: not admitted
-                       (tel/log! {:level :error :id :rooms/not-loaded
-                                  :data {:slug slug :error (ex-message t)}}
-                                 "Room not loaded: its ledger did not recover")))
-                   nil))))))
-       (tel/log! {:id :rooms/registry-hydrated :data {:count (count rooms)}}
-                 "Hydrated room registry")))))
+   (check-registration! options "Room hydration")
+   (let [rooms (sdb/all-rooms)]
+     (doseq [row rooms] (hydrate-one! row options))
+     (tel/log! {:id :rooms/registry-hydrated :data {:count (count rooms)}}
+               "Hydrated room registry"))))
 
 (defn get-room-by-slug
   "Registry row for `slug` from system-db (RF5 S4), or nil."

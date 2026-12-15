@@ -135,11 +135,12 @@
    `before` and `after` (optional) run before the summary is made and once it
    is accounted; `policy` is the agent's attention policy, `on-room` is given
    the Room before the ask, `redefs` more `with-redefs-fn` bindings. Returns
-   `{:budget :exhausted :run}`: the chat's budget, the agents the turn loop
+   `{:budget :exhausted :run :route}`: the chat's budget, the agents the turn loop
    said were out of money and the stored Run of the ask."
-  [id turn-fn {:keys [before after policy on-room redefs]}]
+  [id turn-fn {:keys [before after policy on-room redefs auto? pause?] :or {auto? true}}]
   (let [room (d/make-room {:id id :ctx (ctx/world) :store (memory/make)})
         seen-ctx (atom nil)
+        route (atom nil)
         exhausted (atom [])]
     (try
       (registry/ensure-models-loaded!)
@@ -147,7 +148,8 @@
       (with-redefs-fn
         (merge {#'compaction/should-compact? (constantly true)
                 #'compaction/maybe-compact!
-                (fn [chat-ctx & {:keys [model on-response]}]
+                (fn [chat-ctx & {:keys [model provider context-window on-response]}]
+                  (reset! route [model provider context-window])
                   (reset! seen-ctx chat-ctx)
                   (when before (before))
                   (compaction/summarize-messages [] {:model model :provider :anthropic
@@ -163,17 +165,28 @@
                           (cond-> {:id :racer
                                    :spec {:provider :mock :model "mock" :system-prompt "work"}
                                    :budget {:dollars 0.01}
-                                   :compaction {:auto? true :strategy :race-with-turn :model (:id summarizer)}
+                                   :compaction {:auto? auto? :strategy :race-with-turn :model (:id summarizer)}
                                    :run-turn-fn turn-fn}
                             policy (assoc :attention-policy policy)))))
           (when on-room (on-room room))
-          (ask-and-wait room :racer 10000)
+          (if pause?
+            (let [finished (promise)
+                  msg (d/message :human :racer "go")]
+              (try
+                (run/watch-runs! (:id msg)
+                                 (fn [{:keys [type run]}]
+                                   (when (and (= type :run/finished) (= (:id msg) (:run/trigger run)))
+                                     (deliver finished true))))
+                (d/post! room msg)
+                (is (true? (deref finished 10000 false)))
+                (finally (run/unwatch-runs! (:id msg)))))
+            (ask-and-wait room :racer 10000))
           ;; the Run ends once its reply is posted
           (let [deadline (+ (System/currentTimeMillis) 10000)]
             (while (and (seq (run/active-runs (:id room))) (< (System/currentTimeMillis) deadline))
               (Thread/sleep 5)))))
-      {:budget (some-> @seen-ctx cc/get-budget) :exhausted @exhausted
-       :run (first (run/runs room))}
+      {:route @route :budget (some-> @seen-ctx cc/get-budget) :exhausted @exhausted
+       :messages (d/messages room) :run (first (run/runs room))}
       (finally
         (d/close-room! room)
         (registry/unregister-model! (:id summarizer))))))
@@ -182,7 +195,8 @@
   (testing "a summary landing while the turn runs ends the turn loop at its next check"
     (let [calls (atom 0)
           summarized (promise)
-          {:keys [budget exhausted]}
+          threshold (atom nil)
+          {:keys [budget exhausted route]}
           (racing-run :race-budget-1
                       (fn [chat-ctx _]
                         ;; the first turn wants another, once the summary is in
@@ -190,7 +204,14 @@
                           (when (= 1 n) (deref summarized 5000 nil))
                           (cc/add-message! chat-ctx {:role :assistant :content "working"})
                           (if (= 1 n) :continue :complete)))
-                      {:after #(deliver summarized true)})]
+                      {:after #(deliver summarized true)
+                       :redefs {#'registry/context-window (constantly 32100)
+                                #'compaction/should-compact?
+                                (fn [_ & {:keys [context-window]}]
+                                  (reset! threshold context-window)
+                                  true)}})]
+      (is (< 0 @threshold 32100) "reserve request overhead before racing")
+      (is (= [(:id summarizer) :anthropic @threshold] route))
       (is (= 20000 (:used budget)) "the summary's spend is the chat's")
       (is (= 20000 (get-in budget [:by-model (:id summarizer) :used])) "under its own model")
       (is (= 1 @calls) "no further turn once the summary spent what was left")
@@ -321,3 +342,70 @@
                                            :tools {} :auto-compact? true}))
           (is (zero? @summaries))))
       (finally (spindel/release-world! w)))))
+
+(deftest racing-compaction-honors-disabled-policy
+  (let [calls (atom 0)
+        result (racing-run :race-disabled
+                           (fn [chat _]
+                             (swap! calls inc)
+                             (cc/add-message! chat {:role :assistant :content "done"})
+                             :complete)
+                           {:auto? false})]
+    (is (= 1 @calls))
+    (is (nil? (:route result)))))
+
+(deftest overflowing-candidate-cannot-race-its-own-summary
+  (let [modes (atom [])
+        result (racing-run :race-window
+                           (fn [chat opts]
+                             (swap! modes conj (:auto-compact? opts))
+                             (cc/add-message! chat {:role :assistant :content "done"})
+                             :complete)
+                           {:redefs {#'registry/context-window (constantly 1)}})]
+    (is (= [true] @modes))
+    (is (nil? (:route result)))))
+
+(deftest later-overflow-joins-and-rechecks-the-racing-summary
+  (doseq [fits-after? [false true]]
+    (let [overflow (promise)
+          finished (promise)
+          capacities (atom 0)
+          modes (atom [])
+          summaries (atom 0)
+          result
+          (racing-run
+           :race-later-overflow
+           (fn [chat opts]
+             (swap! modes conj [(:auto-compact? opts) (realized? finished)])
+             (if (zero? (:turn-number opts))
+               :continue
+               (do (cc/add-message! chat {:role :assistant :content "done"})
+                   :complete)))
+           {:redefs
+            {#'chat-agent/racing-capacity
+             (fn [& _]
+               (case (swap! capacities inc)
+                 1 500
+                 2 (do (deliver overflow true) nil)
+                 (when (and (realized? finished) fits-after?) 500)))
+             #'compaction/maybe-compact!
+             (fn [& _]
+               (swap! summaries inc)
+               (when (deref overflow 5000 nil) (deliver finished true)))}})]
+      (is (= :completed (get-in result [:run :run/status])))
+      (is (= 1 @summaries))
+      (is (= 3 @capacities))
+      (is (= [[false false] [(not fits-after?) true]] @modes)))))
+
+(deftest a-late-summary-charge-cannot-publish-a-paused-exchange
+  (let [paused (promise)
+        {:keys [run messages exhausted]}
+        (racing-run :paused-summary
+                    (fn [chat _]
+                      (cc/add-message! chat {:role :assistant :content "intermediate"})
+                      (deliver paused true)
+                      ::llm/paused)
+                    {:pause? true :before #(deref paused 5000 nil)})]
+    (is (= [:racer] exhausted))
+    (is (= [:waiting :budget-exhausted] [(:run/status run) (:run/reason run)]))
+    (is (not-any? #(= "intermediate" (:content %)) messages))))

@@ -21,8 +21,7 @@
             [dvergr.tools :as tools]
             [dvergr.sandbox.workspace :as workspace]
             [datahike.api :as dh]
-            [taoensso.telemere :as tel]
-            [dvergr.model.pricing :as pricing]))
+            [taoensso.telemere :as tel]))
 
 ;; ============================================================================
 ;; Convert ChatContext messages to API format
@@ -213,22 +212,6 @@
       (tel/log! {:level :warn :id :agent/tool-call-persist-error :error e}
                 "Failed to persist tool-call result"))))
 
-(defn- account-answer!
-  "Account one model answer's usage in `chat-ctx` under `model`. A governed
-   call's settlement already paid it (`:usage-settled`): recorded and
-   counted, not charged again. Returns `{part result}`
-   (`chat-ctx/account-priced-usage!`)."
-  [chat-ctx model {:keys [usage] :as response}]
-  (chat-ctx/mark-usage-incomplete! chat-ctx usage)
-  ;; the answer's one price (`dvergr.model.pricing`): carried from its
-  ;; settlement, else priced once here; cached input (inside :input-tokens)
-  ;; and the writes kept an hour at their own rates; an unpriced model's
-  ;; usage is recorded without a price
-  (chat-ctx/account-priced-usage!
-   chat-ctx model (or (:priced response) (pricing/priced-usage model usage))
-   {:settled? (boolean (:usage-settled response)) :prompt-tokens (:input-tokens usage)
-    :parts (cond-> [] (:input-tokens usage) (conj :input) (:output-tokens usage) (conj :output))}))
-
 (defn summarizer-model
   "The model a compaction of a chat summarizes with: its `compaction-model`,
    else the registry default."
@@ -237,6 +220,23 @@
       (model-registry/get-default :compaction-model)
       "accounts/fireworks/models/minimax-m3"))
 
+(defn summary-route
+  "An explicit summary model selects its registered provider. Never switch
+   providers implicitly for a registry default. Unknown ids are validated
+   by model/chat on dispatch, after provider initialization."
+  [{:keys [model provider]} compaction-model]
+  (model-registry/ensure-models-loaded!)
+  (let [candidate (model-registry/resolve-alias model)
+        current (or provider (:provider (model-registry/get-model candidate)))
+        summary (model-registry/resolve-alias (summarizer-model compaction-model))
+        target (:provider (model-registry/get-model summary))]
+    (if (and (nil? compaction-model) candidate target (not= current target))
+      {:model candidate :provider current}
+      {:model summary :provider target})))
+
+(defn turn-window [model]
+  (or (model-registry/context-window (model-registry/resolve-alias model)) 128000))
+
 (defn summary-accounting
   "The `:on-response` of a compaction's summary (`compaction/compact!`): the
    summary is a model call of the chat, accounted in `chat-ctx` under its
@@ -244,11 +244,80 @@
    against the chat's budget whoever started the compaction."
   [chat-ctx summarizer]
   (fn [response]
-    (account-answer! chat-ctx
-                     (or (:model response) (model-registry/resolve-alias summarizer))
-                     response)))
+    (chat-ctx/account-answer! chat-ctx
+                              (or (:model response) (model-registry/resolve-alias summarizer))
+                              response)))
+
+(defn- definitions [tools]
+  (if tools (tools/tool-definitions tools) (tools/tool-definitions)))
+
+(defn- history-window [window messages {:keys [system-suffix model-opts]} schemas]
+  ;; Tool definitions carry the same schema under two provider-specific keys.
+  ;; Count it once. Only reserve an output cap the caller actually requested.
+  (- window
+     (max 0 (or (:max-tokens model-opts) 0))
+     (compaction/estimate-tokens (:system model-opts))
+     (if (and system-suffix (= :system (or (:message/role (first messages))
+                                           (:role (first messages)))))
+       (compaction/estimate-tokens (str "\n\n" system-suffix)) 0)
+     (if (seq schemas)
+       (compaction/estimate-tokens (pr-str (mapv #(dissoc % :input_schema) schemas)))
+       0)))
+
+(defn- turn-history
+  "History and usable capacity for one request, before provider formatting."
+  [chat-ctx window opts schemas]
+  (let [messages (compaction/get-active-messages chat-ctx)]
+    {:messages messages :capacity (history-window window messages opts schemas)}))
+
+(defn racing-capacity
+  "A racing summary cannot make room for a candidate already in flight.
+   Return the same history allowance used for synchronous compaction, or
+   nil when the candidate must compact synchronously."
+  [chat-ctx window opts]
+  (let [{:keys [messages capacity]} (turn-history chat-ctx window opts (definitions (:tools opts)))]
+    (when (<= (compaction/total-context-tokens messages) capacity) capacity)))
+
+(defn fits-turn? [chat-ctx window opts]
+  (some? (racing-capacity chat-ctx window opts)))
+
+(defn- protected-overflow? [messages capacity]
+  ;; Only construct compaction groups on the overflow path. Even removing
+  ;; every eligible group cannot help if the protected remainder is too big.
+  (let [total (compaction/total-context-tokens messages)]
+    (and (> total capacity)
+         (> (- total (reduce + 0 (map :tokens (compaction/select-for-compaction messages Long/MAX_VALUE))))
+            capacity))))
+
+(defn- formatted-tokens [messages]
+  ;; Provider formatting may expand stored tool arguments or insert text.
+  ;; Use a second estimate, separate from the history count, to avoid
+  ;; charging both representations. This is still a text heuristic.
+  (transduce (comp (mapcat (fn [m] (keep #(get m %) [:content :arguments :output :tool_calls])))
+                   (map #(compaction/estimate-tokens (if (string? %) % (pr-str %)))))
+             + 0 messages))
 
 (declare run-model-step!)
+
+(defn- admit-candidate! [chat-ctx {:keys [model provider system-suffix] :as opts} window schemas]
+  (let [messages (compaction/get-active-messages chat-ctx)]
+    (if (> (compaction/total-context-tokens messages)
+           (history-window window messages opts schemas))
+      outcome/context-limit
+      (let [first-msg (first messages)
+            ;; A transient note belongs only to this call. Never write it back.
+            augmented (if (and system-suffix (= :system (or (:message/role first-msg) (:role first-msg))))
+                        (update-in (vec messages) [0 (if (contains? first-msg :message/content)
+                                                       :message/content :content)]
+                                   str "\n\n" system-suffix)
+                        messages)
+            resolved (model-registry/resolve-alias model)
+            formatted (messages->api-format augmented provider resolved)]
+        ;; The suffix is already in the formatted messages.
+        (if (> (formatted-tokens formatted)
+               (history-window window messages (dissoc opts :system-suffix) schemas))
+          outcome/context-limit
+          (run-model-step! chat-ctx (assoc opts :model resolved) formatted schemas))))))
 
 (defn run-agent-turn!
   "Execute a single agent turn.
@@ -277,8 +346,9 @@
                  nil return leaves the reply untouched.
    - :auto-compact? - Enable automatic compaction (default true)
    - :compaction-model - Model for summarization
+   - :summary-route - Host-resolved model and provider pinned for a bounded Run
    - :turn-number - Current turn number (for message grouping)
-   - :before-dispatch - trusted Run hook at the candidate's transport handoff
+   - :before-dispatch - trusted Run hook at each summary or candidate transport handoff
    - :model-opts - further options of the model call, as `model.chat/chat`
                    takes them (`:parallel-tool-calls`, `:effort`, ...)
 
@@ -288,32 +358,36 @@
    - :cancelled if the turn was cancelled
    - :budget-exhausted if its compaction's summary spent the chat's budget:
      the model was not called
+   - outcome/context-limit when the estimated candidate cannot fit
    - :error if something failed"
-  [chat-ctx {:keys [provider model auto-compact? compaction-model]
+  [chat-ctx {:keys [model auto-compact? compaction-model]
              :or {auto-compact? true}
              :as opts}]
   (try
-    ;; Check for automatic compaction before turn. Its summary is a model
-    ;; call of this turn: accounted in this chat, under its own model
-    (let [summarized? (volatile! false)]
-      ;; its summary is a paid call: none is launched once the budget is spent
-      (when (and auto-compact? (not (chat-ctx/budget-exceeded? chat-ctx)))
-        (let [summarizer (summarizer-model compaction-model)
-              account! (summary-accounting chat-ctx summarizer)]
-          (compaction/maybe-compact! chat-ctx
-                                     :model summarizer
-                                     :provider (or provider :fireworks)
-                                     :context-window (or (model-registry/context-window
-                                                          (model-registry/resolve-alias model))
-                                                         128000)
-                                     :on-response
-                                     (fn [response]
-                                       (vreset! summarized? true)
-                                       (account! response)))))
-      (if (and @summarized? (chat-ctx/budget-exceeded? chat-ctx))
-        ;; the summary spent what was left: the model is not called
-        :budget-exhausted
-        (run-model-step! chat-ctx opts)))
+    (let [window (turn-window model)
+          schemas (definitions (:tools opts))
+          {before :messages capacity :capacity} (turn-history chat-ctx window opts schemas)
+          summarized? (volatile! false)]
+      (if (protected-overflow? before capacity)
+        outcome/context-limit
+        (do
+          (when (and auto-compact? (not (chat-ctx/budget-exceeded? chat-ctx)))
+            (let [{summarizer :model summary-provider :provider} (or (:summary-route opts)
+                                                                     (summary-route opts compaction-model))
+                  account! (summary-accounting chat-ctx summarizer)]
+              (binding [model-provider/*before-dispatch* (:before-dispatch opts)]
+                (compaction/maybe-compact! chat-ctx
+                                           :model summarizer
+                                           :provider summary-provider
+                                           :context-window capacity
+                                           :cancel? (:cancel? opts)
+                                           :on-response
+                                           (fn [response]
+                                             (vreset! summarized? true)
+                                             (account! response))))))
+          (if (and @summarized? (chat-ctx/budget-exceeded? chat-ctx))
+            :budget-exhausted
+            (admit-candidate! chat-ctx opts window schemas)))))
     (catch java.util.concurrent.CancellationException _
       (tel/log! {:level :info :id :agent/turn-cancelled} "Agent turn cancelled")
       :cancelled)
@@ -326,31 +400,9 @@
   "The model call of `run-agent-turn!` and what follows it: its answer
    accounted, its tool calls executed."
   [chat-ctx {:keys [provider model tools tool-ctx actor on-text turn-number cancel?
-                    system-suffix on-reply run-id model-opts before-dispatch]}]
-  (let [model (model-registry/resolve-alias model)
-          ;; Get active messages (filtered by compaction point)
-        messages (cond->> (compaction/get-active-messages chat-ctx)
-                     ;; Transient per-turn system note (e.g. the /plan-mode
-                     ;; guideline): appended to the FIRST system message for THIS
-                     ;; call ONLY — never written back to chat-ctx. Mirrors the
-                     ;; daemon's per-turn system-prompt suffix without polluting
-                     ;; the persistent conversation. Active messages carry
-                     ;; ns-qualified keys (:message/role / :message/content); be
-                     ;; robust to the plain-key shape too (tests).
-                   system-suffix
-                   (map-indexed (fn [i m]
-                                  (if (and (zero? i)
-                                           (= :system (or (:message/role m) (:role m))))
-                                    (cond
-                                      (contains? m :message/content)
-                                      (update m :message/content str "\n\n" system-suffix)
-                                      (contains? m :content)
-                                      (update m :content str "\n\n" system-suffix)
-                                      :else m)
-                                    m))))
-        api-messages (messages->api-format messages provider model)
-
-        _ (tel/log! {:level :info :id :agent/llm-call
+                    on-reply run-id model-opts before-dispatch]}
+   api-messages schemas]
+  (let [_ (tel/log! {:level :info :id :agent/llm-call
                      :data {:provider provider :model model
                             :messages (count api-messages)
                             :tools (count tools)
@@ -360,23 +412,12 @@
           ;; Call LLM using new model abstraction. :cancel? is polled
           ;; per SSE event inside model-chat/chat so Esc closes the
           ;; socket mid-stream and stops billed-token generation.
-        response (try
-                   (let [opts (merge model-opts
-                                     {:model model
-                                      :provider provider
-                                      :tools (if tools
-                                               (tools/tool-definitions tools)
-                                               (tools/tool-definitions))
-                                      :on-text (or on-text (fn [_]))
-                                      :cancel? cancel?})]
-                     (binding [model-provider/*before-dispatch* before-dispatch]
-                       (model-chat/chat api-messages opts)))
-                   (catch Throwable error
-                       ;; A failed/partial exchange can have generated
-                       ;; tokens without delivering an authoritative report.
-                     (try (chat-ctx/mark-usage-incomplete! chat-ctx nil)
-                          (catch Throwable marking (.addSuppressed error marking)))
-                     (throw error)))
+        response (binding [model-provider/*before-dispatch* before-dispatch]
+                   (model-chat/tracked-chat
+                    api-messages
+                    (merge model-opts {:model model :provider provider :tools schemas
+                                       :on-text (or on-text (fn [_])) :cancel? cancel?})
+                    #(chat-ctx/mark-usage-incomplete! chat-ctx nil)))
 
           ;; Extract from new response format
         {:keys [content tool-calls usage stop-reason reasoning]} response
@@ -411,7 +452,7 @@
           ;; Account for token usage and capture threshold warnings. A
           ;; governed call's settlement already paid it (`:usage-settled`):
           ;; recorded and counted, not charged again.
-        results (account-answer! chat-ctx model response)
+        results (chat-ctx/account-answer! chat-ctx model response)
         input-result (:input results)
         output-result (:output results)
 

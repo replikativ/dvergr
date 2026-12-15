@@ -272,6 +272,8 @@
               usage (:usage state)
               result {:content (or (:content parsed) "")
                       :tool-calls (when (seq tool-calls) tool-calls)
+                      :usage-final? (and (p/token-count? (:input_tokens usage))
+                                         (p/token-count? (:output_tokens usage)))
                       :usage {:input-tokens (or (:input_tokens usage) 0)
                               :output-tokens (or (:output_tokens usage) 0)
                               :cache-read-tokens (or (:cached_input_tokens usage) 0)
@@ -562,6 +564,8 @@
                    :stop-reason (if (seq (:tool-calls state))
                                   :tool-use
                                   :end-turn)
+                   :usage-final? (and (p/token-count? (:input_tokens usage))
+                                      (p/token-count? (:output_tokens usage)))
                    :usage {:input-tokens (or (:input_tokens usage) 0)
                            :output-tokens (or (:output_tokens usage) 0)
                            :cache-read-tokens (or (get-in usage
@@ -596,6 +600,7 @@
      :reasoning (not-empty (:reasoning state))
      :tool-calls (not-empty (:tool-calls state))
      :usage (:usage state)
+     :usage-final? (boolean (:usage-final? state))
      :stop-reason (or (:stop-reason state)
                       (if (seq (:tool-calls state)) :tool-use :end-turn))
      :model (:model state)

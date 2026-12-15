@@ -196,3 +196,22 @@
         (is (thrown? java.util.concurrent.CancellationException
                      (chat/stream-chat (provider) {:id "m"} [] {:cancel? #(deref cancelled?)})))
         (is (= 1 @calls) "cancelling the opening wait prevents a retry dispatch")))))
+
+(deftest unmetered-retries-preserve-uncertain-usage
+  (doseq [failure [:open :read :refusal]]
+    (testing (name failure)
+      (let [calls (atom 0)
+            request (fn [& _]
+                      (if (= 1 (swap! calls inc))
+                        (case failure
+                          :open (throw (HttpTimeoutException. "no headers"))
+                          :read {:status 200 :body (silent-stream (deliver (promise) true))}
+                          :refusal (throw (ex-info "rate limited" {:status 429})))
+                        {:status 200 :body (ByteArrayInputStream. (.getBytes events "UTF-8"))}))]
+        (with-redefs-fn {#'chat/calculate-backoff (constantly 0)}
+          #(with-stub-provider request
+             (fn []
+               (let [answer (chat/chat [{:role "user" :content "hi"}] {:model "m" :provider :test-stream})]
+                 (is (= 2 @calls))
+                 (is (= "ok" (:content answer)))
+                 (is (= (not= failure :refusal) (boolean (:usage-incomplete? answer))))))))))))

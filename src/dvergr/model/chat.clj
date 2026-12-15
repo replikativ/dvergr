@@ -249,7 +249,8 @@
                    (providers/get-provider! provider)
                    provider)]
     (loop [attempt 0
-           last-error nil]
+           last-error nil
+           uncertain? false]
       (when (or (host-scope/cancelled?) (and (:cancel? opts) ((:cancel? opts))))
         (throw (java.util.concurrent.CancellationException. "Model call cancelled before dispatch")))
       (if (>= attempt (:max-retries retry-config))
@@ -265,7 +266,7 @@
                            {:error e}
                            (throw e))))]
           (if (:success result)
-            (:success result)
+            (cond-> (:success result) uncertain? (assoc :usage-incomplete? true))
             (let [delay-ms (calculate-backoff attempt nil)]
               (when (> attempt 0)
                 (log/log! {:level :warn :id :model/chat-retry
@@ -275,9 +276,15 @@
                                   :error (.getMessage (:error result))}}
                           "Retrying model chat after retryable error"))
               (Thread/sleep (long delay-ms))
-              (recur (inc attempt) (:error result)))))))))
+              ;; A refused HTTP request has an explicit status. Without
+              ;; a dispatch ledger, a transport failure has no such evidence.
+              (recur (inc attempt) (:error result)
+                     (or uncertain? (and (nil? resource/*model-scope*)
+                                         (instance? IOException (:error result))))))))))))
 
 (declare consume-stream)
+
+(def ^:private ^:dynamic *refusal* nil)
 
 (defn chat
   "Send a chat completion request and accumulate the full response.
@@ -396,9 +403,17 @@
                                     "The response stream broke; asking again")
                           (Thread/sleep (long (calculate-backoff attempt nil)))
                           (recur (inc attempt)))
-                      (assoc (:response r) :model model-id))))
+                      (cond-> (assoc (:response r) :model model-id)
+                        (and (pos? attempt) (nil? resource/*model-scope*))
+                        (assoc :usage-incomplete? true)))))
                 (catch Throwable e
                   (dispatch/settle-dispatches! nil)
+                  ;; Only governed calls have a complete gateway record.
+                  ;; One lost attempt defeats a later definite refusal.
+                  (when (and *refusal* resource/*model-scope*
+                             (every? #(= :release (get-in % [:settlement :kind]))
+                                     @dispatch/*dispatches*))
+                    (vreset! *refusal* true))
                   (throw e)))
               reserved? (some :reserve-command @dispatch/*dispatches*)
               ;; a wallet pays the settled answer: its settlement debits it,
@@ -415,17 +430,32 @@
               response (cond-> response priced (assoc :priced priced))
               cost (when (:priced? priced) (:microdollars priced))]
           (dispatch/settle-dispatches! cost)
-          (cond
-            (and reserved? (nil? cost)) (assoc response
-                                               :usage {:input-tokens 0 :output-tokens 0}
-                                               :usage-forfeited (:usage response))
-            (and paid? (some? cost)) (assoc response :usage-settled true)
-            :else response))))))
+          ;; A later answer settles only its own dispatch. A previous
+          ;; lost attempt still makes the aggregate usage incomplete.
+          (cond-> response
+            (some #(= :forfeit (get-in % [:settlement :kind])) (butlast @dispatch/*dispatches*))
+            (assoc :usage-incomplete? true)
+            (and reserved? (nil? cost))
+            (assoc :usage {:input-tokens 0 :output-tokens 0}
+                   :usage-forfeited (:usage response))
+            (and paid? (some? cost)) (assoc :usage-settled true)))))))
+
+(defn tracked-chat
+  "Call chat, preserving the original failure. Notify the caller when
+   a failed exchange may have incurred unreported usage."
+  [messages opts on-uncertain!]
+  (binding [*refusal* (volatile! false)]
+    (try (chat messages opts)
+         (catch Throwable error
+           (when (and on-uncertain! (not @*refusal*))
+             (try (on-uncertain!)
+                  (catch Throwable marking (.addSuppressed error marking))))
+           (throw error)))))
 
 (defn- consume-stream
   "Stream one response and accumulate it (see `chat`)."
   [provider model-def messages opts]
-  (let [{:keys [events close!]} (stream-chat provider model-def messages opts)
+  (let [{:keys [events close! usage-incomplete?]} (stream-chat provider model-def messages opts)
         on-text (:on-text opts)
         on-event (:on-event opts)
             ;; :cancel? - optional 0-arity predicate. Polled before each
@@ -475,7 +505,8 @@
              events)]
 
             ;; Extract final response
-        (p/extract-response provider final-state))
+        (cond-> (p/extract-response provider final-state)
+          usage-incomplete? (assoc :usage-incomplete? true)))
       (finally
         (close!)))))
 
