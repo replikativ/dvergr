@@ -23,8 +23,9 @@
       (is (= ["Ready" "Please finish the TODO"] reviews))
       (is (= [[:first "Draft A"] [:second "Draft B"] {:a :first :b :second}] assignments))
       (is (= "echo: Count TODOs in 'TODO intro. TODO conclusion.'" echo))))
-  (testing "Thread projection, topic subscription and a fork"
-    (is (= [["Compare the pricing options" "Include self-hosting"] :coder "echo: Draft C"]
+  (testing "Thread projection, topic subscription, a fork and a hypothetical reply"
+    (is (= [["Compare the pricing options" "Include self-hosting"] :coder "echo: Draft C"
+            ["echo: What if?" 0]]
            (run-page "doc/programming-model.md")))))
 
 (deftest two-evaluations-in-one-sandbox

@@ -17,11 +17,12 @@ flowchart LR
     release --> done[Drop Job owner and acknowledge done]
 ```
 
-Core cleanup, terminal persistence and adapter retirement run under the control
-Room's context. `:ctx` still selects the work Spin's execution context, but an
-adapter can close that separate context during retirement. Final Run release
-therefore uses the surviving control context. No Room access follows release;
-the remaining actions only drop process-local ownership and deliver `done`.
+The [Job task](../src/dvergr/jobs.clj) runs in the admitting room's world.
+The work function receives a Job ID and returns a task, computation or
+deferred. Work started in the task belongs to it. After the task joins,
+the host runs `:before-finish` before terminal persistence and `:settled`
+before releasing the execution lease. The remaining steps drop local
+ownership and deliver `done`.
 
 `run/retain-finished!` persists the chosen outcome without removing its active
 execution lease. Room teardown must still wait for that Run. Only

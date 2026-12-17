@@ -27,7 +27,7 @@
    both explicit :experiment-capabilities and :delegation-policy. It does not
    change the original admission, ownership or funding authority.
    HOST :observation-ref binds a receipt to the exact offered invocation;
-   :return-receipt? returns that receipt instead of a passive result Spin."
+   :return-receipt? returns that receipt instead of the result task."
   ([control-room work-room team definition opts authority]
    (start! control-room work-room team definition opts authority {}))
   ([control-room work-room team definition opts authority host-options]

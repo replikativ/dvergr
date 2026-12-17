@@ -658,7 +658,7 @@
   (get-budget chat)             ; => {:total 1000000 :used 3000 :by-type {...}}
   (budget-remaining-dollars chat)  ; => 0.997
 
-  ;; Bounded child work is a Run in a canonical world. Compose its result Spin
+  ;; Bounded child work is a Run in a canonical world. Observe its result
   ;; through dvergr.agent instead of creating a second ChatContext hierarchy.
 
   ;; Cleanup

@@ -1,13 +1,13 @@
 (ns notebooks.support
-  "Tiny helpers shared by the dvergr Clay notebooks.
-
-   The execution-context binding the algebra notebooks need is part of the
-   public API now — `dvergr.discourse/with-room` (re-exported as
-   `dvergr.core/with-room`). This ns just adds `settle`.")
+  "Bounded host-side waits for the live Clay examples.")
 
 (defn settle
-  "Let the engine process posted messages before we read the log. Notebooks are
-   synchronous narratives; participants reply on async spins, so we give the
-   engine a beat to run them."
-  ([] (settle 150))
-  ([ms] (Thread/sleep ^long ms)))
+  "Wait for the demonstrated result before rendering the next cell."
+  [description ready?]
+  (let [deadline (+ (System/nanoTime) 10000000000)]
+    (loop []
+      (cond
+        (ready?) nil
+        (>= (System/nanoTime) deadline)
+        (throw (ex-info (str "Timed out waiting for " description) {}))
+        :else (do (Thread/sleep 10) (recur))))))

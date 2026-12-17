@@ -100,8 +100,9 @@ cancellable.
     posting to other rooms, `kb-search`. `*room*` (the messages store) is read-only, and
     a database attached on a grant that does not permit writes reads but does not
     transact (Safety boundaries).
-  - `dvergr.agent` — rosters, environments and `hire!` (a durable Run with a result
-    Spin; on the host `dvergr.agent.program/hire!`), `dvergr.tasks` (the task ledger),
+  - `dvergr.agent` — rosters, environments and `hire!` (a durable Run
+    with an explicit [result handle](agent-programs.md#construct-and-compose),
+    available on the host via `dvergr.agent.program/hire!`), `dvergr.tasks` (the task ledger),
     `dvergr.agents` (read-only directory), `dvergr.actors` (register/retire participants,
     assign skills), `dvergr.skills` (find, author, lift, promote), `dvergr.mail` (the room's
     mailbox, when attached).

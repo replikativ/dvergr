@@ -13,7 +13,7 @@ from the SCI REPL. The initial surface separates four concepts:
 | `AgentDef` | Immutable, versioned executable data: role, prompt, skills, tools, model policy, and program reference. |
 | `Roster` | Immutable collection of AgentDefs plus portable defaults and scope data. |
 | `Run` | Durable identity and lifecycle of one bounded execution in a Room. |
-| `RunHandle` | Opaque process-local identity/control capability for a live Run; it exposes a native result Spin explicitly. |
+| `RunHandle` | Process-local handle for observing or cancelling a Run. Use `agent/result` to get an awaitable result. |
 
 An actor is durable identity; an AgentDef describes behavior; a Run is one
 performance. They must not collapse into one mutable "agent object."
@@ -32,8 +32,8 @@ The current surface deliberately reuses Spindel's algebra:
 | Composition | Conversational interpretation |
 |---|---|
 | `await` / join | depend on one or several completed computations |
-| parallel Spins | gather independent evidence concurrently |
-| `race` | take the first satisfactory branch and cancel losers |
+| parallel tasks | gather independent evidence concurrently |
+| `agent/race-runs` | take the first completed Run result and cancel the other Runs |
 | signals / reactive atoms | accumulate beliefs, memory, or workflow state with fork semantics |
 | context fork | explore a copy-on-write alternative or particle |
 | cancellation | withdraw attention and terminate owned effects |
@@ -47,26 +47,29 @@ interpreter, not the definition of an agent.
 
 ## Admit activity over time
 
-`hire!` starts one causally bounded Run. For a source that keeps producing work,
-compose the same Run-producing or provider-free programs with `spindel.work`:
+A bounded hire starts with `hire!`. To handle a stream of revisions in a
+room-bound SCI session, try a work controller. This example counts words
+in the latest draft. Create the controller at the top level. Each admitted
+item runs in a child task and may return a value or a task it owns.
 
 ```clojure
 (require '[spindel.work :as work]
-         '[org.replikativ.spindel.core :refer [task await]])
+         '[org.replikativ.spindel.core :refer [task]])
 
 (def revisions
-  (work/latest
-   (fn [request]
-     (task
-       ;; This body may await tasks, query the room, or update fork-local
-       ;; state; starting a Run (`hire!`) is a top-level operation. Every
-       ;; accepted request runs as its own task, a child of the controller.
-       (solve request)))))
+  (work/latest (fn [draft] (task (count (re-seq #"\S+" draft))))))
 
-(work/submit! revisions message-id request)
+(work/submit! revisions :a "First draft")
+(work/submit! revisions :b "A revised draft")
 (work/close! revisions)
 @(work/completion revisions)
+(work/snapshot revisions)
 ```
+
+`submit!` returns the supplied ID, or nil when admission is closed or full.
+The snapshot reports counts, so the first item may already have completed
+by the time the second arrives. To start a Run, use `hire!` outside the
+item task.
 
 Choose policy from semantics rather than from an LLM loop shape:
 
@@ -77,13 +80,13 @@ Choose policy from semantics rather than from an LLM loop shape:
 | `busy` | Admit only while idle; explicitly suppress overlap. |
 | `parallel` | Gather independent work up to a declared concurrency bound. |
 
-Controllers expose a hot event stream (`events` plus `next-event`) and a
-fork-local `snapshot`. `close!` drains accepted work; `cancel!` cancels owned
-work; `completion` joins real quiescence. They are intentionally process-local
-reactive machinery. Durable intent, Run identity, messages, and accounting stay
-in the Room store. Reconstructing a controller after restart means replaying the
-durable admitted intent under an explicit recovery policy, not serializing live
-continuations.
+Use `snapshot` for counters and lifecycle. The SCI controller rejects
+`events`, `next-event` and `untap!`. `close!` drains accepted work and
+`cancel!` cancels owned work. Both commands let the controller finish
+cleanup before its completion task returns. Direct task cancellation or
+world release may notify awaiters sooner. Check `:terminal?` in the
+snapshot for physical completion. After restart, reconstruct a controller
+from durable intent in the room store.
 
 Attention is the conversational policy layer above this mechanism. A policy may
 remember an utterance without admission, enqueue it for serial work, or request
@@ -138,7 +141,9 @@ child from returning resources into an already-settled parent wallet. Long-lived
 ambient work will require an explicit detached/service operation with its own
 durable owner and resource grant; dropping a handle is not detachment.
 
-Use `await` on `(agent/result handle)` inside a task (or `@` at the top level).
+Use `await` on `(agent/result handle)` inside a task or `@` at the SCI top
+level. The result is a deferred in the hiring world. Inside a consuming Run,
+`agent/result` wraps it in a task that records the causal dependency.
 This is a passive observer: several branches may await one Run, and cancelling
 one observation does not cancel the shared work. `(agent/owned-result handle)`
 owns the Run: when it ends without the result, the Run is cancelled.
@@ -154,7 +159,7 @@ The handle supports:
 
 ```clojure
 (agent/run-id handle)        ; durable UUID
-(agent/result handle)        ; passive result deferred; safe to share
+(agent/result handle)        ; passive result, safe to share
 (agent/owned-result handle)  ; owning task; ending without the result cancels the Run
 (agent/race-runs a b)        ; first result; the other Runs are cancelled
 (agent/observe handle)       ; durable Run projection
@@ -352,7 +357,7 @@ authority:
                          {:task "Inspect the evidence"
                           :resources {"microUSD" 250000}})]
   {:remaining (agent/balance)
-   :result (await (agent/result child))})
+   :result @(agent/result child)})
 ```
 
 Coordinates are extensible strings; `"microUSD"` is merely the first installed
@@ -474,7 +479,7 @@ Room, or supplies a Run UUID to inspect exactly that subtree.
 
 ```clojure
 (let [child (agent/hire! team :analyst {:task :renewal-risk})
-      _     (await (agent/result child))
+      _     @(agent/result child)
       view  (agent/inspect)]
   {:actors   (mapv :run/actor (:observation/runs view))
    :frontier (:observation/frontier view)
@@ -518,7 +523,7 @@ affect it, while changing the task, verifier reference, limits, or world policy
 does. A verifier is deliberately a versioned reference rather than an embedded
 function: untrusted SCI can author and fork definitions, but only the trusted
 runner resolves exact verifier and world-setup references and computes reward.
-The benchmark interpreter derives its timeout, cancellation grace, restrictive
+The benchmark interpreter derives its timeout, restrictive
 model-step and dollar limits, settlement policy, and resource grants from that
 validated definition. It rejects unsupported policy keys instead of silently
 certifying a different scenario. A world `:setup` is an exact portable
@@ -571,9 +576,8 @@ namespaces. A Hasch identity detects content mutation; it does not authenticate
 an external writer, so cross-process imports require a trusted manifest or
 signature before their rewards are admitted.
 
-The reusable host boundary is `dvergr.agent.evaluation/evaluate`. It returns a
-Spin rather than starting a second scheduler: when executed, it admits an
-ordinary Run in an ordinary isolated RunWorld, waits for physical quiescence,
+The host function `dvergr.agent.evaluation/evaluate` starts a Spindel task.
+It admits a Run in an isolated world, waits for physical quiescence,
 then invokes a version-matched host `Evaluator` to produce portable evidence,
 checks, reward, and the receipt. Successful evaluation worlds may be retained
 for review or discarded, but first settle as `:deferred`; ordinary merge and
@@ -602,21 +606,25 @@ separate projections; none mutate certification.
 
 A `DatasetDef` groups exact EnvironmentDefs. An `ExperimentDef` binds that
 dataset to the complete Hasch identity of every candidate AgentDef and a
-repetition count:
+repetition count. In the host REPL, given a room, roster, three discard-only
+environments and a verifier map, use the JVM constructors.
 
 ```clojure
-(let [dataset (agent/dataset
+(require '[dvergr.agent.experiment :as experiment]
+         '[dvergr.agent.roster :as roster]
+         '[org.replikativ.spindel.core :as sp])
+
+(let [dataset (experiment/make-dataset
                {:id :programming/core-v1
                 :environments [review-env race-env resource-env]})
-      experiment (agent/experiment
+      definition (experiment/make-experiment
                   {:id :models/paired-v1
                    :dataset dataset
-                   :candidates [(agent/lookup team :codex)
-                                (agent/lookup team :claude)]
+                   :candidates [(roster/agent team :codex)
+                                (roster/agent team :claude)]
                    :repetitions 5})]
-  (org.replikativ.spindel.core/value
-   (experiment/run room team experiment evaluator-map
-                   {:parallelism 2 :max-attempts 100})))
+  (sp/value (experiment/run room team definition evaluator-map
+                            {:parallelism 2 :max-attempts 100})))
 ```
 
 The host supplies the evaluator map. For asynchronous use, keep the task
@@ -624,13 +632,14 @@ returned by `experiment/run`. Cancelling that task cancels its child cells.
 Use `org.replikativ.spindel.core/on-joined` to observe physical completion
 before releasing resources that those cells use.
 
-Dataset and experiment construction is pure and available inside SCI. Execution
-and reward certification are host-only: an agent can propose the benchmark it
-should face, but it cannot install its verifier or certify itself. Before any
+SCI programs can construct datasets and experiments and
+[request a child experiment](benchmarks.md#experiments-inside-agent-programs).
+The host must supply the verifier and authorize execution. An agent cannot
+install its own verifier or certify itself. Before any
 Run is admitted, execution rejects a changed candidate definition or a missing
-exact Evaluator. Host policy—not agent-authored data—caps the attempt matrix and
-parallelism, then realizes ordinary evaluation Spins one bounded batch at a
-time. Batch execution initially accepts only `:discard` environments so a late
+exact Evaluator. Host policy caps the attempt matrix and parallelism. The experiment
+admits evaluation tasks as capacity becomes available.
+Batch execution accepts only `:discard` environments so a late
 failure cannot orphan earlier reviewable worlds without a recoverable partial
 experiment identity.
 The result contains every certified Attempt plus a content-addressed Scorecard
@@ -761,7 +770,7 @@ loser, structural parentage, completed root, and zero active Runs.
 
 The resource-delegation environment adds a Datahike/Kontor control plane. The
 root Run receives a conserved vector, splits it between two specialists from
-SCI, and joins their result Spins. Its trusted verifier checks the canonical
+SCI, and awaits both results. Its trusted verifier checks the canonical
 Kontor allocation and return receipts for every wallet edge, durable child
 parentage and settlement, empty terminal Run wallets, the restored Room balance,
 and global quiescence. In the 2026-08-30 Codex Sol probe it passed all checks in
@@ -831,7 +840,7 @@ The evaluation path follows the same placement rule end to end:
 | Roster, AgentDef, EnvironmentDef, evidence, receipt | immutable values flowing through Spins |
 | provider stream, native worker, verifier function, live Run/Fork handle | process-local capability, never semantic or portable state |
 
-Consequently `evaluate` is a lazy Spin rather than another scheduler. It hires
+The task returned by `evaluate` starts immediately. It hires
 an ordinary Run in a Yggdrasil-forked world, awaits that Run through Spindel,
 and returns values. Certification writes one immutable Attempt into the
 branch-correct Room store while the affine world-settlement gate is held.
@@ -996,7 +1005,7 @@ capabilities through arbitrary agent-built EnvironmentDefs.
 The HOST-only extra arity of `subexperiment/start!` accepts
 `{:world-parent clean-fixture-room}` separately from the caller world. This
 selects candidate ancestry without moving Run records or grants out of the
-control room; the result Spin still belongs to the caller world. Ordinary SCI
+control room; the result task still belongs to the caller world. Ordinary SCI
 `run-experiment!` cannot select this argument. The host retains the exact
 fixture and any physical checker capacity until descendant cleanup joins;
 deleting author files alone does not hide their Git history. Neither API
@@ -1011,4 +1020,4 @@ owned-child acknowledgement. A failed settlement hook leaves the native Job
 held for explicit recovery; it must not release a permit or publish success
 prematurely. Hooks must be idempotent across acknowledged recovery stages.
 A fixed host can thus bound concurrent checker work without observing an
-otherwise ignored result Spin or inventing a second lifetime mechanism.
+otherwise ignored result task or inventing a second lifetime mechanism.

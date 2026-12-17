@@ -53,7 +53,7 @@
      (d/post! audit-room (d/message :user :auditor  "what have you seen?"))
      nil))
 
-(settle 300)
+(settle "three auditor events" #(= 3 (count @seen)))
 
 ;; `:as-inbox true` = addressed to the auditor; `false` = picked up via the tag
 ;; subscription. The auditor observed escalations addressed to *other* agents.
@@ -92,7 +92,7 @@
 
 (kind/hidden
  (do (d/post! budget-room (d/message :user :alice "what is 2 + 2?")) nil))
-(settle 200)
+(settle "the first reply" #(some (fn [msg] (= :user (:to msg))) (d/log budget-room)))
 (kind/md (str "After round 1: **" @budget " cents**"))
 
 ;; Round 2 — the next reply would cost 40 but only 10 remain, so alice posts
@@ -101,10 +101,10 @@
 
 (kind/hidden
  (do (d/post! budget-room (d/message :user :alice "what is 5 * 7?")) nil))
-(settle 300)
+(settle "the budget increase" #(= 110 @budget))
 (kind/hidden
  (do (d/post! budget-room (d/message :user :alice "what is 5 * 7?")) nil))
-(settle 200)
+(settle "the second reply" #(= 2 (count (filter (fn [msg] (= :user (:to msg))) (d/log budget-room)))))
 
 (kind/pprint {:alice-budget @budget
               :wrapping-up? @wrapping-up?
@@ -146,7 +146,8 @@
      (stream/spawn-audit-consumer! stream-room audit-got)
      (stream/spawn-token-producer! stream-room n)
      nil))
-(settle (+ 200 (* 5 n)))
+(settle "both readers to see the last token"
+        #(and (= n (count @audit-got)) (= (dec n) (peek @ui-got))))
 
 ;; Audit reader — lossless, sees every token (count = n):
 
@@ -167,8 +168,8 @@
 
 ;; ## Where to go next
 ;;
-;; - **Forks & proposals** — fork a room, let a worker change a branched git +
-;;   datahike, then `merge!` or `discard` through one affine handle (`forks_and_proposals`).
+;; - **Humans and agents** — let a worker change a branched Datahike store,
+;;   then call `merge-room` or `discard` on the fork (`humans_and_agents`).
 ;; - **Agents & tools** — a real LLM agent, the `clojure_eval` sandbox, the
 ;;   muschel shell, budgets, and context compaction (`agents_and_tools`).
 ;;

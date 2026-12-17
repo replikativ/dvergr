@@ -5,7 +5,7 @@
    Unlike the other notebooks this one needs a model, so it does NOT execute live
    at render time (CI / GitHub Pages have no key). It shows the runnable code and
    a captured example reply, so the book builds anywhere. Paste the code into a
-   dvergr REPL with a provider key to run it yourself."
+   dvergr REPL with a configured provider to run it yourself."
   (:require [scicloj.kindly.v4.kind :as kind]))
 
 ;; # Agents and tools
@@ -47,10 +47,10 @@
               '[org.replikativ.spindel.combinators :as comb]
               '[org.replikativ.spindel.core :as spindel])
      (providers/ensure-initialized!)
-     (let [room (d/make-room {:id :agent-demo :ctx (rctx/world)})
-           spec {:provider :fireworks
-                 :model    "accounts/fireworks/models/kimi-k2p6"
-                 :system-prompt "You are a terse Clojure assistant. Use clojure_eval to compute."}]
+     (let [spec (or (providers/default-spec)
+                    (throw (ex-info "Configure a model provider first" {})))
+           spec (assoc spec :system-prompt "You are a terse Clojure assistant. Use clojure_eval to compute.")
+           room (d/make-room {:id :agent-demo :ctx (rctx/world)})]
        (try
          (d/join room (llm/llm-agent {:id :coder :spec spec :tools #{:clojure_eval}}))
          (with-room room
@@ -76,14 +76,14 @@
 ;;
 ;; Two things happen around that turn without any extra code:
 ;;
-;; - **Budget accounting.** Every turn is metered in microdollars against the
-;;   agent's `:budget` (default a small dollar cap). When it crosses a checkpoint
-;;   the agent can escalate `:directive/raise-budget` (the escalation pattern from
-;;   `programming_model`) instead of running away — cost stays bounded, which is
-;;   also the guardrail on recursive agent-spawning.
-;; - **Context management.** Long runs auto-prune tool outputs and summarize older
-;;   turns as the model's window fills (`dvergr.chat.compaction`), so an agent can
-;;   hold a long conversation without overflowing context.
+;; - **Budget accounting.** Dvergr tracks reported token usage and prices
+;;   model requests in microdollars. At budget exhaustion the listener ends
+;;   its turn and records a warning. Raise the budget and send another message
+;;   to continue. The scripted policy in the previous example is optional.
+;; - **Context management.** As the model's window fills, the harness can
+;;   prune older tool outputs and summarize eligible messages. A summary
+;;   request has its own cost. Protected content can still exceed the window.
+;;   See [the agent harness](https://github.com/replikativ/dvergr/blob/main/doc/agent-harness.md).
 ;;
 ;; Everything composable about the kernel — tagged routing, forks, budgets,
 ;; streaming — applies unchanged to LLM agents. To give this agent a sandboxed

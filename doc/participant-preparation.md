@@ -28,59 +28,32 @@ ownership records, not their parent's cleanup chain. Narrowing retains the exist
 fresh-context semantics. Tools for the first expanded turn use the staged interpreter,
 not the previously published interpreter.
 
-Host daemon and lite-client shutdown drain all registered Rooms before releasing
-stores or the root executor. A root-owned native receipt retains contexts across
-partial shutdown failure; children close before the root. Unexpected Rooms created
-while shutdown drains cause refusal rather than premature release. Ingress must be
-stopped before entering this host shutdown boundary.
+The daemon and lite client stop ingress, join dashboard refreshes, close
+rooms and drain ledgers before releasing stores. If shutdown stalls,
+[release-rooms!](../src/dvergr/orchestration/daemon.clj) reports the
+outstanding work and retains resources for a retry.
 
-The public speculative combinators (`simulate-reply`, `imagine-conversation`)
-also keep their complete fork/ask/discard extent off the drain. Their existing
-native settlement Run is admitted before a fork exists, owns interruption and
-physical worker acknowledgement, and does not retire on Future cancellation.
-Interrupted native waits cancel the child ask/workflow Spin explicitly so its
-subscriptions unwind. Host interrupt status is restored only after physical join
-and durable Run retirement; non-cancellation failures record a failed Run.
-The public return remains an ordinary Spin, not a shared future. Spindel's
-established concurrent-await semantics can re-enter an unfinished ordinary Spin;
-each evaluation therefore owns and cleans its own speculative extent. Callers
-needing exactly one execution should await once and fan out the result through
-an explicit Deferred or a durable Run/result handle, rather than concurrently
-awaiting the same uncached Spin. This change adds no hidden single-flight cache.
+## Speculation and shutdown
 
-A bounded discard failure can leave a canonical child Room registered for an
-explicit cleanup retry. Direct close refuses another registered owner of the
-exact context; closing an actual root additionally refuses any other Room in its
-root registry, since Spindel forks share the running flag and normally the
-executor. These checks happen before unregistering the closing Room. They are
-conservative even for externally supplied executors. Shared-context hosts should close Rooms with
-`{:close-context? false}` and release the root only after all owners have drained.
-This does not introduce a universal context-registration lease: unrelated trusted
-host Room creation must not race physical root closure, just as host shutdown
-requires ingress to stop first.
+The [speculative combinators](../src/dvergr/discourse.clj)
+`simulate-reply` and `imagine-conversation` return a shared Spindel
+computation. Its host worker creates a `:none` fork, waits for the reply
+or workflow result, then discards the fork in `finally`. This fork shares
+the execution world. Its messages stay out of the parent transcript,
+but external effects can still occur. A failed discard can leave a
+registered child for explicit cleanup.
 
-If a merge/discard settled its canonical substrate but failed during subsequent
-teardown, an explicit host close may finish cleanup after that exact settlement
-attempt has ended. The existing lifecycle fence is atomically changed to close;
-settlement retries cannot race the takeover. Only terminal merged/discarded
-handles qualify, never transferred or partitioned capabilities. Close still
-physically drains listeners, preparation, work and Runs before unregistering,
-and preserves the original semantic settlement claim/outcome for inspection.
-Failed cleanup remains retryable and keeps the child registered, so the parent
-cannot release the shared executor early. Hosts/tests must explicitly discard
-open retained proposal forks or finish this cleanup before closing their root.
+Call `dvergr.discourse/close-room!` on the host. It fences new work,
+cancels existing work and waits for physical completion. A top-level
+room owns its world. A `:none` fork owns its tasks in the shared world.
+Closing a `:ctx` fork stops its runtime and leaves the settlement
+decision open. Use `merge-room` or `discard` to settle it.
 
-Physical drain ownership is determined by Spindel's thread-local drain marker,
-not the inherited `*spin-id*` binding: a native future started by a continuation
-is still a host boundary, whereas a bound function actually running on the
-drain remains forbidden from blocking cleanup.
-
-The REPL client's close operation recognizes the attached daemon's exact
-computation world (including continuation facades) and closes only the Room
-there. The owning lite daemon's stop operation releases that executor. Closing
-an unrelated standalone Room still releases its context. Provisioned persistent
-Rooms used by archive/purge already run on distinct child contexts; their close
-cannot release the daemon root, and exact-context coowners still cause refusal.
+If work remains at the deadline, close returns a map with `:status :stuck`
+and an `:open` report. Keep the room and its resources available and
+retry close. Successful close returns nil. The
+[REPL client](../src/dvergr/clients/client.clj) returns `:closed` on
+success and passes through the stuck report.
 
 Room cache teardown also retains a native receipt before detaching any cached
 interpreter. It attempts every entry, acknowledges only successful releases, and
@@ -92,8 +65,7 @@ Cached interpreters are also checked against the exact Room monitor and executio
 context before synchronous or staged reuse. The existing sandbox-work lifecycle
 already refuses raw registry replacement by another incarnation or execution
 context; no second replacement policy is introduced here. The host must close the
-old Room first (without closing a shared execution context when appropriate), then
-retry registration. The defensive cache identity check also fails closed if host
+old Room first, then retry registration. The defensive cache identity check also fails closed if host
 code otherwise introduces a stale cache entry; it never transfers or releases the
 predecessor's authority on the replacement's behalf.
 

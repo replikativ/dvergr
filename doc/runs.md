@@ -309,20 +309,17 @@ or killed") is the wrong model for agentic work: a timeout may better check in, 
 over budget may better get more budget than fail. A process is not a Run; it lives in the
 chat-ctx of the agent whose work it tracks.
 
-Built: each `clojure_eval` is a listed process (its body never calls `checkpoint!`, so the
-grace period is unused, and an `:abort` directive does not stop it: `directive!` flips the
-status only for a tracked-only process, and the eval polls only that status; cancelling the
-enclosing turn does stop it); budget exhaustion registers a tracked process
-(`budget-exhausted!`) that waits for a decision while the turn ends, and never blocks the
-drain; the TUI's Processes view; the sandbox's `processes` namespace. Not built: model,
-temperature and tool-cap effects, wrapping the LLM turn in a process (Esc in the TUI cancels
-the room's turn through its Run, `cancel-room-turn!`), parking a checkpointed body as a spin
-without holding a thread (`checkpoint!` blocks the future thread that runs the body), and
-trimming terminated processes from the registry.
+- A `clojure_eval` in a chat's SCI session registers a tracked process.
+  An `:abort` directive marks it aborted. The evaluator polls this status
+  and the enclosing turn's cancellation flag. This is cooperative, so
+  marking the process aborted does not prove evaluation has exited.
+- At budget exhaustion the listener records a process with status
+  `:awaiting-decision` and ends the turn. Raise the budget and send a new
+  message to continue. No worker waits for the human decision.
+- `->process` runs a body on a host worker. Its `checkpoint!` can block
+  that worker until a directive or the grace timeout. `register!` tracks
+  work owned elsewhere and starts no worker.
 
-- **Process**: a body registered with a chat-ctx (run on a future by `->process`, or owned
-  elsewhere and only tracked by `register!`), with a status, a progress snapshot and a
-  first-wins directive slot.
 - **Checkpoint**: a call inside the body that snapshots state and waits for a directive.
 - **Directive**: data that says whether the process resumes, aborts, or runs effects first.
 - **Effect**: a change to the chat-ctx (extend the budget, inject a message) applied before
@@ -366,11 +363,11 @@ The first directive wins; later `directive!` calls return `:already-decided`.
 ```
 
 `:completed` and `:aborted` are terminal. Nothing removes a terminated process from the
-registry; it stays until its chat-ctx goes. The TUI shows a terminated process for 30 s,
+registry until its world completes. The TUI shows a terminated process for 30 s,
 then hides it.
 
 ```clojure
-;; create + register; the 0-arity body runs on a future
+;; create + register; the 0-arity body runs on a host worker
 (->process chat-ctx {:description "Vár turn"          ; required
                      :id (random-uuid) :grace-ms 5000  ; optional
                      :on-complete (fn [result]) :on-abort (fn [reason])}
@@ -385,8 +382,11 @@ then hides it.
 (list-processes chat-ctx)   ; vector of snapshots
 ```
 
-The registry is a map `{process-id → Proc}` in the chat-ctx's execution context state, under
-`[:dvergr/processes]`. Where processes are visible:
+The [process registry](../src/dvergr/agent/process.clj) lives on the host.
+The chat context selects its world. A fork has its own registry and inherits
+no live processes. World completion removes the registry.
+
+### Inspect processes
 
 - **TUI**: the Processes view (cycled to from the tree view) lists the running and awaiting
   processes of the selected chat; `a` aborts the focused one, `c` continues it, `e` extends

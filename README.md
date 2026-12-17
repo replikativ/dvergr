@@ -269,13 +269,8 @@ a bounded assignment with its own tools and budget.
 | [hato](https://github.com/gnarroway/hato) | HTTP client for provider APIs |
 | [Telemere](https://github.com/taoensso/telemere) | Structured logging + observability |
 
-> **SCI fork note.** dvergr directly depends on the published replikativ SCI
-> build for resource interruption and forkable interpreter worlds. Upstream SCI
-> does not currently include forkable worlds. Maven and git consumers resolve
-> the same replikativ implementation:
-> ```clojure
-> org.replikativ/sci {:mvn/version "0.15.59-replikativ.5"}
-> ```
+> **SCI fork.** Dvergr uses the [replikativ SCI build pinned in deps.edn](deps.edn)
+> for resource interruption and forkable interpreter worlds.
 
 ## License
 

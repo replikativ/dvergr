@@ -75,7 +75,7 @@
                                            "Cardinality is 3."]))
     (d/post! room (d/message :alice :sage "What's the weather?" nil nil))
     (d/post! room (d/message :bob :sage "Cardinality of a 3-set?" nil nil))
-    (settle 200)
+    (settle "both replies" #(and (seq @alice-rx) (seq @bob-rx)))
     (d/close-room! room)
     {:alice-received @alice-rx
      :bob-received   @bob-rx}))
@@ -103,7 +103,7 @@
                      :task   {:content "Research X and prepare a PR"}
                      :notify :alice
                      :metadata {:project "X"}})
-    (settle 200)
+    (settle "the task notification" #(some (fn [m] (= :task-complete (:notification m))) @alice-rx))
     (d/close-room! room)
     @alice-rx))
 

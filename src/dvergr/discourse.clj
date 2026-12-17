@@ -2,10 +2,10 @@
   "Multi-agent linguistic FRP for dvergr — continuous-time participants
    exchanging messages in forkable rooms.
 
-   Eleven primitives:
+   Entry points:
 
    Substrate (records + delivery):
-     room, participant, scripted, echo, join, leave, post!, post-batch!
+     make-room, participant, scripted, echo, join, leave, post!, post-batch!, close-room!
 
    Algebra (combinators returning Spins):
      ask, fan-out, race, quorum, pipeline
@@ -24,11 +24,7 @@
    Run, learns how its turn ended, through wrappers it does not know):
      reply-obligation!, carry-obligation, withhold-reply!, release-obligation!
 
-   Inference (orthogonal — Open Q #11): use spindel's inference primitives
-   (`choose`, `observe`, `sample`) inside any participant or room-evolution
-   spin; select an inference kernel via `kernel-infer` from
-   `org.replikativ.foerster.core`. No discourse-specific
-   inference primitive is needed."
+   For inference over Spindel worlds, see Foerster and doc/room-cookbook.md."
   (:require [clojure.set :as set]
             [clojure.string :as str]
             [org.replikativ.spindel.core :as spindel]
@@ -3490,12 +3486,10 @@
 
 (defn simulate-reply
   "Fork the room, ask `other-id` a hypothetical message, capture their reply,
-   discard the fork. Parent room untouched. The operational ToM primitive
-   (see doc/programming-model.md).
-
-   Cheap: O(1) fork + one LLM call. Composes with every other combinator —
-   e.g. inside an iterative-refinement step a participant can simulate the
-   critic's response before committing. Callers can share the computation.
+   discard the fork. The hypothetical messages stay out of the parent
+   transcript. This uses a :none fork, so the execution context is shared.
+   Model calls and external effects can still occur. Callers can share
+   the computation. See doc/programming-model.md.
    A failed discard keeps the child registered for explicit retry. Use an
    experiment to record a durable evaluation."
   [room other-id hypothetical-msg]

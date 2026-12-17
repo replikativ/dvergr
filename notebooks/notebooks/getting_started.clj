@@ -1,7 +1,6 @@
 (ns notebooks.getting-started
   "Live Clay notebook: a from-zero tour of the dvergr.discourse kernel —
-   rooms, participants, tagged messages, capability subscriptions, and the
-   fork-and-merge proposal. Runs inline; no API keys, no network."
+   rooms, participants, tagged messages, and capability subscriptions. Runs inline; no API keys, no network."
   (:require [notebooks.support :refer [settle]]
             [dvergr.discourse :as d]
             [dvergr.runtime.ctx :as rctx]
@@ -51,12 +50,12 @@
 
 ;; ## Post a message
 ;;
-;; `d/message` builds `[from to content]`; `d/post!` routes it. The agent's task
+;; `d/message` builds a message from a sender, recipient and text; `d/post!` routes it. The agent's task
 ;; runs asynchronously, so we let the engine `settle` before reading the log.
 
 (d/post! room (d/message :you :sage "hello, dvergr"))
 
-(settle)
+(settle "the reply to :you" #(some (fn [m] (= :you (:to m))) (d/log room)))
 
 ;; ## Read the log
 ;;
@@ -91,7 +90,7 @@
 
 (d/post! room {:type :metric/cost :from :sage :to :billing :payload {:usd 0.02}})
 
-(settle)
+(settle "the auditor to record the cost" #(seq @audit-log))
 
 (kind/table @audit-log)
 
