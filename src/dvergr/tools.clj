@@ -3,7 +3,7 @@
   (:require [babashka.fs :as fs]
             [clojure.string :as str]
             [clojure.java.io :as io]
-            [clojure.edn :as edn]
+            [clojure.pprint :as pprint]
             [datahike.api :as d]
             [dvergr.sandbox :as sandbox]
             [dvergr.effects :as effects]
@@ -1458,7 +1458,7 @@
                                     (when term (str " matching '" term "'"))
                                     "\n\nNote: Only Clojure files that have been written/edited are indexed.")}
                      {:type :success
-                      :content (str "Query results:\n\n" (with-out-str (clojure.pprint/pprint result)))
+                      :content (str "Query results:\n\n" (with-out-str (pprint/pprint result)))
                       :metadata {:operation operation
                                  :result-count (if (map? result) 1 (count result))}}))
 

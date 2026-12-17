@@ -112,11 +112,10 @@
 ;; what `abort-start!` closes when the start threw.
 (defonce ^:private starting-room (atom nil))
 
-;; Tool-activity id + the room-turn registry moved to `dvergr.agent.turn` — a
+;; The room-turn registry moved to `dvergr.agent.turn` — a
 ;; lower layer shared with `discourse.llm/llm-agent` (no daemon↔discourse.llm
 ;; cycle, and ONE registry so Esc-cancel sees persona turns too). Re-export the
 ;; public handles the TUI/web call as `daemon/…`.
-(def ^:private activity-id     turn/activity-id)
 (def room-turn-running?        turn/room-turn-running?)
 (def cancel-room-turn!         turn/cancel-room-turn!)
 (def active-runs               turn/active-runs)
@@ -1400,7 +1399,6 @@
   ;; Check status
   (daemon-status d)
   (list-agents d)
-  (list-sessions d)
 
   ;; Stop
   (stop! d))

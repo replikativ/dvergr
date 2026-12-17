@@ -49,9 +49,6 @@
 (defmethod print-method SandboxDb [x ^java.io.Writer w]
   (.write w (str x)))
 
-(defn- db-value? [x]
-  (and (some? x) (not (instance? SandboxDb x)) (dbu/db? x)))
-
 (declare world-connection? callable? untrusted seal sealed-sequence)
 
 (def ^:private absent
