@@ -1,28 +1,10 @@
 (ns dvergr.sandbox.work
-  "Room-owned work admission for agent SCI code: the `spindel.work`
-   namespace on Spindel (port step 6c, D4/W3).
-
-   A controller is one task in its room's runtime (`dvergr.discourse/
-   spawn-in!`): a fork-local child of the room's runtime owner, so no fork
-   inherits it (F9) and closing the room joins it. Values reach it through a
-   mailbox; each accepted value becomes an item task, a child of the
-   controller, that calls the work fn. It accepts a plain value or awaits a
-   task created by that invocation as owned work. Strategies:
-   - `:serial`   FIFO, one item at a time;
-   - `:parallel` FIFO, up to `:concurrency` items at a time;
-   - `:busy`     a value arriving while an item runs or waits is dropped;
-   - `:latest`   a new value cancels the running item and replaces a waiting
-                 one; it starts once the superseded item has ended.
-   `submit!`, `close!`, `cancel!`, `snapshot` and `completion` never wait, so
-   they work at the top level and in bodies; creating a controller starts
-   work in the room and is a host operation. Event taps are not ported
-   (decision W3) and refuse.
-
-   The room lifecycle registry stays: it bounds controllers per room, refuses
-   a stale incarnation, and fences a room's controllers at teardown
-   (`close-room-work!` cancels and joins them before a fork's quiescence is
-   sealed; `recover-room-work!` reopens admission after a failed teardown)."
+  "Room-owned admission for SCI spindel.work. Dvergr authenticates the
+   room incarnation, bounds ingress and orders shutdown with submissions.
+   A fork-local task in the room feeds one Spindel processor, which owns
+   dispatch, replacement, task validation, cancellation and physical joins."
   (:require [org.replikativ.spindel.core :as spindel]
+            [org.replikativ.spindel.work :as work]
             [dvergr.room.registry :as room-registry]
             [dvergr.runtime.ctx :as runtime-ctx]
             [dvergr.substrate.load :as load]))
@@ -34,12 +16,9 @@
    :ingress-capacity 1024
    :event-taps 8})
 
-;; the controller: its task, ingress mailbox and a host atom of counters
-;; and lifecycle (the controller task is the only writer of :active/:waiting/
-;; :phase after creation; submitters count :queued)
 (deftype Native [task ingress state])
 
-(deftype Controller [native room-id lifecycle-key generation owner-context taps ceiling])
+(deftype Controller [native room-id lifecycle-key generation owner-context])
 
 (defonce ^:private lifecycle-lock (Object.))
 (defonce ^:private rooms* (atom {}))
@@ -95,101 +74,64 @@
                       {:type ::unowned-work-task})))
     true))
 
-(defn- report-item! [ingress id outcome]
-  ;; Discard can release the world before this join callback runs. In
-  ;; that case the controller is also gone and no slot can be reused.
+(defn- processor-options [strategy {:keys [capacity concurrency]}]
+  (case strategy
+    :latest {:policy :latest :max-outstanding 2}
+    :busy {:max-outstanding 1}
+    ;; SCI capacity excludes active jobs. Spindel bounds both together.
+    (:serial :parallel) {:concurrency concurrency :max-outstanding (+ capacity concurrency)}))
+
+(defn- notify-joined! [ingress]
+  ;; World release can retire both the mailbox and its reader before join.
   (try
-    (spindel/post! ingress [::done id outcome])
+    (spindel/post! ingress [::joined])
     (catch clojure.lang.ExceptionInfo e
       (when-not (= ::spindel/released (:type (ex-data e)))
         (throw e)))))
 
-(defn- item!
-  "Start one item, a child of the calling run (the controller): a task
-   whose child `inner` calls the work fn and awaits what it returns. It
-   reports `[::done id outcome]` to the controller's `ingress` once it has
-   joined (`on-joined`): `inner`, its owned tasks and their offloads
-   have physically ended, also when it was cancelled. A cancellation alone
-   frees no slot: a cancelled item's waiters hear of it at once, while its
-   host work may still run (T14). Returns the item's task. (The controller
-   never awaits its children with `await-any`: that cancels the losing ones,
-   T6.)"
-  [ingress work-fn id value]
-  (let [outcome (atom :cancelled)
-        item (spindel/task
-              (let [inner (spindel/task (let [x (work-fn value)]
-                                          (if (work-task? x) (spindel/await x) x)))]
-                ;; a cancelled item runs no catch: its outcome stays :cancelled
-                (reset! outcome (try (spindel/await inner)
-                                     :completed
-                                     (catch Throwable t
-                                       (if (spindel/cancelled? t) :cancelled :failed))))))]
-    (spindel/on-joined item #(report-item! ingress id @outcome))
-    item))
+(defn- forward! [state processor value]
+  ;; Transfer a single reservation from ingress to the processor atomically
+  ;; with respect to submitters and readers of the SCI counters.
+  (locking state
+    (let [result (work/offer! processor value)]
+      (swap! state #(cond-> (update % :queued dec)
+                      (not= :accepted result) (update :dropped inc))))))
 
-(defn- start-items
-  "Start waiting values while the strategy allows; returns [active waiting]."
-  [ingress strategy concurrency work-fn active waiting]
-  (loop [active active waiting waiting]
-    (if (and (seq waiting) (< (count active) concurrency)
-             (not (and (= :latest strategy) (seq active))))
-      (let [[id value] (peek waiting)]
-        (recur (assoc active id (item! ingress work-fn id value)) (pop waiting)))
-      [active waiting])))
+(defn- terminal! [state]
+  (locking state
+    (swap! state assoc :phase :terminal :queued 0))
+  nil)
 
-(defn- cancel-items! [active]
-  (doseq [inner (vals active)]
-    (try (spindel/cancel-task! inner) (catch Throwable _ nil))))
-
-(defn- control-task
-  "The controller: a task taking from its ingress (submissions, close and
-   cancel requests, item reports) and starting items; it ends when closed
-   and drained, or cancelled and joined. Its loop is lexically inside the
-   task body (effects are CPS breakpoints only there)."
-  [ingress state strategy concurrency work-fn]
+(defn- control-task [ingress state options work-fn]
   (spindel/task
-   (loop [active {} waiting clojure.lang.PersistentQueue/EMPTY phase :open]
-     (let [[active waiting] (start-items ingress strategy concurrency work-fn active waiting)]
-       (swap! state assoc :active (count active) :waiting (count waiting) :phase phase)
-       (if (and (not= :open phase) (empty? active) (empty? waiting))
-         (swap! state assoc :phase :terminal)
-         (let [[op id x] (spindel/take! ingress)]
-           (case op
-             :submit
-             (if (not= :open phase)
-               (do (swap! state #(-> % (update :queued dec) (update :dropped inc)))
-                   (recur active waiting phase))
-               (do (swap! state update :queued dec)
-                   (case strategy
-                     :busy (if (or (seq active) (seq waiting))
-                             (do (swap! state update :dropped inc)
-                                 (recur active waiting phase))
-                             (recur active (conj waiting [id x]) phase))
-                     :latest (do (cancel-items! active)
-                                 (when (seq waiting) (swap! state update :dropped + (count waiting)))
-                                 (recur active (conj clojure.lang.PersistentQueue/EMPTY [id x]) phase))
-                     (recur active (conj waiting [id x]) phase))))
-             :close (recur active waiting (if (= :open phase) :closing phase))
-             :cancel (do (cancel-items! active)
-                         (swap! state update :dropped + (count waiting))
-                         (recur active clojure.lang.PersistentQueue/EMPTY :cancelling))
-             ::done (do (swap! state update x (fnil inc 0))
-                        (recur (dissoc active id) waiting phase)))))))))
+   (let [processor (work/start! options work-fn)]
+     (swap! state assoc :processor processor)
+     (spindel/on-joined (work/completion processor) #(notify-joined! ingress))
+     ;; Keep reading after close so teardown can escalate a drain to cancel.
+     (loop []
+       (let [[op value] (spindel/take! ingress)]
+         (case op
+           :submit (forward! state processor value)
+           :close (work/close! processor)
+           :cancel (work/cancel! processor)
+           ::joined (terminal! state))
+         (when-not (= ::joined op) (recur)))))))
 
-(defn- start-native!
-  "Spawn the controller task in `room`'s runtime."
-  [room strategy {:keys [concurrency capacity ingress-capacity]} work-fn]
-  (let [state (atom {:strategy strategy :capacity capacity :ingress-capacity ingress-capacity :queued 0 :active 0 :waiting 0
-                     :completed 0 :failed 0 :cancelled 0 :dropped 0 :phase :open})
-        ;; At most one report per active item, one close and one cancel.
-        ;; Submissions cannot consume those slots, even inside a single turn.
-        ingress (spindel/mailbox (:ctx room) {:capacity (+ ingress-capacity concurrency 2)})
+(defn- start-native! [room strategy {:keys [capacity ingress-capacity] :as opts} work-fn]
+  (let [state (atom {:strategy strategy :capacity capacity :ingress-capacity ingress-capacity
+                     :queued 0 :dropped 0 :phase :open})
+        ;; Reserve one slot each for close, cancel and processor join.
+        ingress (spindel/mailbox (:ctx room) {:capacity (+ ingress-capacity 3)})
+        options (processor-options strategy opts)
         task ((load/resolve! 'dvergr.discourse/spawn-in!)
-              room #(control-task ingress state strategy concurrency work-fn))]
-    (spindel/on-joined task #(swap! state assoc :phase :terminal :active 0 :waiting 0))
+              room #(control-task ingress state options work-fn))]
+    ;; Direct owner cancellation can bypass the normal ::joined message.
+    (spindel/on-joined task #(terminal! state))
     (Native. task ingress state)))
 
 (defn- bounded-opts [strategy ceiling opts]
+  (when-not (#{:serial :parallel :latest :busy} strategy)
+    (throw (ex-info "Unknown SCI work strategy" {:type ::invalid-options :strategy strategy})))
   (let [allowed #{:concurrency :capacity :ingress-capacity}
         unknown (seq (remove allowed (keys opts)))
         defaults {:concurrency (if (= strategy :parallel)
@@ -285,7 +227,7 @@
                      (throw (ex-info "Room work admission has no live lifecycle owner"
                                      {:type ::room-not-registered :room-id room-id})))
             native (start-native! room strategy opts work-fn)
-            controller (Controller. native room-id key generation owner-context (atom #{}) ceiling)
+            controller (Controller. native room-id key generation owner-context)
             admitted? (locking lifecycle-lock
                         (let [{:keys [state controllers] gen :generation} (get @rooms* key)]
                           (when (and (= :open state) (= gen generation)
@@ -313,30 +255,33 @@
   ([controller value] (submit! controller (random-uuid) value))
   ([controller id value]
    (let [^Native n (native-controller controller)
-         ok? (fn [s] (and (= :open (:phase s)) (not (::closing s))
-                          (< (:queued s) (:ingress-capacity s))
-                          (< (+ (:queued s) (:waiting s)) (:capacity s))))
          state (.-state n)]
-     ;; Serialize admission with close. submit! only enqueues a world item,
-     ;; so this lock is never held while running the controller.
+     ;; Only enqueue here. The correlation id is a receipt, never a job key.
      (locking state
-       (let [[old _] (swap-vals! state #(if (ok? %) (update % :queued inc) %))]
-         (when (ok? old)
+       (let [{:keys [phase queued ingress-capacity capacity processor]} @state]
+         (when (and (= :open phase) (< queued ingress-capacity)
+                    (< (+ queued (if processor (:queued (work/snapshot processor)) 0)) capacity))
+           (swap! state update :queued inc)
            (spindel/on-receipt
-            (spindel/submit! (.-ingress n) [:submit id value])
+            (spindel/submit! (.-ingress n) [:submit value])
             (fn [status failed?]
               (when (or failed? (not= :accepted status))
-                (swap! state #(-> % (update :queued dec) (update :dropped inc))))))
+                (swap! state #(if (= :terminal (:phase %)) %
+                                  (-> % (update :queued dec) (update :dropped inc)))))))
            id))))))
 
 (defn snapshot
   "Counters and lifecycle of the controller, no live handles."
   [controller]
-  (let [s @(.-state ^Native (native-controller controller))]
-    {:work/active (:active s) :work/queued (+ (:queued s) (:waiting s))
-     :work/strategy (:strategy s) :work/completed (:completed s) :work/failed (:failed s)
-     :work/cancelled (:cancelled s) :work/dropped (:dropped s)
-     :phase (:phase s) :terminal? (= :terminal (:phase s))}))
+  (let [state (.-state ^Native (native-controller controller))]
+    (locking state
+      (let [{:keys [processor phase strategy queued dropped]} @state
+            stats (when processor (work/snapshot processor))]
+        {:work/active (get stats :running 0) :work/queued (+ queued (get stats :queued 0))
+         :work/strategy strategy :work/completed (get stats :completed 0)
+         :work/failed (get stats :failed 0) :work/cancelled (get stats :cancelled 0)
+         :work/dropped (+ dropped (get stats :discarded 0))
+         :phase phase :terminal? (= :terminal phase)}))))
 
 (defn completion
   "The controller's task (passive: awaiting it never cancels the
@@ -353,17 +298,17 @@
   (let [^Native n (native-controller controller)
         state (.-state n)]
     (locking state
-      (let [closing (::closing @state)]
-        (when (or (nil? closing) (and cancel? (= :close closing)))
+      (let [phase (:phase @state)]
+        (when (or (= :open phase) (and cancel? (= :closing phase)))
           (let [op (if cancel? :cancel :close)]
-            (swap! state assoc ::closing op)
+            (swap! state assoc :phase (if cancel? :cancelling :closing))
             ;; World release cancels the task tree itself. It can retire
             ;; ingress between close and a teardown cancellation. The
             ;; caller must still join the task before retiring its owner.
             (try (spindel/submit! (.-ingress n) [op])
                  (catch clojure.lang.ExceptionInfo e
                    (when-not (= ::spindel/released (:type (ex-data e)))
-                     (swap! state assoc ::closing closing)
+                     (swap! state assoc :phase phase)
                      (throw e)))))))))
   nil)
 

@@ -49,8 +49,8 @@ interpreter, not the definition of an agent.
 
 A bounded hire starts with `hire!`. To handle a stream of revisions in a
 room-bound SCI session, try a work controller. This example counts words
-in the latest draft. Create the controller at the top level. Each admitted
-item runs in a child task and may return a value or a task it owns.
+in the latest draft. Create the controller at the top level. Each item that starts
+runs in a child task and may return a value or a task it owns.
 
 ```clojure
 (require '[spindel.work :as work]
@@ -67,18 +67,23 @@ item runs in a child task and may return a value or a task it owns.
 ```
 
 `submit!` returns the supplied ID, or nil when admission is closed or full.
-The snapshot reports counts, so the first item may already have completed
-by the time the second arrives. To start a Run, use `hire!` outside the
+The ID acknowledges receipt. The first draft might finish, be cancelled
+while running, or be replaced before it starts. Check `:work/completed`,
+`:work/cancelled` and `:work/dropped` in the snapshot. To start a Run, use `hire!` outside the
 item task.
 
-Choose policy from semantics rather than from an LLM loop shape:
+Choose a policy based on what should happen when inputs overlap.
 
 | Policy | Meaning |
 |---|---|
-| `latest` | New evidence supersedes active work; replacement waits for actual hand-back. |
+| `latest` | Keep the newest pending value. Cancel active work and wait for it to exit before starting the replacement. |
 | `serial` | Preserve every accepted value in FIFO order. |
-| `busy` | Admit only while idle; explicitly suppress overlap. |
+| `busy` | Drop a value if the processor is busy when it receives it. |
 | `parallel` | Gather independent work up to a declared concurrency bound. |
+
+Use `(work/parallel {:concurrency 2 :capacity 8} f)` for up to two
+running jobs and eight waiting values. The [scheduling contract](architecture.md#scheduling-room-work)
+explains how room limits and Spindel interact.
 
 Use `snapshot` for counters and lifecycle. The SCI controller rejects
 `events`, `next-event` and `untap!`. `close!` drains accepted work and

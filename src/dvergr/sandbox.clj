@@ -888,7 +888,7 @@
                       "(dvergr.tasks/list)   (dvergr.tasks/complete! id \"what was done\")"]
    "dvergr.agent"    ["program specialized agents as immutable rosters; define content-addressed verified environments as portable data; exact programs are {:kind :echo :delay-ms n}, {:kind :scripted :delay-ms n :reply value}, or {:kind :llm ...}; hire! starts a durable Run (at the top level, not inside a task) and returns a handle: @(agent/result h) waits for its result"
                       "a first-result race that cancels the losing Runs: (require '[dvergr.agent :as agent]) (let [team (-> (agent/roster) (agent/make-agent {:id :fast :program {:kind :scripted :delay-ms 10 :reply :fast}}) (agent/make-agent {:id :slow :program {:kind :scripted :delay-ms 5000 :reply :slow}})) a (agent/hire! team :fast {:task :solve}) b (agent/hire! team :slow {:task :solve})] (:run/value @(agent/race-runs a b)))"]
-   "spindel.work"    ["structured higher-order FRP admission: latest, serial, busy, and bounded parallel; each accepted value becomes owned work"
+   "spindel.work"    ["room-owned work with latest, serial, busy and bounded parallel policies. A submission ID confirms receipt. Check snapshot for completed, cancelled and dropped counts."
                       "(require '[org.replikativ.spindel.core :refer [task]]) (let [c (spindel.work/latest (fn [x] (task x)))] (spindel.work/submit! c :first) (spindel.work/submit! c :newest) (spindel.work/close! c) @(spindel.work/completion c) (spindel.work/snapshot c))"]
    "dvergr.agents"   ["directory of agents (read-only): who exists / is online"
                       "(dvergr.agents/list)   (dvergr.agents/online? :var)"]

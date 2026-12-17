@@ -70,7 +70,9 @@
         ;; feat/sp-facade: the `sp` facade (with-world, current-world, Clojure sequence names).
         ;; 5cf3670b: the 0.2 API (combinators through the facade, commands
         ;; return a status, conditions classified by :type).
-        org.replikativ/spindel     {:mvn/version "0.2.230"
+        ;; Temporary pin for spindel#515. Use the published artifact before release.
+        org.replikativ/spindel     {:git/url "https://github.com/replikativ/spindel.git"
+                                    :git/sha "2fc7a01ba114732912c105a9ae9bd2b428494aee"
                                     :exclusions [org.replikativ/yggdrasil]}
         ;; probabilistic inference in forkable worlds, split out of spindel:
         ;; the sandbox's infer/ and dist/ namespaces (foerster.core, .dist).
