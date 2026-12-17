@@ -1,5 +1,9 @@
 # Room cookbook
 
+Start with the [review tutorial](getting-started.md) to write a coordinator
+at the REPL. For the loop inside a model participant, see the
+[agent harness](agent-harness.md).
+
 ## Run a review with two agents
 
 From a checkout with JDK 22 and the Clojure CLI, run the provider-free

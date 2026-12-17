@@ -20,12 +20,12 @@ same split from the code's side).
 
 ### Forkable: a room's own context and systems
 
-Each room runs on its **own execution context**, a fork of the daemon's root
-with `:systems :none` that registers only that room's systems
-(`dvergr.system.rooms`, `fork-room-ctx`). Forking the room with `:isolation
-:ctx` creates one canonical Spindel `ForkHandle`, which copy-on-write copies
-the context **and** branches those systems as a unit; settling that handle
-merges or discards it. A room's systems:
+A [project room](../src/dvergr/system/rooms.clj) starts in an independent
+Spindel world. It registers its own stores and any granted systems.
+A `:none` fork shares the execution world. A `:ctx` fork branches the
+world and its registered systems under one Spindel `ForkHandle`.
+A system's branch can be created lazily on first access. Use the handle
+to merge or discard the fork. A project room typically has these systems.
 
 - **messages store** (`:msgs`, a Datahike DB of its own): the conversation,
   the room's Runs, certified Attempt indexes and the blobs of their payloads,
@@ -39,8 +39,9 @@ merges or discards it. A room's systems:
   land here.
 - optionally a Kontor **business book** (`:book`, settles by replay) and the
   **data DBs** an agent created (`:data`).
-- **in-context signals**: per-chat messages/budget/status signals, the room's
-  Yggdrasil composite, proposal handles, shell sessions.
+
+The world also contains signals for each chat's messages, budget and status.
+Process-local capabilities such as live Run handles stay with their owners.
 
 A room may also attach another room's KB or repository (a `:grant` in the
 system DB, `:read` or `:read-write`); the live attachment is a registration in
@@ -285,12 +286,13 @@ room's context from it at boot (`dvergr.rooms/hydrate-registry!`,
 grant (reconciled on merge, dropped on discard), so a fork's DB does not
 resurrect on restart.
 
-### Shared, reactive: the root context
+### Shared views in the control world
 
-The live room registry (`[:dvergr/rooms]`), the rooms tree and the peer bus
-live in the **root** context and are read by every frontend; writes to them
-climb to the root whatever context is bound (`dvergr.runtime.ctx`'s `shared-*`
-ops), so a fork never gets a private copy the UI cannot see.
+The [daemon control plane](../src/dvergr/runtime/control.clj) owns a
+separate world for the rooms tree and the peer bus. Rooms relay messages
+through host workers. A standalone room with no daemon has no peer bus
+to relay to. The live [room registry](../src/dvergr/room/registry.clj)
+and statistics cache live on the host.
 
 ### Files, and transient daemon state
 
@@ -299,10 +301,10 @@ MCP token and the log live in the home directory ([homes.md](homes.md)); a
 store's *content* forks, its directory is just where the bytes land.
 
 In memory only, rebuilt on restart and never forked: the `Daemon` record
-(`config`, `execution-ctx`, `discourse-room`, `telegram-ch`, `http-server`,
+(`config`, `control`, `discourse-room`, `telegram-ch`, `http-server`,
 `status`; `dvergr.orchestration.daemon`), `current-daemon`, the live Run
 registry (the turn API in `dvergr.agent.turn` is a projection over it), the
-map of room contexts, live participants and spins, and the stats/diff caches.
+map of room contexts, live participants and tasks, and the stats/diff caches.
 All of it is a projection of the durable state: agents and rooms rehydrate
 from actor rows and the registry, budgets from the ledger, Geschichte
 workspaces re-open. Losing it loses nothing durable.
@@ -320,12 +322,12 @@ forkable state:
 - `sci-component`: a stable Spindel component reference selecting the agent's
   **SCI sandbox** (`clojure_eval` world) in the current execution context
 
-An agent's ChatContext in a room is **`:durable? false`**: its messages stay
-signals. The room's bus persists every message itself, inside `post!` and
-before the message is visible anywhere (`dvergr.room.store`, its
-`:durable-append!` hook; a store failure fails the post). So the durable chat
-state **is** the room's messages store; the `ChatContext` is its reactive fold
-plus the per-session sandbox.
+The [working context](../src/dvergr/agent/room_context.clj) has
+`:durable? false`. The room store persists conversation messages before
+publication. The listener decides which messages enter its model input.
+On recovery it rebuilds that input from Run triggers, its own replies and
+messages explicitly marked `:include`. A `:remember` decision preserves
+awareness in the room without adding the message to the model request.
 
 `ChatContext` exposes no raw `:sci-ctx` field. Embedders call
 `dvergr.chat.context/sci-context-in` with the intended execution context, or
@@ -479,12 +481,12 @@ not additional orchestration worlds.
 
 ### Spindel: one executing world
 
-An **execution world** is a Spindel `ExecutionContext` containing:
+Dvergr creates a Spindel **world** with `dvergr.runtime.ctx/world`. It holds
 
 - the reactive graph and its values;
 - fork-local queues, continuations, timers, and subscriptions;
 - context bindings and simulation metadata;
-- Yggdrasil systems registered as forkable signals.
+- registered [Yggdrasil systems](../src/dvergr/substrate/systems.clj) that can branch on first access.
 
 A **world fork** is the existing Spindel Yggdrasil `ForkHandle`. Forking the
 context creates a CoW reactive overlay and automatically forks each selected

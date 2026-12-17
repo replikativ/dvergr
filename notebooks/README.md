@@ -18,7 +18,7 @@ The mechanism notebooks **import** the runnable scenarios from
 | Notebook | Shows | Imports |
 |----------|-------|---------|
 | `index.clj`             | the book's landing page: what dvergr is, the reading order | — |
-| `getting_started.clj`   | rooms, participants, `post!`, tagged routing, capability subscriptions, the fork-and-merge proposal — from zero | — |
+| `getting_started.clj`   | rooms, participants, `post!`, tagged routing, capability subscriptions | — |
 | `programming_model.clj` | the compositional kernel: tag routing, capability subscriptions beyond the inbox, budget escalation as a posted tag, per-consumer buffer policy on a token stream | `examples/scenario_auditor.clj`, `examples/scenario_manager_escalation.clj`, `examples/scenario_streaming_partial.clj` |
 | `humans_and_agents.clj` | humans as participants, background tasks, propose → accept/reject on substrate forks | `examples/humans_and_agents.clj` |
 | `agents_and_tools.clj`  | a real LLM agent with the `clojure_eval` sandbox as a tool (`llm-agent` + `ask`); shown as code with a captured reply, not run at render time | — |
@@ -32,9 +32,8 @@ The mechanism notebooks **import** the runnable scenarios from
 clj -M:clay -m notebooks.render
 ```
 
-Renders the book headlessly to `docs/` (needs the `quarto` CLI on `PATH`). Give
-it a generous timeout — the demos `Thread/sleep` (`support/settle`) to let async
-routing settle. No notebook calls a model at render time, so the book builds in
+Renders the book headlessly to `docs/` (needs the `quarto` CLI on `PATH`). The demos wait for the expected replies and observations with a bounded
+`support/settle` call. No notebook calls a model at render time, so the book builds in
 CI without a provider key: `agents_and_tools` shows its code and a captured
 example reply.
 

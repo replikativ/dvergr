@@ -5,7 +5,7 @@ New to dvergr? Start with **[Getting Started](getting-started.md)**.
 ## 🚀 Getting started
 
 - **[Main README](../README.md)** — project overview + quickstart
-- **[Getting Started](getting-started.md)** — prerequisites, first-room tutorial: REPL + CLI paths, tagged messages, streaming
+- **[Getting Started](getting-started.md)** — build a review coordinator at the REPL, then try a model or the CLI
 - **[Configuration](configuration.md)** — config file, env, secrets, skills and agent definitions
 - **[Homes](homes.md)** — the directory a process keeps its state in: layout, moved vs copied homes, experiment homes, storage GC
 - **[Provider & model setup](provider-setup.md)** — API keys, providers, the `models.edn` registry
@@ -16,7 +16,10 @@ New to dvergr? Start with **[Getting Started](getting-started.md)**.
 
 ## 📚 Concepts
 
-- **[Programming Model](programming-model.md)** — Rooms and Participants on a Bus, addressing, forks; tagged messages, capability routing, escalation; why "discourse"
+- **[Programming Model](programming-model.md)** — tasks, signals, participants, grants, routing and forks
+- **[Agent harness](agent-harness.md)** — model steps, CLI integration, tools, compaction and usage
+- **[Room cookbook](room-cookbook.md)** — runnable programs, speakers and host adapters
+- **[Programmable rooms](room-programs.md)** — proposed contract and [recovery options](room-recovery.md)
 - **[Architecture](architecture.md)** — the L0–L7 layer map, subsystem graph, inbound message flow, per-namespace table
 - **[Runs](runs.md)** — durable execution identity, kinds, lifecycle and reasons, how a turn ends, cancellation, processes, resuming from checkpoints
 - **[Agent programs](agent-programs.md)** — immutable specialized-agent rosters, Run-backed hiring, Spindel composition, and fork-safe state placement

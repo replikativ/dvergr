@@ -473,7 +473,7 @@
    Spindel computation can branch with a different team without coordinating a
    mutable registry. `hire!` is the explicit effect boundary: it resolves this
    sandbox's Room, starts a durable Run in the Room's execution context, and
-   returns an opaque RunHandle whose native observer Spin is explicit. When
+   returns an opaque RunHandle with separate passive and owning observers. When
    the authority map supplies `:parent-run`, `hire!` uses it as the structural
    parent unless the caller explicitly supplies one.
 
@@ -750,7 +750,7 @@
                                         hire-fn))
         'run-experiment! (gated effects (fn [_ experiment & _]
                                           {:effect :run/start
-                                           ;; The value is an observer Spin,
+                                           ;; The value is an observer task,
                                            ;; not the eventual experiment data.
                                            :result-of (constantly nil)
                                            :resource {:experiment (str (or (:id experiment) (:experiment/id experiment)))}})
@@ -796,8 +796,8 @@
            experiment-ref [([experiment]) "Return the stable logical/version/content reference for one exact ExperimentDef. Running and trusted scoring remain host-owned capabilities."]
            room-id      [([]) "Return the live identity of the current Room/world. In an isolated fork this is the child Room, not its parent."]
            hire!        [([roster agent-ref opts]) "Durably start one owned AgentDef in the current Room: (dvergr.agent/hire! team :a {:task value :resources {\"microUSD\" 1000}}). Returns a RunHandle. The current Run remains responsible for the child even if the handle is ignored. opts: :task (required); :from (a keyword sender); :settlement (:automatic, :review or :discard); :resources, a MAP of resource coordinate → positive amount (e.g. {\"microUSD\" 1000}) split from the current Run/Room's conserved balance; :limits {:max-model-steps n :budget-dollars x}, which can only TIGHTEN the agent's own limits for this Run; :parent-run, the parent Run's uuid (defaults to the current Run and, when one is ambient, must equal it); :role, a keyword naming the part the child plays (:candidate, :judge, ...), which its spend is summed under (see `split`). Unknown keys are rejected."]
-           run-experiment! [([roster experiment] [roster experiment opts]) "Run a child experiment in forks of the current world, using only offered verifiers/setups. Returns a Spin of {:job uuid :status keyword :scorecard ScorecardDef (when completed) :error string}. A hired parent owns it even when ignored; cancellation joins cleanup before returning resources. opts: :parallelism (default 1), :resources (explicit aggregate grant covering every candidate/case/repetition). Paid cells require funded per-cell native-provider grants; CLI/relay execution is not admitted. Verifier scope follows recursive hires; an empty scope offers nothing."]
-           invoke-experiment! [([ref roster opts]) "Invoke one exact host-offered experiment with bounded candidate revisions. The host fixes dataset, evaluator, setup and clean origin; opts cannot confer authority. Returns the native owned result Spin. No global fallback; an ambient Run and exact offered invocation ref are required."]
+           run-experiment! [([roster experiment] [roster experiment opts]) "Run a child experiment in forks of the current world, using only offered verifiers/setups. Returns a task of {:job uuid :status keyword :scorecard ScorecardDef (when completed) :error string}. A hired parent owns it even when ignored; cancellation joins cleanup before returning resources. opts: :parallelism (default 1), :resources (explicit aggregate grant covering every candidate/case/repetition). Paid cells require funded per-cell native-provider grants; CLI/relay execution is not admitted. Verifier scope follows recursive hires; an empty scope offers nothing."]
+           invoke-experiment! [([ref roster opts]) "Invoke one exact host-offered experiment with bounded candidate revisions. The host fixes dataset, evaluator, setup and clean origin; opts cannot confer authority. The offered handler determines the result. No global fallback; an ambient Run and exact offered invocation ref are required."]
            offered      [([]) "The verifier and world-setup refs this host offers to experiments: {:evaluators [ref ...] :world-setups [ref ...]}."]
            delegation-policy [([]) "The host's portable child delegation bounds, or nil for a trusted host caller. :tools bounds tools, :sandboxes enumerates exact extension combinations, :providers permits LLM transports. Optional :program-kinds bounds interpreters (omitted: :echo/:scripted/:llm only; :sci requires opt-in). :max-attempts/:max-parallelism bound child experiments. Children cannot override this policy."]
            current-run-id [([]) "The ambient consumer Run UUID, or nil outside a hired Run. This is host-issued scope, not a caller-selected Run identity."]
@@ -809,11 +809,11 @@
            split        [([resources shares]) "Divide a resource vector among roles: (dvergr.agent/split (dvergr.agent/balance) {:candidate 1/2 :judge 1/4}) returns {role grant}, each a :resources map for `hire!` with that :role. Shares are positive fractions summing to at most 1; amounts round down, and what is left stays with the current Run."]
            spend-by-role [([]) "What the current Run and its descendants consumed, summed by each Run's :role (:unassigned without one): {role resource-vector}, read from the ledger."]
            run-id       [([handle]) "Return the durable Run UUID represented by a RunHandle."]
-           result       [([handle]) "The Run's result: a deferred delivered once the Run has ended; await it in a body or deref it at the top level. Passive: cancelling the awaiting work never cancels the Run. On resolution the current Run records the child as a causal input. Resolves to the result map {:run/id uuid :run/status :completed|:waiting|:cancelled|:failed :run/value … :run/world … :run/settlement-status …} (plus :run/output/:run/reason/:run/error/:run/metrics as applicable)."]
+           result       [([handle]) "Observe completion through a deferred at the top level or a task inside a consuming Run. Await in a body or deref at the top level. Passive: cancelling the awaiting work never cancels the Run. On resolution the current Run records the child as a causal input. Resolves to the result map {:run/id uuid :run/status :completed|:waiting|:cancelled|:failed :run/value … :run/world … :run/settlement-status …} (plus :run/output/:run/reason/:run/error/:run/metrics as applicable)."]
            owned-result [([handle]) "A task (a child of the calling task) that awaits the Run's result and owns the Run: when it ends without the result (cancelled, or a race decided against it) the Run is cancelled. Resolves to the same map as `result`."]
            race-runs    [([& handles] [& handles-then-opts]) "A task of the first of the hired Runs to finish (its result map); the other Runs are cancelled. A trailing {:timeout-ms n} fails the race with {:type :race-timeout} after n ms, cancelling all of them. (:run/value @(dvergr.agent/race-runs a b))"]
-           result-spin  [([handle]) "Old name of `result`. Return a passive Spindel observer Spin for a RunHandle. On resolution the current Run durably records the child as a causal input. Multiple observers may await it; cancelling an observer does not cancel the Run. The Spin resolves to the result map {:run/id uuid :run/status :completed|:waiting|:cancelled|:failed :run/value … :run/world … :run/settlement-status …} (plus :run/output/:run/reason/:run/error/:run/metrics as applicable)."]
-           owned-result-spin [([handle]) "Old name of `owned-result`. Return an ownership-coupled result Spin. On resolution the current Run durably records the child as a causal input. Cancelling this observer also cancels the underlying Run; use only when the observer owns that child execution. Resolves to the same result map as `result-spin`."]}
+           result-spin  [([handle]) "Compatibility alias for `result`. Cancelling this observer leaves the Run active."]
+           owned-result-spin [([handle]) "Compatibility alias for `owned-result`. Cancelling this observer before it receives the result cancels the Run."]}
          {'roster          [:function [:=> [:cat] Roster] [:=> [:cat RosterOpts] Roster]]
           'make-agent      [:=> [:cat Roster AgentSpec] Roster]
           'revise-agent    [:=> [:cat Roster :keyword [:map-of :keyword :any]] Roster]

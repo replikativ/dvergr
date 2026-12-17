@@ -32,6 +32,7 @@
             [org.replikativ.spindel-tui.markdown :as md]
             [org.replikativ.spindel.incremental.interval :as iv]
             [dvergr.activity :as activity]
+            [dvergr.principal :as principal]
             [dvergr.audio.record :as rec]
             [dvergr.audio.stt :as stt]
             [dvergr.discourse :as d]
@@ -153,7 +154,7 @@
      ;; agent-scoped tool commands (/clojure_eval <agent> …).
      :tool-exec?      true
      ;; the operator at the terminal is the process
-     :principal       dvergr.principal/local-principal
+     :principal       principal/local-principal
      :available-tools (keys @tools/registry)
      :post-user!
      (fn [text]
@@ -1241,7 +1242,7 @@
             (= key "y")
             (do ;; the op stops the live participant then retracts the row+persona
                 ;; — one definition of "delete an agent", shared with web + MCP.
-              (dops/invoke daemon dvergr.principal/local-principal :agent/delete {:id (name id)})
+              (dops/invoke daemon principal/local-principal :agent/delete {:id (name id)})
               (reset! (:config-confirm signals) nil)
               (reset! (:config-agent signals) nil)
               (reset! (:view-mode signals) :tree))

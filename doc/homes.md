@@ -88,7 +88,7 @@ is three steps:
   room reaches it over MCP on the home's Unix domain socket
   (`dvergr.mcp.server/ensure-listening!`). Returns the handle `close-home!` takes.
 - `(dvergr.agent.experiment.runner/run-in room opts)` runs the experiment in a room of that
-  home, as a Spin.
+  home, as a Spindel task.
 - `(dvergr.agent.experiment.runner/close-home! handle)` stops the daemon (and an MCP server a
   candidate started). After shutdown is acknowledged it restores the previous home, scheduler
   state and Claude Code settings.

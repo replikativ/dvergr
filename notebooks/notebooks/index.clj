@@ -17,7 +17,7 @@
 ;; ## The notebooks
 
 ;; 1. **Getting started** — a from-zero tour: rooms, participants, tagged
-;;    messages, capability subscriptions, and the fork-and-merge proposal.
+;;    messages and capability subscriptions.
 ;; 2. **Programming model** — the compositional kernel in depth: tag routing,
 ;;    capability subscriptions beyond your inbox, escalation as a posted tag, and
 ;;    per-consumer buffer policy.

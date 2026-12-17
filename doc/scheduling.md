@@ -1,9 +1,10 @@
 # Scheduling
 
-Each Room runs a reactive scheduler that tracks the daemon clock and fires the
-room's due schedules on every minute boundary. A schedule is stored in the
-room's own datahike store (`:schedule/*`), so it forks and merges with the room
-and is dropped when the room is deleted.
+Each scheduled room has its own clock and scheduler task. They run in
+the room's world and end when the room closes. Schedules live in the
+room's Datahike store (`:schedule/*`) and fork and merge with it. Inherited
+schedules stay inert in forks and Run worlds, even if `fire-due!` is
+called directly.
 
 Two kinds of scheduled task:
 
@@ -13,17 +14,17 @@ Two kinds of scheduled task:
 - **`:code` schedule** — evals a Clojure form in the agent's sandbox on each
   fire (deterministic, no LLM turn) and posts the result as a room activity
   message. The **durable-pipeline primitive**: put functions in a namespace in
-  your workspace repo, then schedule a call to them. The eval runs in a
-  `future`, off the engine's drain thread, with a five-minute timeout, so a slow
-  task does not hold up the scheduler or the engine while it runs.
+  your workspace repo, then schedule a call to them. The scheduler starts
+  a child task for each due code schedule. Evaluation runs on a host worker
+  with a five-minute deadline.
 
-What does run on the drain is the tick itself. The room's scheduler spin is
-spawned on the root execution context and, each minute, queries the room's store
-for due schedules, posts each prompt task (`disc/post!`, which appends it durably)
-and transacts each schedule's new `:schedule/next-fire` inside its spin body
-(`dvergr.rooms.scheduler/fire-due!`). Those store reads and writes are synchronous
-there, so a slow store delays other work on the root context's drain for as long
-as they take.
+On each tick, the [scheduler](../src/dvergr/rooms/scheduler.clj) calls
+`fire-due!` as blocking host work. It queries the store, posts prompt
+messages and updates the fired rows off the world thread. A slow store
+can delay the scheduler's next tick while other room tasks continue.
+A prompt replay uses the same message ID for the same scheduled slot.
+For code schedules, the row advances before the evaluation starts.
+Account for that gap when planning recovery.
 
 ## From an agent's sandbox
 
@@ -69,15 +70,12 @@ than silently producing the wrong cadence (a silent drop is how `{:every :hour
 
 ## Minute ticks
 
-The daemon clock (`dvergr.runtime.clock`) is one signal holding the current minute,
-truncated to `:00` seconds, and every room's scheduler re-runs when it changes. The
-heartbeat sleeps 60 s between updates, so a tick lands up to a minute after the
-boundary it names, not on it. A tick fires each schedule whose
-`:schedule/next-fire` is at or before that minute. So a schedule fires on the first
-tick whose minute is at or after its fire time: an `:at` with seconds (stored as
-`:schedule/second`, so the computed fire times keep it) fires at the next
-minute's tick, and an interval shorter than a minute fires at most once a
-minute.
+The [room clock](../src/dvergr/runtime/clock.clj) sleeps until the next
+minute boundary and appends the current time truncated to the minute.
+The scheduler reads ticks in order. A schedule is due if its
+`:schedule/next-fire` is at or before the tick. A schedule set for
+09:00:30 first becomes eligible at 09:01. Intervals shorter than one
+minute still use this minute-resolution clock.
 
 ## From tools and MCP
 

@@ -97,3 +97,49 @@
     (is (true? @exited))
     (spindel/release-world! c)
     (is (true? (spindel/await-complete c 5000 false)))))
+
+(deftest cancelling-fallback-does-not-start-recovery
+  (let [w (rctx/world)
+        primary-done (spindel/deferred w)
+        recovered? (atom false)
+        cancelled (promise)
+        primary (gen/external-handle primary-done
+                                     {:cancel! #(do (deliver cancelled true)
+                                                    (spindel/deliver! primary-done {::gen/error "cancelled"}))})
+        h (gen/fallback-handle w primary
+                               (fn [_]
+                                 (reset! recovered? true)
+                                 (gen/sync-handle w (constantly :unexpected))))]
+    (try
+      ((:cancel! h))
+      (is (true? (deref cancelled 2000 false)))
+      (is (= {::gen/error "cancelled"} (await-ctx w (:done h))))
+      (is (false? @recovered?))
+      (finally (spindel/release-world! w)))))
+
+(deftest cancelling-fallback-reaches-the-active-secondary
+  (let [w (rctx/world)
+        started (promise)
+        cancelled (promise)
+        primary (gen/sync-handle w (constantly {::gen/error "retry"}))
+        h (gen/fallback-handle
+           w primary
+           (fn [_]
+             (let [secondary (gen/external-handle (spindel/deferred w)
+                                                  {:cancel! #(deliver cancelled true)})]
+               (deliver started true)
+               secondary)))]
+    (try
+      (is (true? (deref started 2000 false)))
+      ((:cancel! h))
+      (is (true? (deref cancelled 2000 false)))
+      (is (= {::gen/error "cancelled"} (await-ctx w (:done h))))
+      (finally (spindel/release-world! w)))))
+
+(deftest fallback-recovery-errors-settle-the-handle
+  (let [w (rctx/world)
+        primary (gen/sync-handle w (constantly {::gen/error "retry"}))
+        h (gen/fallback-handle w primary (fn [_] (throw (ex-info "failed recovery" {}))))]
+    (try
+      (is (= {::gen/error "failed recovery"} (await-ctx w (:done h))))
+      (finally (spindel/release-world! w)))))

@@ -7,14 +7,17 @@
 
 ## Overview
 
-Dvergr is a Clojure AI-agent harness organized as an 8-layer stack (L0–L7) over a
-copy-on-write substrate and a reactive (FRP) runtime. The architecture has
-converged on **Rooms + Participants on a Bus** as the single discourse model, with
-**medium adapters** (`dvergr.adapters.core`) bridging external chat media (Telegram)
-into rooms as remote-user actors. A room is a self-contained project (its own Geschichte
-workspace, a git repository kept as a Datahike branch with a muschel virtual
-filesystem, + Datahike message/knowledge stores); a thin global **system-db**
-(`dvergr.system.db`) is only the registry that keeps the set of rooms/agents together.
+Dvergr is a Clojure agent harness built on Spindel. A room owns a
+message bus and connects participants. A Clojure handler, a
+[continuous program](room-cookbook.md#keeping-a-program-alive-across-messages)
+or a [model with tools](agent-harness.md) can all receive messages there.
+A host can also drive a resident directly without the bus.
+
+A room can be ephemeral. The daemon provisions project rooms with a
+Geschichte workspace, a muschel filesystem and Datahike message and
+knowledge stores. The global system database (`dvergr.system.db`) tracks
+room and agent identities. Medium adapters (`dvergr.adapters.core`) connect
+external chat services such as Telegram.
 
 Repeated `system.rooms/hydrate-rooms!` on the same daemon root preserves healthy
 room contexts and store handles. This keeps registered Room objects and their
@@ -29,13 +32,13 @@ concurrent bootstrap calls atomic or replace the daemon shutdown lifecycle.
   them), state-root paths (`substrate/paths`), logging
   (`substrate/log`), the katzen-bound knowledge schema (`kb/schema`), exact-text +
   semantic code parsing (`code`), and per-domain Datahike schema (`scheduler/schema`).
-- **L1 — reactive runtime primitives**: spindel ExecutionContext/FRP (external), the
-  pub/sub `runtime/bus` + `runtime/peer-bus`, the single reactive `runtime/clock`, the
+- **L1 — reactive runtime primitives**: Spindel worlds, tasks, streams and signals, the
+  pub/sub `runtime/bus` + `runtime/peer-bus`, a per-room `runtime/clock`, the
   CoW execution-context memory model (`runtime/ctx`), and the pure cron math
   (`scheduler/cron`).
 - **L2 — per-chat / per-room state**: `chat.context` (signals + Datahike + SCI),
   `chat.schema` (the unified Datahike schema), `chat.accounting` (microdollar budgets),
-  `participant.context`, the per-[room,agent] folded ChatContext (`agent/room-context`),
+  `participant.context`, the per-[room,agent] working ChatContext (`agent/room-context`),
   Room store impls (`room/store/*`), the `system.db` registry and the in-memory code
   index.
 - **L3 — discourse + rooms**: `discourse` core (Room/Participant/Message, fork/merge,
@@ -64,16 +67,17 @@ concurrent bootstrap calls atomic or replace the daemon shutdown lifecycle.
 - **L7 — clients**: the `core` facade, MCP server/json-rpc, the nREPL `client`, the CLI
   entry point, the TUI app, and the web dashboard/API.
 
-**Key cross-cutting threads.** Spindel's ExecutionContext is the spine: the
-peer-bus (`[:dvergr/peer-bus]`) and the stats cache (`[:dvergr/stats]`) live as
-ctx-local state. Schedules do not: they are `:schedule/*` rows in each room's own
+**State and ownership.** Each project room has its own Spindel world.
+The daemon's [control world](../src/dvergr/runtime/control.clj) holds
+the peer bus and rooms tree. Host registries hold live room records and
+the stats cache. Schedules are `:schedule/*` rows in each room's own
 messages store, so they fork and merge with the room (`rooms/scheduler`). Canonical
 Spindel world forks over registered Yggdrasil systems underpin the
 fork/review/merge lifecycle (`rooms/forks` and the `room_fork`, `room_diff`,
 `room_review`, `room_merge` and `room_discard` ops; `hire!` forks for subagents,
 and the `spawn_agent`/`propose_change` tools are adapters over it).
 
-The daemon (`orchestration/daemon`, about 1300 lines) holds no turn loop and no
+The daemon (`orchestration/daemon`) holds no turn loop and no
 evaluator: turns run in `chat/agent` and `discourse/llm`, Telegram traffic goes
 through `adapters/core` (the daemon only builds the adapter's capability map), and
 evaluation lives in `agent/evaluation` and `agent/experiment`.
@@ -82,6 +86,30 @@ The largest remaining structural debt:
 
 - residual `:status :online` presence assumptions in `skills`/`stats` that pre-date the
   resolved "presence = room membership" model.
+
+## Where Spindel ends and dvergr begins
+
+Spindel owns the lifetime of a task and its children. It implements
+suspension, cancellation, joining and fork-local execution. Dvergr
+decides what the task represents, who may start it and what counts as a
+completed operation in a room.
+
+For example, a [generation handle](../src/dvergr/discourse/generation.clj)
+can represent a model request or an external producer. Waiting on its
+`:done` deferred gives a task a way to observe a result. It does not give
+that task ownership of the producer. When a caller cancels a fallback,
+dvergr uses Spindel's `await-any` to select cancellation or completion and
+requests cancellation through the active handle's `:cancel!`. A request
+to cancel can precede physical completion. An owner that needs to know
+the work has exited must join it.
+
+There are two work APIs with similar names. Spindel's
+`org.replikativ.spindel.work` admits FIFO jobs and counts queued and
+running jobs together against `:max-outstanding`. The room SCI namespace
+`spindel.work` is installed by dvergr. Its [controller](../src/dvergr/sandbox/work.clj)
+limits waiting work separately from active work, supports `latest` and
+`busy`, and checks room identity and resource ceilings. These differences
+matter when sizing queues or moving a workflow between hosts.
 
 ## Diagrams
 
@@ -204,19 +232,19 @@ graph TD
   actorUp["actors: upsert external-user actor"]
   room["rooms / discourse Room post! as user"]
   busN["bus publish (room-scoped)"]
-  roomctx["agent.room-context fold into ChatContext signal"]
+  roomctx["attention and admission into the working ChatContext"]
   part["discourse.llm Participant on-message"]
-  turn["chat.agent run-agent-turn!"]
-  modelc["model.chat -> provider (anthropic/openai/claude-code) SSE"]
+  turn["chat.agent run-agent-turn! (one exchange)"]
+  modelc["model.chat and provider adapter"]
   toolexec["tools/execute (role-scoped, sandbox SCI)"]
   reply["agent reply post! to Room"]
   egress["adapters.core egress-participant send-fn"]
   out["External medium outbound"]
 
-  ext --> chan --> adapter --> actorUp --> room --> busN --> roomctx --> part --> turn --> modelc
-  turn --> toolexec --> turn
-  turn --> reply --> busN
-  reply --> egress --> out
+  ext --> chan --> adapter --> actorUp --> room --> busN --> part --> roomctx --> turn --> modelc
+  modelc -->|tool requests| toolexec -->|results| turn
+  modelc -->|final answer| reply --> busN
+  busN --> egress --> out
 ```
 
 ## Per-namespace-family layout
@@ -228,12 +256,14 @@ graph TD
 | `code` + `code/index` | L0/L2 | Clojure source parse/diff + in-memory katzen ACSet code index |
 | `kb/schema` | L0 | Knowledge-base schema (katzen canonical → Datahike idents) |
 | `scheduler/{schema,cron,core,tools}` | L0–L6 | persistent-schedule schema; pure cron math; spindel-native scheduler; agent schedule tools |
-| `runtime/{bus,peer_bus,clock,ctx}` | L1 | pub/sub substrate; control-plane peer-bus; the single reactive clock; CoW execution-context memory model |
+| `runtime/{bus,control,peer_bus,clock,ctx}` | L1 | pub/sub substrate; daemon control world and peer bus; per-room clock stream; Spindel world construction and ownership |
 | `chat/{context,schema,persist,accounting,compaction,agent,tool_schema}` | L2/L5 | per-chat signals+Datahike state; the unified schema; one durability policy for message persistence; budgets; compaction; the core turn loop; tool→schema gen |
 | `participant/context` | L2 | uniform participant context (LLM/human/hybrid) |
-| `agent/room_context` | L2 | per-[room,agent] long-lived ChatContext folded from the room bus |
+| `agent/room_context` | L2 | long-lived ChatContext for each room and agent, populated by explicit attention decisions |
 | `system/{db,home,rooms,mail}` | L2/L3 | the global system-db registry (identity backbone); `home.edn` and moved-vs-copied homes (doc/homes.md); rooms-as-projects provisioning/resolvers; attach a briefkasten mailbox as a ygg system |
 | `room/{registry,store,store/datahike,store/memory}` | L2/L3 | slug↔Room registry; PRoomStore protocol + Datahike/in-memory impls |
+| `room/{program,resident,communication,delivery,continuation}` | L3/L5 | Reviewed SCI programs, continuous task lifetime, bus adapter, serial delivery and checkpoint storage |
+| `room/{effect,meter,speaker,sci_speaker}` | L4/L5 | Host grants, accounting and control of model exchanges |
 | `discourse` (core) | L3 | Room/Participant/Message, fork/merge, algebra combinators |
 | `discourse/{background,enrichment,human,commands,personas,definitions,attention}` | L3/L6 | background spawner; on-message decorators; human participant; slash-command registry; pre-built personas; the unified skill+agent-identity loader; pure attention decisions |
 | `discourse/{llm,generation}` | L4/L5 | LLM participant factory; GenerationHandle bridge |

@@ -32,9 +32,9 @@ The host can tighten cell-count and parallelism ceilings; cell settlement is
 discard-only. Dispatch accounting bounds model requests, not arbitrary CPU or
 every possible business effect.
 
-The call returns an observer Spin. Await it to obtain `:job`, `:status` and
-`:scorecard`; ignoring it does not detach the work from a hired parent's
-supervisor. Cancellation stops child work, but neither parent terminality nor
+The call returns a task. Dereference it at the SCI top level or await it
+inside a task to obtain `:job`, `:status` and, on completion, `:scorecard`.
+The hired parent's supervisor still owns the work if you ignore the result. Cancellation stops child work, but neither parent terminality nor
 wallet return precedes physical cleanup. Effect receipts must not print or
 dereference that observer while recording admission.
 

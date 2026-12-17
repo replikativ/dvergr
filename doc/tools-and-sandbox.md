@@ -1,8 +1,12 @@
 # Tools & the SCI sandbox
 
-How agents act on the world in dvergr: a **tool registry** (`dvergr.tools`) the LLM
-calls by name, and a **SCI sandbox** (`dvergr.sandbox`) that `clojure_eval` runs code
-in. Companion to `doc/worlds-and-forks.md` and `doc/runs.md`.
+A model requests a tool by name. The [agent harness](agent-harness.md)
+dispatches the call and returns its result to the conversation.
+One tool, `clojure_eval`, gives the model a persistent Clojure session
+in [SCI](https://github.com/babashka/sci). Try the
+[two-call example](agent-harness.md#give-the-reviewer-a-clojure-repl).
+For a host installing reviewed code as a participant, use the
+[room cookbook](room-cookbook.md) instead.
 
 ## The tool registry
 
@@ -96,8 +100,9 @@ cancellable.
     posting to other rooms, `kb-search`. `*room*` (the messages store) is read-only, and
     a database attached on a grant that does not permit writes reads but does not
     transact (Safety boundaries).
-  - `dvergr.agent` — rosters, environments and `hire!` (a durable Run with a result
-    Spin; on the host `dvergr.agent.program/hire!`), `dvergr.tasks` (the task ledger),
+  - `dvergr.agent` — rosters, environments and `hire!` (a durable Run
+    with an explicit [result handle](agent-programs.md#construct-and-compose),
+    available on the host via `dvergr.agent.program/hire!`), `dvergr.tasks` (the task ledger),
     `dvergr.agents` (read-only directory), `dvergr.actors` (register/retire participants,
     assign skills), `dvergr.skills` (find, author, lift, promote), `dvergr.mail` (the room's
     mailbox, when attached).

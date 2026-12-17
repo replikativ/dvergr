@@ -5,71 +5,81 @@
 [![Slack](https://img.shields.io/badge/slack-join_chat-brightgreen.svg)](https://clojurians.slack.com/archives/C09622F337D)
 [![Docs](https://img.shields.io/badge/docs-clay_notebooks-blue.svg)](https://replikativ.github.io/dvergr/)
 
-**An FRP programming model for agents, in a discourse framework.** Agents are
-reactive processes in continuous-time rooms; humans, LLMs, and scripts are
-participants in the same shape, composing through tagged messages on a small
-pub/sub kernel.
+**Program agents in Clojure.** Give a function a message and have it
+reply. Give a running program a stream of messages and it can coordinate a
+team, remember unfinished work and change course while it runs.
 
-You **program agents** and **compose them into multi-agent workflows**. And because
-agents run in the same live medium they're built from, an agent **can** even begin to
-compose workflows itself, in a forked world you review — *early and exploratory, not
-the default mode*.
+A **room** connects participants by name. A reviewer can be a Clojure
+function, a person at a terminal or a model with tools. The coordinator
+sends the same message to each. Your application decides which participants
+to install, where they can send messages and which operations they can request.
 
-Built on [Spindel](https://github.com/replikativ/spindel) (functional
-reactive runtime), [Datahike](https://github.com/replikativ/datahike)
-(immutable Datalog), and
-[Yggdrasil](https://github.com/replikativ/yggdrasil)
-(copy-on-write branching across git + database).
+## REPL quickstart
+
+With JDK 22 or newer and the Clojure CLI, run `clojure -M` from a checkout.
+Try two reviewers on the same draft. This example needs no model or API key.
+
+<!-- test:repl -->
+```clojure
+(require '[dvergr.discourse :as d]
+         '[dvergr.runtime.ctx :as ctx]
+         '[org.replikativ.spindel.core :as sp])
+
+(defn review [draft]
+  (if (re-find #"TODO" draft) "Please finish the TODO" "Ready"))
+
+(defn reviewer [id]
+  (d/participant
+   {:id id
+    :on-message (fn [_ msg]
+                  (sp/task {:to (:from msg)
+                            :content (review (:content msg))}))}))
+
+(let [room (d/make-room {:id :desk :ctx (ctx/world)})]
+  (try
+    (d/join room (reviewer :first))
+    (d/join room (d/echo :second))
+    (d/with-room room
+      (mapv :content
+            (sp/value (d/fan-out room [:first :second] {:content "Draft A"}))))
+    (finally (d/close-room! room))))
+;; => ["Ready" "echo: Draft A"]
+```
+
+Change `"Draft A"` to `"Draft A TODO"` and evaluate the `let` again.
+You should get `["Please finish the TODO" "echo: Draft A TODO"]`. Each handler runs as a [Spindel](https://github.com/replikativ/spindel)
+task. `fan-out` gives you one computation for both replies, in the order
+you named the reviewers. `sp/value` waits at the REPL.
+
+**[Build a review coordinator](doc/getting-started.md)** that remembers
+who got each draft, even when replies arrive out of order. Run the finished
+[example](examples/room_review.clj) with `clojure -M examples/room_review.clj`.
 
 ## What it gives you
 
-**A programming model for multi-agent systems:**
+- **[Reactive programs](doc/programming-model.md)** wait on streams, read
+  changing inputs and request effects. Join a program to a room or drive it
+  directly from your application.
+- **[An agent harness](doc/agent-harness.md)** runs the model and tool loop,
+  manages context, accounts for tokens and spend, and connects each Run to
+  its room. Use an API, a subscription transport or a CLI.
+- **[A Clojure sandbox with SCI](doc/tools-and-sandbox.md)** gives an agent a
+  Clojure REPL through `clojure_eval`. It can define functions, run tests and
+  reuse its work across calls in the same session.
+- **[Forks](doc/worlds-and-forks.md)** let you try a change on branches of
+  registered stores and workspaces, inspect the result and merge or discard it.
 
-- 💬 **Discourse rooms** — humans + LLM agents exchange messages as equal participants
-- 🏷️ **Tagged routing** — agents escalate `:escalation/budget`, policy-bots
-  subscribe by capability tag; neither hardcodes the other
-- 🌿 **Substrate forks** — a "what would the coder write?" probe runs on a
-  branched Geschichte workspace + datahike, then settles through one affine world handle
-- 🧩 **Compositional kernel** — five primitives (tagged message, capability sub,
-  dynamic subscribe, fork-room, GenerationHandle) cover the whole programming surface
+## Tools and applications
 
-**…and a batteries-included substrate to run agents on:**
+In a work room, an agent can edit files, run tests and use a restricted
+shell. The [sandbox library](https://github.com/replikativ/dvergr-sandbox)
+includes editable sources for feeds such as RSS and GitHub. Agents can
+pull data into a Datahike knowledge graph. The host can supply
+[credentials at the HTTP boundary](doc/effects.md#secrets-at-the-boundary).
 
-- 🧪 **`clojure_eval` — a safe code sandbox** — the agent's main programming surface:
-  Clojure eval in an isolated **SCI** context wired to the dvergr world (rooms,
-  knowledge, intake), with new dependencies loaded through a human-approval gate
-- 📦 **A real workspace it owns** — each room clones the
-  [dvergr-sandbox](https://github.com/replikativ/dvergr-sandbox) stdlib into its own
-  git repo; the agent `require`s, edits, and `git commit`s its own code there, and the
-  workspace forks/merges with the room
-- 🛠️ **A curated toolset around it** — structured read/write/edit, structural
-  Clojure edit, a test runner, and a **jailed `muschel` shell** (parsed +
-  filesystem-sandboxed, not raw `bash -c`)
-- 📡 **~25 intake sources** — read-only data feeds (Hacker News, Reddit, RSS,
-  web / YouTube / tweet fetch, mail, SEC-EDGAR, GitHub, …) ship as **editable source in
-  the workspace** — the agent reads, copies, and extends them — pulling into a Datahike
-  knowledge graph
-- 🔐 **Boundary credential handling** — intakes that need an API key get a *placeholder*
-  in the sandbox; the gated HTTP egress swaps in the real key only at the bound domain
-  and scrubs it from the response, so **the agent uses keys it never sees** ([design](doc/effects.md#secrets-at-the-boundary))
-- 🔌 **Multiple LLM providers** — Anthropic API/Claude Code, a native Codex
-  subscription transport, OpenAI API, Fireworks, or any OpenAI-compatible
-  endpoint — swappable per agent
-- 🪙 **Budgets & accounting** — every turn is metered in microdollars against a
-  per-agent budget; an agent hits a checkpoint and can escalate `:directive/raise-budget`
-  for more, with all spend recorded in a ledger — so cost stays bounded
-- 🧠 **Context management** — long runs auto-prune tool outputs and summarize older
-  turns as the model's window fills, so an agent holds a long conversation without
-  overflowing context
-- 💾 **Persistent + multi-frontend** — rooms, history, and knowledge persist in
-  Datahike; drive the same daemon from the TUI, the web dashboard, Telegram, or nREPL
-- 🎙️ **Voice & vision** — speak to any frontend (web mic, Telegram voice notes,
-  REPL, TUI `^R`) through one speech-to-text path; hand agents images and PDFs, with
-  a defensive `vision/extract` that pulls schema-shaped JSON from invoices/receipts
-  ([media](doc/media.md))
-- 🔁 **Self-programming substrate** — agents operate in the same SCI/FRP world they're
-  built from, so an agent *can* spawn agents and wire workflows in a fork, gated by your
-  `merge` and bounded by budgets. *(An early capability we're exploring — not the default mode.)*
+The terminal, web dashboard, Telegram and nREPL can all connect to one
+daemon. Rooms, history and knowledge persist in Datahike. See
+[media](doc/media.md) for voice input, images and PDF extraction.
 
 ## See it
 
@@ -80,55 +90,28 @@ reactive runtime), [Datahike](https://github.com/replikativ/datahike)
 A room with its agents, live token cost, and collapsible thinking/tool activity —
 the same rooms, in the browser or the terminal.
 
-## 60-second quickstart
+## Chat with a model
 
 ```bash
 git clone https://github.com/replikativ/dvergr.git
 cd dvergr
-clojure -M:cli                 # daemon + nREPL(:7888) + TUI chat
 ```
 
-Pick a provider by exporting its API key (or set it in `config.local.edn`):
+[Configure a provider](doc/provider-setup.md) before starting the daemon.
+For example, set `ANTHROPIC_API_KEY`, `OPENAI_API_KEY` or `FIREWORKS_API_KEY`,
+or sign in with a supported subscription CLI. The
+[agent harness guide](doc/agent-harness.md#who-runs-the-tool-loop) explains
+which process runs the tools in each mode.
 
 ```bash
-# Anthropic — or zero-key via the local `claude` CLI (auto-detected on PATH,
-# no key needed with a Claude Code subscription)
-export ANTHROPIC_API_KEY=sk-ant-...
-
-# OpenAI API (usage-based; distinct from a ChatGPT/Codex subscription)
-export OPENAI_API_KEY=sk-...
-# export OPENAI_BASE_URL=https://api.openai.com/v1  # optional override
-
-# Fireworks (OpenAI-compatible; the bundled model registry is Fireworks)
-export FIREWORKS_API_KEY=fw-...
-# export FIREWORKS_BASE_URL=https://api.fireworks.ai/inference/v1
-
-# OpenAI Codex subscription — no API key; choose Sign in with ChatGPT
-codex login
+clojure -M:cli                 # daemon, nREPL on port 7888 and terminal chat
+clojure -M:cli --no-tui --web  # alternative with a web dashboard
 ```
 
-> The shipped default config leaves the agent's provider **unpinned**, so it
-> auto-selects the best provider available (preference: Anthropic →
-> Fireworks → OpenAI → native Codex subscription → isolated Codex CLI →
-> the local `claude` CLI) and its
-> default model. **Set one of the keys above or log into a supported CLI and it
-> works** — you don't have to match a specific
-> provider. Pin `:provider`/`:model` in `config.local.edn` to force one. If no
-> provider key is set at all, the daemon still boots but logs a warning and agent
-> turns fail at call time.
-
-Copy [`config.example.edn`](config.example.edn) → `config.local.edn` (gitignored)
-to set the default model, agents, and a Telegram bot token — see
-[`doc/configuration.md`](doc/configuration.md) and
-[provider setup](doc/provider-setup.md).
-
-Type a message, press **Enter**; **Ctrl-C** quits. Rooms + history persist
-automatically (Datahike). Frontends are interchangeable over the one daemon:
-
-```bash
-clojure -M:cli                 # daemon + nREPL(:7888) + TUI
-clojure -M:cli --no-tui --web  # server box: daemon + nREPL + web dashboard (prints its login URL, 127.0.0.1:17880/?token=…)
-```
+In the terminal, type a message and press **Enter**. **Ctrl-C** quits.
+To pin a model or configure agents and channels, copy
+[config.example.edn](config.example.edn) to `config.local.edn` and follow
+the [configuration guide](doc/configuration.md).
 
 **Standalone uberjar** — one file with daemon + nREPL + TUI + web + Telegram.
 CircleCI builds it on every push to `main` and attaches it to a GitHub release,
@@ -192,36 +175,11 @@ The relay starts the daemon on first use. The first boot takes about two minutes
 [doc/room-workflows.md](doc/room-workflows.md#case-packs-a-benchmark-from-your-own-history)
 and [doc/running-benchmarks.md](doc/running-benchmarks.md).
 
-## REPL quickstart
-
-```clojure
-(require '[dvergr.core :as d])
-
-;; Build a room and join a coder agent
-(def room (d/room :scratch))
-(d/with-room room
-  (d/join room (d/coder {:id :coder})))
-
-;; Send a user message; the agent replies asynchronously
-(d/post! room (d/message :you :coder "Add input validation to src/app.clj"))
-
-;; Read the message log
-(d/log room)
-;; => [{:from :you :to :coder :content "..." :type :user/message}
-;;     {:from :coder :to :you :content "..." :type :user/message}
-;;     ...]
-```
-
-For tagged routing, per-consumer buffer policies, persistence, and the
-fork-and-merge proposal pattern, see
-[doc/getting-started.md](doc/getting-started.md).
-
 ## Documentation
 
-- **[Getting Started](doc/getting-started.md)** — first-room tutorial,
-  REPL + CLI paths
-- **[Programming Model](doc/programming-model.md)** — bus, tagged
-  routing, GenerationHandle, the distributive law λ
+- **[Getting Started](doc/getting-started.md)** — from a function to a team of reviewers
+- **[Programming Model](doc/programming-model.md)** — tasks, rooms, effects and ownership
+- **[Agent harness](doc/agent-harness.md)** — follow one message through a tool call and back
 - **[Room cookbook](doc/room-cookbook.md)** — run `clojure -M examples/room_review.clj`
   without credentials, then add effects, speakers or nested rooms
 - **[Programmable rooms](doc/room-programs.md)** — proposed runtime contract
@@ -268,6 +226,9 @@ The standalone, runnable scenarios these import live in [`examples/`](examples/)
 |---|---|
 | `dvergr.core` | Public facade — re-exports the most-used vars |
 | `dvergr.discourse` | Room, participant, post!, ask, fork-room, merge-room |
+| `dvergr.room.communication` | Join reviewed SCI programs to a room |
+| `dvergr.room.resident` | Drive a continuous program directly from the host |
+| `dvergr.chat.agent` | One model exchange and its tool calls |
 | `dvergr.runtime.bus` | Pub/sub routing kernel + opinionated buffer policy table |
 | `dvergr.discourse.llm` | `llm-agent` — directive-aware participant |
 | `dvergr.discourse.generation` | `GenerationHandle` + sync/future/external/streaming adapters |
@@ -280,49 +241,21 @@ The standalone, runnable scenarios these import live in [`examples/`](examples/)
 
 ## Provider setup
 
+From a REPL, check what the current process can use before creating a
+model participant.
+
 ```clojure
 (require '[dvergr.model.providers :as providers])
 
-;; Auto-registers API keys, Claude Code, and a logged-in Codex subscription.
 (providers/ensure-initialized!)
-
-;; Verify what this process can use and what an unpinned agent will select.
 (vec (providers/list-providers))
 (providers/default-spec)
-
-;; Anthropic via the local `claude` CLI (no API key needed)
-;; Auto-detected if `claude` is on PATH.
-
-;; OpenAI via a Codex/ChatGPT subscription (no API key needed).
-;; Run `codex login` once, then select :codex-subscription / "codex-subscription".
-
-;; Use that subscription from a bounded, Dvergr-native AgentDef program.
-(require '[dvergr.agent.roster :as roster]
-         '[dvergr.agent.program :as program])
-(def team
-  (roster/make-agent
-   (roster/make-roster)
-   {:id :researcher
-    :prompt "Investigate carefully and report evidence."
-    :tools #{:clojure_eval}
-    :model-policy {:provider :codex-subscription
-                   :model "codex-subscription-sol"}
-    :program {:kind :llm :budget-dollars 0.25}}))
-;; Inside a Room execution context:
-;; @(program/hire! room team :researcher {:task "test this hypothesis"})
-
-;; Any OpenAI-compatible provider
-(providers/register-openai-compatible!
-  :groq
-  {:base-url "https://api.groq.com/openai/v1"
-   :api-key  (System/getenv "GROQ_API_KEY")})
-
-;; Local model via Ollama
-(providers/register-openai-compatible!
-  :ollama
-  {:base-url "http://localhost:11434/v1"
-   :api-key  "ollama"})
 ```
+
+See [provider setup](doc/provider-setup.md) for custom endpoints,
+[the reviewer example](doc/getting-started.md#ask-a-model-to-review) for
+a listening participant and [agent programs](doc/agent-programs.md) for
+a bounded assignment with its own tools and budget.
 
 ## Dependencies
 
@@ -336,13 +269,8 @@ The standalone, runnable scenarios these import live in [`examples/`](examples/)
 | [hato](https://github.com/gnarroway/hato) | HTTP client for provider APIs |
 | [Telemere](https://github.com/taoensso/telemere) | Structured logging + observability |
 
-> **SCI fork note.** dvergr directly depends on the published replikativ SCI
-> build for resource interruption and forkable interpreter worlds. Upstream SCI
-> does not currently include forkable worlds. Maven and git consumers resolve
-> the same replikativ implementation:
-> ```clojure
-> org.replikativ/sci {:mvn/version "0.15.59-replikativ.5"}
-> ```
+> **SCI fork.** Dvergr uses the [replikativ SCI build pinned in deps.edn](deps.edn)
+> for resource interruption and forkable interpreter worlds.
 
 ## License
 

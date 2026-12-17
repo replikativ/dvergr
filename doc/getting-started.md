@@ -1,28 +1,184 @@
-# Getting Started
+# Build a review coordinator
 
-This guide walks you through your first dvergr session: a room with one
-LLM agent, then a multi-room scenario, then a substrate-isolated
-proposal. No prior dvergr experience assumed.
+Start a REPL with `clojure -M` in a dvergr checkout (JDK 22 or newer).
+The first three sections use local Clojure code. You can try them without
+a provider, a database server or a running daemon.
 
-## Try a room without provider access
+## Write a reviewer
 
-With JDK 22 and the Clojure CLI, run `clojure -M examples/room_review.clj`
-from the checkout. It creates an in-memory room, steers a coordinator and
-checks its replies. The [cookbook](room-cookbook.md) explains the loop.
-The following walkthrough adds a real model.
+Try the [README example](../README.md#repl-quickstart). Start with the
+function on its own.
 
-## Prerequisites
+<!-- test:repl -->
+```clojure
+(defn review [draft]
+  (if (re-find #"TODO" draft) "Please finish the TODO" "Ready"))
 
-- A JDK, 22 or newer (CI builds on `cimg/openjdk:22.0`).
-- The [Clojure CLI](https://clojure.org/guides/install_clojure) and git.
-- A model: an API key (Anthropic, OpenAI, Fireworks) or a logged-in subscription CLI
-  (`claude` for Claude Code, `codex` for a ChatGPT subscription); see
-  [provider-setup.md](provider-setup.md).
-- Optional: [babashka](https://babashka.org) (`bb`) for the MCP relay `bin/dvergr-mcp`
-  ([mcp.md](mcp.md)); bubblewrap for real programs in the room shell
-  ([tools-and-sandbox.md](tools-and-sandbox.md)).
+(mapv review ["Draft A" "Draft B TODO"])
+;; => ["Ready" "Please finish the TODO"]
+```
 
-## Dependencies
+The README wraps this function in a participant. Its handler takes the
+sender from the message and returns a task whose value tells the room
+where to send the answer. The second participant just echoes its input.
+`fan-out` asks them both. That works when you already know whom to ask.
+
+Now suppose the lead reviewer changes between drafts. What should happen
+to an answer from the previous reviewer?
+
+## Keep assignments across messages
+
+First, decide who gets each draft. Run the next two blocks in order. The
+first defines a string of Clojure source for the host to evaluate in SCI.
+The host supplies `inbox`, `initial`, `preference` and `latest` to that code.
+
+<!-- test:repl -->
+```clojure
+(require '[dvergr.room.resident :as resident])
+
+(def source
+  "(require '[org.replikativ.spindel.core :as sp] '[room :as room])
+   (def reviewer (sp/spin (latest (sp/track preference))))
+   (sp/task
+     (loop [cursor inbox assignments initial]
+       (when-let [[draft tail] (sp/await cursor)]
+         (let [id (:id draft)
+               who (sp/await reviewer)
+               next-state (assoc assignments id who)
+               result (room/perform :assign [who (:content draft)])]
+           (room/commit id next-state result)
+           (recur tail next-state)))))")
+```
+
+Read the loop like a `reduce` over a stream, with a place to wait for
+the next input.
+
+- `sp/await` on the cursor yields the draft and the rest of the stream.
+  When the inbox closes it yields nil and the loop ends.
+- The spin tracks a signal. The task reads the current reviewer once per
+  draft. Changing the signal never resends an earlier assignment.
+- `room/perform` asks the host to interpret `:assign`. For this first
+  experiment, use `identity` to see exactly what the program requested.
+- `room/commit` finishes one input with its ID, next state and result.
+  `recur` carries that state to the next iteration.
+
+A **resident** keeps this task alive across calls. Drive it from the REPL
+and inspect the state after the second call.
+
+<!-- test:repl -->
+```clojure
+(let [lead (resident/open!
+            {:source source :initial {} :preference :first
+             :grant {:room :desk :actor :coordinator
+                     :operations {:assign {:invoke identity}}}})]
+  (try
+    (let [a (resident/step! lead {:id :a :content "Draft A"})]
+      (resident/prefer! lead :second)
+      [a (resident/step! lead {:id :b :content "Draft B"})
+       (:state (resident/observe lead))])
+    (finally (resident/close! lead))))
+;; => [[:first "Draft A"] [:second "Draft B"] {:a :first, :b :second}]
+```
+
+Move the `prefer!` call below the second `step!` and both assignments go
+to `:first`. Each call to `step!` waits for the matching commit. This is a
+host API, so call it outside a Spindel task.
+
+## Send real messages
+
+Run the [complete example](../examples/room_review.clj) from the checkout.
+
+```sh
+clojure -M examples/room_review.clj
+```
+
+```text
+Review requested
+Review: echo: Draft A
+Review requested
+Review: echo: Draft B
+Assignments [[:first Draft A] [:second Draft B]]
+```
+
+This time the host joins the [coordinator](../resources/dvergr/room/examples/resident.sci)
+with `communication/join!` and `:continuous? true`. The room delivers
+messages and closes the resident when it leaves. Two echo participants
+make the routing visible. Follow draft A through the loop.
+
+1. The host posts A. The coordinator samples `:first` and calls
+   `room/send` using a route the host granted. The return value is the
+   outgoing message ID.
+2. The coordinator records that ID and reviewer in `pending`, commits
+   “Review requested” and goes back to the inbox. It can accept B now.
+3. A review arrives as a **new event**. Its `:in-reply-to` identifies
+   the assignment. The coordinator checks the sender against the stored
+   reviewer, reports the answer to the host and removes that entry.
+
+This answers the question about a late review. The current preference
+chooses future assignments. The map remembers past ones. The script
+waits for A before posting B. The [communication tests](../test/dvergr/room/communication_test.clj)
+also deliver the reviews in reverse order.
+
+## Ask a model to review
+
+Try the same request with a predictable participant first. This block
+is self-contained and makes no provider call.
+
+<!-- test:repl -->
+```clojure
+(require '[dvergr.discourse :as d]
+         '[dvergr.discourse.personas :as personas]
+         '[dvergr.model.providers :as providers]
+         '[dvergr.runtime.ctx :as ctx]
+         '[org.replikativ.spindel.core :as sp])
+
+(defn ask-reviewer [participant]
+  (let [room (d/make-room {:id :review :ctx (ctx/world)})]
+    (try
+      (d/join room participant)
+      (d/with-room room
+        (let [reply (sp/value (d/ask room :first
+                                     {:content "Count TODOs in 'TODO intro. TODO conclusion.'"})
+                              60000 ::timeout)]
+          (if (= ::timeout reply) :timed-out (:content reply))))
+      (finally (d/close-room! room)))))
+
+(ask-reviewer (d/echo :first))
+;; => "echo: Count TODOs in 'TODO intro. TODO conclusion.'"
+```
+
+With a [provider configured](provider-setup.md), the following makes a
+real request and may incur charges. Keep tools disabled for this first
+review. The model chooses its own wording.
+
+```clojure
+(providers/ensure-initialized!)
+(providers/default-spec)
+(ask-reviewer (personas/reviewer {:id :first :tools #{}}))
+```
+
+A participant can stay silent. The example bounds the wait for a reply
+and closes the room in `finally`. A timeout limits the wait for the answer.
+Room cleanup can take longer.
+
+To see how to give a reviewer a Clojure REPL, follow a tool call, or
+choose between the dvergr loop and a CLI harness, read
+[How a model participates in a room](agent-harness.md).
+
+## Keep work across restarts
+
+The resident above keeps a map in memory. For recovery, pass a revision
+and storage when opening the resident. Reopen the same workflow with the
+reviewed source and fresh grants. A saved result can answer a duplicate
+input. If a crash followed an external effect but preceded its commit,
+check what happened before repeating it. See [room recovery](room-recovery.md)
+and [resuming bounded Runs](runs.md#resuming-a-run).
+
+For competing drafts, [fork a world](worlds-and-forks.md) to try changes
+on branches of registered stores. Inspect the result and merge or discard
+the fork. Discarding a branch cannot undo an external API call or its cost.
+
+## Use dvergr in your application
 
 Add dvergr to your `deps.edn`:
 
@@ -35,53 +191,10 @@ The current version is on [Clojars](https://clojars.org/org.replikativ/dvergr).
 dvergr pulls in spindel, datahike, yggdrasil, SCI, and a small set of
 provider libraries automatically.
 
-## Provider setup
+See [provider setup](provider-setup.md) for API keys and subscription
+logins. To use the bundled chat interface, run the CLI from a checkout.
 
-dvergr supports API, OpenAI-compatible, and subscription providers out of the
-box:
-
-```clojure
-(require '[dvergr.model.providers :as providers])
-
-;; Reads ANTHROPIC_API_KEY, OPENAI_API_KEY, FIREWORKS_API_KEY from env
-;; and auto-detects Claude Code plus a logged-in Codex subscription.
-(providers/ensure-initialized!)
-```
-
-If you have a Claude Code subscription, the `claude-code` provider is
-the easiest way to get started — no API key needed. It uses `claude -p`
-under the hood.
-
-For an OpenAI Codex subscription, install Codex and run `codex login` with
-**Sign in with ChatGPT** once. Dvergr then reads the file-backed login through its trusted
-credential gateway and talks directly to the Codex Responses endpoint; the
-Codex agent harness is not involved. Select provider `:codex-subscription` and
-model `"codex-subscription"` (Sol by default).
-
-Verify the active provider from the REPL before constructing an agent:
-
-```clojure
-(require '[dvergr.model.chat :as chat])
-
-(vec (providers/list-providers))
-;; A file-backed ChatGPT login includes :codex-subscription.
-
-(providers/default-spec)
-;; => {:provider :codex-subscription, :model "codex-subscription"}
-
-(chat/quick-chat "Reply with DVERGR_OK" "codex")
-;; => "DVERGR_OK"
-```
-
-If only `:codex-subscription-cli` appears, use model
-`"codex-subscription-cli"`. This runs a locked-down, ephemeral `codex exec`
-process for each model turn while dvergr still owns history, tools, sandboxing,
-and persistence. See [Provider & model setup](provider-setup.md) for all provider
-paths and troubleshooting.
-
-## Path A — try the CLI
-
-The fastest way to feel dvergr is the TUI chat client:
+## Try the CLI
 
 ```bash
 clojure -M:cli
@@ -105,141 +218,11 @@ rooms rehydrate from the store.
 
 See [cli.md](cli.md) for the full reference.
 
-## Path B — the REPL
-
-For a hands-on feel of the programming model, the REPL is better.
-Start a Clojure REPL with dvergr on the classpath and follow along:
-
-### Step 1 — make a room
-
-A `Room` is a discourse substrate: participants exchange tagged
-messages on a small pub/sub bus. Every Room has its own Spindel
-world, so reactivity, state, and signals stay isolated.
-
-```clojure
-(require '[dvergr.core :as d])
-
-(def room (d/room :scratch))
-```
-
-### Step 2 — join an agent
-
-A participant is just a value with `:id` and `:on-message`. The
-`d/coder` persona is a pre-built LLM agent with a coder-shaped system
-prompt and a sandboxed SCI context for `clojure_eval`/`write_file`/etc:
-
-```clojure
-(d/with-room room
-  (d/join room (d/coder {:id :coder})))
-```
-
-### Step 3 — post a message, observe the reply
-
-`(d/post! room msg)` enqueues onto the bus. Subscribers (the agent's
-inbox, the audit log, anyone else listening) wake up:
-
-```clojure
-(d/post! room (d/message :you :coder "What is 2 + 2?"))
-
-;; The reply lands asynchronously; the room's log has it once it is there:
-(mapv (juxt :from :content) (d/log room))
-```
-
-To wait for the reply instead, `d/ask` posts a message and returns a task of
-the answer; deref it at the REPL:
-
-```clojure
-(d/with-room room
-  (:content @(d/ask room :coder {:content "What is 2 + 2?"})))
-;; => "4."
-```
-
-### Step 4 — subscribe by capability tag
-
-The agent's inbox is one subscription (`[:to :coder]`). You can also
-subscribe by message **type** for cross-cutting concerns. An
-"auditor" can log every escalation regardless of who it's addressed to:
-
-```clojure
-(require '[dvergr.runtime.bus :as bus])
-
-(def escalations (atom []))
-(def sub (bus/subscribe! (:bus room) [:type :escalation/budget]))
-
-;; Read it in a room-owned task (see `examples/scenario_auditor.clj` for the
-;; full pattern).
-```
-
-The bus's `:partial/*`, `:directive/*`, `:escalation/*`,
-`:notification/*` namespaces each have an opinionated default buffer
-policy. See [programming-model.md](programming-model.md) for the
-table.
-
-### Step 5 — the streaming primitive
-
-The bus can carry token/chunk streams as `:partial/token` messages, with a
-**per-reader policy**: `:all` by default (tokens are discrete data — nothing is
-dropped), or override to read only the latest token:
-
-```clojure
-(bus/subscribe! (:bus room) [:type :partial/token] {:policy :latest})  ; latest-only
-```
-
-This is a bus primitive — see [`examples/scenario_streaming_partial.clj`](../examples/scenario_streaming_partial.clj)
-for a runnable producer/consumer demo. (The shipped TUI/web render completed
-room messages, not live tokens.)
-
-### Step 6 — a substrate-isolated fork
-
-The killer feature: **fork** a room with `:isolation :ctx`, let a worker do
-something inside it (write files, change state in a branched datahike, etc.),
-inspect the result, then **merge** or **discard** through its affine handle.
-
-```clojure
-;; Fork the room. :ctx creates one Spindel fork handle over the room's world +
-;; registered Geschichte/datahike systems, so the worker's side effects are
-;; held in isolation until you decide.
-(def fork (d/fork-room room {:isolation :ctx}))
-
-;; Portable identity/ownership/status, without the live settlement capability
-;; (dvergr.core does not re-export it; it lives in dvergr.discourse):
-(require '[dvergr.discourse :as discourse])
-(discourse/fork-descriptor fork)
-
-(d/with-room fork
-  (d/join fork (d/coder {:id :coder}))
-  (d/post! fork (d/message :you :coder "Add input validation to src/app.clj")))
-
-;; The worker ran in the branched Geschichte workspace + datahike. Inspect the
-;; fork's log, its workspace files, its tests…
-
-;; Accept — settle the fork's Geschichte + datahike world into the parent:
-(d/merge-room room fork)
-
-;; …or discard — drop the branches, nothing leaks into the parent:
-(d/discard fork)
-```
-
-Agents reach the same lifecycle through two equivalent surfaces. SCI programs
-construct immutable Rosters and compose the sandbox's `dvergr.agent/hire!`
-(on the host: `dvergr.agent.program/hire!`) result Spins;
-models may use the thinner `spawn_agent` (automatic settlement) and
-`propose_change` (retain for review) tool adapters. Both adapters create the same
-durable Run and isolated Spindel world—there is no separate sub-agent runtime.
-
-The fork uses **yggdrasil** — a copy-on-write protocol across git, datahike,
-btrfs, ZFS, and IPFS. The worker's writes go onto branched copies; on
-accept, the registered systems settle through the canonical fork handle.
-
 ## Next steps
 
-- **[Programming Model](programming-model.md)** — the compositional
-  kernel: tagged messages, capability routing, GenerationHandle, the
-  distributive law λ
-- **[CLI Reference](cli.md)** — `dvergr-cli` full keys + persistence +
-  provider config
-- **[Examples](../examples/)** — runnable scenarios: manager
-  escalation, streaming SLAs, auditor, humans + agents
+- [Room cookbook](room-cookbook.md) for routing, effects, speakers and inference
+- [Programming model](programming-model.md) for addressing, subscriptions and forks
+- [Examples](../examples/) for streaming, escalation and collaboration
 
 ## Troubleshooting
 

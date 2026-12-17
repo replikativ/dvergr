@@ -95,6 +95,15 @@
                       {:type ::unowned-work-task})))
     true))
 
+(defn- report-item! [ingress id outcome]
+  ;; Discard can release the world before this join callback runs. In
+  ;; that case the controller is also gone and no slot can be reused.
+  (try
+    (spindel/post! ingress [::done id outcome])
+    (catch clojure.lang.ExceptionInfo e
+      (when-not (= ::spindel/released (:type (ex-data e)))
+        (throw e)))))
+
 (defn- item!
   "Start one item, a child of the calling run (the controller): a task
    whose child `inner` calls the work fn and awaits what it returns. It
@@ -115,7 +124,7 @@
                                      :completed
                                      (catch Throwable t
                                        (if (spindel/cancelled? t) :cancelled :failed))))))]
-    (spindel/on-joined item #(spindel/post! ingress [::done id @outcome]))
+    (spindel/on-joined item #(report-item! ingress id @outcome))
     item))
 
 (defn- start-items

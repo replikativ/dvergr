@@ -1,8 +1,11 @@
 # Programmable rooms
 
-**Proposed extension to [the accepted v2 contract](spec-v2.md).** V2 governs deployed
-behavior. RP1–RP6 define requirements for adopting this extension. Dvergr supplies the opt-in program runner, effects and delivery adapters.
-Simmis supplies application workflows and cross-project acceptance tests.
+The [program runner](../src/dvergr/room/program.clj), [resident](../src/dvergr/room/resident.clj)
+and [room adapter](../src/dvergr/room/communication.clj) are available
+today as opt-in APIs. The [accepted v2 contract](spec-v2.md) governs
+deployed behavior. RP1–RP6 below are proposed requirements for adopting
+the extension. Simmis supplies application workflows and cross-project
+acceptance tests.
 
 Start with the [room cookbook](room-cookbook.md) to run the examples.
 See [storage and migration](room-recovery.md) for implementation choices,

@@ -35,6 +35,7 @@
   (:require [dvergr.runtime.host :as host]
             [dvergr.substrate.load :as load]
             [clojure.edn :as edn]
+            [clojure.set :as set]
             [clojure.java.io :as io]
             [clojure.string :as str]
             [dvergr.sandbox.workspace :as workspace]
@@ -678,7 +679,7 @@
    to load right away."
   [sci-ctx pre-ns-set]
   (let [post-ns-set (set (all-ns))
-        new-nss     (clojure.set/difference post-ns-set pre-ns-set)]
+        new-nss     (set/difference post-ns-set pre-ns-set)]
     (doseq [^clojure.lang.Namespace ns* new-nss]
       (ensure-mirrored! sci-ctx (ns-name ns*)))
     new-nss))

@@ -1,29 +1,18 @@
 (ns dvergr.discourse.generation
-  "GenerationHandle — the F-side primitive that bridges any participant's
-   `decide` step into spindel's reactive layer.
+  "GenerationHandle bridges a participant's decision to a Spindel task.
 
-   A `GenerationHandle` exposes the deciding process as a small reactive
-   subsystem rather than a single return value:
+   The LLM listener awaits :done alongside the next position in its inbox.
+   It can act on a directive or new message while the provider runs.
 
-     :token-source  — position of partial-output deltas (or nil)
-     :tool-calls    — mailbox/aseq of tool-call requests + results (or nil)
-     :done          — deferred resolving to the final result (or error map)
-     :cancel!       — 0-arg fn to abort the generation early
+   Each adapter supplies a deferred :done and a zero-argument :cancel!
+   function. A handle can also expose :token-source, a stream position
+   for partial output, and :tool-calls for tool activity.
 
-   The G-coalgebra side (participant's spin-race body) awaits :done while
-   racing it against budget-threshold, cancel-signal, and inbox-interrupt
-   arms. Adapters wrap different F-side shapes:
-
-     sync-handle      — F runs inline in the spin body (scripted)
-     future-handle    — F is host work of an owned task (blocking LLM call)
-     external-handle  — F is fed in by external post! (human-in-loop)
-     streaming-handle — F streams deltas via gen-aseq (real SSE pump)
-
-   The bialgebra distributive law `λ : F G ⇒ G F` is named here: each
-   adapter is a particular λ that fits its F-side. Swap adapters to
-   change F's shape without touching the agent's G-side spin."
+     sync-handle      — run a short function inside a task
+     future-handle    — run blocking host work owned by a task
+     external-handle  — let the caller deliver a deferred
+     streaming-handle — fold a stream of deltas into a final result."
   (:require [dvergr.runtime.host :as host]
-            [dvergr.runtime.host-scope :as host-scope]
             [org.replikativ.spindel.core :as spindel]
             [taoensso.telemere :as tel]))
 
@@ -34,7 +23,7 @@
 (defrecord GenerationHandle
            [;; position of partial output deltas; nil if non-streaming.
             token-source
-   ;; Mailbox / aseq of tool-call requests + results; nil if no tool use.
+   ;; Tool-call requests and results; nil if no tool use.
             tool-calls
    ;; Spindel deferred (in the handle's world) — delivered with the final
    ;; result or error map. Await it in a body, `spindel/value` it on the host.
@@ -166,16 +155,28 @@
                         (fn [] (doseq [h handles] ((:cancel! h)))))))
 
 (defn fallback-handle
-  "Try `primary`; if its :done resolves with an error, run `recover-fn`
-   to construct a second handle and use its :done."
+  "Try primary, then recover once on an error result. Cancellation stops the
+   active handle and settles :done with a cancellation error. A failure to
+   construct the recovery handle also settles :done with an error."
   [w primary recover-fn]
-  (let [done (spindel/deferred w)]
+  (let [done (spindel/deferred w)
+        stop (spindel/deferred w)
+        cancelled (Object.)]
     (spindel/with-world w
       (spindel/task
-       (let [v (spindel/await (:done primary))]
-         (if (error-result? v)
-           (let [secondary (recover-fn v)]
-             (spindel/deliver! done (spindel/await (:done secondary))))
-           (spindel/deliver! done v)))))
+       ;; Choose the active handle in the same task that advances recovery.
+       ;; Cancelling a primary can itself produce an error result, so the
+       ;; cancellation request must win before we call its cancel function.
+       (spindel/deliver!
+        done
+        (try
+          (loop [h primary recover recover-fn]
+            (let [v (spindel/await-any [stop (:done h)])]
+              (cond
+                (identical? v cancelled) (do ((:cancel! h)) {::error "cancelled"})
+                (and recover (error-result? v)) (recur (recover v) nil)
+                :else v)))
+          (catch Throwable t
+            (if (spindel/cancelled? t) (throw t) {::error (.getMessage t)}))))))
     (->GenerationHandle nil nil done
-                        (fn [] ((:cancel! primary))))))
+                        (fn [] (spindel/deliver! stop cancelled) nil))))
