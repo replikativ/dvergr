@@ -218,28 +218,20 @@
         (is (= 5M (usd room room-wallet)) "conserved: 5M spent, the empty share returned nothing"))
       (finally (close! room conn)))))
 
-(deftest unreadable-committed-grants-retain-live-recovery-ownership
-  (pending "unreadable-committed-grants-retain-live-recovery-ownership"
-           "a grant is no longer recovered in a live world: a failed grant discards the fresh fork and its durable row returns what committed (committed-grants-with-lost-acknowledgements-are-reconciled)"))
-
-(deftest missing-receipt-does-not-retire-a-still-pending-grant
-  (pending "missing-receipt-does-not-retire-a-still-pending-grant"
-           "superseded as unreadable-committed-grants-retain-live-recovery-ownership; boot cleanup returns a pending grant's wallet (fork-lifecycle-test)"))
-
 (deftest a-run-inside-a-funded-world-selects-its-own-payer
-  (pending "a-run-inside-a-funded-world-selects-its-own-payer" "Runs in worlds are port step 5d"))
+  (pending "a-run-inside-a-funded-world-selects-its-own-payer" "missing Spindel v2 regression for nested Run payer selection"))
 
 (deftest admission-only-run-does-not-fall-back-to-a-foreign-model-scope
-  (pending "admission-only-run-does-not-fall-back-to-a-foreign-model-scope" "Runs in worlds are port step 5d"))
+  (pending "admission-only-run-does-not-fall-back-to-a-foreign-model-scope" "missing Spindel v2 regression for admission without an inherited model scope"))
 
 (deftest legacy-money-only-runs-retain-native-gateway-accounting
-  (pending "legacy-money-only-runs-retain-native-gateway-accounting" "Runs in worlds are port step 5d"))
+  (pending "legacy-money-only-runs-retain-native-gateway-accounting" "missing Spindel v2 regression for money-only gateway accounting"))
 
 (deftest a-run-world-s-forks-spend-the-run-s-budget
-  (pending "a-run-world-s-forks-spend-the-run-s-budget" "Run worlds are port step 5d"))
+  (pending "a-run-world-s-forks-spend-the-run-s-budget" "missing Spindel v2 regression for fork grant and return during an active Run"))
 
 (deftest model-spend-is-paid-from-the-run-s-wallet
-  (pending "model-spend-is-paid-from-the-run-s-wallet" "Run worlds are port step 5d"))
+  (pending "model-spend-is-paid-from-the-run-s-wallet" "missing Spindel v2 regression for model overrun and the waiting Run balance"))
 
 (deftest a-charge-scope-debits-each-charge-once
   (let [[room conn] (ledger-room)

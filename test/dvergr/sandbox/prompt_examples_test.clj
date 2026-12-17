@@ -28,7 +28,6 @@
   (:require [clojure.java.io :as io]
             [clojure.string :as str]
             [clojure.test :refer [deftest is testing]]
-            [clojure.walk :as walk]
             [dvergr.agent.turn :as turn]
             [dvergr.chat.context :as chat-context]
             [dvergr.discourse :as discourse]
@@ -155,7 +154,7 @@
   [forms]
   (set (for [x (mapcat #(tree-seq coll? seq %) forms)
              :when (and (seq? x) (symbol? (first x)))
-             :let [[op a & more] x]
+             :let [[op a] x]
              s (cond
                  (#{'def 'defn 'defn- 'defmacro 'defmulti} op) [a]
                  (let-like op) (when (vector? a) (binding-names a))
@@ -271,10 +270,6 @@
                        (.getRequiredArity ^clojure.lang.RestFn f))]
         (when (or (seq fixed) rest-min)
           (or (contains? fixed n) (and rest-min (>= n rest-min))))))))
-
-(defn- literal? [x]
-  (not-any? #(and (symbol? %) (not= 'quote %))
-            (tree-seq coll? seq x)))
 
 (defn- arity-ok? [arglists n]
   (some (fn [al]

@@ -2,8 +2,8 @@
 
 The suite is one kaocha suite, `:unit` (tests.edn), over `test/` (dvergr) and
 `benchmarks/test/` (the benchmark providers). `^:integration` tests (real
-provider calls) and `^:security-open` tests (sandbox escapes still open) are
-skipped by default.
+provider calls), `^:security-open` tests (open sandbox cases) and `^:census`
+retention runs are excluded by default.
 
 The MCP relay (`bin/dvergr-mcp`) is a babashka script, and its tests in
 `dvergr.mcp.smoke-test` skip (with a note) when `bb` is not on `PATH`; CI
@@ -46,13 +46,45 @@ The CircleCI `test` job runs with `parallelism: 3`. Each container:
    narrows the suite's `:ns-patterns` to exactly those namespaces, so a
    container compiles only what it runs.
 
-No test is lost or run twice: `tests split` puts each listed namespace in
-exactly one container, and the hook refuses to run unless the list equals the
-set of namespaces kaocha itself finds in the suite. A namespace the file-name
-derivation misses, or a stale name, fails every container before any test
-runs. The containers' summary lines add up to the full run's test count.
+CircleCI numbers the executions 0, 1 and 2. These numbers identify
+containers for this run. A namespace can move to another container on the
+next run. The hook checks the full list against Kaocha discovery, rejects
+duplicates within either file and checks that each assigned name exists.
+CircleCI partitions the list across containers. The hook sees only its
+own assignment.
 
-The three containers report as one check, `ci/circleci: test`.
+All three executions report one GitHub check, `ci/circleci: test`. Open
+the failed execution and search for `FAIL in` or `ERROR in`. To replay it
+at the same commit, download that execution's `test-split/all.txt` and
+`test-split/mine.txt` from the job artifacts. Put them in `/tmp` and run
+the last command in the example above. This reproduces the namespace
+selection. Use the logged seed if you also need the same test order.
+
+## Reading the dots
+
+Kaocha prints `.` for a passing assertion, `F` for a failed assertion,
+`E` for an error and `P` for a pending report. A single test can fail
+more than one assertion. Pending reports do not fail the check. They
+also give no evidence that the skipped behavior works.
+
+The `[pending]` section prints the reasons supplied to
+`dvergr.test-support/skip!`. The `PENDING` lines give the full test
+names. Many benchmark cases require external datasets or checkouts.
+Other tests depend on tools or host facilities, and some record missing
+coverage. The default metadata exclusions above are separate and do
+not produce a `P`.
+
+CI sets `DVERGR_TEST_JUNIT=test-results/kaocha/results.xml`. The
+`dvergr.test-report` hook uses Kaocha's JUnit formatter and adds a
+`<skipped>` element with the reason for each pending case. Without it,
+CircleCI counts these cases as successes. A failure or error in the same
+case takes precedence. Set the variable locally to inspect the XML.
+
+For a slow execution, compare the `[test-phases]` loading and running
+times before reading the two profiling tables. Namespace totals include
+the individual tests in the second table. Look for deliberately blocked
+operations waiting out production deadlines. Bound just the expected
+timeout and allow the normal completion path its full deadline.
 
 ## Writing tests that stay green
 

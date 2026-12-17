@@ -4,7 +4,8 @@
             [dvergr.channels.core :as ch]
             [dvergr.channels.telegram :as tg]
             [dvergr.tools :as tools]
-            [dvergr.test-registries :as test-registries]))
+            [dvergr.test-registries :as test-registries]
+            [hato.client :as http]))
 
 ;; ============================================================================
 ;; Fixtures
@@ -23,10 +24,7 @@
   [responses]
   (reset! mock-responses responses))
 
-;; We mock at the hato level by rebinding
-(def ^:private original-post hato.client/post)
-
-(defn- mock-hato-post [url opts]
+(defn- mock-hato-post [url _opts]
   (let [method (last (clojure.string/split url #"/"))
         response (get @mock-responses method)]
     (if response
@@ -72,7 +70,7 @@
   (testing "Connecting registers tools in global registry and MCP"
     (let [tg-ch (tg/make-telegram {:token "123456:ABC" :poll? false})]
       ;; Connect without polling
-      (with-redefs [hato.client/post mock-hato-post]
+      (with-redefs [http/post mock-hato-post]
         (install-mock-api! {"getUpdates" []})
         (ch/connect! tg-ch))
 
@@ -92,7 +90,7 @@
   (testing "telegram_send tool calls Telegram API"
     (let [tg-ch (tg/make-telegram {:token "123456:ABC" :poll? false})
           sent-requests (atom [])]
-      (with-redefs [hato.client/post
+      (with-redefs [http/post
                     (fn [url opts]
                       (let [method (last (clojure.string/split url #"/"))
                             body (jsonista.core/read-value (:body opts)
@@ -121,7 +119,7 @@
 (deftest test-get-updates-tool
   (testing "telegram_updates tool returns normalized messages"
     (let [tg-ch (tg/make-telegram {:token "123456:ABC" :poll? false})]
-      (with-redefs [hato.client/post
+      (with-redefs [http/post
                     (fn [_url _opts]
                       {:status 200
                        :body (jsonista.core/write-value-as-string
@@ -145,7 +143,7 @@
 (deftest test-disconnect-unregisters-tools
   (testing "Disconnecting unregisters all channel tools"
     (let [tg-ch (tg/make-telegram {:token "123456:ABC" :poll? false})]
-      (with-redefs [hato.client/post mock-hato-post]
+      (with-redefs [http/post mock-hato-post]
         (install-mock-api! {"getUpdates" []})
         (ch/connect! tg-ch))
 
@@ -160,7 +158,7 @@
   (testing "Incoming messages are dispatched to on-message callback"
     (let [received (atom [])
           tg-ch (tg/make-telegram {:token "123456:ABC" :poll? false})]
-      (with-redefs [hato.client/post mock-hato-post]
+      (with-redefs [http/post mock-hato-post]
         (install-mock-api! {"getUpdates" []})
         (ch/connect! tg-ch :on-message (fn [msg] (swap! received conj msg))))
 

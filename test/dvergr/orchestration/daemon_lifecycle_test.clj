@@ -308,7 +308,12 @@
     (try
       (dotimes [attempt 2]
         (testing (str "stop " (inc attempt) " while the writer lives")
-          (let [r (client/stop!)]
+          ;; The lease cannot end until we release it below. Bound only
+          ;; this deliberately blocked ledger drain, leaving room close
+          ;; and the successful retry on their normal deadlines.
+          (let [drain lifecycle/drain!
+                r (with-redefs [lifecycle/drain! (fn [ids _] (drain ids 100))]
+                    (client/stop!))]
             (is (= :stuck (:status r)))
             (is (= {:live-writers [wallet]} (get-in r [:rooms :ledgers ledger]))))
           (is (identical? lite @daemon/current-daemon) "the client stays attached")
