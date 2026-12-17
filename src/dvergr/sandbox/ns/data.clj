@@ -201,7 +201,7 @@
                              'next-event sandbox-work/not-ported
                              'untap!     sandbox-work/not-ported}
                              task-var (assoc 'task task-var))
-                           (cond-> '{latest      [([work-fn] [opts work-fn]) "Replace any pending value and request cancellation of active work. Start the newest value after the previous job joins."
+                           (cond-> '{latest      [([work-fn] [opts work-fn]) "Switch-to-latest replaces any pending value and requests cancellation of active work. The newest value starts after the previous job joins."
                                                   [:function [:=> [:cat ifn?] :any] [:=> [:cat :map ifn?] :any]]]
                                      serial      [([work-fn] [opts work-fn]) "FIFO admission, one item at a time, bounded waiting :capacity."
                                                   [:function [:=> [:cat ifn?] :any] [:=> [:cat :map ifn?] :any]]]
