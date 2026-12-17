@@ -103,3 +103,13 @@
         (is (nil? (work/cancel! c)))
         (is (true? (spindel/await-joined (work/completion c) 5000 false))))
       (finally (d/close-room! room)))))
+
+(deftest item-reports-can-arrive-after-world-release
+  (let [world (rctx/world)
+        ingress (spindel/mailbox world {:capacity 1})]
+    (spindel/release-world! world)
+    (is (true? (spindel/await-complete world 5000 false)))
+    (is (nil? (#'work/report-item! ingress :job :cancelled)))
+    (with-redefs [spindel/post! (fn [_ _] (throw (ex-info "unexpected failure" {:type ::unexpected})))]
+      (is (thrown-with-msg? clojure.lang.ExceptionInfo #"unexpected failure"
+                            (#'work/report-item! ingress :job :completed))))))
