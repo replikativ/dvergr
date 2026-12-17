@@ -26,8 +26,8 @@ clj -M:dev:repl          # nREPL with dev + test + benchmarks/src on the classpa
 clojure -M:cli           # daemon + nREPL (:7888) + TUI
 ```
 
-`clj-nrepl-eval --discover-ports` finds a running nREPL. The README's "REPL quickstart" shows a
-room, a coder agent and a message (`d/room`, `d/join`, `d/coder`, `d/post!`, `d/log`).
+`clj-nrepl-eval --discover-ports` finds a running nREPL. The README's "REPL quickstart" asks
+two local reviewers with `d/fan-out` and closes the room in `finally`.
 `dvergr.core/run` loads a stored Run (`(run room run-id)`); there is no one-shot "run this task"
 call.
 

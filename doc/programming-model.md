@@ -1,54 +1,70 @@
-# Programming Model
+# Programming model
 
-dvergr's programming model is a small set of primitives, then everything
-composes through tagged messages. This page is the working reference: first
-the core model (Rooms, Participants, the Bus), then the primitives and how
-they compose, and at the end why it is called a *discourse*.
+A review starts with a function from a draft to an answer. To handle a
+series of drafts, run a loop that waits for the next one. To let another
+program choose the reviewer while that loop is running, read a signal.
+To deliver a draft to a teammate, ask the host to send a message.
+
+These are four separate choices. The [review tutorial](getting-started.md)
+makes them one at a time.
+
+## Computation over time
+
+[Spindel](https://github.com/replikativ/spindel) supplies the execution model.
+
+- A **task** runs once. Its body can be a long-lived `loop`. Inside the task,
+  `sp/await` suspends it while other work proceeds. At the JVM REPL,
+  `sp/value` waits for a result.
+- A **stream** records events. Awaiting a position yields `[event tail]`
+  or nil at the end. Recur with the tail to move forward.
+- A **signal** holds a changing input. A **spin** derives a value from
+  signals it tracks. Sample the reviewer when a draft arrives. Keep the
+  chosen reviewer in the loop's state if you will need it again.
+- A **world** owns computations. Select the room's world with `d/with-room`
+  when constructing a computation like `d/ask`. Close the room when done.
+
+A useful test is whether an intermediate change matters. Every draft must
+reach the coordinator, so drafts belong on a stream. If the reviewer
+changes twice between drafts, the next draft needs only the current choice.
 
 ## Choosing a participant
 
-For a running coordinator, write a Spindel task. It awaits events, samples
-signals and requests named effects. Use `communication/join!` with
-`:continuous? true` to let the room own that task. For direct hosting,
-`resident/open!` gives the supervisor a handle for delivery, observation,
-replacement and close. The [cookbook](room-cookbook.md) starts with an
-executable two-reviewer example.
+A participant gives behavior an address. The host decides how long that
+behavior runs and which effects it can request.
 
-For a query such as “which assignment is next?”, a [policy](local-participants.md)
-can fold observations and answer synchronously. It has no effect handlers.
-The [versioned policy loader](resident-programs.md) can replay those facts
-through a reviewed Geschichte revision. A coordinator may ask that policy,
-perform authorized work, then acknowledge it. The two roles can evolve
-independently.
+| What do you want to write? | Start with |
+|---|---|
+| A Clojure function that replies to a message | A [participant handler](../README.md#repl-quickstart) returning a task or spin |
+| Reviewed SCI code that starts fresh on each message | [Join a program](room-cookbook.md#communicating-on-the-room-bus) with `communication/join!` |
+| A coordinator that remembers unfinished work | [Join with `:continuous? true`](room-cookbook.md#keeping-a-program-alive-across-messages) |
+| An application that supplies inputs and validates results itself | [Open a resident](getting-started.md#keep-assignments-across-messages) without joining the bus |
+| A deterministic answer from retained observations | A [query policy](local-participants.md), optionally [versioned](resident-programs.md) |
+| A model that listens and uses tools | An [LLM participant](agent-harness.md) |
+| A worker for one bounded assignment | [Hire an AgentDef](agent-programs.md) and follow its Run |
 
-Use an [AgentDef](agent-programs.md) for a bounded hire with its own Run.
-A speaker can decide whether to request another exchange. The host decides
-whether it may dispatch. The [room contract](room-programs.md) defines
-the proposed guarantees and [storage guide](room-recovery.md) explains
-which ones each implementation supports.
+A **resident** keeps one task across deliveries. The program commits a
+state and result for each input. With direct hosting, the application gets
+the result from `step!` and decides what to publish. On the bus, the adapter
+turns `{:reply text}` into a threaded reply and nil into silence.
+
+A **grant** connects an operation name to a host implementation.
+The program can ask to send a draft by route or request a model exchange.
+The host supplies destinations, checks authority and controls spending.
+A [checkpoint](room-cookbook.md#what-owns-a-speaking-turn) can expose a
+decision for intervention. For restart guarantees, choose a
+[recovery record](room-recovery.md#choose-the-recovery-record).
 
 ## Rooms and agents
 
-Dvergr's core model is **Rooms + Participants on a Bus**. Every conversation —
-a human chatting with one agent, a multi-agent debate, a speculative coding
-fork — is the same shape. Understand this part and the rest of the system
-follows.
+A **room** owns a set of participants, a message bus, an execution context
+and optionally a store. Participants can include a human using a frontend,
+a Clojure program and an LLM. A **bus** routes messages to matching inboxes.
+Posting and receiving a reply are separate events. A [Run](runs.md)
+identifies one execution, which can involve several tool calls and end
+without a visible reply.
 
-### The three pieces
-
-- **Room** — a discourse venue. It owns a set of participants, a bus they talk
-  over, an execution context, and (optionally) a durable store. Rooms have a
-  stable `:id`, a human-facing `slug`, and can nest under a parent.
-- **Participant** — anything that sends and receives messages: an LLM agent, a
-  human at a TUI/web client, or an egress adapter mirroring a room into Telegram.
-  A participant is a long-lived reactive process with an `on-message` handler
-  that returns a reply (or nil for silence). An LLM agent's Run still
-  completes when it stays silent: with no reason for nil, `:silent` for a
-  `[SKIP]` or blank reply, `:withheld` for a reply a wrapper drops
-  ([runs.md](runs.md#how-a-turn-ends)).
-- **Bus** — the pub/sub substrate. Posting a message fans it out to every
-  matching subscriber and appends it to the room's log. Participants never call
-  each other directly; they only post to, and subscribe on, the bus.
+The examples below use `dvergr.discourse` as `d`, `dvergr.runtime.ctx`
+as `ctx` and `org.replikativ.spindel.core` as `sp`.
 
 ### Addressing: DM vs. broadcast
 
@@ -97,10 +113,9 @@ broadcast input would feed an agent that is itself subscribed to `[:to nil]`.
    has something to say — **posts a reply** back to the room, which flows the
    same way.
 
-Agents **join** a room with `discourse/join`, which wires their inbox +
-broadcast subscriptions and starts their process. Leaving (`leave`) just
-unsubscribes them. Persistent rooms also mirror every message into a store, so
-history survives restarts.
+Use `d/join` to start a participant. On the host, `d/leave` removes it
+from routing, closes its inbox, cancels its task and waits for the task
+and owned work to exit. Use `d/close-room!` to shut down the room.
 
 ### Threads: topical projections inside a Room
 
@@ -114,19 +129,19 @@ child Room or database. Every message carries two independent causal fields:
 Top-level messages self-root. Use `reply` for nested replies so the root is
 preserved automatically:
 
+<!-- test:repl -->
 ```clojure
-(require '[dvergr.core :as d])
+(require '[dvergr.discourse :as d]
+         '[dvergr.runtime.ctx :as ctx])
 
-(def room (d/room :planning))
-(def root (d/message :you :researcher "Compare the pricing options"))
-(d/post! room root)
-
-(def follow-up
-  (d/reply :you :researcher "Include self-hosting" root))
-(d/post! room follow-up)
-
-;; The thread is queried from the Room; there is no Thread registry.
-(d/messages room {:thread-root-id (:id root)})
+(let [room (d/make-room {:id :planning :ctx (ctx/world)})
+      root (d/message :you :researcher "Compare the pricing options")]
+  (try
+    (d/post! room root)
+    (d/post! room (d/reply :you :researcher "Include self-hosting" root))
+    (mapv :content (d/messages room {:thread-root-id (:id root)}))
+    (finally (d/close-room! room))))
+;; => ["Compare the pricing options" "Include self-hosting"]
 ```
 
 Thread identity also informs the attention boundary for an LLM agent. The default
@@ -146,50 +161,29 @@ ordinary Thread deliberately is not.
 
 ### Forks: speculative work, then merge or discard
 
-A room can be **forked** copy-on-write for hypothetical or risky work:
-
-- `fork-room` clones the participants into a sibling room seeded with the
-  parent's history. With `:isolation :ctx`, it also forks the execution
-  context — branching the room's Datahike stores, its Geschichte workspace, and
-  other substrate — so
-  the fork's side effects stay isolated until you decide their fate.
-- `merge-room` settles the fork's registered systems into the parent through a
-  prechecked, journalable boundary (Datahike and Geschichte keep their native merge semantics).
-- `discard` throws the fork away, deleting its branches; the parent is untouched.
-
-This is the backbone of the proposal/review lifecycle (an agent works in a fork,
-proposes a merge, a reviewer accepts or rejects) and of cheap *theory-of-mind*
-probes — `simulate-reply` forks the room, asks a hypothetical, captures the
-reply, and discards, all without disturbing the real conversation.
-
-### In one breath
-
-Rooms are venues; Threads are topical projections; participants are reactive
-processes; the bus routes between them; addressing is "one agent = DM, otherwise
-broadcast"; and forking gives any Room value semantics so speculation is free
-and reversible.
+A fork can recreate participants that supply a factory. By default the
+child shares the parent's execution context. With `:isolation :ctx` it
+branches registered systems such as Datahike and Geschichte. Merge or
+discard that branch when you finish. External effects, including provider
+charges, can outlive a discarded fork. See [worlds and forks](worlds-and-forks.md).
 
 ## The five primitives
 
-A **tagged message** is the unit of exchange — `{:from :to :type :payload
-:metadata :reply-to}`. `:to` routes it directly to a participant; `:type` is an
-*effect tag* (`:directive/raise-budget`, `:escalation/budget`, `:probe/memory`),
-the lever for capability routing.
+These operations describe how participants communicate and compose.
+A conversational **message** carries `:from`, `:to` and `:content` with
+identity and threading fields. A **tagged event** can use `:type` and
+`:payload` to route a directive or escalation.
 
 A **capability subscription**, `(d/subscribe! room participant [:type tag])`,
 makes a participant receive *every* message carrying that tag, regardless of who
 it was addressed to — the basis for escalation, monitoring, and fan-out.
 
 **Reply correlation** is `(d/ask room target msg)`: it posts a message and returns
-a `Spin[Message]` bound to the response (`await` it inside a spin, `@`-deref at the
-REPL), so request/response composes the same way whether `target` is an LLM, a
-human, or a scripted bot. (`ask` lives in the discourse algebra — `dvergr.core` /
-`dvergr.discourse`; the higher-level `dvergr.clients.client` REPL surface drops it
-in favor of `post!` + observe.)
+a spin of the reply. Use `sp/await` in a task or `sp/value` at the REPL.
+Include a timeout if the recipient might stay silent.
 
-A **substrate fork**, `(d/fork-room room {:isolation :ctx})`, branches the room's
-registered systems together; the fork's side effects stay isolated until you
-`merge` or `discard` them through its affine handle.
+A **substrate fork**, `(d/fork-room room {:isolation :ctx})`, branches
+registered systems. Settle it with `d/merge-room` or `d/discard`.
 
 A **GenerationHandle** — `{:token-source :tool-calls :done :cancel!}` — is the
 decision-side (F) primitive: it lets you swap *deciders* (which LLM, or a scripted
@@ -238,13 +232,6 @@ messages from a position taken with that read. Reopening a room does not
 send old messages to agents again. Transient events such as ticks stay
 local to the session.
 
-```clojure
-(require '[dvergr.core :as d])
-
-(def room (d/room :my-room))
-(d/join room (d/coder {:id :coder}))   ; default inbox subscription on [:to :coder]
-```
-
 ## Reader policies
 
 Direct subscriptions read every matching message in order. Type subscriptions
@@ -259,29 +246,30 @@ the memory used by history or by concurrent posters.
 
 ## Dynamic subscriptions
 
-Participants can subscribe to extra tag-channels at any time during
-their lifetime. A monitor agent that watches every escalation:
+A joined participant can add a topic. The inbox reads the union of its
+topics, so a message matching two topics arrives once.
 
+<!-- test:repl -->
 ```clojure
-(require '[org.replikativ.spindel.core :as spindel])
+(require '[dvergr.discourse :as d]
+         '[dvergr.runtime.ctx :as ctx]
+         '[org.replikativ.spindel.core :as sp])
 
-(def auditor
-  (d/participant
-    {:id :auditor
-     :on-message
-     (fn [_p msg]
-       (spindel/task
-         (swap! audit-log conj (select-keys msg [:from :to :type]))
-         nil))}))
-
-(d/with-room room
-  (d/join room auditor)
-  (d/subscribe! room auditor [:type :escalation/budget]))
+(let [room (d/make-room {:id :audit :ctx (ctx/world)})
+      seen (promise)]
+  (try
+    (let [auditor (d/join room
+                    (d/participant
+                     {:id :auditor
+                      :on-message (fn [_ msg]
+                                    (sp/task (deliver seen (:from msg)) nil))}))]
+      (d/subscribe! room auditor [:type :escalation/budget])
+      (d/post! room {:from :coder :to :manager :type :escalation/budget
+                     :payload {:requested 500}})
+      (deref seen 5000 :timeout))
+    (finally (d/close-room! room))))
+;; => :coder
 ```
-
-Both subscriptions (the default `[:to :auditor]` inbox AND the
-extra `[:type :escalation/budget]`) pump into one merge mailbox the
-auditor's task drains. Same on-message handler for both shapes.
 
 ## The compositional kernel
 
@@ -435,19 +423,10 @@ the boundary between the listening participant and the exchange.
 
 ## Compaction as race-arm (optional)
 
-Compaction normally runs synchronously before each LLM turn. For
-hot agents that hit compaction often, the race-arm mode runs the
-expensive LLM-based summarization on a future in parallel with the
-next generation:
-
-```clojure
-(d/llm-agent
-  {:id   :hot-coder
-   :spec spec
-   :compaction {:auto?    true
-                :strategy :race-with-turn}    ; opt-in
-   ...})
-```
+The [harness](agent-harness.md) normally checks context pressure before
+each exchange. To allow background summarization, pass
+`{:compaction {:auto? true :strategy :race-with-turn}}` in the options
+to `llm-agent` for a native listener.
 
 A listener starts at most one background summary per turn. Before each
 exchange it checks the current model window against the active history
@@ -463,14 +442,25 @@ parent ctx — the room's Datahike stores, its Geschichte workspace, the KB, etc
 the fork sees a forked DB; `merge-room` settles each registered system through
 the canonical recoverable settlement boundary.
 
+Try a hypothetical review with a local participant. The factory on
+`d/echo` lets the fork recreate it. Here we always discard the branch.
+
+<!-- test:repl -->
 ```clojure
-(let [fork (d/fork-room room {:isolation :ctx})]
-  (d/join fork (d/coder))
-  (def reply @(d/ask fork :coder {:content "Refactor src/foo.clj"}))
-  ;; Inspect — the fork's writes haven't touched the parent yet
-  (if (passes-tests? reply)
-    (d/merge-room room fork)
-    (d/discard fork)))
+(require '[dvergr.discourse :as d]
+         '[dvergr.runtime.ctx :as ctx]
+         '[org.replikativ.spindel.core :as sp])
+
+(let [room (d/make-room {:id :drafts :ctx (ctx/world)})]
+  (try
+    (d/join room (d/echo :first))
+    (let [fork (d/fork-room room {:isolation :ctx})]
+      (try
+        (d/with-room fork
+          (:content (sp/value (d/ask fork :first {:content "Draft C"}))))
+        (finally (d/discard fork))))
+    (finally (d/close-room! room))))
+;; => "echo: Draft C"
 ```
 
 Bounded agent programs normally use the sandbox's `dvergr.agent/hire!` (on the

@@ -1,5 +1,7 @@
 # Runs
 
+For a walkthrough of a model request and tool call, see the [agent harness](agent-harness.md).
+
 A **Run** is one causally bounded execution by an actor in a Room. It is the
 durable answer to: what started, what exact message caused it, who performed it,
 what output/activity belongs to it, and how it ended?

@@ -1,8 +1,10 @@
 # Provider & model setup
 
 dvergr talks to LLMs through pluggable **providers**, each resolved from a
-**model registry**. To run anything you need (1) an API credential or supported
-subscription login and (2) a model in the registry pointing at it. Provider
+**model registry**. The [review tutorial](getting-started.md) starts without
+a provider. For a hosted model, configure a provider and choose a model
+from its registry entries. See [who runs the tool loop](agent-harness.md#who-runs-the-tool-loop)
+for the difference between API calls and CLI harnesses. Provider
 credentials are injected by the trusted in-process gateway only after the
 configured upstream origin has been validated. Credential-free local providers
 use the same boundary with an explicitly unauthenticated, origin-confined
