@@ -103,13 +103,70 @@ requests cancellation through the active handle's `:cancel!`. A request
 to cancel can precede physical completion. An owner that needs to know
 the work has exited must join it.
 
-There are two work APIs with similar names. Spindel's
-`org.replikativ.spindel.work` admits FIFO jobs and counts queued and
-running jobs together against `:max-outstanding`. The room SCI namespace
-`spindel.work` is installed by dvergr. Its [controller](../src/dvergr/sandbox/work.clj)
-limits waiting work separately from active work, supports `latest` and
-`busy`, and checks room identity and resource ceilings. These differences
-matter when sizing queues or moving a workflow between hosts.
+### Scheduling room work
+
+There are two separate decisions. **When is a room action due?** The
+[room scheduler](../src/dvergr/rooms/scheduler.clj) reads durable schedules
+on the room clock and routes due actions. A fork inherits the definitions
+without attaching them to real time. **What happens if work overlaps?**
+An SCI program chooses a controller for a stream of values. Its queue and
+running tasks live only as long as the room runtime.
+
+An SCI call to `spindel.work/submit!` passes through three stages.
+
+1. The [SCI bindings](../src/dvergr/sandbox/ns/data.clj) check that the
+   caller acts in the controller's world. The [room adapter](../src/dvergr/sandbox/work.clj)
+   checks the room incarnation and its ceilings at creation. It reserves
+   ingress space and returns a correlation ID on submission. Reusing an
+   ID neither deduplicates work nor changes who owns a job.
+2. A fork-local room task reads submissions, close and cancel commands
+   in order. It forwards values to one `org.replikativ.spindel.work`
+   processor. Spindel owns the queue, task identities, dispatch, cancellation,
+   joins and outcome counts. SCI work runs inside the interpreter and can
+   return a plain value or its own child task.
+3. The adapter reports ingress plus processor waiting as `:work/queued`
+   and running jobs as `:work/active`. The SCI `:ingress-capacity` limits
+   submissions awaiting forwarding. `:capacity` bounds both waiting stages
+   together and excludes active jobs. Zero capacity refuses every submission.
+   A full or closed entrance returns nil. After admission, skipped or
+   discarded values count as `:work/dropped`.
+
+| SCI constructor | Spindel processor | What happens to overlapping work |
+|---|---|---|
+| `serial` | FIFO, one worker, `:capacity + 1` slots | Start in submission order. |
+| `parallel` | FIFO, N workers, `:capacity + N` slots | Start in order with up to N active jobs. |
+| `busy` | FIFO, one slot | Count a full processor as a drop. |
+| `latest` | `:policy :latest`, two slots | Replace the waiting value and request cancellation of the active job. |
+
+A running job holds its slot until its owned work physically joins.
+A superseded job can finish before cancellation takes effect. A pending
+job that never starts counts as dropped, not cancelled.
+
+`close!` stops ingress immediately and drains the processor. `cancel!`
+can interrupt that drain, discard waiting work and request cancellation.
+The mailbox reserves space for both commands and the processor join
+notification. After the processor joins, the adapter publishes
+`:terminal?` before returning from normal controller completion. Direct
+owner cancellation or world release can wake awaiters earlier. Room
+teardown fences new controllers, broadcasts cancellation, then joins all
+controllers against a shared deadline before retiring the room.
+
+### What the models cover
+
+The [Spindel engine model](https://github.com/replikativ/spindel/blob/main/formal/README.md)
+describes engine operations including joins and mailbox delivery. Its
+internal work queue is distinct from the bounded processor above.
+Dvergr models [ledger conservation](../formal/README.md),
+[room delivery](../formal/src/dvergr/formal/room/delivery.clj) and
+[trajectory forks](../formal/src/dvergr/formal/agent/trajectory.clj).
+Neither project currently proves the scheduling policy.
+
+The processor tests check that replacing a pending value preserves the
+running job's charge until join and that a refused offer leaves the pending
+value intact. The [room tests](../test/dvergr/sandbox/work_join_test.clj)
+exercise the adapter contract, including full ingress, reused IDs and
+cancellation during drain. Eventual completion depends on the host work
+returning or acknowledging cancellation.
 
 ## Diagrams
 

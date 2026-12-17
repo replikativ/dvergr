@@ -162,10 +162,11 @@
         (spindel/task (host/uninterrupted (deliver entered true) (deref release 20000 nil))))
       (is (true? (deref entered 5000 false)))
       (with-redefs-fn
-        {#'control/stop! (fn [c] (real-stop c 200))
-         #'daemon/release-home! (fn [] (swap! home-released inc))}
+        {#'daemon/release-home! (fn [] (swap! home-released inc))}
         (fn []
-          (is (= {:status :stuck :control :running} (daemon/stop! dmn {:deadline-ms 1000})))
+          ;; Only the deliberately blocked attempt needs a short control wait.
+          (with-redefs [control/stop! (fn [c] (real-stop c 200))]
+            (is (= {:status :stuck :control :running} (daemon/stop! dmn {:deadline-ms 1000}))))
           (is (zero? @home-released) "the home stays claimed")
           (is (identical? ctl (control/current)) "no second plane can start")
           (deliver release true)
@@ -185,8 +186,7 @@
         entered (promise)
         interrupted (promise)
         refreshes (atom [])
-        releases (atom 0)
-        real-stop control/stop!]
+        releases (atom 0)]
     (try
       (with-redefs-fn
         {#'stats/query-cost (fn [agent-id]
@@ -194,7 +194,6 @@
                               (deliver entered true)
                               (await-uninterruptibly! gate interrupted)
                               0.0)
-         #'control/stop! (fn [c] (real-stop c 200))
          #'srooms/release-room-stores! (fn [] (swap! releases inc))
          #'daemon/release-home! (fn [] nil)}
         (fn []
@@ -226,8 +225,7 @@
         entered (promise)
         finished (promise)
         interrupted (promise)
-        releases (atom 0)
-        real-stop control/stop!]
+        releases (atom 0)]
     (try
       (with-redefs-fn
         {#'actors/online-ids (constantly [:forced-stats])
@@ -235,7 +233,6 @@
                               (deliver entered true)
                               (await-uninterruptibly! gate interrupted)
                               0.0)
-         #'control/stop! (fn [c] (real-stop c 200))
          #'srooms/release-room-stores! (fn [] (swap! releases inc))
          #'daemon/release-home! (fn [] nil)}
         (fn []

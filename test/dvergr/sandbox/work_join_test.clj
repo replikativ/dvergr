@@ -104,12 +104,71 @@
         (is (true? (spindel/await-joined (work/completion c) 5000 false))))
       (finally (d/close-room! room)))))
 
-(deftest item-reports-can-arrive-after-world-release
+(deftest processor-joins-can-arrive-after-world-release
   (let [world (rctx/world)
         ingress (spindel/mailbox world {:capacity 1})]
     (spindel/release-world! world)
     (is (true? (spindel/await-complete world 5000 false)))
-    (is (nil? (#'work/report-item! ingress :job :cancelled)))
+    (is (nil? (#'work/notify-joined! ingress)))
     (with-redefs [spindel/post! (fn [_ _] (throw (ex-info "unexpected failure" {:type ::unexpected})))]
       (is (thrown-with-msg? clojure.lang.ExceptionInfo #"unexpected failure"
-                            (#'work/report-item! ingress :job :completed))))))
+                            (#'work/notify-joined! ingress))))))
+
+(deftest correlation-ids-do-not-own-parallel-slots
+  (let [room (d/make-room {:id :parallel-slots :ctx (rctx/world) :store (memory/make)})
+        started (promise)
+        seen (atom #{})]
+    (try
+      (spindel/with-world (:ctx room)
+        (let [gate (spindel/deferred)
+              c (work/create! (:id room) (:incarnation room) (:ctx room) {} :parallel
+                              {:concurrency 2 :capacity 2}
+                              (fn [v]
+                                (when (= 2 (count (swap! seen conj v))) (deliver started true))
+                                (spindel/task (spindel/await gate))))]
+          (is (= :same (work/submit! c :same 1)))
+          (is (= :same (work/submit! c :same 2)))
+          (is (true? (deref started 5000 false)))
+          (is (= 2 (:work/active (work/snapshot c))))
+          (is (= :same (work/submit! c :same 3)))
+          (is (= :same (work/submit! c :same 4)))
+          (is (nil? (work/submit! c :same 5)))
+          (work/close! c)
+          (is (= #{1 2} @seen))
+          (spindel/deliver! gate true)
+          (is (true? (spindel/await-joined (work/completion c) 5000 false)))
+          (is (= 4 (:work/completed (work/snapshot c))))))
+      (finally (d/close-room! room)))))
+
+(deftest room-limits-apply-before-processor-admission
+  (let [room (d/make-room {:id :work-limits :ctx (rctx/world) :store (memory/make)})
+        create #(work/create! (:id room) (:incarnation room) (:ctx room) {} % {:capacity 0} identity)]
+    (try
+      (is (= ::work/invalid-options
+             (try (create :unknown)
+                  (catch clojure.lang.ExceptionInfo e (:type (ex-data e))))))
+      (doseq [strategy [:parallel :serial :busy :latest]]
+        (let [c (create strategy)]
+          (is (nil? (work/submit! c :refused)))
+          (work/close! c)
+          (is (true? (spindel/await-joined (work/completion c) 5000 false)))
+          (is (zero? (:work/completed (work/snapshot c))))))
+      (finally (d/close-room! room)))))
+
+(deftest cancel-can-interrupt-a-drain
+  (let [room (d/make-room {:id :cancel-drain :ctx (rctx/world) :store (memory/make)})
+        started (promise)]
+    (try
+      (let [c (work/create! (:id room) (:incarnation room) (:ctx room) {} :serial {}
+                            (fn [_] (spindel/task (deliver started true) (spindel/sleep 60000))))]
+        (work/submit! c :active)
+        (is (true? (deref started 5000 false)))
+        (work/submit! c :waiting)
+        (work/close! c)
+        (is (= :closing (:phase (work/snapshot c))))
+        (work/cancel! c)
+        (is (true? (spindel/await-joined (work/completion c) 5000 false)))
+        (is (= [:terminal 1 1 0 0]
+               ((juxt :phase :work/cancelled :work/dropped :work/queued :work/active)
+                (work/snapshot c)))))
+      (finally (d/close-room! room)))))

@@ -201,7 +201,7 @@
                              'next-event sandbox-work/not-ported
                              'untap!     sandbox-work/not-ported}
                              task-var (assoc 'task task-var))
-                           (cond-> '{latest      [([work-fn] [opts work-fn]) "Switch-to-latest admission: a new value cancels the running item; the replacement starts once it has ended."
+                           (cond-> '{latest      [([work-fn] [opts work-fn]) "Switch-to-latest replaces any pending value and requests cancellation of active work. The newest value starts after the previous job joins."
                                                   [:function [:=> [:cat ifn?] :any] [:=> [:cat :map ifn?] :any]]]
                                      serial      [([work-fn] [opts work-fn]) "FIFO admission, one item at a time, bounded waiting :capacity."
                                                   [:function [:=> [:cat ifn?] :any] [:=> [:cat :map ifn?] :any]]]
@@ -212,7 +212,7 @@
                                      controller  [([work-fn] [opts work-fn]) "Admission with explicit :strategy (:latest :serial :busy :parallel)."
                                                   [:function [:=> [:cat ifn?] :any] [:=> [:cat :map ifn?] :any]]]
                                      task        [([& body]) "The work fn returns a plain value or creates and returns an owned task per item. Keep effectful work in that task and its owned children until the item ends. Returning a borrowed task or a computation fails the item."]
-                                     submit!     [([controller value] [controller id value]) "Hand a value to the controller without waiting; its id, or nil when closed or full."
+                                     submit!     [([controller value] [controller id value]) "Return a receipt ID, or nil when closed or full. A receipt can still lead to a drop under busy or latest."
                                                   [:function [:=> [:cat :any :any] [:maybe :uuid]]
                                                    [:=> [:cat :any :any :any] :any]]]
                                      snapshot    [([controller]) "Counters and lifecycle (:work/active :work/queued … :terminal?), no live handles."
