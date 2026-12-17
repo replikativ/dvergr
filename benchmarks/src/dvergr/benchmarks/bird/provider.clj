@@ -19,8 +19,7 @@
 
    The gold SQL, the gold rows and upstream's difficulty stay here; an
    EnvironmentDef names a question by database and id."
-  (:require [clojure.edn :as edn]
-            [clojure.string :as str]
+  (:require [clojure.string :as str]
             [datahike.api :as d]
             [datahike.query.resolve :as resolve]
             [datahike.pg :as pg]
@@ -274,8 +273,6 @@
           (assoc query :where where)
           (into [] (mapcat (fn [[k forms]] (cons k (if (= :where k) where forms)))) (clause-parts query)))))))
 
-(defn- literal? [x] (or (string? x) (number? x) (keyword? x) (boolean? x)))
-
 (defn- as-map-query
   "A vector-form query that uses the map form's `:order-by`, `:limit` or
    `:offset` as the map form; other queries as they are."
@@ -386,7 +383,7 @@
   [root db-id]
   (with-open [c (bird/connect root db-id)]
     (into (sorted-map)
-          (for [[t cols] (load/tables c)]
+          (for [[t _] (load/tables c)]
             [t (let [{:keys [columns rows]} (bird/execute c (str "SELECT * FROM \"" t "\" LIMIT 3"))]
                  (mapv #(zipmap columns %) rows))]))))
 

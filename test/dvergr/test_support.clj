@@ -14,8 +14,7 @@
    does not have (CI) must say so: kaocha fails a test that ran without
    assertions."
   [message]
-  (println "SKIP" message)
-  (t/do-report {:type :kaocha/pending}))
+  (t/do-report {:type :kaocha/pending :message message}))
 
 (def ^:private join-ms
   "How long a fixture waits for what it released to complete."

@@ -20,11 +20,15 @@
             [kaocha.load :as load]))
 
 (defn- read-names [path]
-  (->> (str/split-lines (slurp (io/file path)))
-       (map str/trim)
-       (remove str/blank?)
-       (map symbol)
-       set))
+  (let [names (->> (str/split-lines (slurp (io/file path)))
+                   (map str/trim)
+                   (remove str/blank?)
+                   (map symbol))
+        unique (set names)]
+    (when-not (= (count names) (count unique))
+      (throw (ex-info "Duplicate test namespaces in split file"
+                      {:path path :duplicates (keep (fn [[n c]] (when (> c 1) n)) (frequencies names))})))
+    unique))
 
 (defn- discovered
   "The namespaces kaocha's suites load, found as kaocha finds them."
@@ -56,8 +60,9 @@
         (when-let [unknown (seq (set/difference mine all))]
           (throw (ex-info (str "This container's share names unknown namespaces: " (sort unknown))
                           {:unknown (set unknown)})))
-        (println (format "[test-split] this container runs %d of %d test namespaces"
-                         (count mine) (count all)))
+        (println (format "[test-split] execution %s runs %d of %d namespaces"
+                         (or (System/getenv "CIRCLE_NODE_INDEX") "local") (count mine) (count all)))
+        (println "[test-split] namespace list:" mine-file)
         (update config :kaocha/tests
                 (fn [suites]
                   (mapv #(assoc % :kaocha/ns-patterns [(only-pattern mine)]) suites)))))))
