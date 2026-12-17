@@ -48,7 +48,7 @@
         ;; is.simm.partial-cps.*). Every released dependency now depends on it;
         ;; only the :local checkouts below still exclude the old is.simm jar,
         ;; for checkouts that predate the move.
-        ;; Spindel 0.2.230 uses reduce-chunk from partial-cps 0.1.82.
+        ;; Spindel 0.2.231 uses reduce-chunk from partial-cps 0.1.82.
         org.replikativ/partial-cps {:mvn/version "0.1.82"}
 
         ;; Spindel — world-based reactive runtime with copy-on-write forks.
@@ -70,9 +70,8 @@
         ;; feat/sp-facade: the `sp` facade (with-world, current-world, Clojure sequence names).
         ;; 5cf3670b: the 0.2 API (combinators through the facade, commands
         ;; return a status, conditions classified by :type).
-        ;; Temporary pin for spindel#515. Use the published artifact before release.
-        org.replikativ/spindel     {:git/url "https://github.com/replikativ/spindel.git"
-                                    :git/sha "2fc7a01ba114732912c105a9ae9bd2b428494aee"
+        ;; 0.2.231 adds :latest to bounded work processors.
+        org.replikativ/spindel     {:mvn/version "0.2.231"
                                     :exclusions [org.replikativ/yggdrasil]}
         ;; probabilistic inference in forkable worlds, split out of spindel:
         ;; the sandbox's infer/ and dist/ namespaces (foerster.core, .dist).
