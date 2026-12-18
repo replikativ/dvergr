@@ -18,6 +18,7 @@
             [dvergr.system.rooms :as rooms]
             [dvergr.room.registry :as registry]
             [dvergr.substrate.paths :as paths]
+            [dvergr.substrate.datahike :as sdh]
             [dvergr.substrate.config :as config]
             [dvergr.security.allowlist :as allowlist]
             [dvergr.test-registries :as test-registries])
@@ -328,3 +329,36 @@
         (lifecycle/release-lease! holder)
         (when (identical? lite @daemon/current-daemon)
           (client/stop!))))))
+
+(deftest a-room-that-cannot-be-opened-is-withheld-and-the-start-goes-on
+  ;; a Room whose store refuses to open (here: written with another Datahike
+  ;; configuration, as by an older dvergr) is withheld; the other Rooms and
+  ;; the daemon start, and the failure says which Room and why
+  (let [db-path (tmp-db-path)
+        stale (atom nil)]
+    (let [d (daemon/start! {:db-path db-path})]
+      (try
+        (droom/create-room! {:slug "stale-store" :parent-id false})
+        (droom/create-room! {:slug "fine-store" :parent-id false})
+        (let [id (:room/id (sdb/room-by-slug "stale-store"))
+              scope (some #(when (= :msgs (get-in % [:system :system/type]))
+                             (get-in % [:system :system/scope]))
+                          (sdb/systems-for-room id))]
+          (reset! stale (#'rooms/msgs-cfg scope)))
+        (finally (daemon/stop! d))))
+    (let [connect sdh/connect]
+      (with-redefs [sdh/connect (fn [cfg]
+                                  (if (= cfg @stale)
+                                    (throw (ex-info "Configuration does not match stored configuration."
+                                                    {:type :config-does-not-match-stored-db
+                                                     :diff [{:crypto-hash? true} {:crypto-hash? false} nil]}))
+                                    (connect cfg)))]
+        (let [d (daemon/start! {:db-path db-path})]
+          (try
+            (is (some? (registry/lookup (rstore/slug->room-id "fine-store"))) "the other Room is there")
+            (is (nil? (registry/lookup (rstore/slug->room-id "stale-store"))) "the stale one is withheld")
+            (is (= [{:room/slug "stale-store" :stale? true
+                     :reason "its store was written with another Datahike configuration (now {:crypto-hash? true}, stored {:crypto-hash? false})"}]
+                   (mapv #(dissoc % :room/id) (rooms/withheld-rooms)))
+                "the failure says which Room and why")
+            (finally (daemon/stop! d))))))))
