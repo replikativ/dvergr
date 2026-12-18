@@ -6,7 +6,8 @@
    and attach a Credentials implementation. The gateway validates the target,
    injects authentication at the last possible moment, and owns the one-shot
    unauthorized recovery path used by rotating credentials."
-  (:require [hato.client :as hc]
+  (:require [babashka.http-client :as http]
+            [dvergr.http :as dvergr-http]
             [dvergr.model.provider :as provider]
             [dvergr.resource :as resource]
             [dvergr.resource.dispatch :as dispatch])
@@ -63,8 +64,9 @@
   (static-credentials :unauthenticated {} origins))
 
 (def ^:dynamic *request-fn*
-  "Injectable hato-compatible request function for deterministic tests."
-  hc/request)
+  "Injectable `babashka.http-client/request`-compatible function for
+   deterministic tests."
+  http/request)
 
 (defn- close-body! [response]
   (when-let [body (:body response)]
@@ -134,18 +136,21 @@
 (defn- governed-client [request]
   (if-not resource/*model-scope*
     request
-    (let [client (or (:http-client request)
-                     (hc/build-http-client {:connect-timeout 30000 :redirect-policy :never}))]
-      (when-not (and (instance? HttpClient client)
-                     (= HttpClient$Redirect/NEVER (.followRedirects ^HttpClient client)))
+    (let [client (or (:client request)
+                     (dvergr-http/client {:connect-timeout 30000}))
+          ;; `babashka.http-client/client` returns {:client HttpClient ...}; a
+          ;; bare HttpClient is accepted too, a request function is not
+          jdk-client (if (instance? HttpClient client) client (:client client))]
+      (when-not (and (instance? HttpClient jdk-client)
+                     (= HttpClient$Redirect/NEVER (.followRedirects ^HttpClient jdk-client)))
         (throw (ex-info "Governed model dispatch requires a non-redirecting HTTP client"
                         {:type ::redirecting-client})))
-      (assoc request :http-client client))))
+      (assoc request :client client))))
 
 (defn request!
   "Execute a trusted provider request.
 
-   The input is a hato request map plus :credentials. A refreshable credential
+   The input is a `babashka.http-client` request map plus :credentials. A refreshable credential
    may recover one 401; response bodies from the rejected attempt are closed
    before retrying. Authentication headers are never returned in errors or
    telemetry by this layer."

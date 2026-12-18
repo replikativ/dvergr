@@ -22,9 +22,11 @@
             [dvergr.system.rooms :as sys-rooms]
             [geschichte.ignore :as ignore]
             [geschichte.repo :as repo]
-            [hato.client :as hato]
-            [hato.middleware :as hato-middleware])
-  (:import [java.io File InputStream]))
+            [babashka.http-client :as http]
+            [dvergr.http :as dvergr-http]
+            [clojure.walk :as walk])
+  (:import [java.io File InputStream]
+           [java.net URL URLEncoder]))
 
 (declare fs-safe-resolve parse-porcelain-status parse-git-log git-log-format)
 
@@ -1030,13 +1032,52 @@
             (apply str (map #(format "%02x" %) (take 12 (.digest md bs)))))))
 
 (defn- encoded-query
-  "`query-params` as the transport sends them: hato's own nesting
-   (`{:a {:b 1}}` is `a[b]=1`) and encoding (a vector is one parameter per
-   element)."
+  "`query-params` as the request sends them: nested maps are flattened
+   (`{:a {:b 1}}` is `a[b]=1`), a sequential value is one parameter per
+   element, and names and values are form-encoded as UTF-8. This is the
+   encoding hato used, so receipts recorded before the switch keep their keys."
   [query-params]
-  (let [nest hato-middleware/nest-params-request
-        generate hato-middleware/generate-query-string]
-    (generate (:query-params (nest {:query-params query-params})))))
+  (let [nested (walk/prewalk
+                #(if (and (vector? %) (map? (second %)))
+                   (let [[fk m] %]
+                     (reduce (fn [acc [sk v]] (assoc acc (str (name fk) "[" (name sk) "]") v))
+                             {} m))
+                   %)
+                query-params)
+        encode #(URLEncoder/encode (str %) "UTF-8")]
+    (str/join "&" (mapcat (fn [[k v]]
+                            (map #(str (encode (name k)) "=" (encode %))
+                                 (if (sequential? v) v [v])))
+                          nested))))
+
+(def ^:private unexceptional-statuses
+  #{200 201 202 203 204 205 206 207 300 301 302 303 304 307})
+
+(defn- encode-illegal-characters
+  "Percent-encode what a URI may not hold raw, spaces as %20, leaving
+   existing escapes alone: agents write URLs as they read them."
+  [path-or-query]
+  (when path-or-query
+    (-> path-or-query
+        (str/replace " " "%20")
+        (str/replace #"[^a-zA-Z0-9\.\-\_\~\!\$\&\'\(\)\*\+\,\;\=\:\@\/\%\?]"
+                     #(URLEncoder/encode ^String % "UTF-8")))))
+
+(defn- request-url
+  "The URL a request goes to: `url` with illegal characters encoded and
+   `query-params` appended after any query it already has. The fragment is
+   not sent."
+  [url query-params]
+  (let [u (URL. url)
+        own (encode-illegal-characters (.getQuery u))
+        extra (when (seq query-params) (encoded-query query-params))
+        query (cond (and (seq own) extra) (str own "&" extra)
+                    extra extra
+                    :else own)]
+    (str (.getProtocol u) "://" (.getHost u)
+         (when (pos? (.getPort u)) (str ":" (.getPort u)))
+         (encode-illegal-characters (.getPath u))
+         (when query (str "?" query)))))
 
 (defn- http-response-mode [request]
   (let [as (or (:as request) :string)]
@@ -1091,23 +1132,26 @@
           (ssrf-guard! url)
           (let [limit (http-response-mode request)
                 binary? (some? limit)
-                hato-request hato/request
                 opts (cond-> {:url url
                               :method method
                               :as (if binary? :stream :string)
-                              :http-client {:redirect-policy :never}
-                              :connect-timeout timeout
-                              :socket-timeout timeout}
+                              :client (dvergr-http/client {:connect-timeout timeout})
+                              :timeout timeout
+                              ;; thrown below, from the scrubbed response
+                              :throw false}
                        headers (assoc :headers headers)
                        (some? (sent-body request)) (assoc :body (sent-body request))
-                       json (-> (assoc :content-type :json)
-                                (update :headers merge {"Content-Type" "application/json"}))
+                       json (update :headers merge {"Content-Type" "application/json"})
                        query-params (assoc :query-params query-params))
                 ;; Boundary secret injection: substitute placeholders → real values
                 ;; AFTER domain/ssrf guards, just before the bytes leave; the agent
                 ;; never holds plaintext. (No-op when no secrets configured.)
                 opts (substitute-secrets! secrets effects url opts)
-                resp (hato-request opts)
+                ;; the query is encoded here, as the receipt records it
+                opts (-> opts
+                         (assoc :url (request-url url (:query-params opts)))
+                         (dissoc :query-params))
+                resp (http/request opts)
                 ;; Read and close inside this same governed acquisition. No
                 ;; lazy stream escapes the HTTP effect or enters a fork's heap.
                 resp (if binary?
@@ -1115,11 +1159,17 @@
                        resp)
                 ;; Scrub any reflected secret value back to its placeholder — the
                 ;; only path the plaintext could re-enter the sandbox.
-                resp (scrub-response secrets resp)]
-            ;; No implicit JSON parse, base64 wrapping or lossy binary decode.
-            {:status (:status resp)
-             :headers (into {} (:headers resp))
-             :body (:body resp)}))
+                resp (scrub-response secrets resp)
+                ;; No implicit JSON parse, base64 wrapping or lossy binary decode.
+                result {:status (:status resp)
+                        :headers (into {} (:headers resp))
+                        :body (:body resp)}]
+            ;; An error status throws, as the client does by default, but with
+            ;; the scrubbed response only: the client's own exception carries
+            ;; the sent request, secrets included.
+            (if (contains? unexceptional-statuses (:status result))
+              result
+              (throw (ex-info (str "Exceptional status code: " (:status result)) result)))))
         ;; Host-only, namespace-local substitution. Never consult a global
         ;; transport Var: concurrent live and simulated interpreters coexist.
         ;; A fixture does no DNS, secret substitution or network fallback.

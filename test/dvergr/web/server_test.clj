@@ -4,7 +4,7 @@
             [dvergr.web.server :as server]
             [dvergr.principal]
             [dvergr.tools :as tools]
-            [hato.client :as http]
+            [babashka.http-client :as http]
             [jsonista.core :as json]))
 
 (def ^:private json-mapper
@@ -37,7 +37,7 @@
 
 (defn- get-json [path]
   (let [resp (http/get (str "http://localhost:" test-port path)
-                       {:as :string :throw-exceptions false
+                       {:as :string :throw false
                         :headers {"Authorization" (str "Bearer " (dvergr.principal/local-token))}})]
     {:status (:status resp)
      :body (json/read-value (:body resp) json-mapper)}))
@@ -45,7 +45,7 @@
 (defn- get-html [path]
   (let [resp (http/get (str "http://localhost:" test-port path)
                        {:as :string
-                        :throw-exceptions false
+                        :throw false
                         :headers {"Accept" "text/html"
                                   "Authorization" (str "Bearer " (dvergr.principal/local-token))}})]
     {:status (:status resp)
@@ -102,7 +102,8 @@
 (deftest test-agents-redirects-to-dashboard
   (testing "GET /agents redirects to the dashboard's Agents section"
     (let [resp (http/get (str "http://localhost:" test-port "/agents")
-                         {:as :string :throw-exceptions false :redirect-policy :none
+                         {:as :string :throw false
+                          :client (http/client {:follow-redirects :never})
                           :headers {"Authorization" (str "Bearer " (dvergr.principal/local-token))}})]
       (is (= 303 (:status resp)))
       (is (clojure.string/includes? (get-in resp [:headers "location"]) "#agents")))))
@@ -111,8 +112,8 @@
   (testing "POST to unknown agent returns 404 with the credential header, 401 without"
     (let [post (fn [headers]
                  (http/post (str "http://localhost:" test-port "/api/agents/nonexistent/inbox")
-                            {:as :string :throw-exceptions false
-                             :content-type :json :headers headers :body "{}"}))]
+                            {:as :string :throw false
+                             :headers (assoc headers "Content-Type" "application/json") :body "{}"}))]
       (is (= 401 (:status (post {}))) "without a credential")
       (is (= 404 (:status (post {"Authorization" (str "Bearer " (dvergr.principal/local-token))})))))))
 

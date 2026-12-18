@@ -1,7 +1,7 @@
 (ns dvergr.channels.telegram
   "Telegram Bot API channel for dvergr.
 
-   Uses hato (already in deps) for HTTP calls to the Telegram Bot API.
+   Uses babashka.http-client (already in deps) for HTTP calls to the Telegram Bot API.
    Zero new dependencies.
 
    Usage:
@@ -12,7 +12,8 @@
                 (tg/make-telegram {:token (System/getenv \"TELEGRAM_BOT_TOKEN\")})
                 :on-message (fn [msg] (println \"Got:\" msg))))"
   (:require [dvergr.runtime.threads :as threads]
-            [hato.client :as hc]
+            [babashka.http-client :as http]
+            [dvergr.http :as dvergr-http]
             [jsonista.core :as json]
             [dvergr.channels.core :as channels]
             [dvergr.adapters.core :as adapters]
@@ -38,11 +39,12 @@
 (defn api-call
   "Call a Telegram Bot API method. Returns the parsed :result on success."
   [token method params]
-  (let [resp (hc/post (api-url token method)
-                      {:content-type :json
-                       :body (json/write-value-as-string params)
-                       :as :string
-                       :throw-exceptions false})
+  (let [resp (http/post (api-url token method)
+                        {:client @dvergr-http/default
+                         :headers {"Content-Type" "application/json"}
+                         :body (json/write-value-as-string params)
+                         :as :string
+                         :throw false})
         body (json/read-value (:body resp) json-mapper)]
     (if (:ok body)
       (:result body)
@@ -132,7 +134,7 @@
   (try
     (when-let [file-path (:file_path (api-call token "getFile" {:file_id file-id}))]
       (let [url (str "https://api.telegram.org/file/bot" token "/" file-path)
-            resp (hc/get url {:as :byte-array})]
+            resp (http/get url {:client @dvergr-http/default :as :bytes})]
         (when (= 200 (:status resp))
           {:bytes (:body resp) :path file-path})))
     (catch Exception e

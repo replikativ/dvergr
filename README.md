@@ -266,7 +266,7 @@ a bounded assignment with its own tools and budget.
 | [Yggdrasil](https://github.com/replikativ/yggdrasil) | Copy-on-write branching across git + Datahike |
 | [SCI](https://github.com/babashka/sci) | Sandbox for `clojure_eval` and agent code |
 | [spindel-tui](https://github.com/replikativ/spindel-tui) | Terminal UI built on JLine + Spindel signals |
-| [hato](https://github.com/gnarroway/hato) | HTTP client for provider APIs |
+| [babashka/http-client](https://github.com/babashka/http-client) | HTTP client for provider APIs |
 | [Telemere](https://github.com/taoensso/telemere) | Structured logging + observability |
 
 > **SCI fork.** Dvergr uses the [replikativ SCI build pinned in deps.edn](deps.edn)

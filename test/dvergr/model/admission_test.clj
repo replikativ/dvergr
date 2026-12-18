@@ -136,11 +136,11 @@
                   (fn [request]
                     (swap! called inc)
                     (is (= java.net.http.HttpClient$Redirect/NEVER
-                           (.followRedirects ^java.net.http.HttpClient (:http-client request))))
+                           (.followRedirects ^java.net.http.HttpClient (:client (:client request)))))
                     {:status 302 :body (proxy [ByteArrayInputStream] [(byte-array 0)]
                                          (close [] (reset! closed? true)))})]
           (is (thrown-with-msg? clojure.lang.ExceptionInfo #"non-redirecting"
-                                (gateway/request! (assoc request :http-client redirecting))))
+                                (gateway/request! (assoc request :client redirecting))))
           (is (= {resource/model-dispatches 1M} (resource/run-balance room run-id)))
           (is (thrown-with-msg? clojure.lang.ExceptionInfo #"does not follow redirects"
                                 (gateway/request! request)))

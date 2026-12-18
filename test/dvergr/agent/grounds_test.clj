@@ -136,7 +136,7 @@
                                               "(babashka.http-client/get \"https://api/s\" {:query-params {:filter \"{:q \\\"x\\\"}\"}})"
                                               "(babashka.http-client/get \"https://api/s?t=a&t=b\")"
                                               "(babashka.http-client/get \"https://api/s?t=b&t=a\")")))]
-    (is (= "https://api/s?filter%5Bq%5D=x" nested) "as hato sends it")
+    (is (= "https://api/s?filter%5Bq%5D=x" nested) "as it is sent")
     (is (not= (first (sources (sandbox-receipts "(babashka.http-client/get \"https://api/s?q=%E9\")")))
               (first (sources (sandbox-receipts "(babashka.http-client/get \"https://api/s?q=%FF\")"))))
         "bytes that are not UTF-8 stay distinct")

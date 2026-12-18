@@ -10,7 +10,7 @@
             [dvergr.room.store.datahike :as store]
             [dvergr.sandbox.ns.io :as io]
             [dvergr.tools :as tools]
-            [hato.client :as http]
+            [babashka.http-client :as http]
             [sci.core :as sci]))
 
 (deftest durable-tool-acquisition
@@ -33,9 +33,9 @@
             ctx {:principal dvergr.principal/local-principal :control-room room :run-id run-id :tool-use-id "call-1"
                  :sci-ctx sci-ctx :execution-ctx (:ctx room)}]
         (try
-          ;; Hato/JDK returns Integer, not Clojure's default Long literal.
+          ;; The JDK client returns Integer, not Clojure's default Long literal.
           (with-redefs [http/request (fn [opts]
-                                       (is (= :never (get-in opts [:http-client :redirect-policy])))
+                                       (is (= java.net.http.HttpClient$Redirect/NEVER (.followRedirects ^java.net.http.HttpClient (get-in opts [:client :client]))))
                                        {:status (int 200) :headers {} :body "private fixture"})]
             (is (= :success (:type (tools/execute "clojure_eval"
                                                   {:code "(saved-get \"https://93.184.216.34/?secret=value\")"} ctx))))
