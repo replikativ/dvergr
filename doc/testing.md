@@ -74,6 +74,21 @@ Other tests depend on tools or host facilities, and some record missing
 coverage. The default metadata exclusions above are separate and do
 not produce a `P`.
 
+The benchmark and sandbox tests that need upstream sources or data
+(tau2-bench, BFCL, BIRD, SpreadsheetBench, the sandbox stdlib) skip in
+the `test` job. The `upstream-test` job runs them, beside `test`: it
+fetches those at their pinned revisions (`.circleci/fetch-upstream.sh`,
+cached by that file) and runs the namespaces whose skip message names
+one of them (`.circleci/upstream-test-namespaces.sh`) with
+`DVERGR_TEST_NO_SKIP` set, so a test that still skips there fails. To run
+them locally, run the script from the repository, then the same
+namespaces:
+
+```bash
+.circleci/fetch-upstream.sh
+DVERGR_TEST_NO_SKIP=1 clojure -M:test $(.circleci/upstream-test-namespaces.sh | sed 's/^/--focus /')
+```
+
 CI sets `DVERGR_TEST_JUNIT=test-results/kaocha/results.xml`. The
 `dvergr.test-report` hook uses Kaocha's JUnit formatter and adds a
 `<skipped>` element with the reason for each pending case. Without it,

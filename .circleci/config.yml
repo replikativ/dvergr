@@ -147,6 +147,44 @@ jobs:
           path: target/test-split
           destination: test-split
 
+  upstream-test:
+    # The tests that compare against upstream sources and data (tau2-bench,
+    # BFCL, BIRD, SpreadsheetBench, the sandbox stdlib) skip in `test`, where
+    # those are absent. Here they are fetched at their pinned revisions
+    # (.circleci/fetch-upstream.sh, cached by that file) and those namespaces
+    # run, beside `test` rather than in its split.
+    executor: clojure-java22
+    steps:
+      - attach_workspace:
+          at: ~/
+      - restore_cache:
+          keys:
+            - v1-deps-{{ checksum "deps.edn" }}
+            - v1-deps-
+      - install-clojure
+      - restore_cache:
+          keys:
+            - v1-upstream-{{ checksum ".circleci/fetch-upstream.sh" }}
+      - run:
+          name: Fetch pinned upstream sources and data
+          command: .circleci/fetch-upstream.sh
+      - save_cache:
+          paths:
+            - ~/tau2-bench
+            - ~/gorilla
+            - ~/dvergr-sandbox
+            - ~/.cache/dvergr-bench
+          key: v1-upstream-{{ checksum ".circleci/fetch-upstream.sh" }}
+      - run:
+          name: Run the tests that need them
+          command: |
+            mkdir -p test-results/kaocha
+            DVERGR_TEST_NO_SKIP=1 DVERGR_TEST_JUNIT=test-results/kaocha/results.xml \
+              clojure -M:test $(.circleci/upstream-test-namespaces.sh | sed 's/^/--focus /')
+          no_output_timeout: 20m
+      - store_test_results:
+          path: test-results
+
   formal-test:
     executor: clojure-java22
     steps:
@@ -246,6 +284,9 @@ workflows:
       - test:
           requires:
             - setup
+      - upstream-test:
+          requires:
+            - setup
       - formal-test
       - build-harness:
           requires:
@@ -258,6 +299,7 @@ workflows:
               only: main
           requires:
             - test
+            - upstream-test
             - format
             - formal-test
       - release:
@@ -268,6 +310,7 @@ workflows:
               only: main
           requires:
             - test
+            - upstream-test
             - format
             - formal-test
             - build-harness
