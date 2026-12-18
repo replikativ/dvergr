@@ -60,12 +60,14 @@
                          (and (= :L-conserve (:law v))
                               (str/includes? (str (:error v)) "no durable conserved-resource store")))))}
    {:id :funded-hire-in-fork
-    :reason (str "A hire with :resources inside a :ctx fork of a provisioned, funded room is refused"
-                 " with ::no-custody (\"A wallet without custody in this process takes no lease\"),"
-                 " whether the fork has a grant or not; the same hire in the room itself is admitted.")
+    :reason (str "A hire with :resources inside a :ctx fork room is refused (::resource/funded-hire-in-fork),"
+                 " whether the fork has a grant or not; the same hire in the room itself, or into a workspace,"
+                 " is admitted. The fork's Runs are recorded in its branch of the durable room's store,"
+                 " whose ledger is the one at the fork, while the fork's grant is a wallet on the durable"
+                 " room's ledger, and a wallet's owner is its Run's record in the same database.")
     :matches? (fn [_ v]
                 (and (= :L-conserve (:law v)) (:fork? v)
-                     (str/includes? (str (:error v)) "without custody")))}])
+                     (str/includes? (str (:error v)) "is granted no resources")))}])
 
 (defn- classify
   "Split an observation's violations: `{:unknown [...] :known {id [obs]}}`."

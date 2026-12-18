@@ -421,11 +421,21 @@
    the ledger, `run-dispatch-policy`; the chain is written with the wallet),
    and a child of a Run that opted in inherits it (not the chain). A replay
    that asks for a policy or a chain the committed allocation was made
-   without is refused (`::dispatch-policy-conflict`)."
+   without is refused (`::dispatch-policy-conflict`). A top-level Run of a
+   `:ctx` fork room is refused resources (`::funded-hire-in-fork`): its
+   record is in the fork's branch, the fork's grant on its durable room's
+   ledger. A workspace's Runs are recorded in its Room and funded there."
   ([room run-id parent-run resources]
    (allocate-run! room run-id parent-run resources nil))
   ([room run-id parent-run resources {:keys [draw-from] :as opts}]
    (when (or (seq resources) (some? draw-from))
+     ;; a `:ctx` fork room records its Runs in its branch of the durable
+     ;; room's store, which holds the ledger as it was at the fork; the
+     ;; fork's grant is a wallet on the durable room's ledger, and a wallet's
+     ;; owner is its Run's record in the same database
+     (when (and (nil? parent-run) (:fork-handle room))
+       (throw (ex-info "A Run hired in a fork room is granted no resources: its record is in the fork's branch, the fork's grant on its durable room's ledger"
+                       {:type ::funded-hire-in-fork :room-id (:id room) :run/id run-id})))
      (let [resources (if (some? draw-from) (into {} (remove (comp zero? val)) resources) resources)
            resource-store (resource-store! room)
            parent-wallet (if parent-run

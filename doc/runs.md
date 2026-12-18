@@ -381,7 +381,16 @@ fork of it, and revoked when the Run's cleanups run.
   adopted workspace's session ends with it.
 
 `dvergr.agent.workspace-test` checks each law, for SCI and model Runs and for
-the SCI `agent/hire!` path.
+the SCI `agent/hire!` path; `dvergr.laws.programs-test` checks W1–W3 and W5
+over generated programs ([testing.md](testing.md#laws-over-generated-programs)).
+
+A workspace's Runs are recorded in its Room and granted `:resources` from the
+Room's ledger like any Run of the Room. A Run hired with `:resources` in a
+`:ctx` fork room is refused (`:dvergr.resource/funded-hire-in-fork`): the fork
+room records its Runs in its branch of the durable room's store, which holds
+the ledger as it was at the fork, while the fork's grant is a wallet on the
+durable room's ledger, and a wallet's owner is its Run's record in the same
+database. So a workspace opened in a fork room runs unfunded Runs.
 
 A workspace's session starts with its first Run that has one (an `:sci` or
 `:llm` program). Inspecting it (`workspace/interpreter`) is not running code in
