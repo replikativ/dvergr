@@ -4,7 +4,7 @@
             [dvergr.effects :as effects]
             [dvergr.io.binary :as binary]
             [dvergr.sandbox.ns.io :as io]
-            [hato.client :as http]
+            [babashka.http-client :as http]
             [muschel.fs :as mfs]
             [muschel.fs.geschichte :as gfs]
             [sci.core :as sci])
@@ -48,7 +48,7 @@
                     (fn [opts]
                       (swap! calls inc)
                       (is (= :stream (:as opts)))
-                      (is (= :never (get-in opts [:http-client :redirect-policy])))
+                      (is (= java.net.http.HttpClient$Redirect/NEVER (.followRedirects ^java.net.http.HttpClient (get-in opts [:client :client]))))
                       {:status 200 :headers {}
                        :body (proxy [ByteArrayInputStream] [payload]
                                (close [] (reset! closed? true)))})]

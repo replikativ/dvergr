@@ -11,7 +11,7 @@
             [dvergr.model.subscription :as subscription]
             [dvergr.resource :as resource]
             [dvergr.resource.dispatch :as dispatch]
-            [hato.client :as hc]
+            [dvergr.http :as http]
             [jsonista.core :as json]
             [clojure.java.io :as io]
             [clojure.string :as str]
@@ -29,8 +29,8 @@
 
 (defn- get-http-client []
   (or *http-client*
-      (hc/build-http-client {:connect-timeout 30000
-                             :redirect-policy (if resource/*model-scope* :never :normal)})))
+      (http/client {:connect-timeout 30000
+                    :follow-redirects (if resource/*model-scope* :never :normal)})))
 
 ;; ============================================================================
 ;; Retry Configuration
@@ -149,8 +149,8 @@
                                     :body (json/write-value-as-string body)
                                     :as :stream
                                     :timeout *request-open-timeout-ms*
-                                    :http-client (get-http-client)
-                                    :throw-exceptions false})]
+                                    :client (get-http-client)
+                                    :throw false})]
     (try (subscription/observe-headers! provider-id (:headers response))
          (catch Exception _ nil))
     (if (>= (:status response) 400)

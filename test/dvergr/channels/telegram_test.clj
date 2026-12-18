@@ -5,7 +5,7 @@
             [dvergr.channels.telegram :as tg]
             [dvergr.tools :as tools]
             [dvergr.test-registries :as test-registries]
-            [hato.client :as http]))
+            [babashka.http-client :as http]))
 
 ;; ============================================================================
 ;; Fixtures
@@ -24,7 +24,7 @@
   [responses]
   (reset! mock-responses responses))
 
-(defn- mock-hato-post [url _opts]
+(defn- mock-http-post [url _opts]
   (let [method (last (clojure.string/split url #"/"))
         response (get @mock-responses method)]
     (if response
@@ -70,7 +70,7 @@
   (testing "Connecting registers tools in global registry and MCP"
     (let [tg-ch (tg/make-telegram {:token "123456:ABC" :poll? false})]
       ;; Connect without polling
-      (with-redefs [http/post mock-hato-post]
+      (with-redefs [http/post mock-http-post]
         (install-mock-api! {"getUpdates" []})
         (ch/connect! tg-ch))
 
@@ -143,7 +143,7 @@
 (deftest test-disconnect-unregisters-tools
   (testing "Disconnecting unregisters all channel tools"
     (let [tg-ch (tg/make-telegram {:token "123456:ABC" :poll? false})]
-      (with-redefs [http/post mock-hato-post]
+      (with-redefs [http/post mock-http-post]
         (install-mock-api! {"getUpdates" []})
         (ch/connect! tg-ch))
 
@@ -158,7 +158,7 @@
   (testing "Incoming messages are dispatched to on-message callback"
     (let [received (atom [])
           tg-ch (tg/make-telegram {:token "123456:ABC" :poll? false})]
-      (with-redefs [http/post mock-hato-post]
+      (with-redefs [http/post mock-http-post]
         (install-mock-api! {"getUpdates" []})
         (ch/connect! tg-ch :on-message (fn [msg] (swap! received conj msg))))
 

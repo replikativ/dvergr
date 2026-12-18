@@ -8,7 +8,8 @@
    dvergr has a portable keyring backend."
   (:require [clojure.java.io :as io]
             [dvergr.model.gateway :as gateway]
-            [hato.client :as hc]
+            [babashka.http-client :as http]
+            [dvergr.http :as dvergr-http]
             [jsonista.core :as json])
   (:import [java.nio.charset StandardCharsets]
            [java.nio.file AtomicMoveNotSupportedException CopyOption Files Path
@@ -71,13 +72,14 @@
     :else (slurp body)))
 
 (defn- default-refresh-request [payload]
-  (let [response (hc/request {:method :post
-                              :url refresh-url
-                              :headers {"Content-Type" "application/json"
-                                        "originator" "dvergr"}
-                              :body (json/write-value-as-string payload)
-                              :as :string
-                              :throw-exceptions false})]
+  (let [response (http/request {:method :post
+                                :url refresh-url
+                                :client @dvergr-http/default
+                                :headers {"Content-Type" "application/json"
+                                          "originator" "dvergr"}
+                                :body (json/write-value-as-string payload)
+                                :as :string
+                                :throw false})]
     {:status (:status response)
      :body (response-body-string (:body response))}))
 

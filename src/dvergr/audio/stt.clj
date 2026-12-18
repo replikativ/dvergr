@@ -19,7 +19,8 @@
    The sibling `dvergr.audio.tts` (voice OUT for call participation)
    lands with the jitsi voice-bot work."
   (:require [dvergr.model.provider-errors :as provider-errors]
-            [hato.client :as hc]
+            [babashka.http-client :as http]
+            [dvergr.http :as dvergr-http]
             [jsonista.core :as json]
             [clojure.java.shell :as shell]
             [clojure.string :as str]
@@ -85,15 +86,16 @@
     :else
     (when-let [key (key-fn)]
       (try
-        (let [resp (hc/post url
-                            {:headers {"Authorization" (str "Bearer " key)}
-                             :multipart [{:name "file" :content bytes
-                                          :file-name (str "voice." ext)
-                                          :content-type (or mime "audio/ogg")}
-                                         {:name "model" :content model}]
-                             :as :string
-                             :timeout 60000
-                             :throw-exceptions false})]
+        (let [resp (http/post url
+                              {:client @dvergr-http/default
+                               :headers {"Authorization" (str "Bearer " key)}
+                               :multipart [{:name "file" :content bytes
+                                            :file-name (str "voice." ext)
+                                            :content-type (or mime "audio/ogg")}
+                                           {:name "model" :content model}]
+                               :as :string
+                               :timeout 60000
+                               :throw false})]
           (if (= 200 (:status resp))
             (:text (json/read-value (:body resp) json/keyword-keys-object-mapper))
             (throw (ex-info (str "HTTP " (:status resp) ": " (:body resp))

@@ -5,7 +5,7 @@
             [clojure.string :as str]
             [dvergr.audio.stt :as stt]
             [dvergr.model.provider-errors :as provider-errors]
-            [hato.client :as hc]
+            [babashka.http-client :as hc]
             [taoensso.telemere :as tel]))
 
 (def audio {:bytes (byte-array 10) :mime "audio/wav"})

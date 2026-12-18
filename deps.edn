@@ -3,7 +3,7 @@
  :deps {org.clojure/clojure       {:mvn/version "1.12.5"}
 
         ;; HTTP client for provider APIs
-        hato/hato                  {:mvn/version "1.0.0"}
+        org.babashka/http-client   {:mvn/version "0.4.27"}
         ;; document processing (dvergr.media.doc — pdf text extraction)
         org.apache.pdfbox/pdfbox   {:mvn/version "3.0.3"}
         org.jsoup/jsoup           {:mvn/version "1.22.1"}
