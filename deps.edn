@@ -138,7 +138,7 @@
 
         ;; Briefkasten (local IMAP mirror) is OPTIONAL — it backs dvergr.intake.mail
         ;; only, and pulls the jakarta-mail tree, so it lives in the
-        ;; :dev/:test/:cli/:tui aliases (with clojure-mail), not core.
+        ;; :dev/:test/:cli aliases (with clojure-mail), not core.
 
         ;; Dvergr derives stable activity and environment identities directly.
         ;; Match Datahike's current array-hashing implementation.
@@ -151,16 +151,14 @@
         org.clojure/tools.analyzer.jvm {:mvn/version "1.3.3"}
 
         ;; (dvergr.intake.mail's deps — clojure-mail + briefkasten — are OPTIONAL,
-        ;; in the :dev/:test/:cli/:tui aliases; see the note above. postal was a
+        ;; in the :dev/:test/:cli aliases; see the note above. postal was a
         ;; dead dep and has been dropped entirely.)
 
-        ;; HTTP-kit for Kabel WebSocket server + dvergr web dashboard
+        ;; http-kit: the MCP Streamable HTTP transport (dvergr.mcp.http)
         http-kit/http-kit          {:mvn/version "2.8.0"}
 
-        ;; Hiccup for HTML generation (dashboard + agent web UIs; also the SCI
-        ;; sandbox's dev ns, so it's core). NOTE: reitit (the spec-derived JSON
-        ;; HTTP API) is web-client-only → it lives in the :dev/:test/:cli/:tui
-        ;; aliases, not here, so library consumers don't pull its tree.
+        ;; Hiccup: the SCI sandbox's dev ns (and its allowlist) and
+        ;; dvergr.web.apps' escaping.
         hiccup/hiccup              {:mvn/version "2.0.0"}
 
         ;; Logging: the replikativ facade over Trove (as datahike, konserve
@@ -175,7 +173,6 @@
         org.replikativ/katzen      {:mvn/version "0.1.11"}}
 
  :aliases
- ;; spindel-tui 0.2.16 buffers input across busy handlers.
  ;; :dev, :test, :benchmarks, :repl and :cli cap the heap, so those JVMs
  ;; cannot grow to the JVM's default (a quarter of RAM) beside other JVMs on a
  ;; shared machine. Other aliases and plain invocations are not capped. An
@@ -186,27 +183,21 @@
          :extra-deps  {nrepl/nrepl          {:mvn/version "1.3.0"}
                        cider/cider-nrepl    {:mvn/version "0.50.2"}
                        clj-kondo/clj-kondo  {:mvn/version "2026.04.15"}
-                       metosin/reitit-ring {:mvn/version "0.7.2"} metosin/reitit-malli {:mvn/version "0.7.2"} metosin/reitit-middleware {:mvn/version "0.7.2"} metosin/reitit-swagger {:mvn/version "0.7.2"} io.github.nextjournal/markdown {:mvn/version "0.7.222"} ; web (reitit, sans swagger-ui — add reitit-swagger-ui for the /docs page)
                        io.forward/clojure-mail {:mvn/version "1.0.8"} ; mail intake
                        org.replikativ/briefkasten {:mvn/version "0.1.2"} ; briefkasten (mail)
-                       org.replikativ/spindel-tui {:mvn/version "0.2.16"}
                        org.replikativ/pg-datahike {:mvn/version "0.1.319"}
                        org.xerial/sqlite-jdbc {:mvn/version "3.50.3.0"}
                        org.replikativ/rechentafel {:mvn/version "0.1.11"} ; SpreadsheetBench
                        org.apache.poi/poi-ooxml {:mvn/version "5.5.1"} org.apache.poi/poi-ooxml-full {:mvn/version "5.5.1"}}}
 
-  ;; src-clients/ on the test path so dvergr.web.server-test still
-  ;; loads the namespaces it tests.
   ;; The benchmark providers (benchmarks/, their own artefact) are tested
   ;; with the rest: they are the widest integration test of the evaluation path.
-  :test {:extra-paths ["test" "src-clients"
+  :test {:extra-paths ["test"
                        "benchmarks/src" "benchmarks/resources" "benchmarks/test"]
          :extra-deps  {lambdaisland/kaocha {:mvn/version "1.91.1392"}
                        lambdaisland/kaocha-junit-xml {:mvn/version "1.17.101"} ; CI: test results and split timings
-                       metosin/reitit-ring {:mvn/version "0.7.2"} metosin/reitit-malli {:mvn/version "0.7.2"} metosin/reitit-middleware {:mvn/version "0.7.2"} metosin/reitit-swagger {:mvn/version "0.7.2"} io.github.nextjournal/markdown {:mvn/version "0.7.222"} ; web (reitit, sans swagger-ui — add reitit-swagger-ui for the /docs page)
                        io.forward/clojure-mail {:mvn/version "1.0.8"} ; mail intake
                        org.replikativ/briefkasten {:mvn/version "0.1.2"} ; briefkasten (mail)
-                       org.replikativ/spindel-tui {:mvn/version "0.2.16"}
                        org.replikativ/pg-datahike {:mvn/version "0.1.319"}
                        org.xerial/sqlite-jdbc {:mvn/version "3.50.3.0"}
                        org.replikativ/rechentafel {:mvn/version "0.1.11"} ; SpreadsheetBench
@@ -241,16 +232,6 @@
                      "--middleware" "[cider.nrepl/cider-middleware]"
                      "--interactive"]}
 
-  ;; Web dashboard + JSON API deps. These are NOT in :deps (the web layer is
-  ;; optional for library consumers), so a plain `-M:local` daemon boots HEADLESS.
-  ;; Combine this alias to get the dashboard, e.g. `-M:local:web` for a REPL or
-  ;; `-M:local:web:repl`. (:cli/:dev/:test already bundle these.)
-  :web {:extra-deps {metosin/reitit-ring        {:mvn/version "0.7.2"}
-                     metosin/reitit-malli       {:mvn/version "0.7.2"}
-                     metosin/reitit-middleware  {:mvn/version "0.7.2"}
-                     metosin/reitit-swagger     {:mvn/version "0.7.2"}
-                     io.github.nextjournal/markdown {:mvn/version "0.7.222"}}}
-
   ;; Drop back to sibling repos when opening upstream PRs.
   ;; Use -Sdeps to override Spindel explicitly with a checkout compatible
   ;; with the released Spindel and Foerster versions above.
@@ -268,17 +249,13 @@
                        org.replikativ/datahike    {:local/root "../datahike" :exclusions [is.simm/partial-cps]}
                        org.replikativ/scriptum    {:local/root "../scriptum"}
                        org.replikativ/yggdrasil   {:local/root "../yggdrasil" :exclusions [is.simm/partial-cps]}
-                       org.replikativ/spindel-tui {:mvn/version "0.2.16"}
                        org.replikativ/muschel     {:local/root "../muschel"}}}
 
-  ;; CLI: the user-facing entry. Starts daemon + nREPL + TUI.
+  ;; CLI: daemon + nREPL (+ MCP with --mcp), no user interface.
   ;; Equivalent to running dvergr.cli.main/-main directly (see that ns
-  ;; for flags: -p/--port, --no-tui, --help). Headless mode is
-  ;; possible via --no-tui; otherwise the TUI launches automatically
-  ;; because spindel-tui is on the classpath via this alias.
+  ;; for flags: -p/--port, --mcp, --help).
   :cli {:extra-paths ["src-clients"]
-        :extra-deps  {org.replikativ/spindel-tui {:mvn/version "0.2.16"}
-                      metosin/reitit-ring {:mvn/version "0.7.2"} metosin/reitit-malli {:mvn/version "0.7.2"} metosin/reitit-middleware {:mvn/version "0.7.2"} metosin/reitit-swagger {:mvn/version "0.7.2"} io.github.nextjournal/markdown {:mvn/version "0.7.222"} ; web (reitit, sans swagger-ui — add reitit-swagger-ui for the /docs page)
+        :extra-deps  {org.clojure/tools.cli      {:mvn/version "1.1.230"}  ; dvergr.cli.main
                       io.forward/clojure-mail    {:mvn/version "1.0.8"}    ; mail intake
                       org.replikativ/briefkasten {:mvn/version "0.1.2"} ; briefkasten (mail)
                       nrepl/nrepl                {:mvn/version "1.3.0"}}

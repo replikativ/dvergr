@@ -9,9 +9,8 @@ New to dvergr? Start with **[Getting Started](getting-started.md)**.
 - **[Configuration](configuration.md)** — config file, env, secrets, skills and agent definitions
 - **[Homes](homes.md)** — the directory a process keeps its state in: layout, moved vs copied homes, experiment homes, storage GC
 - **[Provider & model setup](provider-setup.md)** — API keys, providers, the `models.edn` registry
-- **[CLI reference](cli.md)** — `dvergr-cli`: flags, persistence, telemetry
+- **[CLI reference](cli.md)** — the daemon entry point: flags, the nREPL, persistence
 - **[MCP](mcp.md)** — dvergr as an MCP server: the relay, HTTP, profiles and toolsets, what each tool promises
-- **[Web dashboard and JSON API](web.md)** — the dashboard, room apps, `/api/v1`, the loopback stance
 - **[Testing](testing.md)** — running the suite, how CI splits it across containers, waits that hold, the REPL meta-harness contract
 
 ## 📚 Concepts

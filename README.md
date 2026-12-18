@@ -14,8 +14,8 @@ sends the same message to each. Your application decides which participants
 to install, where they can send messages and which operations they can request.
 
 dvergr is a library and a developer daemon. [Simmis](https://github.com/replikativ/simmis)
-is the collaborative application built on it. The terminal UI and web dashboard
-here are starting points for developers who integrate dvergr or build on it.
+is the collaborative application built on it: dvergr has no user interface of
+its own. You drive it from a REPL, over MCP or through Telegram.
 
 ## REPL quickstart
 
@@ -104,20 +104,11 @@ includes editable sources for feeds such as RSS and GitHub. Agents can
 pull data into a Datahike knowledge graph. The host can supply
 [credentials at the HTTP boundary](doc/effects.md#secrets-at-the-boundary).
 
-The terminal, web dashboard, Telegram and nREPL can all connect to one
-daemon. Rooms, history and knowledge persist in Datahike. See
-[media](doc/media.md) for voice input, images and PDF extraction.
+nREPL, MCP clients, Telegram and Simmis can all connect to one daemon.
+Rooms, history and knowledge persist in Datahike. See
+[media](doc/media.md) for voice transcription, images and PDF extraction.
 
-## See it
-
-| Web dashboard | Terminal UI |
-|:---:|:---:|
-| [![web dashboard](doc/img/web.png)](doc/img/web.png) | [![terminal UI](doc/img/tui.png)](doc/img/tui.png) |
-
-A room with its agents, live token cost, and collapsible thinking/tool activity —
-the same rooms, in the browser or the terminal.
-
-## Chat with a model
+## Run the daemon
 
 ```bash
 git clone https://github.com/replikativ/dvergr.git
@@ -131,16 +122,16 @@ or sign in with a supported subscription CLI. The
 which process runs the tools in each mode.
 
 ```bash
-clojure -M:cli                 # daemon, nREPL on port 7888 and terminal chat
-clojure -M:cli --no-tui --web  # alternative with a web dashboard
+clojure -M:cli         # daemon and nREPL on port 7888
+clojure -M:cli --mcp   # also serve MCP (see doc/mcp.md)
 ```
 
-In the terminal, type a message and press **Enter**. **Ctrl-C** quits.
-To pin a model or configure agents and channels, copy
+Connect an editor or `clj-nrepl-eval -p 7888` and drive the rooms from
+there; **Ctrl-C** stops the daemon. To pin a model or configure agents and channels, copy
 [config.example.edn](config.example.edn) to `config.local.edn` and follow
 the [configuration guide](doc/configuration.md).
 
-**Standalone uberjar** — one file with daemon + nREPL + TUI + web + Telegram.
+**Standalone uberjar** — one file with daemon + nREPL + MCP + Telegram.
 CircleCI builds it on every push to `main` and attaches it to a GitHub release,
 so you can grab the prebuilt jar from the
 [latest release](https://github.com/replikativ/dvergr/releases/latest) — or build
@@ -219,8 +210,8 @@ and [doc/running-benchmarks.md](doc/running-benchmarks.md).
   correlation, lifecycle observation, and targeted cancellation
 - **[Agent programs](doc/agent-programs.md)** — immutable specialized-agent
   rosters, Run-backed hiring, Spindel composition, and fork-safe state placement
-- **[CLI Reference](doc/cli.md)** — `dvergr-cli` keys, persistence,
-  provider config
+- **[CLI Reference](doc/cli.md)** — the daemon entry point: flags, persistence,
+  logs
 - **[Architecture](doc/architecture.md)** — the L0–L7 layer map and a
   per-namespace table, for contributors
 - **[Evaluation model](doc/evaluation-model.md)** and
@@ -257,7 +248,7 @@ walks through them.
 | `dvergr.participant.context` | `ParticipantContext` — uniform memory+budget across LLM/human/hybrid |
 | `dvergr.discourse.personas` | `researcher`, `coder`, `reviewer` — pre-built agents |
 | `dvergr.rooms.forks` | review and settlement of canonical Run worlds retained by `propose_change` |
-| `dvergr.cli.main` | `-main` of the TUI chat client |
+| `dvergr.cli.main` | `-main` of the daemon: nREPL and, with `--mcp`, MCP |
 
 ## Provider setup
 
@@ -285,7 +276,6 @@ a bounded assignment with its own tools and budget.
 | [Datahike](https://github.com/replikativ/datahike) | Immutable Datalog database (conversation + knowledge) |
 | [Yggdrasil](https://github.com/replikativ/yggdrasil) | Copy-on-write branching across git + Datahike |
 | [SCI](https://github.com/babashka/sci) | Sandbox for `clojure_eval` and agent code |
-| [spindel-tui](https://github.com/replikativ/spindel-tui) | Terminal UI built on JLine + Spindel signals |
 | [babashka/http-client](https://github.com/babashka/http-client) | HTTP client for provider APIs |
 | [replikativ/logging](https://github.com/replikativ/logging) | Structured logging (the replikativ facade over Trove) |
 

@@ -3,7 +3,7 @@
    transcript (render shape), seeded once and kept current by a fold over the
    room's log.
 
-   This is the shared projection every frontend (TUI, web, simmis) reads — no
+   This is the shared projection every frontend (simmis, adapters) reads — no
    per-client bus subscription, no per-render store re-read, no race. It is
    distinct from the per-[room,agent] working ctxs in `dvergr.agent.room-context`
    (those carry an agent's POV roles + private tool scratch); this is the room's
@@ -184,7 +184,7 @@
   "Re-seed a room's message signal — e.g. after a merge collapses a fork's
    branch into the parent, bringing new messages into the conversation. The
    fold restarts from the new seed position; the SAME signal is reset, so
-   existing readers (TUI/web mirrors) re-render in place."
+   existing readers re-render in place."
   [room]
   (when-let [record (current-record room)]
     (when-let [{:keys [signal fold]} (ready-value record)]

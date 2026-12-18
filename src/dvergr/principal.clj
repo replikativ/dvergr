@@ -1,7 +1,7 @@
 (ns dvergr.principal
   "Who calls an op, and whether they may: the two seams every surface (MCP
-   over stdio, TCP and HTTP, the JSON API, the web actions, the MCP REPL and
-   the agents' registry tools) passes through before `dvergr.ops` acts.
+   over stdio, TCP and HTTP, Telegram, the MCP REPL and the agents' registry
+   tools) passes through before `dvergr.ops` acts.
 
    A principal is a plain map:
 
@@ -14,7 +14,7 @@
       :principal/claims {…}}               ; the authenticator's evidence, opaque here
 
    `local-principal` is the process itself: whoever holds the daemon (its REPL,
-   the TUI, room-run), spawned it (stdio), or presents its credential, the
+   room-run), spawned it (stdio), or presents its credential, the
    local token (`local-token`, `<home>/local-token`, mode 0600). Where a
    request comes from grants nothing: a loopback peer without the token is
    refused like any other. It is never sent to the authorizer. It is recognized by identity (an
@@ -146,11 +146,6 @@
   rotation-notice
   (atom nil))
 
-(defonce ^{:doc "Bumped whenever a token file is written anew: browser sessions opened
-  before end with it (`dvergr.web.server`)."}
-  token-generation
-  (atom 0))
-
 (defn- write-private!
   "Write `content` to `f` as the owner's alone: a new temp file created with
    mode 0600 (never readable on the way), then moved over `f` atomically."
@@ -165,8 +160,7 @@
     (java.nio.file.Files/writeString tmp content (make-array java.nio.file.OpenOption 0))
     (java.nio.file.Files/move tmp (.toPath f) (into-array java.nio.file.CopyOption
                                                           [java.nio.file.StandardCopyOption/ATOMIC_MOVE
-                                                           java.nio.file.StandardCopyOption/REPLACE_EXISTING]))
-    (swap! token-generation inc)))
+                                                           java.nio.file.StandardCopyOption/REPLACE_EXISTING]))))
 
 (defn- read-private
   "The token in `f`, or nil when it is missing, blank, a symbolic link, or
@@ -210,8 +204,8 @@
   "The local token of the state root `home` (default: this process's,
    `dvergr.substrate.paths/home`), created (mode 0600) when missing. A home
    from before it had one keeps the token of its `mcp/http-token`, so a
-   client configured with that one still connects (and now reaches the web
-   and TCP with it too)."
+   client configured with that one still connects (and now reaches TCP with
+   it too)."
   ([] (local-token (paths/home)))
   ([home]
    (let [f (local-token-file home)
@@ -314,8 +308,7 @@
   "Credentials only; where a request comes from grants nothing.
    - the stdio transport in this process (`run-stdio`): its owner spawned it,
      the local principal;
-   - a bearer (`:bearer`; TCP's first line, HTTP's `Authorization`, the web's
-     cookie) that is a live run token: that run's agent principal; that is
+   - a bearer (`:bearer`; TCP's first line, HTTP's `Authorization`) that is a live run token: that run's agent principal; that is
      the local token (`:local-token`, else `local-token`): the local
      principal; anything else: refused;
    - a Telegram sender: the local principal when the host lists it as owner

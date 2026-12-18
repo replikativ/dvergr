@@ -3,8 +3,8 @@
 Dvergr is a Clojure agent harness built on the spindel FRP runtime: rooms, agents and their Runs are
 reactive processes, each attempt runs in a forked world, and benchmarks are experiments over
 certified Attempts. Rooms can run programs that agents write and that a supervisor searches over
-on forks (`doc/room-programs.md`). Simmis (replikativ/simmis) is the user-facing application; the
-TUI and web dashboard here are developer starting points. README.md is the product overview;
+on forks (`doc/room-programs.md`). Simmis (replikativ/simmis) is the user-facing application;
+dvergr has no UI of its own (daemon, nREPL, MCP, Telegram). README.md is the product overview;
 `doc/spec-v2.md` holds the accepted, normative contracts (it wins over older pages); `doc/` holds
 the design (`doc/architecture.md`, `doc/programming-model.md`, `doc/worlds-and-forks.md`, `doc/runs.md`,
 `doc/evaluation-model.md`, `doc/benchmarks.md`, `doc/room-workflows.md`; per-benchmark notes in
@@ -27,7 +27,7 @@ an experiment uses one. `dvergr.doc-claims-test` checks that the docs' links, ba
 
 ```bash
 clj -M:dev:repl          # nREPL with dev + test + benchmarks/src on the classpath
-clojure -M:cli           # daemon + nREPL (:7888) + TUI
+clojure -M:cli           # daemon + nREPL (:7888), headless; --mcp adds MCP
 ```
 
 `clj-nrepl-eval --discover-ports` finds a running nREPL. The README's "REPL quickstart" asks

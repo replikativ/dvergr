@@ -5,8 +5,7 @@
 
    `dvergr.room.registry` is the single source of truth for which Rooms
    exist (persistent + forks). This namespace projects it into the tree
-   signal so the TUI and the web dashboard read one value (host `observe!` /
-   `value`).
+   signal so every surface reads one value (host `observe!` / `value`).
 
    The tree is fed by room observers: when a room registers, watches on its
    participants and metadata hand a recompute to the control world with

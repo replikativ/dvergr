@@ -28,8 +28,8 @@ ownership records, not their parent's cleanup chain. Narrowing retains the exist
 fresh-context semantics. Tools for the first expanded turn use the staged interpreter,
 not the previously published interpreter.
 
-The daemon and lite client stop ingress, join dashboard refreshes, close
-rooms and drain ledgers before releasing stores. If shutdown stalls,
+The daemon stops ingress, joins stats refreshes, closes
+rooms and drains ledgers before releasing stores. If shutdown stalls,
 [release-rooms!](../src/dvergr/orchestration/daemon.clj) reports the
 outstanding work and retains resources for a retry.
 
@@ -51,9 +51,7 @@ decision open. Use `merge-room` or `discard` to settle it.
 
 If work remains at the deadline, close returns a map with `:status :stuck`
 and an `:open` report. Keep the room and its resources available and
-retry close. Successful close returns nil. The
-[REPL client](../src/dvergr/clients/client.clj) returns `:closed` on
-success and passes through the stuck report.
+retry close. Successful close returns nil.
 
 Room cache teardown also retains a native receipt before detaching any cached
 interpreter. It attempts every entry, acknowledges only successful releases, and

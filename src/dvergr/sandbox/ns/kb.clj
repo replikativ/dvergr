@@ -138,7 +138,7 @@
    `set-parent!`/`join!`/`leave!`/`delete!`/`fork!`/`merge!`/`discard!`/`diff`/
    `review`/`classify`/`forks`/`participants`/`root` — for the `dvergr.room` SCI
    namespace (mounted, merged with the DB surface, by `dvergr.sandbox.ns.room`).
-   Persistent rooms + forks are behind one surface — same for agents, TUI, web."
+   Persistent rooms + forks are behind one surface — same for agents and hosts."
   [spindel-ctx & [agent-program-ceiling source-room {:keys [acting-agent effects]}]]
   (let [selected-ctx    #(runtime-ctx/selected-world spindel-ctx)
         fork-diff*      @(load/resolve! 'dvergr.rooms.forks/fork-diff)

@@ -25,7 +25,7 @@
 
      - **thin** (Telegram, Slack…): supply `:send-fn`. The room is mirrored
        out to the venue over the channel.
-     - **rich** (TUI, web, simmis): omit `:send-fn`. No mirror —
+     - **rich** (simmis): omit `:send-fn`. No mirror —
        the frontend renders by OBSERVING room state (in-process: subscribe to
        the room bus; remote/simmis: replicate the per-room datahike via
        konserve-sync). Agent replies live in the room; the frontend shows
@@ -52,7 +52,7 @@
    Optional:
      :send-fn       — (fn [chat-id text]) sends text out to a venue. Supply for
                       a THIN adapter (Telegram): the room is mirrored out to
-                      the venue. OMIT for a RICH adapter (TUI/web/simmis):
+                      the venue. OMIT for a RICH adapter (simmis):
                       no mirror; the frontend renders by observing room
                       state.
      :default-agent — keyword the inbound message is FORCED to address (a thin
@@ -146,8 +146,8 @@
   "Start relaying the WHOLE room out to `chat-id` (once per room). The channel
    becomes a mirror of the room — it sends EVERY conversational message, not
    just those addressed `:to` a venue user. This is what makes a thin channel
-   show exactly what a rich UI (TUI/web) shows: an agent's reply to *another*
-   participant (e.g. a TUI user, or another agent) is `:to that-one`, which a
+   show exactly what a rich UI shows: an agent's reply to *another*
+   participant (e.g. a local user, or another agent) is `:to that-one`, which a
    `:to`-filtered egress never saw — the silent-drop bug. Messages the adapter
    itself injected (the venue's own inbound) are skipped so a user isn't echoed
    their own text. Idempotent per room."

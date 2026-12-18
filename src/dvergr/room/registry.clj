@@ -10,7 +10,7 @@
    world they act in. Next to it is the structural fork topology, plain data
    of the same control plane.
 
-   The TUI tree-of-rooms reads from here instead of running Datahike
+   The tree-of-rooms (`dvergr.rooms.tree`) reads from here instead of running Datahike
    queries + a separate fork-map. Peer-bus subscriptions remain the
    source of truth for fork lifecycle events (so the registry can
    react to forks created elsewhere in the daemon).")

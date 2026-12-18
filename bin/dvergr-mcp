@@ -130,7 +130,7 @@
    argument, whatever the path holds)."
   (if-let [cmd (env "DVERGR_MCP_START")]
     (p/tokenize cmd)
-    (cond-> ["clojure" "-M:cli" "--no-tui" "--mcp"
+    (cond-> ["clojure" "-M:cli" "--mcp"
              "-p" "0" "--nrepl-port-file" (str (fs/file state-root "mcp-daemon.nrepl-port"))]
       tcp? (into ["--mcp-tcp" "--mcp-port" (str port)]))))
 

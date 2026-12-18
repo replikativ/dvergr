@@ -479,7 +479,7 @@ execution facts. From a hired program, `(agent/inspect)` returns the ambient Run
 and its structural descendants, correlated trigger/output/activity messages,
 active frontier, failures, settlement facts, and conserved balances when
 installed. It cannot enumerate its parent or siblings. A trusted Room operator
-uses `dvergr.clients.client/inspect-runs` with a nil scope to inspect the whole
+uses `dvergr.agent.observation/snapshot` with a nil scope to inspect the whole
 Room, or supplies a Run UUID to inspect exactly that subtree.
 
 ```clojure

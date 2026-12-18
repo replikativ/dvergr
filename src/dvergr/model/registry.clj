@@ -729,8 +729,7 @@
 (defonce ^:private models-lock (Object.))
 
 (defn ensure-models-loaded!
-  "Idempotently load models.edn into the registry. The model dropdowns (web +
-   TUI) and pricing read from the registry, which otherwise holds only the
+  "Idempotently load models.edn into the registry. Model pickers and pricing read from the registry, which otherwise holds only the
    built-in `default-models` — so without this the UI would offer the wrong
    models (the Anthropic defaults) rather than the configured Fireworks set.
    Cheap + safe to call on every dropdown render. A caller returns only once

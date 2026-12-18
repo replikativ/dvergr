@@ -53,11 +53,6 @@
             [dvergr.drive.blobs :as blobs]
             [dvergr.drive.integration :as drive-integration]
             [dvergr.rooms.subsystems :as subsystems]
-            [dvergr.rooms.messages :as messages]
-            ;; dvergr.web.server lives in src-clients/ and is loaded
-            ;; opt-in via the :cli/:tui aliases. Use `web-server-fn`
-            ;; below to resolve it lazily so the core daemon can boot
-            ;; without the web layer on the classpath.
             [dvergr.scheduler.core :as scheduler]
             [dvergr.security.allowlist :as allowlist]
             [dvergr.rooms :as rooms]
@@ -99,7 +94,6 @@
                    ;; membership (an agent is "online" by being joined). Also the
                    ;; venue for daemon-injected system notices (`:from :_system`).
             telegram-ch     ;; Connected Telegram channel (or nil)
-            http-server     ;; HTTP server state (or nil)
             status])        ;; Atom<:starting/:running/:stopping/:stopped>
 
 ;; Global daemon atom for REPL access: @current-daemon, (stop! @current-daemon)
@@ -112,7 +106,7 @@
 ;; The room-turn registry moved to `dvergr.agent.turn` — a
 ;; lower layer shared with `discourse.llm/llm-agent` (no daemon↔discourse.llm
 ;; cycle, and ONE registry so Esc-cancel sees persona turns too). Re-export the
-;; public handles the TUI/web call as `daemon/…`.
+;; public handles as `daemon/…`.
 (def room-turn-running?        turn/room-turn-running?)
 (def cancel-room-turn!         turn/cancel-room-turn!)
 (def active-runs               turn/active-runs)
@@ -224,7 +218,7 @@
 ;; (RF5/harness cleanup) The legacy `:_system` → system-receiver → response-sink
 ;; egress is gone: agent replies reach every surface by living on the room bus —
 ;; thin channels (Telegram) relay via `dvergr.adapters.core/mirror-room!`, rich
-;; surfaces (TUI/web) render by observing room state. `:_system` survives only as
+;; surfaces (Simmis) render by observing room state. `:_system` survives only as
 ;; the `:from` of daemon-injected system notices (see `actors.transport`).
 ;; ============================================================================
 
@@ -542,8 +536,7 @@
    ;; Native "typing…" cue while the agent works.
    :typing-fn     (fn [chat-id] (tg/send-chat-action! token chat-id "typing"))
    ;; Voice notes: keep the audio content-addressed (for later playback /
-   ;; re-processing) and transcribe via dvergr.audio.stt (same backend as the
-   ;; web mic + REPL voice!). Returns {:text :attachment} so the transcript flows
+   ;; re-processing) and transcribe via dvergr.audio.stt. Returns {:text :attachment} so the transcript flows
    ;; as a 🎤 message with the audio blob referenced; nil when no speech.
    :transcribe-fn (fn [{:keys [bytes mime]}]
                     (let [blob (blobs/store! bytes (or mime "audio/ogg"))]
@@ -579,7 +572,7 @@
                                       (:username user-info))))))})
 
 (defn ensure-agent-room!
-  "Find-or-create the per-agent DM Room for a local (TUI/web) chat with
+  "Find-or-create the per-agent DM Room for a local chat with
    `agent-id` and ensure the agent is joined. Returns the live Room, or nil
    if there's no chat DB conn.
 
@@ -769,9 +762,8 @@
                              nil {:dvergr/fork-interrupted report}))))
 
 (def lifecycle-lock
-  "The process monitor that serializes a daemon's start and stop (and the
-   lite client's): a stop's release of the home and a start's claim of it
-   never interleave."
+  "The process monitor that serializes a daemon's start and stop: a stop's
+   release of the home and a start's claim of it never interleave."
   (Object.))
 
 (declare boot!)
@@ -833,7 +825,7 @@
                          (->> (reset! starting-room)))
         status-a       (atom :starting)
         daemon         (->Daemon config control discourse-room
-                                 nil nil status-a)]
+                                 nil status-a)]
     ;; Name the root discourse-room in the host registry so the SCI sandbox
     ;; (and any other consumer) can reach it without a Daemon handle.
     (rreg/set-discourse-root! discourse-room)
@@ -1051,73 +1043,39 @@
                 (assoc daemon :telegram-ch connected)))
             daemon)]
 
-      ;; Start HTTP server if configured AND if dvergr.web.server is on
-      ;; the classpath (it lives in src-clients/, loaded via the
-      ;; :cli/:tui aliases). Library users not using those aliases
-      ;; just don't get a web UI — same as `:http` being absent.
-      (let [daemon-with-http
-            (if-let [http-config (:http config)]
-              (let [port (or (:port http-config) 17880)
-                    ip   (or (:ip http-config) "127.0.0.1")
-                    start-fn (try (load/resolve! 'dvergr.web.server/start!)
-                                  (catch Throwable _ nil))
-                    server-state-var
-                    (when start-fn
-                      (try (load/resolve! 'dvergr.web.server/server-state)
-                           (catch Throwable _ nil)))]
-                (cond
-                  (nil? start-fn)
-                  (do (log/info :daemon/web-server-skipped "dvergr.web.server not on classpath — running headless (add the :web alias, e.g. -M:local:web, for the dashboard)")
-                      daemon-with-tg)
-                  :else
-                  (try
-                    (start-fn daemon-with-tg :port port :ip ip
-                              :allowed-hosts (:allowed-hosts http-config)
-                              :allowed-origins (:allowed-origins http-config))
-                    ;; the token stays out of the log: it is in <home>/local-token
-                    (log/info :daemon/web-login "Web dashboard: open its URL with ?token= the content of the local-token file" {:url (str "http://" ip ":" port "/?token=<" (paths/path "local-token") ">")})
-                    (assoc daemon-with-tg :http-server @@server-state-var)
-                    (catch java.net.BindException e
-                      (log/warn :daemon/web-server-bind-failed "Web server bind failed; continuing without web UI" {:port port :error (.getMessage e)})
-                      daemon-with-tg)
-                    (catch Exception e
-                      (log/warn :daemon/web-server-start-failed "Web server start failed; continuing without web UI" {:port port :error (.getMessage e)})
-                      daemon-with-tg))))
-              daemon-with-tg)]
+      ;; RF5: schedules are per-room (rows in each room's store) and fire via
+      ;; the room's reactive scheduler spin (dvergr.rooms.scheduler), started
+      ;; on the room-register hook + rebuilt by hydrate. No global schema
+      ;; install or restore pass — the clock heartbeat below drives them all.
 
-        ;; RF5: schedules are per-room (rows in each room's store) and fire via
-        ;; the room's reactive scheduler spin (dvergr.rooms.scheduler), started
-        ;; on the room-register hook + rebuilt by hydrate. No global schema
-        ;; install or restore pass — the clock heartbeat below drives them all.
+      ;; Bring up per-room subsystems in one call (the same entrypoint a custom
+      ;; host uses): the /drive mount + blob store, and the single reactive
+      ;; clock heartbeat that drives all time-based reactivity (per-room
+      ;; schedulers, RF5). Room subsystems self-attach on register via hooks
+      ;; armed by loading dvergr.rooms.subsystems.
+      (try
+        (subsystems/start-room-subsystems! config)
+        (catch Exception e
+          (log/warn :daemon/subsystems-start-failed "Room subsystems failed to start" {:error (.getMessage e)})))
 
-        ;; Bring up per-room subsystems in one call (the same entrypoint a custom
-        ;; host uses): the /drive mount + blob store, and the single reactive
-        ;; clock heartbeat that drives all time-based reactivity (per-room
-        ;; schedulers, RF5). Room subsystems self-attach on register via hooks
-        ;; armed by loading dvergr.rooms.subsystems.
+      ;; Optional mail: attach the configured mailbox to its room + start the
+      ;; daemon-side READ-ONLY IMAP pull (local-only; fork/merge never touches the
+      ;; server). Config: :mail {:account :datahike-contact :room "slug" :sync-interval-ms N}.
+      (when-let [{:keys [account room sync-interval-ms]
+                  :or {account :datahike-contact sync-interval-ms 600000}} (:mail config)]
         (try
-          (subsystems/start-room-subsystems! config)
-          (catch Exception e
-            (log/warn :daemon/subsystems-start-failed "Room subsystems failed to start" {:error (.getMessage e)})))
+          (if-let [r (rreg/lookup (rstore/slug->room-id room))]
+            (mail/start-integration! {:account-id account :room-ctx (:ctx r)
+                                      :interval-ms sync-interval-ms})
+            (log/warn :mail/room-not-found "Mail room not found; mailbox not attached" {:room room}))
+          (catch Throwable e
+            (log/warn :mail/integration-failed "Mail integration failed to start" {:error (.getMessage e)}))))
 
-        ;; Optional mail: attach the configured mailbox to its room + start the
-        ;; daemon-side READ-ONLY IMAP pull (local-only; fork/merge never touches the
-        ;; server). Config: :mail {:account :datahike-contact :room "slug" :sync-interval-ms N}.
-        (when-let [{:keys [account room sync-interval-ms]
-                    :or {account :datahike-contact sync-interval-ms 600000}} (:mail config)]
-          (try
-            (if-let [r (rreg/lookup (rstore/slug->room-id room))]
-              (mail/start-integration! {:account-id account :room-ctx (:ctx r)
-                                        :interval-ms sync-interval-ms})
-              (log/warn :mail/room-not-found "Mail room not found; mailbox not attached" {:room room}))
-            (catch Throwable e
-              (log/warn :mail/integration-failed "Mail integration failed to start" {:error (.getMessage e)}))))
-
-        (let [daemon-final (start-mcp! daemon-with-http (:mcp config))]
-          (reset! status-a :running)
-          (reset! starting-room nil)
-          (log/info :daemon/started "Daemon started" {:agent-count (count (:agents config))})
-          (reset! current-daemon daemon-final))))))
+      (let [daemon-final (start-mcp! daemon-with-tg (:mcp config))]
+        (reset! status-a :running)
+        (reset! starting-room nil)
+        (log/info :daemon/started "Daemon started" {:agent-count (count (:agents config))})
+        (reset! current-daemon daemon-final)))))
 
 (defn- release-rooms-after-forks!
   "`release-rooms!` once the forks stopped: the rooms (with what is left of
@@ -1167,8 +1125,8 @@
       (release-rooms-after-forks! opts (remaining)))))
 
 (defn release-rooms!
-  "The teardown of a daemon's stop and of the lite client's (spec L7): join
-   dashboard stats refreshes, close every registered Room, then drain the
+  "The teardown of a daemon's stop (spec L7): join
+   stats refreshes, close every registered Room, then drain the
    ledgers of the Room stores this process holds (`rooms/released-ledgers`,
    including those from an earlier stuck stop) and release those stores.
    Returns nil once released.
@@ -1197,12 +1155,6 @@
   ;; Participants are not ingress: the rooms' close cancels and joins them
   ;; against the shutdown deadline (a `leave` here would join without one).
 
-  ;; Stop HTTP server (only if dvergr.web.server is on the classpath)
-  (when (:http-server daemon)
-    (when-let [stop-fn (try (load/resolve! 'dvergr.web.server/stop!)
-                            (catch Throwable _ nil))]
-      (stop-fn)))
-
   (when-let [stop (get-in daemon [:mcp-http :stop])]
     (try (stop) (catch Throwable _ nil)))
   (when (:mcp-server daemon)
@@ -1227,7 +1179,7 @@
 (defn stop!
   "Orderly shutdown of the daemon (spec L7).
 
-   1. Stop ingress: the GC loop, agents, HTTP, MCP, mail, channels
+   1. Stop ingress: the GC loop, agents, MCP, mail, channels
    2. Join stats refreshes, then close and join every Room with the time left
    3. Clear the host slots (root discourse room) and stop the control plane
 
@@ -1257,8 +1209,6 @@
              (if-let [stuck (release-rooms! opts)]
                (stuck! {:rooms stuck})
                (do
-                 (when (::lite? daemon)
-                   (try (messages/clear-all!) (catch Throwable _)))
                  (rreg/set-discourse-root! nil)
                  (if-not (control-stopped? (:control daemon))
                    (do (log/warn :daemon/control-not-complete "The control world did not complete: the home stays; stop again to resume")
@@ -1332,12 +1282,6 @@
   {:status @(:status daemon)
    :agents (count (actors/online-actors))
    :telegram-connected? (some? (:telegram-ch daemon))
-   :http-running? (if-let [f (try (load/resolve! 'dvergr.web.server/running?)
-                                  (catch Throwable _ nil))]
-                    (f) false)
-   :http-port     (when-let [f (try (load/resolve! 'dvergr.web.server/server-port)
-                                    (catch Throwable _ nil))]
-                    (f))
    :schedules (count (scheduler/list-all-schedules))})
 
 (comment

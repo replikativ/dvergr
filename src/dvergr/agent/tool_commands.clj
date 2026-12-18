@@ -11,12 +11,11 @@
    (its defined vars) and, inside a fork room, hits the fork's branched
    world — a safe scratch space. `/clojure_eval var (+ 1 2)` IS the mini-REPL.
 
-   Registered into `dvergr.discourse.commands`, so every frontend (TUI, web,
-   Telegram) exposes them through the ONE registry.
+   Registered into `dvergr.discourse.commands`, so every frontend (Telegram,
+   Simmis) exposes them through the ONE registry.
 
    GATED: these execute code/shell, so a command refuses unless the host ctx
-   grants `:tool-exec?`. The operator consoles (TUI, web — already backed by an
-   nREPL) grant it; the Telegram handler grants it only when config opts in
+   grants `:tool-exec?`. Operator consoles (already backed by an nREPL) grant it; the Telegram handler grants it only when config opts in
    (`:telegram {:tool-commands? true}`), since Telegram is a remote surface."
   (:require [clojure.string :as str]
             [dvergr.discourse.commands :as commands]

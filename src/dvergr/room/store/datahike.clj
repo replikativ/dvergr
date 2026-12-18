@@ -1404,7 +1404,7 @@
                                        (.getTime ^java.util.Date since)))
                                  sorted)
                          sorted)]
-          ;; Normalize to unified Message shape — consumers (TUI, sandbox)
+          ;; Normalize to unified Message shape — consumers (sandbox, ops)
           ;; see {:id :from :to :content :ts :role :metadata} regardless of
           ;; which store backs the room.
           (mapv (fn [m]

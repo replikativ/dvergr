@@ -532,7 +532,7 @@
 
 (defn- trace-bridge
   "Build a muschel `:trace` map that mirrors every tool/fs/deny event
-   into the log so the TUI and the log file see what the agent
+   into the log so the log file shows what the agent
    actually did."
   []
   {:on-tool (fn [e]

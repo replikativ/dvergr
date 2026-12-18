@@ -4,8 +4,8 @@
 
    Usage:
      clj -T:build jar        # Library jar + pom  (org.replikativ/dvergr)
-     clj -T:build harness    # Standalone harness uberjar — daemon + nREPL + TUI +
-                             #   web + Telegram (main dvergr.cli.main, :cli deps)
+     clj -T:build harness    # Standalone harness uberjar — daemon + nREPL (+ MCP,
+                             #   Telegram) (main dvergr.cli.main, :cli deps)
      clj -T:build install    # Install the library jar to ~/.m2
      clj -T:build deploy     # Deploy to Clojars (needs CLOJARS_USERNAME/PASSWORD)
      clj -T:build benchmarks-jar      # org.replikativ/dvergr-benchmarks (benchmarks/)
@@ -24,8 +24,8 @@
 (def class-dir "target/classes")
 (def basis (delay (b/create-basis {:project "deps.edn"})))
 (def jar-file (format "target/%s-%s.jar" (name lib) version))
-;; The standalone harness includes the :cli alias (src-clients/ — the TUI + CLI
-;; entry — plus the web + mail + nREPL deps).
+;; The standalone harness includes the :cli alias (src-clients/ — the CLI
+;; entry — plus the mail + nREPL deps).
 (def harness-basis (delay (b/create-basis {:project "deps.edn" :aliases [:cli]})))
 (def harness-file  (format "target/%s-%s-harness.jar" (name lib) version))
 
@@ -67,8 +67,8 @@
 
 (defn harness
   "Build the standalone harness uberjar: one runnable jar that boots the daemon +
-   nREPL + TUI + web dashboard + Telegram (main = dvergr.cli.main, the :cli entry).
-   Bundles src-clients/ and the :cli extra-deps (spindel-tui, reitit web,
+   nREPL (+ MCP, Telegram when configured) (main = dvergr.cli.main, the :cli
+   entry). Bundles src-clients/ and the :cli extra-deps (tools.cli,
    clojure-mail, nREPL)."
   [_]
   (clean nil)
@@ -82,7 +82,7 @@
            :basis     @harness-basis
            :main      'dvergr.cli.main})
   (println (str "Harness uberjar: " harness-file " (version " version ")"))
-  (println "Run:  java -jar " harness-file "   # daemon + nREPL(:7888) + TUI; --no-tui --web for a server box"))
+  (println "Run:  java -jar " harness-file "   # daemon + nREPL(:7888); --mcp to serve MCP"))
 
 (defn install
   "Install the library jar to the local Maven repo (~/.m2)."

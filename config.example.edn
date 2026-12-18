@@ -117,12 +117,6 @@
  :default-agent :var
 
  ;; ============================================================
- ;; HTTP server (optional) — the web dashboard starts only when :http is set.
- ;; Defaults: port 17880 on 127.0.0.1.
- ;; ============================================================
- ;; :http {:port 17880 :ip "127.0.0.1"}
-
- ;; ============================================================
  ;; Sandbox stdlib source (optional) — every room workspace is `git clone`d from
  ;; this. Defaults to https://github.com/replikativ/dvergr-sandbox, or the
  ;; ../dvergr-sandbox sibling checkout when present (local stdlib development).

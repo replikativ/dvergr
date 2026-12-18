@@ -23,8 +23,7 @@
 (def ^:private example
   {:telegram      {:token "YOUR_TELEGRAM_BOT_TOKEN"}
    :github        {:token "ghp_YOUR_TOKEN_HERE"}
-   :allowed-users []
-   :http          {:port 8080}})
+   :allowed-users []})
 
 (defn- env-of [m] (fn [k] (get m k)))
 
@@ -39,9 +38,8 @@
     (with-env {}
       (testing "only an example file present: the config is empty"
         (is (= {} (cfg/load-config dir))))
-      (testing "no config means no HTTP server and no Telegram"
+      (testing "no config means no Telegram"
         (let [dc (cfg/daemon-config)]
-          (is (not (contains? dc :http)))
           (is (not (contains? dc :telegram)))))
       (testing "a local config is still picked up"
         (write-edn! dir "config.local.edn" {:default-agent :coder})

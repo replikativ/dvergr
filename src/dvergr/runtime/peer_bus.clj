@@ -8,7 +8,6 @@
    Cross-cutting concerns subscribe to the peer-bus instead of each
    room individually:
 
-     - TUI dashboard's `pending-reviews` badge
      - audit log / governance
      - oversight agents that watch many rooms
 

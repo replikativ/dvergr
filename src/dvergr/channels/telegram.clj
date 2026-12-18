@@ -681,7 +681,7 @@
                 (reply! (tc/dispatch! text #(ensure-room chat-id default-agent) who))
 
               ;; Unified slash-command registry (dvergr.discourse.commands): the
-              ;; SAME surface the TUI and web dispatch through — /sandbox, /plan,
+              ;; SAME surface every frontend dispatches through — /sandbox, /plan,
               ;; /build, /model, /skill, and (step 3) the agent-scoped tool
               ;; commands. Checked after the ops commands (so /fork etc. keep
               ;; their ops behaviour) and before agent addressing. Authz is the

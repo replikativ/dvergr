@@ -150,13 +150,10 @@
   []
   (get (config) :zulip))
 
-(defn http-config []
-  (get (config) :http {:port 17880 :ip "127.0.0.1"}))
-
 (defn daemon-config
   "Build a daemon start! config map from the loaded config.
    Merges telegram token, agent configs, the allowlist policy, and defaults.
-   Services start only when configured: no `:http` key, no web server."
+   Services start only when configured: no `:telegram` token, no Telegram."
   []
   (let [cfg (config)]
     (cond-> {:agents            (agents-config)
@@ -164,6 +161,5 @@
              :allowed-users     (allowed-users)
              :strict-allowlist? (boolean (:strict-allowlist? cfg))}
       (telegram-token) (assoc :telegram {:token (telegram-token)})
-      (:http cfg)      (assoc :http (:http cfg))
       (:gc cfg)        (assoc :gc (:gc cfg))
       (:mcp cfg)       (assoc :mcp (:mcp cfg)))))

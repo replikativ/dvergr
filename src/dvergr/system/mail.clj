@@ -6,7 +6,7 @@
 
    IMAP sync stays daemon-side (`sync!`); sending is NOT implemented (briefkasten
    has no SMTP — a postal-based send can come later). briefkasten + clojure-mail
-   are OPTIONAL deps (the :cli/:tui/:dev aliases), so everything here is lazy via
+   are OPTIONAL deps (the :cli/:dev/:test aliases), so everything here is lazy via
    resolved at runtime — this namespace loads fine without them."
   (:require [org.replikativ.spindel.core :as spindel]
             [dvergr.runtime.control :as control]

@@ -24,15 +24,16 @@ new namespace belongs at the lowest layer that satisfies its dependencies.
   abstraction + provider impls, the LLM-backed participant factory, process.
 - **L6 — orchestration**: the `daemon`, sessions, scheduler, actors,
   skills, tasks, stats, workflows, Telegram channel.
-- **L7 — clients**: `core` facade, MCP server, nREPL client.
+- **L7 — clients**: `core` facade, MCP server, the CLI entry (daemon + nREPL).
 
 ## Repo layout
 
 - `src/` — the core library (`dvergr.*`, the L0–L7 namespaces above) — including
-  the **web dashboard** (`dvergr.web.*`) and **MCP server** (`dvergr.mcp.*`), which
-  are embeddable library features (start them against a running ctx/daemon).
-- `src-clients/` — the standalone app frontends: `cli` and `tui` (they own the
-  terminal / process entry — not library code).
+  the **MCP server** (`dvergr.mcp.*`), an embeddable library feature (start it
+  against a running daemon), and `dvergr.web.apps`, a ring handler that serves a
+  room's `app/` directory (Simmis mounts it).
+- `src-clients/` — the process entry `dvergr.cli.main` (daemon + nREPL + MCP; not
+  library code). dvergr has no user interface; Simmis is the application.
 - `resources/` — agent profiles (`agents/*.md`), skills, phases, models.edn, etc.
 - `doc/` — user-facing docs (architecture, state model, getting started, …).
 - `examples/` — runnable scenario scripts and walkthroughs.
@@ -68,22 +69,15 @@ library a namespace pulls in, and that has hung the REPL indefinitely:
 (require '[dvergr.core :as r] :reload)   ; good
 ```
 
-Other handy aliases (see `deps.edn`): `:cli` (start daemon + TUI),
+Other handy aliases (see `deps.edn`): `:cli` (start daemon + nREPL),
 `:build` (jar / uberjar / install / deploy).
 
 ## Using dvergr as a library
 
-The published artifact ships `src` + `resources` only (the `src-clients/` TUI + CLI
-are standalone apps, not the library). To keep the core footprint small, some deps
+The published artifact ships `src` + `resources` only (the `src-clients/` CLI
+entry is not part of the library). To keep the core footprint small, some deps
 are **not** in `:deps` — add them in your project if you use that feature:
 
-- **Web dashboard + JSON API** (`dvergr.web.*`) — ships in the library; add the four
-  reitit modules to run it: `metosin/reitit-ring`, `reitit-malli`, `reitit-middleware`,
-  `reitit-swagger` (~2.5 MB; **not** the `metosin/reitit` uber-bundle, which is 7.8 MB
-  of mostly-unused modules). Then `(require '[dvergr.web.server :as web])` +
-  `(web/start! daemon)` (or any ctx — see dvergr-playground's `start-web!`). Add
-  `metosin/reitit-swagger-ui` (+2.6 MB) only if you want the interactive `/api/v1/docs`
-  page; `swagger.json` + all routes work without it.
 - **Mail intake** (`dvergr.intake.mail`) — add `io.forward/clojure-mail` +
   `org.replikativ/briefkasten`. Without them the sandbox just has no `intake.mail`.
 

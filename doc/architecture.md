@@ -61,11 +61,12 @@ concurrent bootstrap calls atomic or replace the daemon shutdown lifecycle.
   (`agent/turn`), the system-prompt assembler (`agent/prompt`), and process
   checkpoint/resume (`agent/process`).
 - **L6 — orchestration**: the `daemon` (boot and shutdown, agent lifecycle and
-  room joining, the Telegram, MCP and web wiring, the store GC loop), the `scheduler`, actors + transport,
+  room joining, the Telegram and MCP wiring, the store GC loop), the `scheduler`, actors + transport,
   skills + the unified `definitions` loader, tasks, stats, personas, the
   central `ops` spec, and the Telegram channel.
-- **L7 — clients**: the `core` facade, MCP server/json-rpc, the nREPL `client`, the CLI
-  entry point, the TUI app, and the web dashboard/API.
+- **L7 — clients**: the `core` facade, MCP server/json-rpc, the CLI entry point
+  (daemon + nREPL) and the room-app handler. dvergr has no user interface; Simmis is
+  the application.
 
 **State and ownership.** Each project room has its own Spindel world.
 The daemon's [control world](../src/dvergr/runtime/control.clj) holds
@@ -174,7 +175,7 @@ returning or acknowledging cancellation.
 
 ```mermaid
 graph TD
-  L7["L7 Clients: core / mcp / client / cli / tui / web"]
+  L7["L7 Clients: core / mcp / cli / web.apps"]
   L6["L6 Orchestration: daemon / scheduler / actors / skills / definitions / tasks / personas / ops"]
   L5["L5 Agent Execution: chat.agent / compaction / model.* / discourse.llm / agent.turn / agent.process"]
   L4["L4 Tools and Sandbox: tools / sandbox.* / workspace / channels (intakes live in the sandbox repo)"]
@@ -324,13 +325,13 @@ graph TD
 | `discourse` (core) | L3 | Room/Participant/Message, fork/merge, algebra combinators |
 | `discourse/{background,enrichment,human,commands,personas,definitions,attention}` | L3/L6 | background spawner; on-message decorators; human participant; slash-command registry; pre-built personas; the unified skill+agent-identity loader; pure attention decisions |
 | `discourse/{llm,generation}` | L4/L5 | LLM participant factory; GenerationHandle bridge |
-| `rooms` + `rooms/{forks,messages,tree,stats,theme,scheduler}` | L3 | room CRUD + Datahike unification; fork describe/review/merge/discard; signal-backed transcript/tree/stats views; per-speaker theme; per-room reactive scheduler |
+| `rooms` + `rooms/{forks,messages,tree,stats,scheduler}` | L3 | room CRUD + Datahike unification; fork describe/review/merge/discard; signal-backed transcript/tree/stats views; per-room reactive scheduler |
 | `rooms/{facts,files,repo,subsystems}` | L3/L6 | one change feed per room (a signal bumped on each durable change); workspace files for outside clients (`room_files`/`room_read`/`room_write`); import a Git repository into a room workspace and export its changes as a patch; the one call that starts every per-room subsystem |
 | `adapters/core` | L3 | transport-agnostic medium adapter: inbound posting + egress Participant |
 | `tools` + `tools/{structural,llm_call}` | L4 | tool registry/executor (role-scoped); structural edits; one-shot LLM tool |
 | `effects`, `authority`, `resource` | L4 | the effect boundary between sandbox code and the world (doc/effects.md); the `can?` authorization seam; conserved budgets on the ledger, Run and fork wallets (doc/worlds-and-forks.md) |
 | `drive/{core,fs,blobs,integration}` | L4 | the built-in room drive mounted at `/drive`: file nodes, the muschel FS, content-addressed blobs, host wiring |
-| `io/{frozen_web,acquisition}`, `search/secondary`, `media/{doc,vision}`, `audio/{stt,record}` | L4 | frozen web for discovery experiments; HTTP acquisition records; fulltext over Datahike's scriptum secondary index; document text and vision; speech-to-text |
+| `io/{frozen_web,acquisition}`, `search/secondary`, `media/{doc,vision}`, `audio/stt` | L4 | frozen web for discovery experiments; HTTP acquisition records; fulltext over Datahike's scriptum secondary index; document text and vision; speech-to-text |
 | `sandbox` + `sandbox/{deps,workspace,work,extensions}` + `sandbox/ns/*` | L4 | SCI runtime (ctx/eval/limits); gated add-libs; the workspace load-root; room-owned handles for spindel work-admission controllers; the extensions an AgentDef's `:sandbox` set names (`:foerster/inference`); the injected namespaces (`io`/`data`/`datahike`/`agent`/`kb`/`room`/`mail`/`codec`/`dev`/`intake`/`malli`), with `doc` attaching their docstrings |
 | `sci/clojure_test` + `sci/impl/clojure_test` | L4 | babashka's clojure.test, vendored and adapted for the SCI sandbox |
 | `intake/{bash,jail,mail}` | L4 | the only in-tree intakes — muschel-jailed shell (`jail`: listed programs such as python3 under bubblewrap, over a disk mirror of the worktree) + briefkasten mail (all other data sources live in the dvergr-sandbox stdlib repo) |
@@ -342,15 +343,14 @@ graph TD
 | `agent/{observation,arenas/renewal}` | L5/L6 | bounded, scoped projections over one agent execution tree; a state-backed renewal-intervention arena |
 | `catalog` + `catalog/{wiki,wiki_gen,room,room_run,casepack,casepack_cli,report,workspace}` | L6 | catalog workflows (the wiki family) and room workflows (doc/room-workflows.md): bundles, case packs (and `casepack-cli`, a table of cases into a bundle from the shell), `room-run` (a client of the room path), the report |
 | `jobs`, `artifact`, `activity` | L6 | [Jobs with retained cleanup leases](jobs-lifecycle.md); content-addressed portable values; durable observations on room messages |
-| `orchestration/{daemon,skills,tasks,stats}` | L6 | the runtime daemon (boot/shutdown, agent lifecycle, channel/MCP/web wiring, GC loop); skill registry; task ledger; stats cache |
+| `orchestration/{daemon,skills,tasks,stats}` | L6 | the runtime daemon (boot/shutdown, agent lifecycle, channel/MCP wiring, GC loop); skill registry; task ledger; stats cache |
 | `actors` + `actors/transport` | L6 | durable actor identity table; PActorTransport impls |
-| `ops` | L6 | central operations spec — one data map; web/MCP/Telegram surfaces derived (datahike-spec pattern) |
+| `ops` | L6 | central operations spec — one data map; MCP/Telegram surfaces derived (datahike-spec pattern) |
 | `security/allowlist` | L6 | Telegram user allowlist access control |
 | `core` | L7 | public API facade (re-exports discourse/llm/personas/bus) |
 | `mcp/{server,json_rpc,http,surface,repl}` | L7 | TCP/stdio MCP server + JSON-RPC/MCP dispatch; Streamable HTTP; profiles, toolsets and result encoding; the REPL's `dvergr.ops` (doc/mcp.md) |
-| `clients/client` | L7 | nREPL client — inspect/interact + fork-task workflow over a daemon |
-| `cli/main` + `tui/app` (src-clients) | L7 | CLI entry point; the TUI app (a rich medium adapter onto rooms) |
-| `web/{server,guard,dashboard,api,ops,agents,apps}` | L7 | http-kit server and its browser boundary (Host/Origin checks); dashboard (hiccup+HTMX); spec-derived JSON API; web `ops` binding; agent config UI; a room's `app/` served as a static app (doc/web.md) |
+| `cli/main` (src-clients) | L7 | CLI entry point: daemon + nREPL (+ MCP) |
+| `web/apps` | L7 | a ring handler serving a room's `app/` directory as a static app (Simmis mounts it) |
 
 ### Host repository initialization profiles
 

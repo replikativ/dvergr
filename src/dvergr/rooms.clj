@@ -6,7 +6,7 @@
    each room's CONVERSATION lives in its OWN per-room messages store. There is no
    shared chat-db. `create-room!` provisions the room (system-db row + its own
    msgs/KB/repo systems on its own ctx) AND constructs the `dvergr.discourse.Room`
-   with that per-room store, registering it for the TUI tree + sandbox + the rest.
+   with that per-room store, registering it for the rooms tree + sandbox + the rest.
 
    Usage:
      (hydrate-registry!)                 ; one-shot at daemon startup
@@ -293,7 +293,7 @@
   "Retire `room`: close its live runtime and mark it archived in the registry, so
    it is not hydrated again at the next boot. Its conversation, records, ledger
    and stores are kept: history is kept, not deleted. What deleting a room does
-   (the TUI's `d`, the web's delete, `room_delete`, the sandbox's `delete!`);
+   (`room_delete`, the sandbox's `delete!`);
    `unarchive-room!` brings it back and `purge-room!` removes it for good.
 
    A room with unsettled `:ctx` forks (closed ones included: they stay

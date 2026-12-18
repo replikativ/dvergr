@@ -1,7 +1,7 @@
 (ns dvergr.agent.fields
-  "The canonical agent-config FIELD model — one declarative spec that the web
-   form (`dvergr.web.agents`), the TUI config view (`dvergr.tui.app`) and the
-   `dvergr.ops` :agent/create|update JSON schemas all derive from.
+  "The canonical agent-config FIELD model — one declarative spec that the
+   `dvergr.ops` :agent/create|update schemas, and any surface's config form,
+   derive from.
 
    This is the field-level companion to `dvergr.agent.ops`: ops is the canonical
    set of agent OPERATIONS, this is the canonical set of agent FIELDS. Domain
@@ -62,8 +62,8 @@
 
 (defn model-options
   "All registered models as {:value <id> :label :group <provider>}, sorted by
-   provider then id. Returns the full set; surfaces decide presentation (web
-   groups by :group into optgroups, the TUI narrows to the agent's provider)."
+   provider then id. Returns the full set; surfaces decide presentation (group
+   by :group, or narrow to the agent's provider)."
   [_]
   (registry/ensure-models-loaded!)
   (->> (registry/list-models)

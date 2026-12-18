@@ -5,7 +5,7 @@
    The first writable open of one of the home's stores takes it
    (`hold!`), as does `dvergr.system.home/claim!` at daemon start; another
    process holding it refuses the open, naming its pid. The lock is held for
-   the process, until `release!` (daemon stop, lite client stop), so a
+   the process, until `release!` (daemon stop), so a
    same-process restart can take it again. Opening a store read-only does not
    take it."
   (:require [clojure.java.io :as io]

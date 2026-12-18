@@ -302,7 +302,7 @@ clojure -Sdeps "$probe_alias" -M:test:capture-probe read "$config" "$run_id"
 ## Processes: checkpoints and directives
 
 A process (the record `dvergr.agent.process.Proc`, named so it does not collide with
-`java.lang.Process`) wraps long-running work so a manager (the user pressing a TUI key, or
+`java.lang.Process`) wraps long-running work so a manager (the user at the REPL, or
 the agent looking at its own running processes) can inspect it, and the work can wait at a
 checkpoint for a decision: continue (after running effects), or abort. Two-state ("running
 or killed") is the wrong model for agentic work: a timeout may better check in, and a worker
@@ -363,8 +363,7 @@ The first directive wins; later `directive!` calls return `:already-decided`.
 ```
 
 `:completed` and `:aborted` are terminal. Nothing removes a terminated process from the
-registry until its world completes. The TUI shows a terminated process for 30 s,
-then hides it.
+registry until its world completes.
 
 ```clojure
 ;; create + register; the 0-arity body runs on a host worker
@@ -388,9 +387,6 @@ no live processes. World completion removes the registry.
 
 ### Inspect processes
 
-- **TUI**: the Processes view (cycled to from the tree view) lists the running and awaiting
-  processes of the selected chat; `a` aborts the focused one, `c` continues it, `e` extends
-  its budget by $0.10.
 - **SCI sandbox**: `(processes/list)`, `(processes/snapshot pid)`,
   `(processes/directive! pid dir)` (`ns-io/add-process-ns!`, installed with each chat's
   sandbox), so an agent can see and direct its own running processes from `clojure_eval`. A

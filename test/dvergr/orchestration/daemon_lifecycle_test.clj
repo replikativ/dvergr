@@ -3,13 +3,13 @@
   (:require [clojure.test :refer [deftest is testing use-fixtures]]
             [datahike.api :as dh]
             [dvergr.agent.run :as agent-run]
-            [dvergr.clients.client :as client]
             [dvergr.discourse :as d]
             [dvergr.orchestration.daemon :as daemon]
             [dvergr.resource :as resource]
             [dvergr.resource.lifecycle :as lifecycle]
             [dvergr.resource.recovery :as recovery]
             [dvergr.runtime.control :as control]
+            [dvergr.runtime.ctx :as rctx]
             [dvergr.runtime.preparation :as preparation]
             [dvergr.room.store :as rstore]
             [dvergr.rooms :as droom]
@@ -301,34 +301,51 @@
       (is (not (home-lock/held?)))
       (finally (lifecycle/release-lease! holder)))))
 
-(deftest a-lite-stop-with-a-live-ledger-writer-keeps-the-client-until-a-later-stop
-  (is (= :booted-lite (client/start!)))
-  (let [lite @daemon/current-daemon
-        control (:control lite)
-        {:keys [wallet holder ledger]} (live-ledger-writer! "lite-writer")]
-    (try
-      (dotimes [attempt 2]
-        (testing (str "stop " (inc attempt) " while the writer lives")
-          ;; The lease cannot end until we release it below. Bound only
-          ;; this deliberately blocked ledger drain, leaving room close
-          ;; and the successful retry on their normal deadlines.
-          (let [drain lifecycle/drain!
-                r (with-redefs [lifecycle/drain! (fn [ids _] (drain ids 100))]
-                    (client/stop!))]
-            (is (= :stuck (:status r)))
-            (is (= {:live-writers [wallet]} (get-in r [:rooms :ledgers ledger]))))
-          (is (identical? lite @daemon/current-daemon) "the client stays attached")
-          (is (identical? control (control/current)) "its control plane lives on")
-          (is (contains? (droom/released-ledgers) ledger))))
-      (lifecycle/release-lease! holder)
-      (is (= :stopped (client/stop!)))
-      (is (nil? @daemon/current-daemon))
-      (is (empty? (droom/released-ledgers)))
-      (is (not (home-lock/held?)))
-      (finally
-        (lifecycle/release-lease! holder)
-        (when (identical? lite @daemon/current-daemon)
-          (client/stop!))))))
+(deftest a-stop-whose-release-throws-keeps-the-daemon-until-a-later-stop
+  (let [plane (Object.)
+        instance {:control plane :status (atom :running)}
+        current (atom instance)
+        failure (ex-info "Store owner still held" {})
+        events (atom [])]
+    (with-redefs-fn
+      {#'daemon/current-daemon current
+       #'daemon/release-rooms! (fn [_] (when (= [:rooms] (swap! events conj :rooms)) (throw failure)))
+       #'control/stop! (fn [p] (is (identical? plane p)) (swap! events conj :control) true)
+       #'daemon/release-home! #(swap! events conj :home)}
+      (fn []
+        (is (identical? failure (try (daemon/stop! instance) nil (catch Throwable error error))))
+        (is (identical? instance @current))
+        (is (= [:rooms] @events))
+        (is (= :stopped (daemon/stop! instance)))
+        (is (= [:rooms :rooms :control :home] @events))
+        (is (nil? @current))))))
+
+(deftest a-stale-stop-keeps-the-replacement-daemon
+  (let [old {:control (control/create!) :status (atom :running) :config {}}]
+    (reset! daemon/current-daemon old)
+    (is (= :stopped (daemon/stop! old)))
+    (let [control (control/create!)
+          room (d/make-room {:id :replacement-daemon-room :ctx (rctx/world)})
+          replacement {:control control :status (atom :running)}]
+      (try
+        (reset! daemon/current-daemon replacement)
+        (registry/set-discourse-root! room)
+        (is (= :stopped (daemon/stop! old)))
+        (is (= ::daemon/stale-daemon
+               (try (daemon/stop! (assoc old :status (atom :running)))
+                    (catch clojure.lang.ExceptionInfo e (:type (ex-data e))))))
+        (is (= ::control/already-running
+               (try (daemon/start! {})
+                    (catch clojure.lang.ExceptionInfo e (:type (ex-data e))))))
+        (is (= ::control/already-running
+               (try (daemon/abort-start!)
+                    (catch clojure.lang.ExceptionInfo e (:type (ex-data e))))))
+        (is (identical? replacement @daemon/current-daemon))
+        (is (identical? control (control/current)))
+        (is (identical? room (registry/discourse-root)))
+        (is (identical? room (registry/lookup (:id room))))
+        (finally
+          (daemon/stop! replacement))))))
 
 (deftest a-room-that-cannot-be-opened-is-withheld-and-the-start-goes-on
   ;; a Room whose store refuses to open (here: written with another Datahike

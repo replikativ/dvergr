@@ -1,5 +1,5 @@
 (ns dvergr.channels.telegram-commands
-  "Telegram binding for `dvergr.ops` — the Telegram analogue of `dvergr.web.ops`.
+  "Telegram binding for `dvergr.ops`.
    Derives the bot's slash-command MENU (`setMyCommands`) and dispatches inbound
    `/commands` to `ops/invoke`, with the current chat's Room implicit: in Telegram
    a chat IS a room, so room-scoped ops drop their `:room` arg from the command
