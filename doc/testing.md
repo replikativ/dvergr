@@ -145,7 +145,11 @@ violations and the seed.
 | L-answer (R1) | Every hire, await, cancel, ask, fan-out, race, quorum and resident step answers within 30 s. The answer is the value its program implies, or the error of the handler that threw. A request fails only when a handler it reached threw. |
 | L-alive | A participant whose handler threw still replies to the next message. A resident whose step failed still answers the next step. |
 | L-conserve | On a room with a ledger, every funded Run's wallet closes and the root wallet then holds what was minted. A daemon trial's fork returns its grant to the base room. A funded hire that the room can afford is admitted. |
-| L-isolation | A discarded `:ctx` fork leaves its parent's messages and Runs as they were. On a daemon room, a merged fork's message and Runs reach the parent. A Run that writes a workspace file changes the room's workspace only if it merged. When two sibling forks overlap and settle one after the other, the parent's writes made between them survive: an updated value is not reverted, a retracted entity is not resurrected, and each fork's own write lands only if it merged. |
+| A2 | Once a fork settled (merged or discarded) and the wallets of its funded Runs and its grant closed, the parent's funding wallet holds what it held before the fork. |
+| A3 | A settled fork's Runs stay in its parent's view, terminal. |
+| A4 | A daemon fork that wrote a Run record into its own store is refused the merge (`:dvergr.room.evidence/evidence-in-settlement`) and is discarded instead. |
+| A5 | A funded hire in a fork without a grant of its own inside a granted fork is refused; the program goes on unfunded there. |
+| L-isolation | A discarded `:ctx` fork leaves its parent's work plane as it was: its messages other than Run facts. The evidence plane grew only by Runs whose world is the fork or a fork below it, and their Run facts ([worlds-and-forks.md](worlds-and-forks.md#two-planes-work-and-evidence)). On a daemon room, a merged fork's message and Runs reach the parent. A Run that writes a workspace file changes the room's workspace only if it merged. When two sibling forks overlap and settle one after the other, the parent's writes made between them survive: an updated value is not reverted, a retracted entity is not resurrected, and each fork's own write lands only if it merged. |
 | W1–W3, W5 | Runs in a workspace ([runs.md](runs.md#runs-in-a-workspace)). A failed Run leaves its workspace as it was (W1). A completed Run fast-forwards it, and the next Run finds the session var and the file it left (W2). A hire into a workspace whose Run is active is refused (W3). Nothing of the workspace reaches its room before adoption; adoption brings its file and never its session (W5). |
 | L-successor (R2) | `replace!` and `fork!` keep a resident's preference, timeout and result check unless the opts name them. The resident's configuration and its answers both follow that model. |
 | C1 | A continuous resident answers every message: a reply, or a failure reply when its step threw. Checked after every step, since a continuous resident never quiesces. |
@@ -164,10 +168,11 @@ There are six properties, one per kind of program:
   one that throws, one that hires children and one that writes a workspace
   file. Each Run settles `:automatic` or `:discard`, and some are funded.
   The trial cancels Runs, awaits them in a generated order, and forks the
-  room to run steps in the fork before merging or discarding it. It also
-  hires one to three Runs, some failing and some funded, one after another
-  into an agent's default workspace, sometimes a second one while a slow
-  Run is active, and then adopts or discards the workspace.
+  room, with or without a grant, to run steps in the fork before merging or
+  discarding it. It also hires one to three Runs, some failing and some
+  funded, one after another into an agent's default workspace, sometimes a
+  second one while a slow Run is active, and then adopts or discards the
+  workspace.
 - **Ask programs** send asks, fan-outs, races and quorums, several at once.
   Some participants throw in `on-message` or in its task.
 - **Sibling forks** are Run programs on a daemon room. Fork A, the parent

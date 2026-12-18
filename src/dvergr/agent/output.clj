@@ -1,7 +1,8 @@
 (ns dvergr.agent.output
   "Scoped reads of deliberately published, immutable evaluation outputs.
    Certification evidence is private by default; only :agent/output is public."
-  (:require [dvergr.agent.authority :as authority]
+  (:require [dvergr.room.evidence :as evidence]
+            [dvergr.agent.authority :as authority]
             [dvergr.agent.run :as run]
             [dvergr.room.store :as store]))
 
@@ -63,9 +64,9 @@
                   (integer? length) (<= 1 length 16384))
      (refuse! "Invalid published-output read options" ::invalid-options))
    (scoped-run! room scope id)
-   (let [room-store (:store room)
+   (let [room-store (evidence/store-of room)
          attempt (when (satisfies? store/PAttemptStore room-store)
-                   (store/-load-attempt room-store (store/conversation-id room) id))]
+                   (store/-load-attempt room-store (evidence/conversation-id room) id))]
      (when-not attempt
        (refuse! "No certified Attempt for this Run" ::not-certified))
      (when-not (contains? (:attempt/evidence attempt) :agent/output)

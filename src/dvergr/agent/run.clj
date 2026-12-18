@@ -8,6 +8,7 @@
             [dvergr.chat.context :as chat-ctx]
             [dvergr.agent.run.family :as family]
             [org.replikativ.spindel.core :as spindel]
+            [dvergr.room.evidence :as evidence]
             [dvergr.room.store :as store]
             [dvergr.runtime.host-scope :as host-scope]
             [replikativ.logging :as log]))
@@ -580,8 +581,10 @@
                      :own-child! (:own-child! native-controls)
                      :settlement-observer (:settlement-observer native-controls)
                      :world-finish (:world-finish native-controls)
-                     :store (:store room)
-                     :store-room-id (store/conversation-id room)}]
+                     ;; recorded in the evidence plane of the Room's control
+                     ;; room (`dvergr.room.evidence`), tagged with the Room
+                     :store (evidence/store-of room)
+                     :store-room-id (evidence/conversation-id room)}]
      (call-with-run-lock
       (:run/room run) (:run/id run)
       (fn []
@@ -597,7 +600,7 @@
         (admit-durable! entry run resume)
         ;; Only a durably admitted Run owes its control room a later
         ;; parent-ended projection. Keep its identity without holding its store.
-        (when-let [world-meta (and (:store room) (:work-room-meta native-controls))]
+        (when-let [world-meta (and (:store entry) (:work-room-meta native-controls))]
           (swap! world-meta assoc :dvergr/recorded-run
                  {:id (:run/id run) :room-id (:id room) :incarnation (:incarnation room)}))
         (locking lifecycle-lock
@@ -859,8 +862,8 @@
   ;; read and write under the Room's exclusive lock, as a search's record
   ;; does, so neither loses the other's write
   (with-room-exclusive (:id room)
-    (when-let [room-store (:store room)]
-      (let [room-id (store/conversation-id room)
+    (when-let [room-store (evidence/store-of room)]
+      (let [room-id (evidence/conversation-id room)
             existing (store/-load-run room-store room-id run-id)]
         (when-not existing
           (throw (ex-info "Run settlement owner is not durable in this Room"
@@ -892,7 +895,7 @@
       (let [entry (get @active run-id)]
         (when-not (and entry (= (:id room) (get-in entry [:run :run/room]))
                        (identical? (:ctx room) (:execution-context entry))
-                       (identical? (:store room) (:store entry)))
+                       (identical? (evidence/store-of room) (:store entry)))
           (throw (ex-info "Job cleanup acknowledgement has no original live owner"
                           {:type ::cleanup-owner-unavailable :run/id run-id})))
         (change-family! run-id (:native-owner entry) family/seal)
@@ -931,9 +934,9 @@
    settlement updates are, so neither loses the other's write.
    Allowed on a terminal Run: it changes neither its lifecycle nor identity."
   [room run-id search]
-  (when-let [room-store (:store room)]
+  (when-let [room-store (evidence/store-of room)]
     (with-room-exclusive (:id room)
-      (let [room-id (store/conversation-id room)
+      (let [room-id (evidence/conversation-id room)
             existing (store/-load-run room-store room-id run-id)]
         (when-not existing
           (throw (ex-info "A search member is not a durable Run in this Room"
@@ -975,9 +978,9 @@
    write left part way is resumed by claiming again, and no other search
    can take its members meanwhile."
   [room records]
-  (when-let [room-store (:store room)]
+  (when-let [room-store (evidence/store-of room)]
     (with-room-exclusive (:id room)
-      (let [room-id (store/conversation-id room)
+      (let [room-id (evidence/conversation-id room)
             loaded (into {} (map (fn [[run-id _]] [run-id (store/-load-run room-store room-id run-id)])) records)]
         (doseq [[run-id search] records
                 :let [reserved (get @search-reservations run-id)]]
@@ -1023,7 +1026,7 @@
                  (let [current (get @active id)]
                    (when-not (and owner (identical? owner (:native-owner current))
                                   (= (:incarnation room) (:room-incarnation current))
-                                  (identical? (:store room) (:store current))
+                                  (identical? (evidence/store-of room) (:store current))
                                   (= :open (admission room))
                                   (= :running (get-in current [:run :run/status]))
                                   (not (cancel-requested-entry? current)))
@@ -1271,7 +1274,7 @@
         ;; original callback has returned; an executing child is never disposed.
         (when (get @active (:child-id value))
           (throw (ex-info "Child admission already has an executing owner" {:type ::child-already-admitted})))
-        (let [fence (:start-fence value) st (:store room) cid (store/conversation-id room)]
+        (let [fence (:start-fence value) st (evidence/store-of room) cid (evidence/conversation-id room)]
           (when-not (and st fence (store/-store-run! st cid fence)
                          (= fence (store/-load-run st cid (:child-id value))))
             (throw (ex-info "Failed admission fence is not acknowledged" {:type ::admission-fence-unconfirmed})))
@@ -1283,7 +1286,7 @@
       (when-let [fence (:start-fence value)]
         (when (:run/world fence)
           (let [final (assoc fence :run/settlement-status :discarded :run/settlement-reason :admission-failed)
-                st (:store room) cid (store/conversation-id room)]
+                st (evidence/store-of room) cid (evidence/conversation-id room)]
             (when-not (and (store/-store-run! st cid final)
                            (= final (store/-load-run st cid (:child-id value))))
               (throw (ex-info "Disposed admission projection is not acknowledged" {:type ::admission-disposal-unconfirmed}))))))
@@ -1407,23 +1410,30 @@
 (defn reconcile-orphaned-runs!
   "Fail every Run `room`'s store records as `:running` that no live execution
    in this process owns: its process stopped while it ran, so nothing will
-   finish it, and it would read as running forever. `:waiting` Runs are left
-   alone; waiting is a state a Run may rest in. Call when a durable Room is
-   opened, before it admits work. Returns the Runs it failed."
+   finish it, and it would read as running forever. Its world did not
+   survive the stop either (forks do not survive a restart), so a Run whose
+   world was still open records it discarded (`:run/settlement-status
+   :discarded`, reason `:orphaned`), also a Run of a fork of the room, which
+   is recorded here. `:waiting` Runs are left alone; waiting is a state a Run
+   may rest in. Call when a durable Room is opened, before it admits work.
+   Returns the Runs it failed."
   [room]
-  (if-let [room-store (:store room)]
-    (let [key (store/conversation-id room)]
+  (if-let [room-store (evidence/store-of room)]
+    (let [key (evidence/conversation-id room)]
       (locking lifecycle-lock
         (let [now (java.util.Date.)]
           (->> (store/-list-runs room-store key {:status :running :limit 100000})
                (remove #(contains? @active (:run/id %)))
                (map (fn [r]
-                      (let [failed (assoc r
-                                          :run/status :failed
-                                          :run/updated-at now
-                                          :run/ended-at now
-                                          :run/reason orphaned-reason
-                                          :run/error "The process stopped while this Run was running")]
+                      (let [failed (cond-> (assoc r
+                                                  :run/status :failed
+                                                  :run/updated-at now
+                                                  :run/ended-at now
+                                                  :run/reason orphaned-reason
+                                                  :run/error "The process stopped while this Run was running")
+                                     (= :open (:run/settlement-status r))
+                                     (assoc :run/settlement-status :discarded
+                                            :run/settlement-reason orphaned-reason))]
                         (when-not (store/-store-run! room-store key failed)
                           (throw (ex-info "Orphaned Run update was not acknowledged"
                                           {:type ::orphan-write-failed :run/id (:run/id r)})))
@@ -1432,19 +1442,36 @@
     []))
 
 (defn run
-  "Load one durable Run from its Room store."
+  "Load one durable Run of `room`'s view (`dvergr.room.evidence/in-view?`)
+   from the evidence store of its control room."
   [room run-id]
-  (when-let [room-store (:store room)]
-    (store/-load-run room-store (store/conversation-id room) run-id)))
+  (when-let [room-store (evidence/store-of room)]
+    (let [r (store/-load-run room-store (evidence/conversation-id room) run-id)]
+      (when (and r (evidence/in-view? room r)) r))))
 
 (defn runs
-  "List durable Runs from a Room store.
+  "List the durable Runs of `room`'s view from the evidence store of its
+   control room: a control room's view holds every Run recorded there (its
+   forks' are tagged by `:run/room`), a fork's those hired in it or in forks
+   below it (`dvergr.room.evidence/in-view?`).
 
    Options: :limit, :status, :actor, and :root-run-id. The structural root
    restricts the query to that Run and descendants before applying the limit.
    :parent-run-id instead pages direct children using :offset and :limit."
   ([room] (runs room {}))
   ([room opts]
-   (if-let [room-store (:store room)]
-     (store/-list-runs room-store (store/conversation-id room) opts)
+   (if-let [room-store (evidence/store-of room)]
+     (let [cid (evidence/conversation-id room)]
+       (if (= (:id (evidence/control-room room)) (:id room))
+         (store/-list-runs room-store cid opts)
+         ;; a fork's view: the plane's Runs filtered, then paged
+         (let [{:keys [limit offset parent-run-id]} opts
+               all (store/-list-runs room-store cid
+                                     (-> (dissoc opts :offset)
+                                         (assoc :limit (if parent-run-id 1000 100000))))]
+           (->> all
+                (filter #(evidence/in-view? room %))
+                (drop (or offset 0))
+                (take (or limit 100))
+                vec))))
      [])))

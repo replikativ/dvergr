@@ -29,7 +29,8 @@
 
    `review!` blocks (diffs, checks, a merge): call it at a boundary or from a
    worker, never inside a Spin."
-  (:require [clojure.set :as set]
+  (:require [dvergr.room.evidence :as evidence]
+            [clojure.set :as set]
             [clojure.string :as str]
             [datahike.constants :as dc]
             [clojure.edn :as edn]
@@ -346,9 +347,9 @@
 (defn- record! [room review]
   (let [review (merge review (select-keys (:review/effective-policy review)
                                           [:review/declared-writes :review/delegation-scope :review/write-scope]))]
-    (when-let [st (:store room)]
+    (when-let [st (evidence/store-of room)]
       (when (satisfies? store/PReviewStore st)
-        (store/-store-review! st (store/conversation-id room) review)))
+        (store/-store-review! st (evidence/conversation-id room) review)))
     review))
 
 (defn- escalate! [room review]
@@ -475,18 +476,18 @@
   "The Reviews of `room`, newest first (`:decision`, `:run-id`, `:limit`)."
   ([room] (reviews room {}))
   ([room opts]
-   (let [st (:store room)]
+   (let [st (evidence/store-of room)]
      (if (and st (satisfies? store/PReviewStore st))
        (vec (take (or (:limit opts) 100)
                   (remove #(= :pending (:review/decision %))
-                          (store/-list-reviews st (store/conversation-id room)
+                          (store/-list-reviews st (evidence/conversation-id room)
                                                (assoc opts :limit Integer/MAX_VALUE)))))
        []))))
 
 (defn decision-id [run-id] (hasch/uuid [:settlement/decision run-id]))
 
 (defn decision [room run-id]
-  (store/-load-review (:store room) (store/conversation-id room) (decision-id run-id)))
+  (store/-load-review (evidence/store-of room) (evidence/conversation-id room) (decision-id run-id)))
 
 (defn intent!
   "Persist each reviewable attempt before any reviewer is started. Claims are
@@ -529,11 +530,11 @@
 (defn recover-interrupted!
   "Startup recovery: every intent or claim without a decision needs a person."
   [room]
-  (doseq [intent (store/-list-reviews (:store room) (store/conversation-id room)
+  (doseq [intent (store/-list-reviews (evidence/store-of room) (evidence/conversation-id room)
                                       {:decision :pending :limit Integer/MAX_VALUE})
           :when (not (decision room (:review/run-id intent)))]
     (failure! room (:review/run-id intent) (:review/world intent)
               (:review/effective-policy intent) "Review interrupted by daemon restart"))
-  (doseq [rv (store/-list-reviews (:store room) (store/conversation-id room)
+  (doseq [rv (store/-list-reviews (evidence/store-of room) (evidence/conversation-id room)
                                   {:decision :escalated :limit Integer/MAX_VALUE})]
     (escalate! room rv)))

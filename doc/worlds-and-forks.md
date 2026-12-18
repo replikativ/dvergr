@@ -645,6 +645,78 @@ Room messages, Run lifecycle, activity, accounting receipts, and proposal facts
 are durable control-plane facts written to their authoritative stores. They are
 not recovered by merging arbitrary Spindel engine state.
 
+## Two planes: work and evidence
+
+What a world holds and what is recorded about it are kept apart.
+
+- The **work plane** is the tree of worlds: a room's world, its `:ctx` fork
+  rooms, workspaces, and the Run and Attempt worlds below them. A world holds
+  registered systems (messages, KBs, repository branches), interpreters and
+  reactive state. Worlds fork, merge, fast-forward or are discarded.
+- The **evidence plane** of a room is on the main line of its store: Run
+  records, the conserved-resource ledger (wallets, grants, transfers,
+  receipts, seals), Attempts, Scorecards, Reviews, and the Run facts (a Run's
+  trigger and output messages, its model trace). It is never forked or
+  merged, only appended to; a Run's status only moves forward.
+
+**control(world).** Every world has exactly one control room, the room whose
+evidence plane records what happens in it
+(`dvergr.room.evidence/control-room`): a room that is no fork is its own; a
+fork, at any depth, has the room its fork chain started from. Its evidence
+store is `dvergr.room.evidence/store`. A Run has `:run/world`, the world it
+executes in, and is recorded and funded in `control(world)`
+(`dvergr.agent.program/hire!` and every hire path resolve the control room
+once); it is admitted in the room it was hired in (`:run/room`), whose close
+cancels and drains it. The Run tree (parent, funding chain) and the world tree
+are separate trees; a Run's world descends from its parent Run's world. A
+fork's id extends its parent's, so `:run/world` tags each Run with the fork it
+was hired in: the view of a fork (`dvergr.agent.run/runs`, `run`) shows the
+Runs whose world is the fork or a fork below it, the view of a control room
+every Run of its plane, its forks' tagged by their world.
+
+A fork of a room that has no store keeps today's behaviour: it has no control
+room with a store, so it is its own control room and records only what its
+own store (if any) holds. A Run hired there leaves no durable record, and a
+funded hire there is refused for want of a ledger
+(`:dvergr.resource/resource-store-unavailable`). A memory room has a store,
+so a fork of it records its Runs in the memory room.
+
+**Laws.**
+
+- **A1 one ledger.** Every wallet, grant, Run record, Attempt and receipt is
+  in exactly one control room's evidence plane; no world holds any.
+- **A2 conservation.** Per commodity, minted = Σ balances + Σ spent, in every
+  reachable state, whatever worlds fork, merge or are discarded: a fork has no
+  ledger of its own.
+- **A3 settlement independence.** Merging or discarding a world neither
+  removes nor changes evidence: a discarded world's Runs stay, terminal,
+  tagged with their world.
+- **A4 disjointness.** A world's settlement delta never carries evidence
+  attributes. Every `:ctx` merge refuses one
+  (`:dvergr.room.evidence/evidence-in-settlement`, in its precheck, before
+  anything is written), so no merge can add, change or revert evidence. The
+  evidence attributes are those of the Run, Attempt, Scorecard and Review
+  schemas and of the conserved-resource ledger, derived from their schemas in
+  one place (`dvergr.room.evidence/attribute-namespaces`).
+- **A5 grants.** A fork's grant (`:fork-opts {:grant …}`) is a wallet in its
+  control room owned by the fork's world; it returns to its funder when the
+  fork settles, either way. A top-level Run hired in a fork is funded from
+  the fork's grant, or from the control room's root wallet when the fork has
+  none (`dvergr.resource/funding-wallet`); a fork whose world inherited a
+  grant it does not own (a fork of a granted fork, without a grant of its
+  own) funds no Run (`:dvergr.resource/unfunded-world`).
+- **L-isolation.** Discarding world W leaves its parent's work plane exactly
+  as before; the evidence plane may have grown only by records tagged with W
+  or a world below it.
+- **L-terminal.** Every Run reaches a terminal status, and its settlement
+  status records what happened to its world. A Run a stopped process left
+  running is failed at the next start, and its world, which did not survive
+  the stop, is recorded discarded (`dvergr.agent.run/reconcile-orphaned-runs!`).
+
+Chat usage records (`:ledger/*` and `:budget/*` of a chat,
+`dvergr.chat.accounting`) are a chat's own accounting, written where the chat
+is kept, and are not evidence attributes.
+
 ## Multi-system settlement guarantee
 
 The universal guarantee is **prechecked, journaled, and recoverable**, not

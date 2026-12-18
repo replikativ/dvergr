@@ -30,6 +30,7 @@
             [dvergr.chat.schema :as cschema]
             [dvergr.resource :as resource]
             [dvergr.resource.lifecycle :as lifecycle]
+            [dvergr.room.evidence :as evidence]
             [dvergr.room.registry :as room-registry]
             [dvergr.room.store :as room-store]
             [dvergr.search.secondary :as search-secondary]
@@ -1716,10 +1717,13 @@
    recorded base, retractions included); an unbranched system did not
    change. Introducing a child-only protected system also needs a current
    write grant. A delta that cannot be read fails closed. The room is named
-   by its `slug`: the durable room's, for a fork of a fork."
+   by its `slug`: the durable room's, for a fork of a fork. First, a delta
+   that carries evidence attributes is refused whatever the grants
+   (`dvergr.room.evidence/assert-no-evidence!`, A4)."
   [slug fork]
   (let [room-id (merge-room-id slug)
         changes (merge-changes fork)]
+    (evidence/assert-no-evidence! changes)
     (when-let [refused (seq (refused-systems room-id changes))]
       (throw (merge-not-permitted room-id (vec refused))))))
 
@@ -1762,6 +1766,7 @@
                          (throw (ex-info "Cannot inspect the selected world's merge delta"
                                          {:type ::merge-not-permitted :room/id room-id} error))))
           changes (select-keys changes (:systems descriptor))]
+      (evidence/assert-no-evidence! changes)
       (when-let [refused (seq (refused-systems room-id changes))]
         (throw (ex-info "The selected world changed systems its origin room may no longer write"
                         {:type ::merge-not-permitted :room/id room-id :systems (vec refused)}))))))

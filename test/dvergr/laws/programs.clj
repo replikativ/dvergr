@@ -25,6 +25,7 @@
             [dvergr.principal :as principal]
             [dvergr.resource :as resource]
             [dvergr.resource.lifecycle :as lifecycle]
+            [dvergr.room.evidence :as evidence]
             [dvergr.room.registry :as registry]
             [dvergr.room.resident :as resident]
             [dvergr.room.store :as room-store]
@@ -315,7 +316,8 @@
 (defn- gen-fork [variant]
   (gen/tuple (gen/return :fork)
              (gen/hash-map :settle (gen/elements [:merge :discard])
-                           :grant (if (= :ledger variant) (gen/elements [0 20]) (gen/return 0))
+                           :grant (if (#{:ledger :daemon} variant) (gen/elements [0 50]) (gen/return 0))
+                           :forge? (if (= :daemon variant) (gen/elements [false false true]) (gen/return false))
                            :steps (gen/vector (gen-step variant) 0 2))))
 
 (defn- gen-workspace [variant]
@@ -380,9 +382,22 @@
   (cond-> {:task task :settlement (:settlement hire)}
     (pos? (:fund hire)) (assoc :resources {usd (bigdec (:fund hire))})))
 
+(declare hire-step)
+
+(defn- unfunded-hires
+  "A5/B1 in a fork whose world inherited its ancestor's grant (`:funding
+   :inherited`): a funded hire there is refused (it cannot spend its
+   ancestor's grant), and the program goes on with the same hires unfunded."
+  [s {:keys [hires] :as step} result]
+  (let [msg (some-> (:error result) messages-of)]
+    (if (and msg (str/includes? (str msg) "funds no Run"))
+      (hire-step s (assoc step :hires (mapv #(assoc % :fund 0) hires)))
+      (violation s {:law :A5 :what "a funded hire in a fork without a grant of its own was not refused"
+                    :via (:via step) :error msg}))))
+
 (defn- hire-step
   "One evaluation that hires each Run of `hires`."
-  [{:keys [room eval env] :as s} {:keys [via hires]}]
+  [{:keys [room eval env] :as s} {:keys [via hires] :as step}]
   (let [tasks (mapv task-of hires)
         n (count (:runs s))
         vars (mapv #(str "laws-h" (+ n %)) (range (count hires)))
@@ -402,6 +417,10 @@
     (cond
       (:timeout result)
       (violation s {:law :L-answer :what "hiring did not return" :via via :hires hires})
+
+      (and (= :inherited (:funding s)) (some #(pos? (:fund %)) hires))
+      (do (wait-until answer-ms #(empty? (run/active-runs (:id room))))
+          (unfunded-hires s step result))
 
       (:error result)
       (let [msg (messages-of (:error result))]
@@ -561,61 +580,142 @@
 (defn- terminal-records [room]
   (into {} (keep (fn [r] (when (terminal (:run/status r)) [(:run/id r) (:run/status r)]))) (run/runs room)))
 
+(defn- run-fact?
+  "Is message `m` a Run fact: a trigger or output addressed to the Run sink,
+   recorded with its Run in the control room?"
+  [m]
+  (= program/run-sink (:to m)))
+
+(defn- work-messages
+  "The ids of `room`'s messages that are its work plane (not Run facts)."
+  [room]
+  (set (keep #(when-not (run-fact? %) (:id %)) (d/messages room {:limit 100000}))))
+
+(defn- run-fact-runs
+  "Run fact message id -> the Run whose output it is (nil for a trigger,
+   which its Run's record names), for `room`'s messages."
+  [room]
+  (into {} (keep (fn [m] (when (run-fact? m) [(:id m) (get-in m [:metadata :run-id])])))
+        (d/messages room {:limit 100000})))
+
+(defn- await-wallets!
+  "Wait for the wallets of the funded Runs of `s` hired in `room-id` or a fork
+   below it to close; the states that did not."
+  [s ledger-room room-id]
+  (into [] (comp (filter #(and (pos? (:fund %)) (evidence/within? room-id (:id (:room %)))))
+                 (map #(:state (lifecycle/await-closed! ledger-room (resource/run-wallet-id (:id %)) settle-ms)))
+                 (remove #{:sealed :absent}))
+        (:runs s)))
+
+(defn- forge-evidence!
+  "A4's probe: write a Run record into the fork's own (branched) store, as a
+   world that bypassed its control room would."
+  [fork]
+  (let [now (java.util.Date.)]
+    (room-store/-store-run! (:store fork) (room-store/conversation-id fork)
+                            {:run/id (random-uuid) :run/kind :agent-task :run/room (:id fork) :run/actor :forger
+                             :run/trigger (random-uuid) :run/status :running
+                             :run/created-at now :run/started-at now :run/updated-at now})))
+
 (defn- fork-step
   "Fork the room (`:ctx`), post a marker, run the steps in the fork, then
-   merge or discard it. L-isolation: a discard leaves the parent's messages
-   and Runs as they were; a merge brings the fork's (on a store that
-   branches, `:daemon`) and never moves a terminal Run back."
-  [{:keys [room env] :as s} {:keys [settle grant steps]}]
+   merge or discard it (doc/worlds-and-forks.md, Two planes).
+   L-isolation: a discard leaves the parent's work plane (its messages but
+   the Run facts) as it was, and the evidence plane grew only by Runs whose
+   world is the fork or below it, and their Run facts; a merge brings the
+   fork's (on a store that branches, `:daemon`) and never moves a terminal
+   Run back. A3: the fork's Runs stay in the parent's view, terminal, either
+   way. A2: once the fork settled and the wallets of its funded Runs and its
+   grant closed, the parent's funding wallet holds what it held before the
+   fork (nothing here spends). A4 (`:forge?`, on a store that branches): a
+   fork that wrote a Run record into its own store is refused the merge
+   (`::evidence/evidence-in-settlement`) and is discarded instead."
+  [{:keys [room env] :as s} {:keys [settle grant steps forge?]}]
   (let [s (barrier s)
-        before-msgs (message-ids room)
+        ;; a fork that inherited its ancestor's grant funds nothing
+        ledger? (and (#{:ledger :daemon} (:variant env)) (not= :inherited (:funding s)))
+        _ (when ledger? (await-wallets! s room (:id room)))
+        before-msgs (work-messages room)
+        before-facts (run-fact-runs room)
         before-runs (run-ids room)
         before-terminal (terminal-records room)
-        root-before (when (= :ledger (:variant env)) (resource/balance room))
+        funds-before (when ledger? (resource/balance room))
         forked (bounded answer-ms #(d/fork-room room (cond-> {:isolation :ctx}
                                                        (pos? grant) (assoc :fork-opts {:grant {usd (bigdec grant)}}))))]
     (if-not (:value forked)
       (violation s {:law :L-answer :what "fork-room did not return a fork" :error (some-> (:error forked) messages-of)})
       (let [fork (:value forked)
             mark (d/post! fork (d/message :laws :all (str marker " fork marker")))
-            inner (-> (assoc s :room fork :eval (evaluator env fork) :depth (inc (:depth s)))
+            inner (-> (assoc s :room fork :eval (evaluator env fork) :depth (inc (:depth s))
+                             :funding (cond (pos? grant) :granted
+                                            (#{:granted :inherited} (:funding s)) :inherited
+                                            :else (:funding s)))
                       (run-steps steps)
                       barrier)
             fork-runs (run-ids fork)
             fork-terminal (terminal-records fork)
+            forged? (and forge? (= :daemon (:variant env)) (:store fork)
+                         (do (forge-evidence! fork) true))
+            refused (when (and forged? (= :merge settle))
+                      (bounded answer-ms #(d/merge-room room fork)))
+            settle (if forged? :discard settle)
             settled (bounded answer-ms #(if (= :merge settle) (d/merge-room room fork) (d/discard fork)))
-            s (-> (assoc inner :room room :eval (:eval s) :depth (:depth s))
-                  (update :forks conj {:settle settle :grant grant :fork (:id fork)}))]
+            s (-> (assoc inner :room room :eval (:eval s) :depth (:depth s) :funding (:funding s))
+                  (update :forks conj {:settle settle :grant grant :fork (:id fork) :forged? forged?}))]
         (cond
           (:timeout settled) (violation s {:law :L-answer :what "settling the fork did not return" :settle settle})
           (:error settled) (violation s {:law :L-answer :what "settling the fork failed" :settle settle
                                          :error (messages-of (:error settled))})
           :else
-          (let [after-msgs (message-ids room)
+          (let [after-msgs (work-messages room)
                 after-runs (run-ids room)
+                added-runs (remove before-runs after-runs)
+                added-facts (remove (set (keys before-facts)) (keys (run-fact-runs room)))
+                fact-runs (run-fact-runs room)
+                fork-tagged? (fn [id] (let [r (record-of room id)]
+                                        (or (evidence/within? (:id fork) (:run/world r))
+                                            (evidence/within? (:id fork) (:run/room r)))))
                 reverted (into {} (keep (fn [[id st]]
                                           (let [now (:run/status (record-of room id))]
                                             (when (and (contains? after-runs id) (not (terminal now))) [id [st now]]))))
-                               (merge before-terminal (when (= :merge settle) fork-terminal)))]
+                               (merge before-terminal (when (= :merge settle) fork-terminal)))
+                not-kept (remove #(terminal (:run/status (record-of room %))) fork-runs)
+                grant-state (when (pos? grant)
+                              (:state (lifecycle/await-closed! room (forks/wallet-id (:id (d/fork-handle fork))) settle-ms)))
+                open-wallets (when (#{:ledger :daemon} (:variant env)) (await-wallets! s room (:id fork)))
+                funds-after (when ledger? (resource/balance room))]
             (cond-> s
+              (and refused (not (str/includes? (str (some-> (:error refused) messages-of)) "carries evidence")))
+              (violation {:law :A4 :what "a fork that wrote a Run record into its own store was not refused the merge"
+                          :outcome (if (:error refused) (messages-of (:error refused)) refused)})
               (and (= :discard settle) (not= before-msgs after-msgs))
-              (violation {:law :L-isolation :what "a discarded fork changed its parent's messages"
+              (violation {:law :L-isolation :what "a discarded fork changed its parent's work plane"
                           :added (count (remove before-msgs after-msgs)) :removed (count (remove after-msgs before-msgs))})
-              (and (= :discard settle) (not= before-runs after-runs))
-              (violation {:law :L-isolation :what "a discarded fork changed its parent's Runs"
-                          :added (remove before-runs after-runs)})
+              (and (= :discard settle) (not-every? fork-tagged? added-runs))
+              (violation {:law :L-isolation :what "a discarded fork added Runs to the evidence plane that are not its own"
+                          :added (remove fork-tagged? added-runs)})
+              (and (= :discard settle)
+                   (not-every? #(or (contains? (set added-runs) (get fact-runs %))
+                                    (contains? (set (map (comp :run/trigger (partial record-of room)) added-runs)) %))
+                               added-facts))
+              (violation {:law :L-isolation :what "a discarded fork added Run facts that are not its Runs'"
+                          :added (count added-facts)})
               (and (= :merge settle) (= :daemon (:variant env)) (not (contains? after-msgs (:id mark))))
               (violation {:law :L-isolation :what "a merged fork's message is missing in its parent"})
-              (and (= :merge settle) (= :daemon (:variant env)) (not (every? after-runs fork-runs)))
-              (violation {:law :L-isolation :what "a merged fork's Runs are missing in its parent"})
+              (not (every? after-runs fork-runs))
+              (violation {:law :A3 :what "a settled fork's Runs are missing in its parent's view" :settle settle
+                          :missing (remove after-runs fork-runs)})
+              (seq not-kept)
+              (violation {:law :A3 :what "a settled fork's Runs are not terminal" :settle settle :runs (vec not-kept)})
               (seq reverted)
               (violation {:law :L-terminal :what "a terminal Run is no longer terminal after a merge" :runs reverted})
-              (and root-before (pos? grant))
-              (as-> s (let [wallet (forks/wallet-id (:id (d/fork-handle fork)))
-                            closed (lifecycle/await-closed! room wallet settle-ms)]
-                        (cond-> s
-                          (not (#{:sealed :absent} (:state closed)))
-                          (violation {:law :L-conserve :what "a fork's wallet did not close" :state (:state closed)})))))))))))
+              (and grant-state (not (#{:sealed :absent} grant-state)))
+              (violation {:law :L-conserve :what "a fork's wallet did not close" :state grant-state})
+              (seq open-wallets)
+              (violation {:law :L-conserve :what "a funded Run's wallet in a fork did not close" :states open-wallets})
+              (and ledger? (not= funds-before funds-after))
+              (violation {:law :A2 :what "the parent's funds changed across a fork's settlement" :settle settle
+                          :grant grant :before funds-before :after funds-after}))))))))
 
 (defn- kb-conn
   "The connection of `room`'s own knowledge base in its world (a fork's is
@@ -724,9 +824,8 @@
         before (trunk)
         task (fn [run delay-ms] {:marker (str marker "-w" (subs (str (random-uuid)) 0 8)) :fail? (boolean (:fail? run))
                                  :file? file? :delay-ms delay-ms})
-        ;; funding at the top only: a hire in a fork's room is the known
-        ;; :funded-hire-in-fork failure
-        fund (fn [run] (if (pos? depth) 0 (:fund run 0)))
+        ;; a fork that inherited its ancestor's grant funds nothing (A5)
+        fund (fn [run] (if (= :inherited (:funding s)) 0 (:fund run 0)))
         record (fn [s r run] (update s :runs conj {:id (:run/id r) :kind :ws :fund (fund run) :room room :via via
                                                    :depth depth :settlement :automatic :checked? true}))
         hire (fn [s run delay-ms]
@@ -854,7 +953,10 @@
                  room (:room opened)]
              (try
                (let [s (-> {:env env :room room :eval (evaluator env room) :depth 0
-                            :runs [] :violations [] :forks []}
+                            :runs [] :violations [] :forks []
+                            ;; where a top-level Run is funded from: the
+                            ;; room's root, or the :daemon trial fork's grant
+                            :funding (if (= :daemon variant) :granted :root)}
                            (run-steps steps)
                            barrier
                            (check-quiet room)

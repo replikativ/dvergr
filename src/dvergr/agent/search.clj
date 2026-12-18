@@ -37,7 +37,8 @@
    `select!` again with the same `:search-id` settles only the members not yet
    settled. Settling a world after a restart is not possible: its live handle
    is process-local (doc/design/runs-as-worlds.md, Decisions 6)."
-  (:require [clojure.set :as set]
+  (:require [dvergr.room.evidence :as evidence]
+            [clojure.set :as set]
             [clojure.walk :as walk]
             [dvergr.agent.run :as run]
             [dvergr.agent.workflow :as workflow]
@@ -105,7 +106,7 @@
   (get-in member [:attempt :attempt/receipt :attempt/run-id]))
 
 (defn- durable-run [room run-id]
-  (store/-load-run (:store room) (store/conversation-id room) run-id))
+  (store/-load-run (evidence/store-of room) (evidence/conversation-id room) run-id))
 
 (defn speculative
   "`effects` narrowed to at most `speculative-effects`: a caller may restrict a

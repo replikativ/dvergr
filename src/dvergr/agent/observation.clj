@@ -5,7 +5,8 @@
    Runs and Room messages remain authoritative; this namespace joins them into
    a compact value suitable for the host REPL, SCI programs, UIs, and eval
    traces. A non-nil scope Run can see only itself and structural descendants."
-  (:require [dvergr.activity :as activity]
+  (:require [dvergr.room.evidence :as evidence]
+            [dvergr.activity :as activity]
             [dvergr.agent.run :as run]
             [dvergr.discourse :as discourse]
             [dvergr.resource :as resource]
@@ -229,7 +230,7 @@
         (throw error)))))
 
 (defn- resource-view [room scope-run-id frontier-runs]
-  (when (satisfies? store/PResourceStore (:store room))
+  (when (satisfies? store/PResourceStore (evidence/store-of room))
     (let [scope-balance
           (balance-if-present
            #(if scope-run-id

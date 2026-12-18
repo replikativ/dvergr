@@ -6,6 +6,7 @@
    settle this authority: a child receives resources only through one governed
    Kontor transfer from its parent wallet."
   (:require [dvergr.resource.lifecycle :as lifecycle]
+            [dvergr.room.evidence :as evidence]
             [dvergr.room.registry :as rreg]
             [dvergr.room.store :as store]
             [kontor.resource.identity :as kontor]
@@ -52,8 +53,12 @@
 (defn allocation-id [run-id]
   (stable-id (str "dvergr/resource/allocation|" run-id)))
 
-(defn resource-store! [room]
-  (let [resource-store (:store room)]
+(defn resource-store!
+  "The conserved-resource store of `room`: the evidence store of its control
+   room (`dvergr.room.evidence`), so a fork's wallets, grants and Run
+   allocations are on its control room's ledger."
+  [room]
+  (let [resource-store (evidence/store-of room)]
     (when-not (satisfies? store/PResourceStore resource-store)
       (throw (ex-info "Room has no durable conserved-resource store"
                       {:type ::resource-store-unavailable
@@ -74,10 +79,20 @@
   [room spec]
   (store/-install-resource-unit! (resource-store! room) spec))
 
+(declare funding-wallet)
+
+(defn root-wallet
+  "The root wallet of `room`'s control room (`dvergr.room.evidence`): mints,
+   pools and host commands of a fork are its control room's."
+  [room]
+  (room-wallet-id (:id (evidence/control-room room))))
+
 (defn balance
-  "Read a Room root wallet, or an explicitly named wallet UUID/ref."
+  "Read the wallet a top-level Run of `room` is funded from
+   (`funding-wallet`: a Room's root wallet, a granted fork's grant), or an
+   explicitly named wallet UUID/ref."
   ([room]
-   (balance room (kontor/account-ref (room-wallet-id (:id room)))))
+   (balance room (kontor/account-ref (funding-wallet room))))
   ([room account]
    (store/-resource-balance (resource-store! room) account)))
 
@@ -106,7 +121,7 @@
    (cond-> {:id id
             :kind :mint
             :source kontor/source-account
-            :destination (kontor/account-ref (room-wallet-id (:id room)))
+            :destination (kontor/account-ref (root-wallet room))
             :resources resources}
      effective-date (assoc :effective-date effective-date)
      posted-at (assoc :posted-at posted-at)
@@ -114,7 +129,7 @@
 
 (defn root?
   "Is `wallet` the Room root of `room`?"
-  [room wallet] (= wallet (room-wallet-id (:id room))))
+  [room wallet] (= wallet (root-wallet room)))
 
 (defn- sealed-refusal
   "The refusal of `what` (a charge, an admission) against sealed `wallet`,
@@ -206,7 +221,7 @@
   (when-not (uuid? pool-id)
     (throw (ex-info "A pool id is a uuid" {:type ::not-a-pool :pool pool-id})))
   (let [st (funding-store room)
-        root (room-wallet-id (:id room))
+        root (root-wallet room)
         spec {:id pool-id :purpose :pool :name (str "Pool " pool-id) :refund-to root}
         replay! #(do (require-pool! room pool-id) (store/-open-resource-wallet! st spec))
         closed (ex-info "The pool is closing or closed" {:type ::pool-closed :pool pool-id})]
@@ -255,7 +270,7 @@
    or the pool is closing or closed. Returns the receipt."
   [room pool-id {:keys [id resources]}]
   (pool-command! room pool-id id {:kind :grant
-                                  :source (kontor/account-ref (room-wallet-id (:id room)))
+                                  :source (kontor/account-ref (root-wallet room))
                                   :destination (kontor/account-ref pool-id)
                                   :resources resources}))
 
@@ -267,7 +282,7 @@
   [room pool-id {:keys [id resources]}]
   (pool-command! room pool-id id {:kind :return
                                   :source (kontor/account-ref pool-id)
-                                  :destination (kontor/account-ref (room-wallet-id (:id room)))
+                                  :destination (kontor/account-ref (root-wallet room))
                                   :resources resources}))
 
 (defn pool-balance
@@ -301,7 +316,7 @@
    `:draw-from`): a vector of wallet uuids, or nil (also when `room`'s ledger
    has no funding chains)."
   [room wallet]
-  (let [st (:store room)]
+  (let [st (evidence/store-of room)]
     (when (satisfies? store/PFundingChain st)
       (store/-funding-chain st wallet))))
 
@@ -373,7 +388,7 @@
                   (throw (ex-info "The Run's funding chain is refused"
                                   (merge {:type ::invalid-funding-chain :reason reason
                                           :run/id run-id :draw-from chain} data))))
-        root (room-wallet-id (:id room))]
+        root (funding-wallet room)]
     (when (empty? chain) (refuse! :empty {}))
     (when-not (apply distinct? chain) (refuse! :duplicate {}))
     (when (some #{(run-wallet-id run-id)} chain) (refuse! :own-wallet {}))
@@ -387,8 +402,9 @@
 
 (defn allocate-run!
   "Atomically create `run-id`'s wallet and split `resources` from its immediate
-   parent Run wallet, or from the Room root wallet for a top-level Run. The
-   wallet refunds there when it closes (`close-wallet!` at the Run's finish).
+   parent Run wallet, or for a top-level Run from the wallet its Room funds
+   Runs from (`funding-wallet`: the Room root wallet, or a granted fork's
+   grant). The wallet refunds there when it closes (`close-wallet!` at the Run's finish).
    A replay of a committed allocation is answered from its receipt.
 
    `opts` opt the Run into dispatch governance by money
@@ -421,27 +437,19 @@
    the ledger, `run-dispatch-policy`; the chain is written with the wallet),
    and a child of a Run that opted in inherits it (not the chain). A replay
    that asks for a policy or a chain the committed allocation was made
-   without is refused (`::dispatch-policy-conflict`). A top-level Run of a
-   `:ctx` fork room is refused resources (`::funded-hire-in-fork`): its
-   record is in the fork's branch, the fork's grant on its durable room's
-   ledger. A workspace's Runs are recorded in its Room and funded there."
+   without is refused (`::dispatch-policy-conflict`). The wallet, its
+   allocation and the Run record are in the evidence store of `room`'s
+   control room (`dvergr.room.evidence`), a fork's Runs included."
   ([room run-id parent-run resources]
    (allocate-run! room run-id parent-run resources nil))
   ([room run-id parent-run resources {:keys [draw-from] :as opts}]
    (when (or (seq resources) (some? draw-from))
-     ;; a `:ctx` fork room records its Runs in its branch of the durable
-     ;; room's store, which holds the ledger as it was at the fork; the
-     ;; fork's grant is a wallet on the durable room's ledger, and a wallet's
-     ;; owner is its Run's record in the same database
-     (when (and (nil? parent-run) (:fork-handle room))
-       (throw (ex-info "A Run hired in a fork room is granted no resources: its record is in the fork's branch, the fork's grant on its durable room's ledger"
-                       {:type ::funded-hire-in-fork :room-id (:id room) :run/id run-id})))
      (let [resources (if (some? draw-from) (into {} (remove (comp zero? val)) resources) resources)
            resource-store (resource-store! room)
            parent-wallet (if parent-run
                            (run-wallet-id parent-run)
-                           (room-wallet-id (:id room)))
-           run (store/-load-run resource-store (store/conversation-id room) run-id)
+                           (funding-wallet room))
+           run (store/-load-run resource-store (evidence/conversation-id room) run-id)
            started-at (:run/started-at run)
            _ (when-not started-at
                (throw (ex-info "Run resource allocation requires a durable Run"
@@ -549,8 +557,8 @@
    A scope map without `:admission?` (one a host builds itself) is read as
    admission-governed, as before these keys."
   [room run-id]
-  (when (satisfies? store/PResourceStore (:store room))
-    (let [receipt (store/-resource-receipt (:store room) (allocation-id run-id))
+  (when (satisfies? store/PResourceStore (evidence/store-of room))
+    (let [receipt (store/-resource-receipt (evidence/store-of room) (allocation-id run-id))
           chain (wallet-funding-chain room (run-wallet-id run-id))]
       (when (or receipt chain)
         (let [admission? (contains? (:resources receipt) model-dispatches)
@@ -581,18 +589,18 @@
   "The spend wallet of `run-id` in control Room `room`: when its allocation
    carries microdollars, or it draws them from a funding chain."
   [room run-id]
-  (when (satisfies? store/PResourceStore (:store room))
-    (let [allocation (store/-resource-receipt (:store room) (allocation-id run-id))]
+  (when (satisfies? store/PResourceStore (evidence/store-of room))
+    (let [allocation (store/-resource-receipt (evidence/store-of room) (allocation-id run-id))]
       (when (or (contains? (:resources allocation) microdollars)
                 (some? (wallet-funding-chain room (run-wallet-id run-id))))
         {:room room :run-id run-id :wallet (run-wallet-id run-id)}))))
 
 (defn room-spend-wallet
-  "The Room root wallet of `room` as a spend wallet: when it holds
-   microdollars."
+  "The wallet `room` funds its Runs from (`funding-wallet`) as a spend
+   wallet: when it holds microdollars."
   [room]
-  (when (satisfies? store/PResourceStore (:store room))
-    (let [wallet (room-wallet-id (:id room))]
+  (when (satisfies? store/PResourceStore (evidence/store-of room))
+    (let [wallet (funding-wallet room)]
       (when (contains? (try (balance room (kontor/account-ref wallet))
                             (catch clojure.lang.ExceptionInfo _ {}))
                        microdollars)
@@ -681,6 +689,31 @@
   ;; B1: a wallet names the world that owns it (its world id); a fork
   ;; inherits its parent's by value and does not own it
   (= (world/world-id w) (:world-id state)))
+
+(defn funding-wallet
+  "The wallet a top-level Run hired in `room` is funded from, in its control
+   room's ledger (`dvergr.room.evidence`): a fork whose world owns a funded
+   grant (`dvergr.system.forks/grant!`) funds them from its grant (A5);
+   a fork without one, and a Room, from the control room's root wallet. A
+   fork whose world inherited a wallet it does not own (a fork of a granted
+   fork, without a grant of its own) funds none (`::unfunded-world`): it
+   cannot spend its ancestor's grant."
+  [room]
+  (let [control (evidence/control-room room)]
+    (if (= (:id control) (:id room))
+      (room-wallet-id (:id room))
+      (let [w (:ctx room)
+            state (some-> w wallet-state)]
+        (cond
+          (nil? state) (room-wallet-id (:id control))
+
+          (and (owns? w state) (= :world (:kind state))
+               (not (contains? #{:pending :refused} (:funding state))))
+          (:wallet state)
+
+          :else
+          (throw (ex-info "The fork's world has no grant of its own and inherited one it does not own: it funds no Run"
+                          {:type ::unfunded-world :room-id (:id room)})))))))
 
 (defn current-payer
   "Select one owned payer. Copied authority is never a fallback to ambient

@@ -117,6 +117,38 @@ A later message starts a new Run. A `:waiting` Run holds no checkpoint; a
 (`program/resume!`, the `run_resume` op): the resume is a new Run whose cause
 is the old one ([Resuming a Run](#resuming-a-run)).
 
+## Where a Run is recorded and funded
+
+A Run is recorded in the control room of the room it was hired in
+([worlds-and-forks.md](worlds-and-forks.md#two-planes-work-and-evidence)):
+the room itself, or for a `:ctx` fork room, a workspace or a Run world, the
+room its fork chain started from (`dvergr.room.evidence/control-room`). Its
+record, its wallet and allocation, its checkpoints, its Attempts and Reviews
+and its trigger and output messages are written there, on the main line of
+that room's store, never in a fork's branch. `:run/world` is the world the
+Run executes in, a fork below the room it was hired in, and tags the record
+with it; `:run/room` is the room it was hired and admitted in.
+
+- **Views.** `run/runs` and `run/run` of a fork room show the Runs whose
+  world is the fork or a fork below it; the control room's view shows every
+  Run of its plane, the forks' tagged by `:run/world`. A Run of a fork stays
+  in that view after the fork merged or was discarded, terminal (A3). A Run
+  is admitted in the room it was hired in, so a fork's close cancels and
+  drains the Runs hired in it, and `program/cancel!` there cancels them.
+- **Funding.** A top-level Run with `:resources` is funded from what the room
+  it was hired in funds its Runs from (`dvergr.resource/funding-wallet`): a
+  room's root wallet; a granted fork's grant (A5); the control room's root
+  wallet for a fork without a grant. A fork of a granted fork without a grant
+  of its own funds no Run (`:dvergr.resource/unfunded-world`). A child is
+  funded from its parent Run's wallet as everywhere. The wallet is on the
+  control room's ledger and returns there when the Run ends.
+- **Settlement.** A fork's merge refuses a delta that carries Run records or
+  any other evidence (A4), so merging a fork neither brings nor reverts a Run
+  record.
+- **Restart.** A Run a stopped process left `:running` is failed `:orphaned`
+  when its control room opens again, a fork's Runs included, and recorded
+  `:discarded`: its world did not survive the stop.
+
 ## How a turn ends
 
 Cancellation and failed exchanges suppress intermediate assistant text
@@ -384,13 +416,9 @@ fork of it, and revoked when the Run's cleanups run.
 the SCI `agent/hire!` path; `dvergr.laws.programs-test` checks W1–W3 and W5
 over generated programs ([testing.md](testing.md#laws-over-generated-programs)).
 
-A workspace's Runs are recorded in its Room and granted `:resources` from the
-Room's ledger like any Run of the Room. A Run hired with `:resources` in a
-`:ctx` fork room is refused (`:dvergr.resource/funded-hire-in-fork`): the fork
-room records its Runs in its branch of the durable room's store, which holds
-the ledger as it was at the fork, while the fork's grant is a wallet on the
-durable room's ledger, and a wallet's owner is its Run's record in the same
-database. So a workspace opened in a fork room runs unfunded Runs.
+A workspace's Runs are recorded in its Room's control room and granted
+`:resources` like any Run hired in the Room ([Where a Run is recorded and
+funded](#where-a-run-is-recorded-and-funded)).
 
 A workspace's session starts with its first Run that has one (an `:sci` or
 `:llm` program). Inspecting it (`workspace/interpreter`) is not running code in

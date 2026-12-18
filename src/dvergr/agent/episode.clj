@@ -4,16 +4,17 @@
    Episode has no lifecycle, scheduler, or settlement authority. Its current
    Run projection is joined at read time; the immutable receipt remains exactly
    as certified even when review later changes world settlement."
-  (:require [dvergr.agent.attempt :as certified]
+  (:require [dvergr.room.evidence :as evidence]
+            [dvergr.agent.attempt :as certified]
             [dvergr.attempt.bounds :as bounds]
             [dvergr.room.store :as store]))
 
 (defn attempt
   "Load one exact certified Attempt from `room`, or nil."
   [room attempt-id]
-  (when-let [room-store (:store room)]
+  (when-let [room-store (evidence/store-of room)]
     (when (satisfies? store/PAttemptStore room-store)
-      (store/-load-attempt room-store (store/conversation-id room) attempt-id))))
+      (store/-load-attempt room-store (evidence/conversation-id room) attempt-id))))
 
 (defn attempt-bounded
   "Load one exact managed certified Attempt under fixed byte/collection limits.
@@ -24,9 +25,9 @@
    (let [budget (bounds/limits options)]
      (when-not (uuid? attempt-id)
        (throw (ex-info "An Attempt UUID is required" {:type ::invalid-attempt-id})))
-     (when-let [room-store (:store room)]
+     (when-let [room-store (evidence/store-of room)]
        (if (satisfies? store/PBoundedAttemptStore room-store)
-         (store/-load-attempt-bounded room-store (store/conversation-id room) attempt-id budget)
+         (store/-load-attempt-bounded room-store (evidence/conversation-id room) attempt-id budget)
          (throw (ex-info "Room store has no bounded Attempt reader"
                          {:type ::unsupported-bounded-attempts})))))))
 
@@ -34,9 +35,9 @@
   "List exact certified Attempts using the store's bounded typed filters."
   ([room] (attempts room {}))
   ([room opts]
-   (if-let [room-store (:store room)]
+   (if-let [room-store (evidence/store-of room)]
      (if (satisfies? store/PAttemptStore room-store)
-       (store/-list-attempts room-store (store/conversation-id room) opts)
+       (store/-list-attempts room-store (evidence/conversation-id room) opts)
        [])
      [])))
 
@@ -68,8 +69,8 @@
   [room attempt-id]
   (when-let [certified (attempt room attempt-id)]
     (certified/validate-attempt certified)
-    (let [room-store (:store room)
-          room-id (store/conversation-id room)
+    (let [room-store (evidence/store-of room)
+          room-id (evidence/conversation-id room)
           run-ids (sort-by str (:attempt/evidence-run-ids certified))]
       {:episode/id attempt-id
        :episode/attempt certified

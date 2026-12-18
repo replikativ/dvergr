@@ -15,7 +15,8 @@
    - absent — never admitted in this process, or stopped: its custody, its
      roots and its recovered state are gone, and its next admission
      recovers it again."
-  (:require [dvergr.room.store :as store]
+  (:require [dvergr.room.evidence :as evidence]
+            [dvergr.room.store :as store]
             [kontor.resource.identity :as kontor]
             [replikativ.logging :as log])
   (:import [java.util.concurrent ArrayBlockingQueue TimeUnit]))
@@ -87,10 +88,11 @@
   (min 2000 (* 25 (bit-shift-left 1 (min n 7)))))
 
 (defn- sealing-store
-  "`room`'s store when its ledger seals wallets, else nil (a Room without a
+  "`room`'s ledger store (the evidence store of its control room,
+   `dvergr.room.evidence`) when it seals wallets, else nil (a Room without a
    conserved-resource ledger has no closable wallet)."
   [room]
-  (let [s (:store room)] (when (satisfies? store/PWalletSeal s) s)))
+  (let [s (evidence/store-of room)] (when (satisfies? store/PWalletSeal s) s)))
 
 (defn ledger-of
   "The id of `room`'s ledger, or nil when it has none that seals wallets."
@@ -442,7 +444,7 @@
       :else
       (if-let [s (wallet-seal room wallet)]
         {:state :sealed :seal s}
-        (if (try (store/-resource-balance (:store room) (kontor/account-ref wallet)) true
+        (if (try (store/-resource-balance (evidence/store-of room) (kontor/account-ref wallet)) true
                  (catch clojure.lang.ExceptionInfo e
                    (if (= :kontor.resource/account-not-found (:type (ex-data e))) false (throw e))))
           {:state :pending}
@@ -558,7 +560,7 @@
                                    [(assoc-in l [:entries wallet :attempt :running?] true) e]
                                    [l nil]))))]
     (let [destination (get-in @ledgers [ledger :roots (:id room)])
-          outcome (try (store/-seal-wallet! (:store room) {:wallet wallet :exit :close :destination destination})
+          outcome (try (store/-seal-wallet! (evidence/store-of room) {:wallet wallet :exit :close :destination destination})
                        (catch Throwable t t))]
       (if (instance? Throwable outcome)
         (let [n (inc (:n attempt 0))]
