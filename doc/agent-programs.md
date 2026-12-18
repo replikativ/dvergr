@@ -542,6 +542,45 @@ during experiment preflight. Each attempt still receives a fresh Run ID, so
 content identity never collapses distinct executions. The current REPL
 benchmark reports retain both the exact definition and its compact reference.
 
+### Checks as data
+
+A room can write its own benchmark without host code: an environment may carry
+`:expect`, a check written as data, scored by the trusted `:checks/expect`
+verifier (`dvergr.agent.checks`, registered by default in
+`dvergr.agent.evaluators`). The check applies to the candidate Run's value
+(`:run/value`):
+
+```clojure
+(agent/environment
+ {:id :route/contract
+  :task {:draft "Please check the contract terms."}
+  :verifier {:id :checks/expect :version 1}
+  :expect {:all [{:keys {:route {:equals :second}}}
+                 {:not {:keys {:reason {:matches "(?s).*unsure.*"}}}}]}
+  :world {:isolation :ctx :settlement :discard}})
+```
+
+| Check | Holds when the value |
+|---|---|
+| `{:equals v}` | is `v` (`=`) |
+| `{:in #{v …}}` | is one of them (a set or a vector) |
+| `{:matches "regex"}` | is a string the Java regex matches whole (`(?s).*word.*` finds a word anywhere) |
+| `{:keys {k check …}}` | is a map whose value at each `k` passes its check |
+| `{:all [check …]}` / `{:any [check …]}` | passes every / at least one check |
+| `{:not check}` | fails the check |
+
+Reward is 1.0 when the Run completed and the whole check holds, else 0.0. The
+Attempt's `:checks` name every clause by its path (`:expect` for the whole,
+`:expect/all.0.keys.route.equals`, `:completed?`), so a report says which part
+failed. `agent/environment` refuses a malformed check (an unknown operator, a
+regex that does not compile or is longer than 512 characters, more than 256
+clauses, nesting deeper than 16), `:checks/expect` without `:expect`, and `:expect` with
+any other verifier, before any Run. Matching reads at most 10,000 characters
+and is bounded in steps: a pattern that backtracks without end fails its
+clause. The check is part of the environment's content id. Only `:task`
+reaches the candidate, whatever its program kind (`:echo`, `:scripted`,
+`:sci`, `:llm`); the check stays with the trusted verifier.
+
 Trusted preparation also receives a process-local `:register-cleanup!`
 capability. Every acquired database, browser, process, session, or other live
 lease must register its release immediately. The Run supervisor unwinds all

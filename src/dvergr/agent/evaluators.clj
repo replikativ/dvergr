@@ -5,10 +5,12 @@
    the capability that scores it is host code. Agent code can build an
    Environment and an Experiment as data, but cannot hand the host a scoring
    function: an experiment an agent starts is scored only by what is
-   registered here (the wiki benchmark sets' checkers and fixtures,
-   `dvergr.catalog`; the workflow completion check, `dvergr.agent.workflow`),
-   and one naming anything else is refused before any Run starts."
-  (:require [dvergr.agent.evaluation :as evaluation]
+   registered here (the data checks, `expect-evaluator`; the wiki benchmark
+   sets' checkers and fixtures, `dvergr.catalog`; the workflow completion
+   check, `dvergr.agent.workflow`), and one naming anything else is refused
+   before any Run starts."
+  (:require [dvergr.agent.checks :as checks]
+            [dvergr.agent.evaluation :as evaluation]
             [dvergr.agent.invocations :as invocations]))
 
 (defonce ^:private registry (atom {:evaluators {} :world-setups {}}))
@@ -26,6 +28,21 @@
   setup)
 
 (defn evaluator [ref] (get-in @registry [:evaluators ref]))
+
+(def expect-evaluator
+  "`{:id :checks/expect :version 1}`: scores a Run by its EnvironmentDef's
+   `:expect`, a check written as data (`dvergr.agent.checks`), applied to the
+   Run's value (`:run/value`). Reward 1.0 when the Run completed and the check
+   holds, else 0.0; `:checks` names every clause. Registered here, so offered
+   wherever the host catalog is; an explicit capability scope offers it only
+   when it names it."
+  (evaluation/make-evaluator
+   {:id checks/verifier-id :version 1
+    :observe (fn [{:keys [default]}] default)
+    :verify (fn [environment evidence]
+              (checks/verify (:environment/expect environment) evidence))}))
+
+(register-evaluator! expect-evaluator)
 
 (defn offered
   "The refs on offer. An explicit host capability scope replaces (never

@@ -466,6 +466,17 @@ around 40, and every definition costs context in every session.
   selection of the evaluation calling it (`dvergr.mcp.repl/*caller*`), never for whoever
   defined it, and is refused outside an evaluation (a later step of a Spin, another thread). `room-delete` and
   `room-purge` refuse the room the REPL runs in. An agent's own sandbox gets none of this.
+- **The REPL describes itself.** As in a Clojure REPL, `user` has `doc`, `dir`, `apropos`,
+  `find-doc`, `source` and `pst` (from `clojure.repl`, answering about this sandbox), and
+  `(help)` names the main namespaces the session has (`dvergr.agent`, `dvergr.room`, `infer`
+  when inference is installed, `dvergr.ops`) with a first call for each:
+  `(dir dvergr.agent)`, `(doc dvergr.agent/hire!)`. A definition of your own named `help` or
+  `doc` replaces it.
+- **Sandbox extensions for the REPL.** A session has the room sandbox. The daemon config's
+  `:mcp {:sandbox #{:foerster/inference}}` adds those sandbox extensions
+  (`dvergr.sandbox.extensions`) to every MCP session, e.g. `infer/` for probabilistic
+  inference over Runs and designs; an id the registry does not know fails the evaluation
+  naming it. Without `:sandbox` a session has none.
 - REPL definitions live in the daemon's memory: they do not survive a daemon restart. Keep
   lasting code in the room's workspace.
 

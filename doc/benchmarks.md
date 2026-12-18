@@ -9,9 +9,15 @@ Attempts and Scorecards remain in the control room. This is the same evaluator
 used by host-started benchmarks, not a separate agent orchestration engine.
 
 `(agent/offered)` lists the verifier and fixture references the host offers.
+The default catalog includes `{:id :checks/expect :version 1}`, which scores a
+Run's value against the environment's `:expect`, a check written as data
+(`{:equals v}`, `{:in #{…}}`, `{:matches "regex"}`, `{:keys {k check}}`,
+`{:all […]}`, `{:any […]}`, `{:not check}`; [agent-programs.md](agent-programs.md#checks-as-data)):
+with it, a room writes a benchmark for its own cases without host code.
 The host may supply `:experiment-capabilities` to a Run: that scope replaces the
 global catalog, including when empty, and follows recursive hiring and child
-experiments. Only its portable references enter input identity; verifier
+experiments; it offers `:checks/expect` when it names it
+(`dvergr.agent.evaluators/expect-evaluator`). Only its portable references enter input identity; verifier
 functions and authority never enter agent-authored definitions. Writing a test
 or checker does not register it as a trusted verifier.
 

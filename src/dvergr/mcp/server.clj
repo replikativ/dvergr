@@ -154,12 +154,19 @@
       (update :required #(vec (distinct (conj (vec %) "room"))))
       strict-schema))
 
+(defn- session-opts
+  "Working-context options of an MCP session on `dmn`: the sandbox extensions
+   its config names (`repl/session-sandbox`), none when it names none."
+  [dmn]
+  (if-let [sandbox (repl/session-sandbox dmn)] {:sandbox sandbox} {}))
+
 (defn- run-coding-tool
   "Run registry tool `tname` in `room` for `principal`, authorized first (its
    action on the room: `tools/authz-request`; `clojure_eval` is `:admin`).
    `clojure_eval` runs in the REPL session of the connection's `selection`
    and principal, which gets the ops that selection shows as the `dvergr.ops`
-   namespace (`dvergr.mcp.repl`)."
+   namespace (`dvergr.mcp.repl`), and the sandbox extensions the daemon's
+   MCP config names (`session-opts`)."
   [dmn principal selection room tname input]
   (let [execute      tools/execute
         make-context tools/make-context
@@ -169,7 +176,8 @@
     (ops/check! dmn principal (authz-request tname nil input room))
     (let [cctx (ensure-ctx! room (cond repl? (repl/session-actor selection principal)
                                        (principal/local? principal) :mcp
-                                       :else (principal/actor principal)) {})
+                                       :else (principal/actor principal))
+                            (session-opts dmn))
           sci-ctx (cond-> (chat-context/sci-context-in cctx (:ctx room))
                     repl? (repl/install! dmn selection room))]
         ;; the REPL's dvergr.ops functions run for this caller, whoever defined them
@@ -190,7 +198,8 @@
                               (when (= "clojure_eval" tname)
                                 (str " The `dvergr.ops` namespace holds every op this connection may call, as"
                                      " functions taking one map: (dvergr.ops/room-list {}),"
-                                     " (dvergr.ops/job-status {:job id}); (dir dvergr.ops) lists them.")))
+                                     " (dvergr.ops/job-status {:job id}); (dir dvergr.ops) lists them,"
+                                     " (doc dvergr.ops/job-status) explains one, (help) names the main namespaces.")))
             :inputSchema (with-room-param (:parameters tdef))
             :annotations annotations
             :dvergr/toolset (surface/tool-toolset tname nil true)
@@ -248,7 +257,7 @@
         eval-string* sci/eval-string*
         authz-request tools/authz-request]
     (ops/check! dmn principal (authz-request "repl_describe" nil {} room))
-    (let [cctx (ensure-ctx! room (repl/session-actor selection principal) {})
+    (let [cctx (ensure-ctx! room (repl/session-actor selection principal) (session-opts dmn))
           sci-ctx (repl/install! (chat-context/sci-context-in cctx (:ctx room)) dmn selection room)]
         ;; the call is evaluated in SCI too: all-ns needs its context
       (eval-string* sci-ctx (str "(" describe-form " " (pr-str query) ")")))))

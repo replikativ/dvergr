@@ -5,16 +5,17 @@
    code. It never embeds the verifier function, a live world, or a Run handle.
    The content ID identifies this exact definition; individual attempts retain
    fresh Run identities."
-  (:require [dvergr.agent.roster :as roster]
+  (:require [dvergr.agent.checks :as checks]
+            [dvergr.agent.roster :as roster]
             [hasch.core :as hasch]
             [yggdrasil.protocols :as ygg]))
 
 (def ^:private allowed-keys
-  #{:id :version :task :verifier :limits :world :metadata})
+  #{:id :version :task :verifier :expect :limits :world :metadata})
 
 (def ^:private definition-keys
   #{:environment/id :environment/version :environment/task
-    :environment/verifier :environment/limits :environment/world
+    :environment/verifier :environment/expect :environment/limits :environment/world
     :environment/metadata :environment/content-id})
 
 (def ^:private required-definition-keys
@@ -118,7 +119,7 @@
    execution policy it names: a definition read back is checked against it
    (`validate-environment`), so a persisted one keeps its exact data and
    content ID when today's policy no longer admits it."
-  [{:keys [id version task verifier limits world metadata]
+  [{:keys [id version task verifier expect limits world metadata]
     :or {version 1 limits {} world {}}
     :as opts}]
   (when-let [unknown (seq (remove allowed-keys (keys opts)))]
@@ -151,16 +152,33 @@
     (when (and metadata (not (map? metadata)))
       (invalid! "Environment :metadata must be a map"
                 ::invalid-metadata {:metadata metadata}))
-    (let [definition (cond-> {:environment/id id
-                              :environment/version version
-                              :environment/task task
-                              :environment/verifier (verifier-ref! verifier)
-                              :environment/limits limits
-                              :environment/world world}
-                       metadata (assoc :environment/metadata metadata))]
-      (assoc definition
-             :environment/content-id
-             (hasch/uuid [:dvergr/environment-definition definition])))))
+    (let [verifier (verifier-ref! verifier)
+          checks? (= checks/verifier-id (:verifier/id verifier))]
+      ;; `:expect` is what the `:checks/expect` verifier applies, and only it:
+      ;; a check another verifier would ignore is refused, as is that verifier
+      ;; without one
+      (cond
+        (and checks? (not (contains? opts :expect)))
+        (invalid! "The :checks/expect verifier needs the environment's :expect check"
+                  ::missing-expect {:environment/id id})
+
+        (and (contains? opts :expect) (not checks?))
+        (invalid! (str "Environment :expect is applied by the :checks/expect verifier, not "
+                       (:verifier/id verifier))
+                  ::expect-without-checks {:verifier (:verifier/id verifier)})
+
+        checks? (checks/validate! expect))
+      (let [definition (cond-> {:environment/id id
+                                :environment/version version
+                                :environment/task task
+                                :environment/verifier verifier
+                                :environment/limits limits
+                                :environment/world world}
+                         checks? (assoc :environment/expect expect)
+                         metadata (assoc :environment/metadata metadata))]
+        (assoc definition
+               :environment/content-id
+               (hasch/uuid [:dvergr/environment-definition definition]))))))
 
 (defn refuse-retired-limits!
   "Refuse `limits` naming a retired limit: `:on-timeout`, now `:on-limit`
@@ -176,7 +194,10 @@
 
    Required options are keyword `:id`, portable `:task`, and `:verifier` as
    `{:id keyword :version positive-int}`. Optional `:basis` identifies immutable
-   verifier source. `:limits`, `:world`, and `:metadata` are portable policy
+   verifier source. `:expect`, a check as data (`dvergr.agent.checks`), goes
+   with the `:checks/expect` verifier, which needs it: it is validated here,
+   is part of the content ID, and never reaches the candidate (its Run is
+   given `:task`). `:limits`, `:world`, and `:metadata` are portable policy
    data interpreted by the runner; a retired limit is refused
    (`refuse-retired-limits!`)."
   [opts]
@@ -216,6 +237,8 @@
                                   (assoc :basis (:verifier/basis verifier)))
                       :limits (:environment/limits environment)
                       :world (:environment/world environment)}
+               (contains? environment :environment/expect)
+               (assoc :expect (:environment/expect environment))
                (contains? environment :environment/metadata)
                (assoc :metadata (:environment/metadata environment)))]
     (when-not (= environment (environment-definition spec))

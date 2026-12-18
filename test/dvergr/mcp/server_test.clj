@@ -3,7 +3,8 @@
    `dvergr.tools` registry for coding tools). These check the derivation and the
    JSON-RPC protocol shape in-process (no live daemon, no network). Live tool/
    resource round-trips against a running daemon are exercised from the REPL."
-  (:require [clojure.test :refer [deftest is testing]]
+  (:require [clojure.string :as str]
+            [clojure.test :refer [deftest is testing]]
             [dvergr.runtime.ctx :as runtime]
             [dvergr.agent.run :as run]
             [dvergr.discourse :as d]
@@ -468,3 +469,36 @@
         (let [r (call tool arguments)]
           (is (true? (:isError r)) (pr-str [tool arguments]))
           (is (re-find expected (str (text r))) (text r)))))))
+
+(defn- eval-in [c room code]
+  (let [resp (json-rpc/handle-message c {:jsonrpc "2.0" :id 9 :method "tools/call"
+                                         :params {:name "clojure_eval"
+                                                  :arguments {:room room :code code}}})]
+    (is (false? (get-in resp [:result :isError])) (pr-str resp))
+    (-> resp :result :content first :text)))
+
+(deftest the-room-repl-describes-itself-and-has-the-configured-extensions
+  (let [room (d/make-room {:ctx (runtime/world) :id :mcp-repl-help :store (memory/make)})]
+    (try
+      (rreg/register! room)
+      (testing "doc, dir and help, as in a Clojure REPL"
+        (with-redefs [server/current-daemon (fn [] {:execution-ctx (:ctx room)})]
+          (let [c (session)]
+            (is (re-find #"dvergr.agent/hire!" (eval-in c "mcp-repl-help" "(doc dvergr.agent/hire!)")))
+            (is (re-find #"dvergr.agent/hire!" (eval-in c "mcp-repl-help" "(require '[dvergr.agent :as agent]) (doc agent/hire!)")))
+            (is (re-find #"run-experiment!" (eval-in c "mcp-repl-help" "(dir dvergr.agent)")))
+            (is (re-find #"room-list" (eval-in c "mcp-repl-help" "(dir dvergr.ops)")))
+            (let [help (eval-in c "mcp-repl-help" "(help)")]
+              (is (every? #(str/includes? help %) ["dvergr.agent" "dvergr.room" "dvergr.ops"]))
+              (is (not (str/includes? help "infer —")) "inference only where it is installed"))
+            (is (= "=> false" (eval-in c "mcp-repl-help" "(some? (find-ns 'infer))")))
+            (is (= "=> :mine" (eval-in c "mcp-repl-help" "(defn help [] :mine) (help)"))
+                "a definition of one's own replaces it"))))
+      (testing "the daemon's MCP config adds sandbox extensions to a session"
+        (with-redefs [server/current-daemon (fn [] {:execution-ctx (:ctx room)
+                                                    :config {:mcp {:sandbox #{:foerster/inference}}}})]
+          (let [c (session {:dvergr/profile "code"})]
+            (is (= "=> true" (eval-in c "mcp-repl-help" "(some? (resolve 'infer/run))")))
+            (is (str/includes? (eval-in c "mcp-repl-help" "(help)") "infer —")))))
+      (finally
+        (d/close-room! room)))))

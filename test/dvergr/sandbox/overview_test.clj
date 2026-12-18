@@ -23,3 +23,20 @@
           (is (not (some #(= "clojure.core" (:ns %)) data)) "stock clojure nss hidden")
           (is (string? (sandbox/ns-overview-md sci-ctx))))
         (finally (spindel/release-world! ec))))))
+
+(deftest user-has-the-repl-tools-and-keeps-its-own-definitions
+  (let [ec      (runtime/world)
+        sci-ctx (sandbox/fork-for-session ec)
+        ev      #(:value (sandbox/eval-code sci-ctx %))]
+    (try
+      (spindel/with-world ec
+        (sandbox/setup-agent-namespaces! sci-ctx ec)
+        (is (re-find #"dvergr.agent/hire!" (ev "(doc dvergr.agent/hire!)")) "doc, as in a Clojure REPL")
+        (is (re-find #"run-experiment!" (ev "(dir dvergr.agent)")))
+        (is (re-find #"dvergr.agent" (ev "(help)")))
+        (is (= [] (:vars (sandbox/sandbox-status sci-ctx))) "the tools are not the session's own defs")
+        (ev "(defn help [] :mine)")
+        (sandbox/setup-agent-namespaces! sci-ctx ec)
+        (is (= :mine (ev "(help)")) "a rebind keeps a definition of one's own")
+        (is (= ["help"] (:vars (sandbox/sandbox-status sci-ctx)))))
+      (finally (spindel/release-world! ec)))))

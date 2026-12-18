@@ -1160,6 +1160,53 @@
        "researching, and save findings with `knowledge_add` so they persist past "
        "this session (sandbox `(defn …)` do not)."))
 
+(def ^:private main-namespaces
+  "The namespaces `help` names first, when the session has them, with how to
+   start: [ns purpose example]."
+  [["dvergr.agent" "agents, Runs and experiments (rosters, hire!, environments, run-experiment!)"
+    "(require '[dvergr.agent :as agent]) (agent/offered)"]
+   ["dvergr.room" "this room: its databases, knowledge base, forks, posts"
+    "(dvergr.room/databases)"]
+   ["infer" "probabilistic inference (the :foerster/inference extension)"
+    "(dir infer)"]
+   ["dvergr.ops" "every op this MCP connection may call, one function per op"
+    "(dvergr.ops/room-list {})"]])
+
+(defn help-md
+  "Where to start in this session: the main namespaces it has (`main-namespaces`,
+   read from the live context, so `dvergr.ops` shows once an MCP connection
+   installed it) and the discovery tools."
+  [sci-ctx]
+  (let [present (set (map str (keys (:namespaces @(:env sci-ctx)))))]
+    (str "Main namespaces here:\n"
+         (str/join "\n" (for [[n purpose eg] main-namespaces :when (present n)]
+                          (str "  " n " — " purpose "\n      e.g. " eg)))
+         "\n\nDiscover: (dir dvergr.agent)  (doc dvergr.agent/hire!)  (apropos \"experiment\")"
+         "  (find-doc \"verifier\")  (sandbox/doc 'dvergr.agent)  (sandbox/overview) for every namespace.")))
+
+(def ^:private repl-shortcuts
+  "What `user` has at hand, as in a Clojure REPL: the `clojure.repl` tools and
+   `help`, by the namespace that defines each."
+  {'doc 'clojure.repl 'dir 'clojure.repl 'apropos 'clojure.repl 'find-doc 'clojure.repl
+   'source 'clojure.repl 'pst 'clojure.repl 'help 'sandbox})
+
+(defn- shortcut? [v]
+  (boolean (::shortcut (meta (if (instance? clojure.lang.IDeref v) @v v)))))
+
+(defn- add-repl-shortcuts!
+  "Put `repl-shortcuts` into `user`: `(doc agent/hire!)`, `(dir dvergr.agent)`,
+   `(help)`. Interned rather than referred, so code that defines its own `help`
+   or `doc` replaces them instead of failing, and a later rebind of the
+   context (which runs this again) keeps that definition."
+  [sci-ctx]
+  (let [nss (:namespaces @(:env sci-ctx))]
+    (sci/add-namespace! sci-ctx 'user
+                        (into {} (for [[sym from] repl-shortcuts
+                                       :let [v (get-in nss [from sym])
+                                             current (get-in nss ['user sym])]
+                                       :when (and v (or (nil? current) (shortcut? current)))]
+                                   [sym (vary-meta v assoc ::shortcut true)])))))
+
 (defn- add-reflection-ns!
   "Expose `sandbox/*` introspection INSIDE the sandbox so a code-first agent can
    discover what's available at runtime (the closure reads the live ctx env, so
@@ -1169,12 +1216,12 @@
                       (ns-doc/with-docs
                         {'namespaces (fn [] (ns-overview-data sci-ctx))
                          'overview   (fn [] (ns-overview-md sci-ctx))
-                         'help       (fn [] (ns-overview-md sci-ctx))
+                         'help       (fn [] (help-md sci-ctx))
                          'doc        (fn [ns-name] (ns-doc-md sci-ctx ns-name))}
                         '{namespaces [([]) "What is loaded, as DATA: a seq of {:ns \"dvergr.room\" :fns [\"kb-search\" …]}. Derived from the live context, so it never drifts from what was actually injected."
                                       [:=> [:cat] [:sequential [:map [:ns :string] [:fns [:vector :string]] [:sigs {:optional true} [:map-of :string [:map [:arglists {:optional true} :any] [:doc {:optional true} :string] [:schema {:optional true} :any]]]]]]]]
                           overview   [([]) "The same inventory as readable markdown — what each namespace is for plus one real call. Start here when you do not know what you can do." [:=> [:cat] :string]]
-                          help       [([]) "Alias for `overview`." [:=> [:cat] :string]]
+                          help       [([]) "Where to start: the main namespaces this session has (dvergr.agent, dvergr.room, infer, dvergr.ops) and the discovery tools. Also `(help)`." [:=> [:cat] :string]]
                           doc        [([ns-name]) "Markdown for ONE namespace: its purpose, an example, and its fns with signatures — e.g. (sandbox/doc 'dvergr.room). For a single fn use (clojure.repl/doc dvergr.room/kb-search)." [:=> [:cat [:or :symbol :string]] :string]]})))
 
 (defn lock-interop!
@@ -1387,6 +1434,7 @@
     ;; Self-reflection LAST, so (sandbox/overview) sees every ns injected above.
     (ns-malli/add-malli-ns! sci-ctx)
     (add-reflection-ns! sci-ctx)
+    (add-repl-shortcuts! sci-ctx)
     ;; SECURITY, last of all: lock JVM interop to the class allowlist.
     (lock-interop! sci-ctx)
     audit-log))
@@ -1489,7 +1537,10 @@
    Pure inspection — does not mutate the sandbox. nil sci-ctx → nil."
   [sci-ctx]
   (when sci-ctx
-    {:vars       (try (->> (ns-publics-in-sci sci-ctx 'user) keys (map str) sort vec)
+    {:vars       (try (->> (ns-publics-in-sci sci-ctx 'user)
+                           ;; the REPL tools `user` starts with are not its defs
+                           (remove (comp shortcut? val))
+                           (map (comp str key)) sort vec)
                       (catch Throwable _ []))
      :namespaces (try (->> (ns-overview-data sci-ctx) (map :ns) (remove #{"user"}) sort vec)
                       (catch Throwable _ []))
