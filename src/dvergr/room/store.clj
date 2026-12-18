@@ -192,6 +192,20 @@
   (-resource-receipt [this transfer-id]
     "Return the durable transfer receipt, or nil."))
 
+(defprotocol PFundingChain
+  "Draws on demand into a closable wallet from the wallets of its funding
+   chain (`dvergr.resource/allocate-run!` `:draw-from`). Implemented by a
+   store whose ledger carries the seal predicate: a draw is returned to its
+   source at the destination's seal (`dvergr.resource.seal`)."
+  (-draw-resources! [this spec]
+    "Commit a `:grant` transfer spec (`:id :source :destination :resources`)
+     marked as a draw, in one transaction. Replay as
+     `-transfer-resources!`; a replayed id that is not a draw is an
+     idempotency conflict.")
+  (-funding-chain [this wallet]
+    "The funding chain recorded with wallet uuid `wallet` when it was opened
+     (a vector of wallet uuids), or nil."))
+
 (defprotocol PWalletSeal
   "The ledger's wallet seal (`dvergr.resource.seal`): the authority on
    whether a closable wallet ended. Implemented by a store whose ledger

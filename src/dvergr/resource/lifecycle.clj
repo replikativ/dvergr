@@ -30,7 +30,10 @@
 ;;
 ;; - `:owner`, from the wallet's opening until its owner ends (a Run's
 ;;   finish, a fork world's completion);
-;; - `:funding`, while the call that funds it may still commit;
+;; - `:funding`, while the call that funds it may still commit (a pool's
+;;   host funding and returns too, `dvergr.resource/fund-pool!`);
+;; - `:draw`, on the source of one draw on demand while it is submitted
+;;   (`dvergr.resource/top-up!`): a closing source is passed over;
 ;; - `:child`, on the wallet a child refunds to, until the child is sealed;
 ;; - `:dispatch`, on a dispatch record's payer, until the record settles;
 ;; - `:admission`, on the payer of an admission no dispatch record covers;

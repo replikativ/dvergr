@@ -34,6 +34,13 @@
 ;; holds microdollars only is not governed: its spend is charged after each
 ;; call (`resource/charge-spend!`), as before.
 ;;
+;; A money-governed Run with a funding chain (`:draw-from`) tops its wallet
+;; up before a reservation it cannot cover: the shortfall is drawn whole from
+;; the first wallet of the chain that covers it (`resource/top-up!`), under
+;; the wallet's lock, so the Run's reservations in this process neither
+;; overdraw nor take each other's draws. When no wallet of the chain covers
+;; it, the dispatch is refused before egress (`::insufficient-funds`).
+;;
 ;; - a definitive refusal (an HTTP error status, or refused before it left)
 ;;   is returned whole at once, so the next attempt can reserve;
 ;; - the answer, when the provider reported its final usage, consumes that
@@ -243,6 +250,49 @@
          (throw (ex-info "Model dispatch wallet requires reconciliation"
                          {:type ::dispatch-accounting-failed :phase :open-wallet :wallet (:id spec)} error)))))
 
+(def reserve-attempts
+  "How often a reservation of a Run with a funding chain is drawn for and
+   tried: a reservation refused after its draw (another writer, a child's
+   grant, took from the wallet meanwhile) draws again."
+  3)
+
+(defn- funding-chain
+  "The funding chain a reservation from `payer` draws on: the scope's, when
+   `payer` is the scope Run's own wallet."
+  [payer]
+  (let [{:keys [run-id draw-from]} resource/*model-scope*]
+    (when (and (seq draw-from) run-id (= (:wallet payer) (resource/run-wallet-id run-id)))
+      draw-from)))
+
+(defn- reserve-drawing!
+  "Submit dispatch `id`'s reservation of `amount` from `payer`'s wallet,
+   first drawing what the wallet lacks from `chain` (`resource/top-up!`),
+   under the wallet's lock (`resource/wallet-lock`). Refused before egress
+   (`::insufficient-funds`, with the bound and the chain) when no wallet of
+   the chain covers the shortfall, or the reservation is refused
+   `reserve-attempts` times; its record then counts as refused, so its
+   settlement submits nothing."
+  [id {:keys [room wallet run-id] :as payer} amount chain]
+  (let [refuse! (fn [cause]
+                  (update-dispatch! id assoc :reserve-command-state :refused)
+                  (throw (ex-info "No wallet of the Run's funding chain covers the dispatch's bound"
+                                  {:type ::insufficient-funds :bound amount :draw-from chain
+                                   :wallet wallet :run/id run-id
+                                   :left (resource/wallet-microdollars room wallet)}
+                                  cause)))]
+    (locking (resource/wallet-lock wallet)
+      (loop [attempt 0]
+        (let [draws (resource/top-up! room wallet amount chain [id attempt])]
+          (when-not draws (refuse! nil))
+          (when (seq draws) (update-dispatch! id update :draws (fnil into []) draws))
+          (when-let [error (try (submit-dispatch-command! id :reserve-command payer) nil
+                                (catch clojure.lang.ExceptionInfo e e))]
+            (cond
+              (not= :refused (:reserve-command-state (dispatch-record id))) (throw error)
+              (< (inc attempt) reserve-attempts)
+              (do (update-dispatch! id dissoc :reserve-command-state) (recur (inc attempt)))
+              :else (refuse! error))))))))
+
 (defn- reserve!
   "Publish reservation identity BEFORE either wallet creation or transfer."
   [{:keys [room wallet] :as payer} amount payers]
@@ -257,7 +307,9 @@
     (open-dispatch-wallet! room
                            {:id reservation :purpose :reservation :name (str "dispatch " id)
                             :refund-to wallet})
-    (submit-dispatch-command! id :reserve-command payer)
+    (if-let [chain (funding-chain payer)]
+      (reserve-drawing! id payer amount chain)
+      (submit-dispatch-command! id :reserve-command payer))
     (dispatch-record id)))
 
 (defn- dispatch-payer
@@ -276,7 +328,9 @@
   "Begin one governed dispatch before any ledger submission or HTTP entry.
    Zero-price and admission-only calls retain their admission identity too.
    A money-governed scope (`:money-governed?`) always has a payer, so its
-   dispatch needs a bound (`::unbounded-dispatch`)."
+   dispatch needs a bound (`::unbounded-dispatch`). With a funding chain
+   (`:draw-from`) what the Run's wallet lacks for the bound is drawn first
+   (`resource/top-up!`), or the dispatch is refused (`::insufficient-funds`)."
   []
   (resource/require-model-scope!)
   (when resource/*model-scope*
@@ -492,7 +546,7 @@
        :usage-consumption (if (empty? calls) :settled :pending)
        :calls (mapv (fn [[id {:keys [phase dispatches error]}]]
                       {:id id :phase phase :error-class (some-> error class .getName)
-                       :dispatches (mapv #(select-keys % [:id :wallet :amount :status :egress-entered?
+                       :dispatches (mapv #(select-keys % [:id :wallet :amount :draws :status :egress-entered?
                                                           :reserve-command-state :admission-command-state
                                                           :settle-command-state :release-command-state
                                                           :forfeit-command-state :excess-state :settled?]) @dispatches)}) calls)})))
