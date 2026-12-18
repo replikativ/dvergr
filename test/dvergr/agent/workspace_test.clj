@@ -218,7 +218,9 @@
                   (program/hire-in! r r (team {:kind :scripted :delay-ms 1000 :reply :ok}) :worker
                                     {:task 1 :from :operator :workspace (:workspace/id w)}
                                     {:operations #{:a}}))]
-          (is (loop [n 0] (or (seq @derived) (when (< n 200) (Thread/sleep 10) (recur (inc n))))))
+          ;; the table is derived, then installed on the Run's world: wait for both
+          (is (loop [n 0] (or (some-> (first @derived) :world installed)
+                              (when (< n 200) (Thread/sleep 10) (recur (inc n))))))
           (let [{:keys [world initiator actor]} (first @derived)]
             (is (= [:operator :worker] [initiator actor]))
             (is (= #{:a} (installed world)))

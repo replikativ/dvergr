@@ -2326,3 +2326,73 @@
    (attempt-governance/govern! conn)
    (resource-ledger/govern! conn)
    (->DatahikeStore conn artifacts)))
+
+(def ^:private store-protocols
+  "Every protocol a DatahikeStore implements, so a `lazy` store satisfies the
+   same ones."
+  '[store/PMessageSnapshot store/PRoomStore store/PRunCheckpointStore store/PMessageBatchStore
+    store/PAttemptStore store/PBoundedAttemptStore store/PScorecardStore store/PBoundedScorecardStore
+    store/PAttentionStore store/PResourceStore store/PResourceReadView store/PFundingChain
+    store/PWalletSeal store/PReviewStore])
+
+(defmacro ^:private deflazy-store [type-name]
+  `(deftype ~type-name [~'resolved ~'run-store ~'listeners]
+     store/PFactFeed
+     ;; an unresolved store records no changes: its listeners attach when it
+     ;; resolves (`lazy`)
+     (~'-listen! [_# k# f#]
+       (when-not (locking ~'listeners
+                   (when (map? @~'listeners) (swap! ~'listeners assoc k# f#) true))
+         (store/-listen! (force ~'resolved) k# f#))
+       nil)
+     (~'-unlisten! [_# k#]
+       (when-not (locking ~'listeners
+                   (when (map? @~'listeners) (swap! ~'listeners dissoc k#) true))
+         (store/-unlisten! (force ~'resolved) k#))
+       nil)
+     clojure.lang.ILookup
+     (valAt [this# k#] (.valAt this# k# nil))
+     (valAt [_# k# not-found#]
+       (if (= k# ::run-store)
+         (or ~'run-store not-found#)
+         (get (force ~'resolved) k# not-found#)))
+     ~@(mapcat
+        (fn [p]
+          (let [proto @(resolve p)]
+            (cons p
+                  (for [[_ {:keys [name arglists]}] (:sigs proto)
+                        arglist arglists
+                        :let [args (vec (repeatedly (dec (count arglist)) gensym))]]
+                    `(~name [_# ~@args]
+                            (~(symbol (namespace p) (str name)) (force ~'resolved) ~@args))))))
+        store-protocols)))
+
+(deflazy-store LazyDatahikeStore)
+
+(defn lazy
+  "A store that behaves as `(make-store)` and calls it on its first use: a
+   fork's own store whose connection branches the parent's database only when
+   the fork first reads or writes it. `run-store` as `with-run-store`; it is
+   read without resolving the store."
+  [make-store run-store]
+  (let [listeners (atom {})]
+    (->LazyDatahikeStore (delay (let [st (cond-> (make-store) run-store (with-run-store run-store))]
+                                  (locking listeners
+                                    (doseq [[k f] @listeners] (store/-listen! st k f))
+                                    (reset! listeners ::attached))
+                                  st))
+                         run-store
+                         listeners)))
+
+(defn resolved?
+  "Whether `store`'s connection exists: always for a DatahikeStore, for a
+   `lazy` store once something used it."
+  [store]
+  (if (instance? LazyDatahikeStore store)
+    (realized? (.-resolved ^LazyDatahikeStore store))
+    (some? store)))
+
+(defn datahike-store?
+  "Whether `store` is a Datahike room store (`make` or `lazy`)."
+  [store]
+  (or (instance? DatahikeStore store) (instance? LazyDatahikeStore store)))

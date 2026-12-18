@@ -15,7 +15,10 @@ into forked worlds, which can hire further. Evaluation should be the same
 kind of thing: something an agent does, at any depth, in a further nested
 world. It is partly that: the generic machinery scores every benchmark, and
 an agent can start an experiment (`dvergr.agent/run-experiment!` in the
-sandbox), against exact verifiers and setups the host offers. Funded LLM
+sandbox), against exact verifiers and setups the host offers, or certify one
+candidate on one environment as a task (`dvergr.agent/evaluate`), which a
+body awaits like any other: an inference particle or a search step scores
+its candidate this way, in a fork it discards. Funded LLM
 candidates require explicit aggregate money/dispatch grants and narrowed
 provider, tool and sandbox authority; source definitions do not self-admit a
 verifier.
@@ -607,7 +610,9 @@ Refactor first. Each step keeps the suite green.
    under the calling Run, against host-offered verifiers/setups, with explicit
    funding for native LLM candidates and inherited delegation bounds. Pinned
    SCI programs are admitted explicitly; arbitrary host-function candidates
-   remain distinct from portable source programs.
+   remain distinct from portable source programs. `evaluate` certifies one
+   unfunded candidate on one environment as a task (per-room permits bound
+   how many run at once).
 3. **Run-level snapshot and branch** in `dvergr.agent.world`, replacing
    tau2's. The seam exists: `hire-prepared-in!` already separates the control
    Room from the world parent, so a branch is an evaluation whose world

@@ -348,8 +348,10 @@
          (is (= mine (current)) "the predecessor's end drops nothing of the replacement's")))
      (testing "a stuck room's records go when its world completes, before any unregister"
        (let [room (make! (keyword (str "stuck-records-" (random-uuid))))
+             ;; the transcript fold starts when a frontend first asks for it
+             _ (msgs/messages-signal room)
              gate (CountDownLatch. 1) entered (promise) interrupted (promise)]
-         (is (every? some? (vals (host-records (:id room)))) "registration made them")
+         (is (every? some? (vals (host-records (:id room)))) "registration and the transcript request made them")
          (discourse/on-each-message room (fn [_] (deliver entered true) (await-uninterruptibly! gate interrupted)))
          (discourse/post! room (discourse/message :human nil "block" nil))
          (is (true? (deref entered 3000 ::timeout)))

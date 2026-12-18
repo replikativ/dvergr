@@ -141,11 +141,11 @@
   (let [{:keys [room] :as ledger} (ledger-room 1)]
     (try
       (let [fork (d/fork-room room {:isolation :ctx})]
+        (is (nil? (row fork)) "a fork that holds nothing durable has no row")
+        (write-kb! fork "in the fork")
         (is (= :open (:status (row fork))))
         (is (= {:room (:id fork) :parent-room (:id room) :origin-slug (:slug room)}
                (select-keys (row fork) [:room :parent-room :origin-slug])))
-        (is (nil? (get-in (row fork) [:locators "room-kb-ledger" :branch])) "nothing branched yet")
-        (write-kb! fork "in the fork")
         (is (keyword? (get-in (row fork) [:locators "room-kb-ledger" :branch]))
             "the branch is journaled when the fork first resolves the store")
         (d/merge-room room fork)
@@ -382,7 +382,8 @@
       (is (nil? (d/close-room! room)))
       (is (= #{:discarded} (into #{} (map d/fork-status) forks)))
       (is (empty? (keep #(registry/lookup (:id %)) forks)))
-      (is (= #{:discarded} (into #{} (map (comp :status row)) forks)) "every fork row is terminal")
+      (is (= [:discarded nil :discarded] (mapv (comp :status row) forks))
+          "every fork that held something durable has a terminal row; one that held nothing has none")
       (sealed! room live)
       (is (= 5M (room-usd room)) "the wallets returned")
       (is (= [true true true true] (mapv #(spindel/await-complete % 10000 false) lineage))

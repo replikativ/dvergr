@@ -443,3 +443,51 @@
                 (is (every? #(= :discarded (:run/settlement-status %))
                             (remove #(= :experiment (:run/kind %)) runs))))))))
       (finally (deliver release true) (discourse/close-room! room)))))
+
+(deftest evaluate-certifies-one-candidate-as-a-task
+  (let [room (discourse/make-room {:id :sci-evaluate-test :ctx (rctx/world) :store (memory/make)})
+        scorer (evaluation/make-evaluator
+                {:id :sci/exact :version 1
+                 :observe (fn [{:keys [default]}] default)
+                 :verify (fn [environment evidence]
+                           (let [exact? (= (:environment/task environment) (:result evidence))]
+                             {:checks {:exact? exact?} :reward (if exact? 1.0 0.0)}))})
+        code (definition
+               "(require '[dvergr.agent :as agent] '[org.replikativ.spindel.core :as sp])
+                (defn main [_]
+                  (let [team (-> (agent/roster)
+                                 (agent/make-agent {:id :right :program {:kind :scripted :reply 42}})
+                                 (agent/make-agent {:id :wrong :program {:kind :scripted :reply 7}})
+                                 (agent/make-agent {:id :paid :tools #{} :sandbox #{} :model-policy {:provider :fireworks}
+                                                    :program {:kind :llm :max-model-steps 1}}))
+                        env (agent/environment {:id :sci/eval :task 42 :verifier {:id :sci/exact :version 1}
+                                                :world {:isolation :ctx :settlement :discard}})
+                        rs @(sp/task (sp/await-all (mapv #(agent/evaluate team (agent/lookup team %) env)
+                                                         [:right :wrong :right])))]
+                    {:results (mapv #(select-keys % [:reward :passed? :checks]) rs)
+                     :attempts (count (distinct (map :attempt rs)))
+                     :paid (let [funded (agent/environment {:id :sci/eval-funded :task 42
+                                                            :verifier {:id :sci/exact :version 1}
+                                                            :world {:isolation :ctx :settlement :discard
+                                                                    :resources {\"microUSD\" 1000000}}})]
+                             (try @(agent/evaluate team (agent/lookup team :paid) funded) :ran
+                                  (catch Exception e (:type (ex-data e)))))}))")]
+    (try
+      (spindel/with-world (:ctx room)
+        (registry/register! room)
+        (let [result @(program/hire-in! room room (team code) :coordinator
+                                        {:task :work :settlement :discard}
+                                        {:delegation-policy (-> policy
+                                                                (update :program-kinds conj :llm)
+                                                                (assoc :providers #{:fireworks}))
+                                         :experiment-capabilities {:evaluators {(evaluation/evaluator-ref scorer) scorer}
+                                                                   :world-setups {}}})]
+          (is (= :completed (:run/status result)) (pr-str (select-keys result [:run/error])))
+          (testing "each call is one certified Attempt; the calls run as tasks a body awaits together"
+            (is (= [1.0 0.0 1.0] (mapv :reward (get-in result [:run/value :results]))))
+            (is (= [{:exact? true} {:exact? false} {:exact? true}]
+                   (mapv :checks (get-in result [:run/value :results]))))
+            (is (= 3 (get-in result [:run/value :attempts]))))
+          (testing "a candidate that needs funding is refused: run-experiment! funds it"
+            (is (= :dvergr.agent.experiment-admission/refused (get-in result [:run/value :paid]))))))
+      (finally (discourse/close-room! room)))))

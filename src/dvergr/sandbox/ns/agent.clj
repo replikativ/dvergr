@@ -463,6 +463,19 @@
   (with-meta (fn [& args] (effects/perform! effects (apply effect-of args) #(apply f args)))
     (meta f)))
 
+(def ^:private evaluation-permit-count
+  "Evaluations of one Room in flight at once (`agent/evaluate`); the rest wait."
+  16)
+
+(defonce ^:private evaluation-permit-table (atom {}))
+
+(defn- evaluation-permits ^java.util.concurrent.Semaphore [room]
+  (or (get @evaluation-permit-table (:id room))
+      (get (swap! evaluation-permit-table
+                  #(cond-> % (not (contains? % (:id room)))
+                           (assoc (:id room) (java.util.concurrent.Semaphore. evaluation-permit-count true))))
+           (:id room))))
+
 (defn add-programming-ns!
   "Expose immutable AgentDefs and Run-backed hiring as `dvergr.agent` in SCI.
 
@@ -620,6 +633,47 @@
                  control-room (control-room! work-room)]
              (spindel/with-world (:ctx work-room)
                (start-experiment* control-room work-room roster experiment opts agent-program-ceiling)))))
+        evaluate-fn
+        (fn evaluate-fn [roster agent-def environment]
+          ;; one cell: the sub-experiment's admission checks (candidate within
+          ;; the ceiling, evaluator offered, discard settlement), then the
+          ;; evaluation as a task of the caller, so it may be awaited in a
+          ;; body or a particle and is cancelled with it. Evaluations of one
+          ;; Room wait for a permit (`evaluation-permits`): particles in
+          ;; forked worlds share the Room's host capacity.
+          (let [work-room (room!)
+                control-room (control-room! work-room)
+                definition (make-experiment* {:id :agent/evaluate
+                                              :dataset (make-dataset* {:id :agent/evaluate
+                                                                       :environments [environment]})
+                                              :candidates [agent-def]})
+                ;; with no funding opts the plan refuses a candidate that
+                ;; needs a grant (run-experiment! funds it)
+                {:keys [capabilities]}
+                ((load/resolve! 'dvergr.agent.experiment-admission/plan)
+                 roster definition {} agent-program-ceiling)
+                candidate (first (:experiment/candidates definition))
+                evaluator (get (:evaluators capabilities) (:environment/verifier environment))
+                opts (cond-> (assoc (select-keys agent-program-ceiling [:experiment-capabilities :delegation-policy])
+                                    :world-parent work-room)
+                       (:parent-run agent-program-ceiling) (assoc :parent-run (:parent-run agent-program-ceiling)))
+                ^java.util.concurrent.Semaphore permits (evaluation-permits control-room)
+                evaluate* (load/resolve! 'dvergr.agent.evaluation/evaluate)
+                passed?* (load/resolve! 'dvergr.agent.experiment/passed?)]
+            (spindel/task
+             (host/cancellable (.acquire permits))
+             (try
+               (let [{:keys [attempt] :as r}
+                     (spindel/await (spindel/with-world (:ctx work-room)
+                                      (evaluate* control-room roster (:candidate/agent candidate)
+                                                 environment evaluator opts)))
+                     receipt (:attempt/receipt attempt)]
+                 {:reward (:attempt/reward receipt)
+                  :passed? (passed?* receipt)
+                  :checks (:attempt/checks receipt)
+                  :attempt (:attempt/id attempt)
+                  :value (get-in r [:run/result :run/value])})
+               (finally (.release permits))))))
         invoke-experiment-fn
         (fn [ref roster opts]
           (let [work-room (room!)
@@ -753,6 +807,10 @@
                                            :result-of (constantly nil)
                                            :resource {:experiment (str (or (:id experiment) (:experiment/id experiment)))}})
                                 (host-only "dvergr.agent/run-experiment!" run-experiment-fn))
+        'evaluate     (gated effects (fn [_ agent-def & _]
+                                       {:effect :run/start :result-of (constantly nil)
+                                        :resource {:agent (str (:agent/id agent-def))}})
+                             evaluate-fn)
         'invoke-experiment! (gated effects (fn [ref & _]
                                              {:effect :run/start :result-of (constantly nil)
                                               :resource {:invocation ref}})
@@ -794,6 +852,7 @@
            experiment-ref [([experiment]) "Return the stable logical/version/content reference for one exact ExperimentDef. Running and trusted scoring remain host-owned capabilities."]
            room-id      [([]) "Return the live identity of the current Room/world. In an isolated fork this is the child Room, not its parent."]
            hire!        [([roster agent-ref opts]) "Durably start one owned AgentDef in the current Room: (dvergr.agent/hire! team :a {:task value :resources {\"microUSD\" 1000}}). Returns a RunHandle. The current Run remains responsible for the child even if the handle is ignored. opts: :task (required); :from (a keyword sender); :settlement (:automatic, :review or :discard); :resources, a MAP of resource coordinate → positive amount (e.g. {\"microUSD\" 1000}) split from the current Run/Room's conserved balance; :limits {:max-model-steps n :budget-dollars x}, which can only TIGHTEN the agent's own limits for this Run; :parent-run, the parent Run's uuid (defaults to the current Run and, when one is ambient, must equal it); :role, a keyword naming the part the child plays (:candidate, :judge, ...), which its spend is summed under (see `split`); :workspace, a workspace id or :default (the hired agent's default workspace in this Room, opened when it has none): the Run continues the agent's session and stores held there, and a completed Run moves the workspace forward (one Run at a time per workspace; settlement :automatic or :discard). Unknown keys are rejected."]
+           evaluate     [([roster agent-def environment]) "One certified evaluation of `agent-def` (an AgentDef of `roster`, as `lookup` returns it) on `environment`, in a fork of the current world that is discarded afterwards, verified by an offered verifier. Returns a task of {:reward n :passed? bool :checks map :attempt uuid :value v}; usable inside task/spin bodies (await-all over several runs them in parallel). Unfunded candidates only (scripted, sci, echo); run paid ones with run-experiment!. A room runs at most 16 evaluations at once; the rest wait."]
            run-experiment! [([roster experiment] [roster experiment opts]) "Run a child experiment in forks of the current world, using only offered verifiers/setups. Returns a task of {:job uuid :status keyword :scorecard ScorecardDef (when completed) :error string}. A hired parent owns it even when ignored; cancellation joins cleanup before returning resources. opts: :parallelism (default 1), :resources (explicit aggregate grant covering every candidate/case/repetition). Paid cells require funded per-cell native-provider grants; CLI/relay execution is not admitted. Verifier scope follows recursive hires; an empty scope offers nothing."]
            invoke-experiment! [([ref roster opts]) "Invoke one exact host-offered experiment with bounded candidate revisions. The host fixes dataset, evaluator, setup and clean origin; opts cannot confer authority. The offered handler determines the result. No global fallback; an ambient Run and exact offered invocation ref are required."]
            offered      [([]) "The verifier and world-setup refs this host offers to experiments: {:evaluators [ref ...] :world-setups [ref ...]}."]
@@ -827,6 +886,7 @@
           'experiment-ref  [:=> [:cat ExperimentDef] ExperimentRef]
           'room-id         [:=> [:cat] :keyword]
           'hire!           [:=> [:cat Roster AgentIdOrRef HireOpts] RunHandle]
+          'evaluate        [:=> [:cat Roster AgentDef EnvironmentDef] :any]
           'run-experiment! [:function [:=> [:cat Roster :map] :any] [:=> [:cat Roster :map :map] :any]]
           'invoke-experiment! [:=> [:cat :map Roster :map] :any]
           'offered         [:=> [:cat] :map]

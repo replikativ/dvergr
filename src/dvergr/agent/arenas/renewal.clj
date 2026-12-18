@@ -233,8 +233,7 @@
     :basis (:setup/basis setup-ref)
     :prepare
     (fn [{:keys [room]}]
-      (when-not (instance? dvergr.room.store.datahike.DatahikeStore
-                           (:store room))
+      (when-not (dvergr.room.store.datahike/datahike-store? (:store room))
         (throw (ex-info "Renewal arena requires a fork-local Datahike Room store"
                         {:type ::datahike-world-required
                          :room/id (:id room)})))

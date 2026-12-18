@@ -56,7 +56,8 @@
 
 (defn register-ns-injector!
   "Register an SCI namespace-injector `f` — `(fn [sci-ctx opts])`, opts =
-   {:room-id :room-conn :kb-conn :world-binding} — run for every agent sandbox after the
+   {:room-id :room-conn :kb-conn :world-binding} (`:room-conn` a connection or a delay of
+   one: `force` it; a fork's store branches when first used) — run for every agent sandbox after the
    built-in surface. Lets a consumer expose extra namespaces (a domain kernel)
    in `clojure_eval` without dvergr depending on it. A host closure which may
    survive a fork MUST call the zero-argument `:world-binding` resolver rather
@@ -1317,8 +1318,9 @@
         (fn []
           (geschichte/optional-workspace
            (runtime-ctx/selected-world spindel-ctx)))
-        workspace  (geschichte/optional-workspace spindel-ctx)
-        filesystem (when workspace (geschichte/filesystem workspace))]
+        ;; whether there is a workspace, without opening it: a fork branches
+        ;; its parent's workspace when the agent first uses it
+        workspace  (geschichte/workspace-available? spindel-ctx)]
     (spindel/with-world spindel-ctx
       ;; The agent's DATA lives in ITS room (fork-aware) — `*room*` = the room's own
       ;; datahike (messages store), `*kb*` = its knowledge base — never system-db.
@@ -1363,7 +1365,7 @@
       :world-binding binding-resolver})
     (ns-codec/add-codec-namespaces! sci-ctx)   ; cheshire.core / clojure.data.xml / dvergr.codec
     (ns-intake/add-intake-namespaces! sci-ctx boundary)
-    (ns-io/add-fs-ns!   sci-ctx :base-path base-path :filesystem filesystem
+    (ns-io/add-fs-ns!   sci-ctx :base-path base-path
                         :workspace-resolver (when workspace workspace-resolver)
                         :filesystem-resolver
                         (when workspace
@@ -1380,7 +1382,7 @@
                                               :muschel/denied true}))))
                         :effects boundary)
     ;; (proc folded into the muschel-backed babashka.process — add-bash-ns! in turn.clj)
-    (ns-io/add-git-ns!  sci-ctx :workspace workspace
+    (ns-io/add-git-ns!  sci-ctx
                         :workspace-resolver (when workspace workspace-resolver)
                         :effects boundary)
     (ns-kb/add-llm-ns!  sci-ctx agent-program-ceiling nil boundary)
@@ -1427,7 +1429,7 @@
     ;; expose their surface here without dvergr depending on them. Run before
     ;; reflection so overview sees them; a failing injector never breaks setup.
     (doseq [f (registered-ns-injectors)]
-      (try (f sci-ctx {:room-id room-id :room-conn (force room-conn) :kb-conn kb-conn
+      (try (f sci-ctx {:room-id room-id :room-conn room-conn :kb-conn kb-conn
                        :world-binding binding-resolver})
            (catch Throwable e
              (binding [*out* *err*] (println "ns-injector failed:" (.getMessage e))))))

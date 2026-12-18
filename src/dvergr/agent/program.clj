@@ -29,6 +29,7 @@
             [dvergr.agent.prompt :as prompt]
             [dvergr.agent.room-context :as room-context]
             [dvergr.room.run-traces :as run-traces]
+            [dvergr.room.store.datahike :as store-dh]
             [dvergr.room.speaker :as speaker]
             [dvergr.room.sci-speaker :as sci-speaker]
             [dvergr.agent.run :as run]
@@ -723,9 +724,15 @@
         ;; Storeless control rooms provide a scratch database for their work,
         ;; created when the Run first uses it (installing the chat schema
         ;; costs more than most Runs).
-        work-db (or (run-traces/connection work-room)
-                    (when-not (get-in control-room [:store :conn])
-                      (run-traces/scratch-connection work-room)))
+        ;; Resolved on first use, holding no Room or world: a session keeps
+        ;; what its Run's sandbox holds. With a system id the sandbox
+        ;; resolves `*room*` by room id in the world then selected (a fork
+        ;; branches its parent's database only then).
+        work-db (let [st (:store work-room)]
+                  (cond
+                    system-id nil
+                    (store-dh/datahike-store? st) (delay (:conn st))
+                    (not (get-in control-room [:store :conn])) (run-traces/scratch-connection work-room)))
         trace-db (run-traces/ensure-connection! control-room)
         ws (::workspace rc)
         chat-ctx (turn/new-working-ctx
@@ -737,7 +744,8 @@
                    :budget-dollars budget-dollars
                    :db-conn work-db
                    :trace-conn trace-db
-                   :kb-conn (when system-id (system-rooms/room-kb-conn (:ctx work-room) system-id))
+                   ;; with a room id the sandbox resolves `*kb*` when it is
+                   ;; used, in the world then selected
                    :room-id system-id
                    :room-runtime-id (:id work-room)
                    :room-incarnation (:incarnation work-room)
@@ -1675,7 +1683,8 @@
            {:result {:run/id id
                      :run/status :completed
                      :run/value value
-                     :run/output output}
+                     ;; plain data: the result crosses into sandboxes
+                     :run/output (into {} output)}
             :finish-opts {}})
 
          :failed

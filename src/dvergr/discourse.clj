@@ -2688,11 +2688,13 @@
     (let [conv-id (conversation-id room)
           origin-slug (or (:origin-slug @(:meta room)) (:slug room))
           ;; the fork's messages persist under the conversation of the fork
-          ;; chain's root, on the messages store branched in the child; its
-          ;; Runs are recorded in its control room's (`dvergr.room.evidence`)
+          ;; chain's root, on the messages store branched in the child when
+          ;; the fork first uses it; its Runs are recorded in its control
+          ;; room's (`dvergr.room.evidence`)
           run-store (evidence/store-of room)
-          fork-store (some-> (srooms/msgs-conn-for-slug child-world origin-slug) store-dh/make
-                             (cond-> (:conn run-store) (store-dh/with-run-store run-store)))
+          fork-store (when (srooms/holds-msgs-store? child-world origin-slug)
+                       (store-dh/lazy #(store-dh/make (srooms/msgs-conn-for-slug child-world origin-slug))
+                                      (when (store-dh/datahike-store? run-store) run-store)))
           _ (claim-room-world! child-world new-id)
           runtime-owner (room-scope/start! child-world)
           _ (vreset! owner runtime-owner)
