@@ -14,12 +14,16 @@
             [dvergr.resource :as resource]
             [dvergr.resource.dispatch :as dispatch]
             [dvergr.resource.lifecycle :as lifecycle]
+            [dvergr.resource.lifecycle-support :as support]
+            [dvergr.resource.recovery :as recovery]
             [dvergr.resource.seal :as seal]
             [dvergr.room.store :as store]
             [dvergr.room.store.datahike :as datahike-store]
             [dvergr.runtime.ctx :as rctx]
+            [kontor.gate :as gate]
             [kontor.resource.identity :as kontor])
   (:import [java.io IOException]
+           [java.util Date]
            [java.util.concurrent CountDownLatch TimeUnit]))
 
 (def ^:private minted 100000M)
@@ -365,7 +369,14 @@
         (is (= :sealed (:state (lifecycle/await-closed! room pool 10000))))
         (is (= (- minted 1000M) (md room (root room))) "the Run's return reached the pool before its seal")))))
 
-(deftest boot-recovery-returns-draws-in-reverse-order
+(defn- restart!
+  "A crash and a restart: this process's custody is gone, and the ledger's
+   next admission runs its cold-start recovery (`seal/recover!`)."
+  [room]
+  (support/restart!)
+  (recovery/ensure-ledger-recovered! room))
+
+(deftest boot-recovery-returns-draws-in-reverse-order-to-the-open-pool
   (with-room
     (fn [room conn runs]
       (let [pool (pool! room runs 3000M)
@@ -373,18 +384,94 @@
         (in-run room run-id
                 (fn []
                   (dispatch! 3000M 0M (fn [_] {:status 200}))
-                  (dispatch! 5000M 0M (fn [_] {:status 200}))))
-        (is (= [0M 5000M] [(md room pool) (md room run-id)]) "the second dispatch drew 2000 from the root")
-        (let [plan (seal/recovery-plan @conn (root room))
-              order (mapv first (:seal plan))]
-          (is (< (.indexOf order run-id) (.indexOf order pool)) "the pool seals after the Run that drew from it"))
-        ;; what a restart's barrier does with the wallets the process left open
-        (seal/recover! conn {:default-root (root room) :log-plan! (fn [_])})
+                  (dispatch! 5000M 1000M (fn [_] {:status 200}))))
+        (is (= [0M 4000M] [(md room pool) (md room run-id)]) "the second dispatch drew 2000 from the root")
+        (let [plan (seal/recovery-plan @conn (root room))]
+          (is (= [run-id] (mapv first (:seal plan))) "the dead Run is sealed")
+          (is (= [[pool (root room)]] (:durable plan)) "the pool is kept open"))
+        (restart! room)
         (is (some? (store/-wallet-seal (:store room) run-id)))
-        (is (some? (store/-wallet-seal (:store room) pool)))
+        (is (nil? (store/-wallet-seal (:store room) pool)) "the pool outlives the process")
+        (is (= :open (lifecycle/closure-state pool)) "and is back in custody")
         (is (zero? (md room run-id)))
-        (is (zero? (md room pool)) "the pool got its draw back, then returned it to the root")
-        (is (= minted (md room (root room))))))))
+        (is (= 2000M (md room pool)) "the root got its later draw back first, the pool the rest")
+        (is (= (- minted 3000M) (md room (root room))))
+        (is (= minted (+ (md room (root room)) (md room pool) 1000M)) "conserved")))))
+
+(deftest a-funded-pool-survives-a-restart
+  (with-room
+    (fn [room _ runs]
+      (let [pool (pool! room runs 5000M)]
+        (restart! room)
+        (is (nil? (store/-wallet-seal (:store room) pool)))
+        (is (= {resource/microdollars 5000M} (resource/pool-balance room pool)) "with its balance")
+        (is (= (kontor/account-ref pool) (resource/open-pool! room pool)) "opening it again is a replay")
+        (testing "a Run of the new process draws from it, and its close returns the remainder"
+          (let [run-id (allocated-run! room runs {} (assoc governed :draw-from [pool]))]
+            (in-run room run-id #(dispatch! 3000M 1000M (fn [_] {:status 200})))
+            (is (= [2000M 2000M] [(md room pool) (md room run-id)]))
+            (is (= :sealed (close! room run-id)))
+            (is (= 4000M (md room pool)))))
+        (testing "the host funds it, takes from it and closes it"
+          (resource/fund-pool! room pool {:id (random-uuid) :resources {resource/microdollars 1000M}})
+          (resource/return-from-pool! room pool {:id (random-uuid) :resources {resource/microdollars 500M}})
+          (is (= 4500M (md room pool)))
+          (is (= minted (+ (md room (root room)) (md room pool) 1000M)) "conserved")
+          (is (= :sealed (:state (resource/close-pool! room pool 10000))))
+          (is (= (- minted 1000M) (md room (root room))) "its seal returned what it held to the root"))
+        (testing "a drain at shutdown leaves an open pool open, without waiting for it"
+          (let [other (pool! room runs 100M)
+                ledger (lifecycle/ledger-of room)]
+            (is (nil? (lifecycle/drain! [ledger] 10000)) "the ledger stopped")
+            (recovery/ensure-ledger-recovered! room)
+            (is (nil? (store/-wallet-seal (:store room) other)))
+            (is (= 100M (md room other)))))))))
+
+(deftest a-closed-pool-stays-closed-after-a-restart
+  (with-room
+    (fn [room _ runs]
+      (let [sealed (pool! room runs 1000M)
+            closing (pool! room runs 3000M)
+            run-id (allocated-run! room runs {} (assoc governed :draw-from [closing]))]
+        (is (= :sealed (:state (resource/close-pool! room sealed 10000))))
+        (in-run room run-id #(dispatch! 2000M 500M (fn [_] {:status 200})))
+        (is (= :pending (:state (resource/close-pool! room closing 200))) "a Run that drew from it is still open")
+        (restart! room)
+        (testing "a sealed pool"
+          (is (= ::resource/pool-closed (:type (refusal #(resource/open-pool! room sealed))))))
+        (testing "a pool whose close the crash interrupted is sealed once its dead drawer is"
+          (is (some? (store/-wallet-seal (:store room) run-id)))
+          (is (= :sealed (:state (lifecycle/await-closed! room closing 10000))))
+          (is (= ::resource/pool-closed (:type (refusal #(resource/open-pool! room closing)))))
+          (is (= (- minted 500M) (md room (root room))) "everything but the spend is back at the root"))))))
+
+(deftest the-seal-returns-to-a-source-at-most-what-was-drawn-from-it
+  (with-room
+    (fn [room conn runs]
+      (let [pool (pool! room runs 1000M)
+            run-id (allocated-run! room runs {resource/microdollars 3000M} (assoc governed :draw-from [pool]))]
+        (in-run room run-id #(dispatch! 4000M 0M (fn [_] {:status 200})))
+        (is (= [0M 4000M] [(md room pool) (md room run-id)]))
+        (let [{:keys [draws] :as s} (seal/sample @conn run-id)
+              [[source v]] draws
+              unit (key (first v))]
+          (is (= [[pool {unit 1000M}]] draws))
+          (testing "a seal claiming the pool supplied all of it is refused"
+            (let [why (try (gate/transact-with-validation
+                            conn (seal/seal-tx-data (assoc s :draws [[source {unit 4000M}]]) :close (root room) (Date.)))
+                           nil
+                           (catch Throwable t
+                             (loop [t t out []]
+                               (if t (recur (.getCause t) (conj out [(ex-message t) (:type (ex-data t))])) out))))]
+              (is (some #(and (= ::seal/violation (second %))
+                              (re-find #"at most what the wallet drew" (str (first %))))
+                        why)
+                  (str "refused by the seal predicate, was: " why))
+              (is (nil? (store/-wallet-seal (:store room) run-id)))
+              (is (= 0M (md room pool)) "nothing moved")))
+          (is (= :sealed (close! room run-id)))
+          (is (= [1000M (- minted 1000M)] [(md room pool) (md room (root room))])
+              "the honest seal returned the draw to the pool, the allocation to the root"))))))
 
 ;; ---------------------------------------------------------------------------
 ;; Runs without a chain

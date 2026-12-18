@@ -30,6 +30,10 @@
 ;;
 ;; - `:owner`, from the wallet's opening until its owner ends (a Run's
 ;;   finish, a fork world's completion);
+;; - `:host`, on a durable wallet (a pool, `dvergr.resource/open-pool!`)
+;;   from its opening until its host closes it. It is no live writer: the
+;;   wallet outlives the process, and each start's recovery restores it
+;;   (`recovered!`) unless its close was requested durably;
 ;; - `:funding`, while the call that funds it may still commit (a pool's
 ;;   host funding and returns too, `dvergr.resource/fund-pool!`);
 ;; - `:draw`, on the source of one draw on demand while it is submitted
@@ -268,7 +272,7 @@
 (defn- close-entry [e release-owner?]
   (settle-entry
    (cond-> e
-     release-owner? (update :leases #(into {} (remove (comp #{:owner} :kind val)) %))
+     release-owner? (update :leases #(into {} (remove (comp #{:owner :host} :kind val)) %))
      (= :open (:state e)) (assoc :state :closing))))
 
 (defn- close-gen!
@@ -283,9 +287,9 @@
   nil)
 
 (defn- open!
-  "Install `wallet`'s custody on its ledger (see `open-wallet!`): `{:funding
-   handle :gen identity :ledger id}`."
-  [room wallet refund-to]
+  "Install `wallet`'s custody on its ledger (see `open-wallet!`), its owner
+   leased with `owner-kind`: `{:funding handle :gen identity :ledger id}`."
+  [room wallet refund-to owner-kind]
   (let [ledger (or (ledger-of room)
                    (throw (ex-info "Room has no ledger that seals wallets"
                                    {:type ::resource-store-unavailable :room-id (:id room)})))
@@ -304,7 +308,7 @@
                                       [(cond-> (assoc-in l [:entries wallet]
                                                          {:gen gen :state :open :room room :refund-to refund-to
                                                           :parent-lease (when p child)
-                                                          :leases {owner {:kind :owner} funding {:kind :funding}}})
+                                                          :leases {owner {:kind owner-kind} funding {:kind :funding}}})
                                          p (assoc-in [:entries refund-to :leases child] {:kind :child :subject wallet}))
                                        [:opened]]))))]
     (case outcome
@@ -325,10 +329,14 @@
    release the funding lease once the funding's outcome is known (`fund!`);
    `:owner-ended` is the owner's end for this custody only (a later one
    under the same id is not touched), safe to call before or after anything
-   else, more than once."
-  [room wallet refund-to]
-  (let [{:keys [funding gen ledger]} (open! room wallet refund-to)]
-    {:funding funding :owner-ended #(close-gen! ledger wallet gen)}))
+   else, more than once. With `{:durable? true}` (a pool) the owner is its
+   host and its lease `:host`: no live writer at shutdown, restored by each
+   start's recovery (`recovered!`), released by its close
+   (`close-wallet!`)."
+  ([room wallet refund-to] (open-wallet! room wallet refund-to nil))
+  ([room wallet refund-to {:keys [durable?]}]
+   (let [{:keys [funding gen ledger]} (open! room wallet refund-to (if durable? :host :owner))]
+     {:funding funding :owner-ended #(close-gen! ledger wallet gen)})))
 
 (defn- drop-gen!
   "Drop `wallet`'s entry `gen` (and its lease on its parent), delivering
@@ -391,8 +399,9 @@
   ([room wallet] (request! room wallet false)))
 
 (defn close-wallet!
-  "The owner of `wallet` ended: release its `:owner` lease and ask for its
-   close (`request-close!`). Never waits; `await-closed!` does."
+  "The owner of `wallet` ended: release its `:owner` (a durable wallet's
+   `:host`) lease and ask for its close (`request-close!`). Never waits;
+   `await-closed!` does."
   [room wallet]
   (request! room wallet true))
 
@@ -644,10 +653,37 @@
                                 [m nil]))))]
     (deliver p true)))
 
+(defn- durable-entry
+  "The entry restoring durable wallet `wallet`'s custody at a start: open
+   under its host's lease, or, when its close was requested before
+   (`close?`), sealing (no lease: the close worker seals it once every
+   wallet that drew from it is sealed)."
+  [ledger room wallet refund-to close?]
+  (if close?
+    {:gen (Object.) :room room :refund-to refund-to :state :sealing :leases {}}
+    {:gen (Object.) :room room :refund-to refund-to :state :open
+     :leases {{:ledger ledger :wallet wallet :token (Object.)} {:kind :host}}}))
+
 (defn recovered!
-  "`ledger`'s recovery committed: it is open."
-  [ledger]
-  (end-recovery! ledger #(update % ledger (fn [l] (-> l (assoc :state :open) (dissoc :recovered))))))
+  "`ledger`'s recovery committed: it is open. In the same swap the durable
+   wallets recovery kept open (`durable`: `[{:wallet :refund-to :close?}]`;
+   a pool refunds to a Room root, so it takes no `:child` lease) are back in
+   custody, with `room` as their ledger Room: after the barrier no unsealed
+   closable wallet of an open ledger is without custody."
+  ([ledger] (recovered! ledger nil nil))
+  ([ledger room durable]
+   (end-recovery! ledger
+                  #(update % ledger
+                           (fn [l]
+                             (-> (reduce (fn [l {:keys [wallet refund-to close?]}]
+                                           (cond-> l
+                                             (not (get-in l [:entries wallet]))
+                                             (assoc-in [:entries wallet]
+                                                       (durable-entry ledger room wallet refund-to close?))))
+                                         l durable)
+                                 (assoc :state :open)
+                                 (dissoc :recovered)
+                                 (with-worker ledger)))))))
 
 (defn recovery-failed!
   "`ledger`'s recovery failed: it is not admitted, and its next admission
@@ -664,6 +700,13 @@
    are replayers of an exact command, stoppable (their obligation is
    durable and boot recovery closes it), the last waits for its child."
   #{:owner :scope :debit :admission})
+
+(defn- held-durably?
+  "Is entry `e` a durable wallet only its host holds open (`:host`)? It
+   outlives the process: a drain neither waits for it nor reports it."
+  [e]
+  (and (= :open (:state e)) (seq (:leases e))
+       (every? #(= :host (:kind %)) (vals (:leases e)))))
 
 (defn- live-writers
   "The wallets of ledger value `l` with a live writer: a lease of a live
@@ -706,11 +749,12 @@
           {:threads (mapv #(.getName ^Thread %) alive)}
           (let [l (transact! (fn [m] [(dissoc m ledger) (get m ledger)]))]
             (doseq [[_ e] (:entries l) p (:waiters e)] (deliver p {:state :pending}))
-            (when (or (seq (:entries l)) (seq (:resolvers l)))
+            (when (or (seq (remove (comp held-durably? val) (:entries l))) (seq (:resolvers l)))
               (tel/log! {:level :warn :id ::obligations-left-to-boot
                          :data {:ledger ledger
-                                :wallets (into {} (map (fn [[w e]] [w {:state (:state e)
-                                                                       :leases (frequencies (map :kind (vals (:leases e))))}]))
+                                :wallets (into {} (comp (remove (comp held-durably? val))
+                                                        (map (fn [[w e]] [w {:state (:state e)
+                                                                             :leases (frequencies (map :kind (vals (:leases e))))}])))
                                                (:entries l))
                                 :unresolved (into {} (map (fn [[w r]] [w (mapv #(some-> (:describe %) (apply [])) (:commands r))]))
                                                   (:resolvers l))}}
@@ -721,7 +765,8 @@
   "Shutdown of the ledgers `ids` (those of the stores about to be released),
    after every Room joined. Each moves to `:stopping` (one still recovering
    once its recovery ends): no new custody, and its closes go on to the
-   deadline `deadline-ms`. Then each ledger without a live writer
+   deadline `deadline-ms` (a durable wallet its host holds open is no close
+   to wait for: it stays open, and the next start restores it). Then each ledger without a live writer
    (`live-kinds`) stops: its close worker and resolvers are stopped and
    joined (for at most `deadline-ms` more) until they exited; what they
    still owed is logged, and boot recovery closes it. Returns nil when every
@@ -735,7 +780,8 @@
                                            m ids)
                                    nil]))
         busy? #(some (fn [id] (let [l (get @ledgers id)]
-                                (or (= :recovering (:state l)) (seq (:entries l)))))
+                                (or (= :recovering (:state l))
+                                    (some (comp not held-durably?) (vals (:entries l))))))
                      ids)]
     (loop []
       (stop!)

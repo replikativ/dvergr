@@ -16,7 +16,14 @@
    has to those sources first: in the reverse order of its draws, each up to
    what that draw supplied, and only the rest to its `refund-to`. A wallet
    that was drawn from seals after every wallet that drew from it, as after
-   its children, so those returns always find it unsealed.
+   its children, so those returns always find it unsealed. A seal returns
+   to a source that is not its refund-to at most what the wallet drew from
+   it.
+
+   A durable wallet (a pool, `dvergr.resource/open-pool!`) is closable but
+   outlives its process: cold-start recovery seals only the `swept` ones
+   and keeps a durable one open with its balance (`recovery-plan`
+   `:durable`), after the wallets that drew from it returned their draws.
 
    One writer-side predicate (`validate-report!`) keeps that record true for
    every later transaction of the store: a seal commits only with every
@@ -50,9 +57,22 @@
   [wallet source]
   (stable-id [:dvergr/wallet-close-draw-return wallet source]))
 
+(def swept
+  "Purposes of the closable wallets whose owner lives in one process (a
+   Run, a fork world, an escrow): cold-start recovery seals what an earlier
+   process left of them."
+  #{:run :world :escrow})
+
+(def durable
+  "Purposes of the closable wallets that outlive their process (a pool):
+   sealed only when their host closes them, never swept by cold-start
+   recovery."
+  #{:pool})
+
 (def closable
-  "Purposes of the wallets that end, and are sealed, when their owner ends."
-  #{:run :world :escrow :pool})
+  "Purposes of the wallets that end, and are sealed, when their owner ends
+   (a durable wallet's owner is its host)."
+  (into swept durable))
 
 (def refund-required
   "Purposes whose new accounts must name where they refund."
@@ -163,6 +183,25 @@
        (reduce (fn [m [t s symbol amount]] (assoc-in m [[t s] symbol] amount)) {})
        (sort-by (comp first key))
        (mapv (fn [[[_ s] v]] [s v]))))
+
+(defn- returned-to
+  "What the posted returns from wallet `w` to wallet `s` (eids) moved:
+   `{symbol amount}`."
+  [db w s]
+  (->> (d/q '[:find ?p ?symbol ?amount
+              :in $ ?w ?s
+              :where
+              [?t :kontor.resource-transfer/kind :return]
+              [?t :kontor.resource-transfer/source ?w]
+              [?t :kontor.resource-transfer/destination ?s]
+              [?t :kontor.transaction/state :posted]
+              [?p :kontor.posting/transaction ?t]
+              [?p :kontor.posting/account ?s]
+              [?p :kontor.posting/commodity ?c]
+              [?c :kontor.commodity/symbol ?symbol]
+              [?p :kontor.posting/amount ?amount]]
+            db w s)
+       (reduce (fn [m [_ symbol amount]] (update m symbol (fnil + 0M) amount)) {})))
 
 (defn- drawers
   "The wallets that drew from wallet `w` (an eid)."
@@ -309,7 +348,8 @@
 (defn recovery-plan
   "What `recover!` would do to ledger `db`: `:forfeit` [[reservation
    vector]], `:root-holds` [[root vector]] and `:seal` [[wallet destination
-   returned-vector]], leaves first. Pure: one db value."
+   returned-vector]], leaves first, and `:durable` [[wallet refund-to]], the
+   unsealed `durable` wallets it keeps open. Pure: one db value."
   [db default-root]
   (let [accts (d/q '[:find ?id ?p :where
                      [?a :kontor.resource-account/id ?id]
@@ -324,9 +364,11 @@
                               :let [v (vector-of db (legacy-hold-id root))]
                               :when (seq v)]
                           [root v]))
-        open (into #{} (comp (mapcat #(get by-p %))
-                             (remove #(sealed? db (account-eid db %))))
-                   closable)
+        unsealed (fn [purposes]
+                   (into #{} (comp (mapcat #(get by-p %))
+                                   (remove #(sealed? db (account-eid db %))))
+                         purposes))
+        open (unsealed swept)
         children (reduce (fn [m w] (if-let [p (refund w)] (update m p (fnil conj #{}) w) m)) {} open)
         ;; a wallet drawn from seals after the wallets that drew from it
         children (reduce (fn [m [s w]] (if (contains? open w) (update m s (fnil conj #{}) w) m))
@@ -349,26 +391,32 @@
      :root-holds root-holds
      ;; a historical wallet (no refund-to) refunds to the admitting Room's
      ;; root: its provenance is not derived (design v4 §7)
-     :seal (mapv (fn [w] [w (or (refund w) default-root) (vector-of db w)]) order)}))
+     :seal (mapv (fn [w] [w (or (refund w) default-root) (vector-of db w)]) order)
+     ;; kept open with its balance; what dead drawers return reaches it
+     :durable (mapv (fn [w] [w (refund w)]) (sort-by str (unsealed durable)))}))
 
 (defn plan-summary
   "Counts and totals of a recovery `plan`, for the log."
-  [{:keys [forfeit root-holds seal]}]
+  [{:keys [forfeit root-holds seal durable]}]
   (let [total #(apply merge-with + {} (map second %))]
     {:reservations-forfeited (count forfeit) :forfeited (total forfeit)
      :root-holds-consumed (count root-holds) :consumed (total root-holds)
-     :wallets-sealed (count seal) :returned (apply merge-with + {} (map #(nth % 2) seal))}))
+     :wallets-sealed (count seal) :returned (apply merge-with + {} (map #(nth % 2) seal))
+     :durable-kept (count durable)}))
 
 (defn recover!
   "The cold-start recovery of ledger `conn` (never a fork's branch): consume
    each dead reservation's remaining balance (a crash forfeits it) and each
    Room root's leftover pooled hold, under stable ids, then seal every
-   unsealed closable wallet, leaves first, zero ones in batched transactions,
+   unsealed `swept` wallet, leaves first, zero ones in batched transactions,
    a historical one (no refund-to) refunding to `default-root`, the
-   admitting Room's root. It runs under the ledger's
+   admitting Room's root. A `durable` wallet stays open with its balance.
+   It runs under the ledger's
    recovery fence (`dvergr.resource.recovery`): nothing else of the ledger
    runs, so the plan holds until its last commit. `log-plan!` gets the
-   plan's summary before anything is written. Returns that summary."
+   plan's summary before anything is written. Returns that summary, with
+   `:durable` [[wallet refund-to]], the wallets kept open, whose custody
+   the barrier restores (`dvergr.resource.recovery`)."
   [conn {:keys [default-root log-plan!]}]
   (when-not (= :db (get-in @conn [:config :branch] :db))
     (throw (ex-info "Ledger recovery never runs on a fork's branch"
@@ -403,7 +451,7 @@
               :else (do (flush!)
                         (seal! conn {:wallet w :exit :recovery :destination dest})
                         (recur more [])))))))
-    (plan-summary plan)))
+    (assoc (plan-summary plan) :durable (:durable plan))))
 
 ;; ---------------------------------------------------------------------------
 ;; The writer-side predicate
@@ -447,11 +495,21 @@
         (refuse! "A seal refunds to the wallet's own refund-to" {:wallet wallet}))
       (when (and seal-refund (not= :room (purpose db-after seal-refund)))
         (refuse! "A historical wallet refunds to a Room root" {:wallet wallet})))
-    ;; the legs this seal may post
-    ;; it returns to its refund-to, and to the wallets it drew from
-    {:consume (into #{} (cond-> reservations hold (conj hold)))
-     :return {w (into #{seal-refund} (map first) (draws-into db-after w))}
-     :sink sink}))
+    ;; a source that is not its refund-to gets back at most what the wallet
+    ;; drew from it (every return to it so far, this seal's included)
+    (let [drawn (reduce (fn [m [s v]] (update m s #(merge-with + (or % {}) v))) {} (draws-into db-after w))]
+      (doseq [[s v] drawn
+              :when (not= s seal-refund)
+              [symbol n] (returned-to db-after w s)
+              :when (> n (get v symbol 0M))]
+        (refuse! "A seal returns to a source at most what the wallet drew from it"
+                 {:wallet wallet :source (uuid-of db-after s) :symbol symbol
+                  :drawn (get v symbol 0M) :returned n}))
+      ;; the legs this seal may post
+      ;; it returns to its refund-to, and to the wallets it drew from
+      {:consume (into #{} (cond-> reservations hold (conj hold)))
+       :return {w (into #{seal-refund} (keys drawn))}
+       :sink sink})))
 
 (defn validate-report!
   "The seal predicate over one resolved transaction report (see the ns doc).
