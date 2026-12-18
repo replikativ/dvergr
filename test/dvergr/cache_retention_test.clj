@@ -34,8 +34,16 @@
   (when-not (.await latch 10 TimeUnit/SECONDS)
     (throw (ex-info "Test worker did not reach its checkpoint" {}))))
 
+(def ^:private wait-ms
+  "Bound of a wait for what must happen (doc/testing.md): a thread parking,
+   or a released connection and its memo entries being reclaimed. A passing
+   test never waits it out. Reclaiming a connection takes its writer's
+   shutdown, a full GC and a Cleaner action, each on its own thread, which a
+   busy CI JVM can delay by seconds."
+  30000)
+
 (defn- eventually [pred]
-  (let [deadline (+ (System/nanoTime) 5000000000)]
+  (let [deadline (+ (System/nanoTime) (* wait-ms 1000000))]
     (loop []
       (cond (pred) true
             (> (System/nanoTime) deadline) false
@@ -286,11 +294,23 @@
     {:conn (WeakReference. conn) :lock (WeakReference. lock) :room room
      :entries (connection-cache-keys conn)}))
 
-(defn- discarded? [{:keys [conn lock room entries]}]
-  (and (nil? (.get ^WeakReference conn))
-       (or (nil? lock) (nil? (.get ^WeakReference lock)))
-       (or (nil? room) (nil? (.get ^java.util.Map @#'run/room-locks room)))
-       (every? (fn [[cache key]] (locking cache (not (.containsKey ^java.util.Map cache key)))) entries)))
+(defn- retained
+  "What still holds a fixture: `:conn` while its connection is strongly
+   reachable, `:lock` and `:room-lock` while its room lock is, `:memo` while a
+   schema memo keeps its key."
+  [{:keys [conn lock room entries]}]
+  (cond-> #{}
+    (some? (.get ^WeakReference conn)) (conj :conn)
+    (and lock (some? (.get ^WeakReference lock))) (conj :lock)
+    (and room (some? (.get ^java.util.Map @#'run/room-locks room))) (conj :room-lock)
+    (some (fn [[cache key]] (locking cache (.containsKey ^java.util.Map cache key))) entries) (conj :memo)))
+
+(defn- discarded? [fixture] (empty? (retained fixture)))
+
+(defn- still-held
+  "A failed reclamation's message: what each unreclaimed fixture still holds."
+  [fixtures]
+  (str "still held: " (pr-str (remove empty? (map retained fixtures)))))
 
 (deftest repeated-full-dynamic-and-room-cache-churn-is-reclaimed
   (with-redefs [schema/install-schema! (fn [_]) schema/get-tool-registry (constantly nil)
@@ -300,7 +320,8 @@
       (schema/ensure-tool-use-schemas! live [{:tool-use/name "churn"}] {"churn" (tool "churn" 1)})
       (dotimes [_ 3]
         (let [fixtures (mapv (fn [_] (schema-churn-fixture)) (range 100))]
-          (is (eventually #(do (System/gc) (every? discarded? fixtures))))))
+          (is (eventually #(do (System/gc) (every? discarded? fixtures)))
+              (still-held fixtures))))
       (doseq [[cache key] (connection-cache-keys live)]
         (is (locking cache (.containsKey ^java.util.Map cache key))))
       (is (identical? live-lock (#'run/room-lock live-room)))
@@ -323,4 +344,5 @@
 (deftest released-datahike-connections-leave-both-memos
   (with-redefs [schema/get-tool-registry (constantly nil)]
     (let [fixtures (mapv (fn [_] (released-real-connection)) (range 3))]
-      (is (eventually #(do (System/gc) (every? discarded? fixtures)))))))
+      (is (eventually #(do (System/gc) (every? discarded? fixtures)))
+          (still-held fixtures)))))
