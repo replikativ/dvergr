@@ -222,6 +222,30 @@
         :stop-reason :end-turn | :tool-use | :max-tokens | ...}"))
 
 ;; ============================================================================
+;; Optional: a DirectChat call a dispatch-governed Run may make
+;; ============================================================================
+
+(defprotocol BoundedDirectChat
+  "A DirectChat provider whose one call is one bounded model dispatch, so a
+   dispatch-governed Run (`dvergr.resource/model-scope`) may make it: it is
+   reserved, admitted and settled as an HTTP dispatch is
+   (`dvergr.model.chat/chat`). Its `direct-chat` calls `before-dispatch!`
+   right before the transport starts, reports a transport that never started
+   with `dvergr.resource.dispatch/dispatch-status!` `:refused`, and returns
+   the provider's final usage of the whole call (`:usage`, nil when it
+   reported none)."
+
+  (dispatch-extent [this messages opts]
+    "What the one call of `messages` under `opts` sends, for its cost bound
+     (`dvergr.resource.dispatch/dispatch-bound`):
+     `{:body b :body-bytes n :max-output m :opts opts'}`: `b` the content
+     whose parts are inspected (images, remote content), `n` an upper bound
+     of its text input in bytes, `m` the output limit the transport
+     enforces, `opts'` the options the call must be made with to enforce
+     it. Throws `ex-info` when the call cannot be bounded (an agent loop
+     of several model turns)."))
+
+;; ============================================================================
 ;; Helpers for Protocol Implementation
 ;; ============================================================================
 
@@ -229,6 +253,12 @@
   "Check if a provider implements DirectChat (bypasses HTTP+SSE)."
   [provider]
   (satisfies? DirectChat provider))
+
+(defn implements-bounded-direct-chat?
+  "Can a dispatch-governed Run call this DirectChat provider
+   (`BoundedDirectChat`)?"
+  [provider]
+  (satisfies? BoundedDirectChat provider))
 
 (defn implements-thinking?
   "Check if a provider implements ThinkingSupport."

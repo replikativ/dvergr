@@ -199,7 +199,9 @@
         response (binding [dispatch/*dispatch-bound*
                            (when resource/*model-scope*
                              (dispatch/dispatch-bound
-                              model-def
+                              ;; under a list-price scope a subscription's
+                              ;; list price model (`dispatch/charged-model`)
+                              (dispatch/charged-model-def model-def)
                               body
                               (alength (.getBytes ^String (json/write-value-as-string body) "UTF-8"))
                               (some body [:max_tokens :max_completion_tokens :max_output_tokens])))]
@@ -286,6 +288,85 @@
 
 (def ^:private ^:dynamic *refusal* nil)
 
+(defn- settle-failed-call!
+  "A governed model call failed with `e`: settle its dispatches (each one
+   refused or never entered is released, the rest forfeited) and rethrow.
+   Only a call whose every dispatch was released is a definite refusal
+   (`tracked-chat`): one lost attempt defeats a later definite refusal."
+  [e]
+  (dispatch/settle-dispatches! nil)
+  (when (and *refusal* resource/*model-scope*
+             (every? #(= :release (get-in % [:settlement :kind]))
+                     @dispatch/*dispatches*))
+    (vreset! *refusal* true))
+  (throw e))
+
+(defn- settle-answer!
+  "Settle the dispatches of a governed model call that answered `response`
+   under `model-id`, once each: the answer's consumes its usage's cost, the
+   rest are kept unless the provider refused them
+   (`dispatch/settle-dispatches!`). Only usage the provider reported as final
+   (`:usage-final?`) settles: an answer without it, or an unpriced one,
+   forfeits its reservation, which then stands for its cost, so no usage is
+   left for the caller to charge. The answer's one price is carried on it
+   (`:priced`, at `dispatch/charged-model`'s prices), so no consumer prices
+   the same usage again, and a settled answer says it is paid
+   (`:usage-settled`): its consumers record its usage without charging it."
+  [model-id response]
+  (let [reserved? (some :reserve-command @dispatch/*dispatches*)
+        ;; a wallet pays the settled answer: its settlement debits it, also
+        ;; beyond (or without) a reservation
+        paid? (some #(get-in % [:payer :wallet]) @dispatch/*dispatches*)
+        priced (when-let [usage (and (:usage-final? response) (:usage response))]
+                 (pricing/priced-usage (dispatch/charged-model model-id) usage))
+        response (cond-> response priced (assoc :priced priced))
+        cost (when (:priced? priced) (:microdollars priced))]
+    (dispatch/settle-dispatches! cost)
+    ;; A later answer settles only its own dispatch. A previous lost attempt
+    ;; still makes the aggregate usage incomplete.
+    (cond-> response
+      (some #(= :forfeit (get-in % [:settlement :kind])) (butlast @dispatch/*dispatches*))
+      (assoc :usage-incomplete? true)
+      (and reserved? (nil? cost))
+      (assoc :usage {:input-tokens 0 :output-tokens 0}
+             :usage-forfeited (:usage response))
+      (and paid? (some? cost)) (assoc :usage-settled true))))
+
+(defn- governed-direct-chat
+  "One call of a `p/BoundedDirectChat` provider (the Claude Code CLI in
+   explicit text mode) under a model scope, accounted as one HTTP dispatch
+   is (`dvergr.model.gateway`): its cost bound (`p/dispatch-extent` at
+   `dispatch/charged-model`'s prices) is reserved and its admission spent
+   before the transport starts, which marks the dispatch entered; a call
+   refused before that releases the reservation, one that returned settles
+   its reported usage, any other outcome forfeits it."
+  [provider model-def model-id messages opts]
+  (dispatch/with-dispatch-accounting
+    (let [response
+          (try
+            (let [{:keys [body body-bytes max-output] call-opts :opts}
+                  (p/dispatch-extent provider messages opts)
+                  bound (dispatch/dispatch-bound (dispatch/charged-model-def model-def)
+                                                 body body-bytes max-output)
+                  record (binding [dispatch/*dispatch-bound* bound]
+                           (dispatch/reserve-dispatch!))]
+              (binding [dispatch/*dispatch-id* (:id record)]
+                (try (dispatch/admit-model-dispatch!)
+                     (catch Throwable e
+                       (try (dispatch/dispatch-status! :refused)
+                            (catch Throwable cleanup (.addSuppressed e cleanup)))
+                       (throw e)))
+                (let [outer p/*before-dispatch*
+                      answer (binding [p/*before-dispatch* (fn []
+                                                             (when outer (outer))
+                                                             (dispatch/dispatch-entered!))]
+                               (p/direct-chat provider messages call-opts))]
+                  (dispatch/dispatch-status! :answered)
+                  ;; the usage a bounded call returns is its final usage
+                  (assoc answer :model model-id :usage-final? (map? (:usage answer))))))
+            (catch Throwable e (settle-failed-call! e)))]
+      (settle-answer! model-id response))))
+
 (defn chat
   "Send a chat completion request and accumulate the full response.
 
@@ -367,13 +448,20 @@
 
     ;; DirectChat providers bypass the HTTP+SSE path entirely. A fake model
     ;; (`dvergr.model.fake`) dispatches nothing and is free, so a governed
-    ;; Run may call it.
+    ;; Run may call it. Under a model scope only a call that is one bounded
+    ;; dispatch (`p/BoundedDirectChat`) is made, accounted as an HTTP one.
     (if (p/implements-direct-chat? provider)
-      (if (and resource/*model-scope* (not fake?))
-        (throw (ex-info "Dispatch-governed Runs require a native HTTP provider"
+      (cond
+        (or (nil? resource/*model-scope*) fake?)
+        (assoc (p/direct-chat provider messages opts) :model model-id)
+
+        (p/implements-bounded-direct-chat? provider)
+        (governed-direct-chat provider model-def model-id messages opts)
+
+        :else
+        (throw (ex-info "Dispatch-governed Runs require a native HTTP provider or a bounded direct-chat call"
                         {:type ::unsupported-dispatch-accounting
-                         :provider provider-key}))
-        (assoc (p/direct-chat provider messages opts) :model model-id))
+                         :provider provider-key})))
 
       ;; Standard HTTP+SSE streaming path. A model call has no side effect,
       ;; so a stream that breaks while it is read is asked again, as a request
@@ -406,39 +494,8 @@
                       (cond-> (assoc (:response r) :model model-id)
                         (and (pos? attempt) (nil? resource/*model-scope*))
                         (assoc :usage-incomplete? true)))))
-                (catch Throwable e
-                  (dispatch/settle-dispatches! nil)
-                  ;; Only governed calls have a complete gateway record.
-                  ;; One lost attempt defeats a later definite refusal.
-                  (when (and *refusal* resource/*model-scope*
-                             (every? #(= :release (get-in % [:settlement :kind]))
-                                     @dispatch/*dispatches*))
-                    (vreset! *refusal* true))
-                  (throw e)))
-              reserved? (some :reserve-command @dispatch/*dispatches*)
-              ;; a wallet pays the settled answer: its settlement debits it,
-              ;; also beyond (or without) a reservation
-              paid? (some #(get-in % [:payer :wallet]) @dispatch/*dispatches*)
-              ;; only usage the provider reported as final settles: a stream
-              ;; that ended without it, or an unpriced answer, forfeits its
-              ;; reservation, which then stands for its cost, so no usage is
-              ;; left for the caller to charge
-              ;; the answer's one price, carried on it (`:priced`) so no
-              ;; consumer prices the same usage again
-              priced (when-let [usage (and (:usage-final? response) (:usage response))]
-                       (pricing/priced-usage model-id usage))
-              response (cond-> response priced (assoc :priced priced))
-              cost (when (:priced? priced) (:microdollars priced))]
-          (dispatch/settle-dispatches! cost)
-          ;; A later answer settles only its own dispatch. A previous
-          ;; lost attempt still makes the aggregate usage incomplete.
-          (cond-> response
-            (some #(= :forfeit (get-in % [:settlement :kind])) (butlast @dispatch/*dispatches*))
-            (assoc :usage-incomplete? true)
-            (and reserved? (nil? cost))
-            (assoc :usage {:input-tokens 0 :output-tokens 0}
-                   :usage-forfeited (:usage response))
-            (and paid? (some? cost)) (assoc :usage-settled true)))))))
+                (catch Throwable e (settle-failed-call! e)))]
+          (settle-answer! model-id response))))))
 
 (defn tracked-chat
   "Call chat, preserving the original failure. Notify the caller when

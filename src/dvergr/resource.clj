@@ -143,44 +143,111 @@
         (lifecycle/fund! handle submit!)
         (submit!)))))
 
+(defn- policy-mark
+  "The durable marker that Run `run-id`'s allocation opted into dispatch
+   policy `k` (`:money-governed?`, `:list-price?`)."
+  [run-id k]
+  (stable-id [:dvergr/run-dispatch-policy run-id k]))
+
+(def ^:private dispatch-policy-keys [:money-governed? :list-price?])
+
+(defn run-dispatch-policy
+  "The dispatch policy Run `run-id`'s allocation opted into (`allocate-run!`),
+   read from durable markers in control Room `room`'s ledger:
+   `{:money-governed? bool :list-price? bool}`. Never derived from a balance."
+  [room run-id]
+  (let [st (resource-store! room)]
+    (into {} (map (fn [k] [k (store/-marked? st (policy-mark run-id k))])) dispatch-policy-keys)))
+
+(defn- effective-dispatch-policy
+  "The policy a new allocation records: what `opts` ask for, and what its
+   parent Run's allocation recorded when the child is granted microdollars
+   (a governed parent's money stays governed in its child; a child granted
+   none, a single-use CLI Run, spends no money). Throws on a policy that
+   cannot hold."
+  [room parent-run resources {:keys [money-governed? list-price?] :as opts}]
+  (when-let [unknown (seq (remove (set dispatch-policy-keys) (keys opts)))]
+    (throw (ex-info "Unknown Run allocation option" {:type ::invalid-dispatch-policy :options unknown})))
+  (let [inherited (when (and parent-run (contains? resources microdollars))
+                    (run-dispatch-policy room parent-run))
+        policy {:money-governed? (boolean (or money-governed? (:money-governed? inherited)))
+                :list-price? (boolean (or list-price? (:list-price? inherited)))}]
+    (when (and (:list-price? policy) (not (:money-governed? policy)))
+      (throw (ex-info "List-price charging needs a money-governed Run"
+                      {:type ::invalid-dispatch-policy :policy policy})))
+    (when (and (:money-governed? policy) (not (contains? resources microdollars)))
+      (throw (ex-info "A money-governed Run needs a microdollar allocation"
+                      {:type ::invalid-dispatch-policy :policy policy :resources resources})))
+    policy))
+
 (defn allocate-run!
   "Atomically create `run-id`'s wallet and split `resources` from its immediate
    parent Run wallet, or from the Room root wallet for a top-level Run. The
    wallet refunds there when it closes (`close-wallet!` at the Run's finish).
-   A replay of a committed allocation is answered from its receipt."
-  [room run-id parent-run resources]
-  (when (seq resources)
-    (let [resource-store (resource-store! room)
-          parent-wallet (if parent-run
-                          (run-wallet-id parent-run)
-                          (room-wallet-id (:id room)))
-          started-at (:run/started-at
-                      (store/-load-run resource-store (store/conversation-id room) run-id))
-          _ (when-not started-at
-              (throw (ex-info "Run resource allocation requires a durable Run"
-                              {:type ::run-not-durable :run/id run-id})))
-          transfer {:id (allocation-id run-id)
-                    :kind :grant
-                    :source (kontor/account-ref parent-wallet)
-                    :destination (kontor/account-ref (run-wallet-id run-id))
-                    :resources resources
-                    :effective-date started-at}]
-      {:wallet (kontor/account-ref (run-wallet-id run-id))
-       :receipt (let [wallet-spec {:id (run-wallet-id run-id)
-                                   :purpose :run
-                                   :owner [:run/id run-id]
-                                   :name (str "Run " run-id)
-                                   ;; it refunds where its grant came from
-                                   :refund-to parent-wallet}
-                      allocate! #(store/-allocate-resource-wallet! resource-store wallet-spec transfer)]
-                  (if (store/-resource-receipt resource-store (:id transfer))
-                    ;; replay first: a committed command takes no funding
-                    ;; lease; its wallet is in custody here, or sealed
-                    (let [receipt (allocate!)]
-                      (lifecycle/resume-wallet! room (run-wallet-id run-id))
-                      receipt)
-                    (let [{:keys [funding]} (lifecycle/open-wallet! room (run-wallet-id run-id) parent-wallet)]
-                      (lifecycle/fund! funding allocate!))))})))
+   A replay of a committed allocation is answered from its receipt.
+
+   `opts` opt the Run into dispatch governance by money
+   (doc/worlds-and-forks.md, Worlds, savepoints and budgets):
+     :money-governed?  every model dispatch of the Run reserves a bound of
+                       its cost from the wallet before egress and settles
+                       it (`model-scope`), with or without a
+                       `model-dispatches` allocation; needs `microdollars`
+     :list-price?      a subscription model (`:list-price-of`) is reserved
+                       and settled at its list price model's prices, so its
+                       calls draw the wallet down; needs `:money-governed?`
+   The policy is recorded durably before the allocation commits (markers in
+   the ledger, `run-dispatch-policy`), and a child of a Run that opted in
+   inherits it. A replay that asks for a policy the committed allocation was
+   made without is refused (`::dispatch-policy-conflict`)."
+  ([room run-id parent-run resources]
+   (allocate-run! room run-id parent-run resources nil))
+  ([room run-id parent-run resources opts]
+   (when (seq resources)
+     (let [resource-store (resource-store! room)
+           parent-wallet (if parent-run
+                           (run-wallet-id parent-run)
+                           (room-wallet-id (:id room)))
+           started-at (:run/started-at
+                       (store/-load-run resource-store (store/conversation-id room) run-id))
+           _ (when-not started-at
+               (throw (ex-info "Run resource allocation requires a durable Run"
+                               {:type ::run-not-durable :run/id run-id})))
+           transfer {:id (allocation-id run-id)
+                     :kind :grant
+                     :source (kontor/account-ref parent-wallet)
+                     :destination (kontor/account-ref (run-wallet-id run-id))
+                     :resources resources
+                     :effective-date started-at}
+           policy (effective-dispatch-policy room parent-run resources opts)
+           committed? (some? (store/-resource-receipt resource-store (:id transfer)))]
+       (if committed?
+         ;; a committed allocation's policy was recorded before it: a replay
+         ;; asking for more cannot add it after its Run may have dispatched
+         (let [recorded (run-dispatch-policy room run-id)]
+           (doseq [k dispatch-policy-keys :when (and (k policy) (not (k recorded)))]
+             (throw (ex-info "The Run was allocated without this dispatch policy"
+                             {:type ::dispatch-policy-conflict :run/id run-id
+                              :requested policy :recorded recorded}))))
+         ;; recorded before the allocation commits, so no committed
+         ;; allocation of an opted-in Run is ever read without its policy
+         (doseq [k dispatch-policy-keys :when (k policy)]
+           (store/-mark! resource-store (policy-mark run-id k))))
+       {:wallet (kontor/account-ref (run-wallet-id run-id))
+        :receipt (let [wallet-spec {:id (run-wallet-id run-id)
+                                    :purpose :run
+                                    :owner [:run/id run-id]
+                                    :name (str "Run " run-id)
+                                    ;; it refunds where its grant came from
+                                    :refund-to parent-wallet}
+                       allocate! #(store/-allocate-resource-wallet! resource-store wallet-spec transfer)]
+                   (if committed?
+                     ;; replay first: a committed command takes no funding
+                     ;; lease; its wallet is in custody here, or sealed
+                     (let [receipt (allocate!)]
+                       (lifecycle/resume-wallet! room (run-wallet-id run-id))
+                       receipt)
+                     (let [{:keys [funding]} (lifecycle/open-wallet! room (run-wallet-id run-id) parent-wallet)]
+                       (lifecycle/fund! funding allocate!))))}))))
 
 (defn consume!
   "Consume resources from one Run into the global sink. A stable UUID `:id` is
@@ -214,13 +281,33 @@
   (= :marked (store/-mark! (resource-store! room) (stable-id [:dvergr/cli-entry run-id]))))
 
 (defn model-scope
-  "Resolve opt-in dispatch authority from the original durable Run allocation,
-   not its remaining balance (zero must never disable enforcement)."
+  "Resolve opt-in dispatch authority from the original durable Run allocation
+   and the policy recorded with it (`allocate-run!`), not its remaining
+   balance (zero must never disable enforcement). nil when the Run is not
+   governed; else `{:room :run-id :admission? :money-governed? :list-price?}`:
+     :admission?       the allocation carries `model-dispatches`: each egress
+                       spends one (`dispatch/admit-model-dispatch!`)
+     :money-governed?  the Run opted in: each dispatch reserves a bound of
+                       its cost before egress (`dispatch/reserve-dispatch!`)
+     :list-price?      a subscription model is charged at its list price
+   A scope map without `:admission?` (one a host builds itself) is read as
+   admission-governed, as before these keys."
   [room run-id]
   (when (satisfies? store/PResourceStore (:store room))
-    (let [allocation (store/-resource-receipt (:store room) (allocation-id run-id))]
-      (when (contains? (:resources allocation) model-dispatches)
-        {:room room :run-id run-id}))))
+    (when-let [allocation (store/-resource-receipt (:store room) (allocation-id run-id))]
+      (let [admission? (contains? (:resources allocation) model-dispatches)
+            {:keys [money-governed? list-price?]} (run-dispatch-policy room run-id)
+            money-governed? (and money-governed? (contains? (:resources allocation) microdollars))]
+        (when (or admission? money-governed?)
+          {:room room :run-id run-id :admission? admission?
+           :money-governed? (boolean money-governed?)
+           :list-price? (boolean (and money-governed? list-price?))})))))
+
+(defn admission-governed?
+  "Does model scope `scope` spend one `model-dispatches` per egress? A scope
+   that does not say (`:admission?` absent) does."
+  [scope]
+  (and (some? scope) (not (false? (:admission? scope)))))
 
 (def ^:dynamic *spend-wallet*
   "Where model spend made here goes: a `spending` value, bound around the
@@ -393,8 +480,9 @@
 
 (defn require-model-scope!
   "A dispatch-governed context cannot lose governance on another thread.
-   Money-only legacy Runs keep their accounting without admission enforcement;
-   an explicitly unfunded speculative child is not a legacy Run."
+   Money-only Runs that did not opt into money governance (`allocate-run!`)
+   keep their after-the-call accounting without pre-egress enforcement; an
+   explicitly unfunded speculative child is not such a Run."
   []
   (when-let [state (wallet-state (charging-world))]
     (let [{:keys [room run-id]} (current-payer)

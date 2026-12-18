@@ -20,8 +20,19 @@
 ;; Admissions cap the number of provider calls, not their cost: a call in
 ;; flight when the process dies, or a streamed retry, can incur usage that is
 ;; never charged. A governed call that has a paying wallet therefore reserves
-;; a conservative bound of its cost before every HTTP dispatch, under the
-;; dispatch's own id, and each reservation is settled once:
+;; a conservative bound of its cost before every dispatch (an HTTP request,
+;; or one bounded CLI text call, `dvergr.model.provider/BoundedDirectChat`),
+;; under the dispatch's own id, and each reservation is settled once.
+;;
+;; Which governance applies is the Run's model scope's
+;; (`resource/model-scope`): an allocation carrying `model-dispatches` spends
+;; one per egress (`:admission?`), and a Run allocated with
+;; `{:money-governed? true}` reserves even without that unit, so a
+;; microdollars-only Run is bounded by money alone. With `:list-price?` a
+;; subscription model (`:list-price-of`) is reserved and settled at its list
+;; price model's prices (`charged-model`). A Run that opted into neither and
+;; holds microdollars only is not governed: its spend is charged after each
+;; call (`resource/charge-spend!`), as before.
 ;;
 ;; - a definitive refusal (an HTTP error status, or refused before it left)
 ;;   is returned whole at once, so the next attempt can reserve;
@@ -36,6 +47,22 @@
 ;; charging it again. A dispatch costs its wallet its usage, or its bound
 ;; when the outcome is unknown, and a settled reservation keeps nothing.
 ;; ---------------------------------------------------------------------------
+
+(defn charged-model
+  "The model whose prices a dispatch of `model-id` made now reserves and
+   settles at: under a list-price scope (`:list-price?`, `resource/model-scope`)
+   a subscription model's `:list-price-of`, else `model-id` itself."
+  [model-id]
+  (or (when (:list-price? resource/*model-scope*)
+        (:list-price-of (registry/get-model model-id)))
+      model-id))
+
+(defn charged-model-def
+  "`model-def` (a registry entry) or, under a list-price scope, its list price
+   model's entry (`charged-model`)."
+  [model-def]
+  (let [charged (charged-model (:id model-def))]
+    (if (= charged (:id model-def)) model-def (registry/get-model! charged))))
 
 (def ^:dynamic *dispatch-bound*
   "The microdollars a dispatch made now may cost at most, computed from the
@@ -221,13 +248,27 @@
     (submit-dispatch-command! id :reserve-command payer)
     (dispatch-record id)))
 
+(defn- dispatch-payer
+  "Who pays a dispatch made now: the monetary payer (`resource/monetary-payer`),
+   else, in a money-governed scope, the scope's Run wallet: a money-governed
+   Run is never left without a payer because no spend wallet is bound."
+  []
+  (or (resource/monetary-payer)
+      (let [{:keys [room run-id money-governed?]} resource/*model-scope*]
+        (when (and money-governed? room run-id)
+          (or (resource/spend-wallet room run-id)
+              (throw (ex-info "A money-governed Run has no microdollar wallet"
+                              {:type ::unfunded-dispatch :run/id run-id})))))))
+
 (defn reserve-dispatch!
   "Begin one governed dispatch before any ledger submission or HTTP entry.
-   Zero-price and admission-only calls retain their admission identity too."
+   Zero-price and admission-only calls retain their admission identity too.
+   A money-governed scope (`:money-governed?`) always has a payer, so its
+   dispatch needs a bound (`::unbounded-dispatch`)."
   []
   (resource/require-model-scope!)
   (when resource/*model-scope*
-    (let [payer (resource/monetary-payer) amount *dispatch-bound*]
+    (let [payer (dispatch-payer) amount *dispatch-bound*]
       (when payer
         (when-not (and (number? amount) (Double/isFinite (double amount)) (not (neg? amount)))
           (throw (ex-info "A funded model dispatch needs a bound on its cost: a priced model, an output limit, no remote content"
@@ -250,6 +291,12 @@
 
 (defn- refused? [status]
   (or (= :refused status) (and (number? status) (>= status 400))))
+
+(defn- answered?
+  "Did the dispatch return an answer: an HTTP success status, or `:answered`
+   (a bounded CLI call that returned, `dispatch-status!`)?"
+  [status]
+  (or (= :answered status) (and (number? status) (< status 300))))
 
 (defn- settlement-plan
   "The settlement of one dispatch record: `:settle` the answer at `cost`
@@ -309,7 +356,9 @@
 
 (defn dispatch-status!
   "Record refusal evidence before its fallible refund. A lost refund ACK must
-   never turn a known refusal into ambiguous provider spend."
+   never turn a known refusal into ambiguous provider spend. `status` is an
+   HTTP status, `:refused` (nothing left) or `:answered` (a call without an
+   HTTP status, a CLI process, returned its answer)."
   [status]
   (when-let [r (current-dispatch)]
     (when (and (not (:settled? r)) (nil? (:status r)))
@@ -331,7 +380,7 @@
   (when-let [ds *dispatches*]
     (let [records @ds
           final (when (some? cost)
-                  (:id (last (filter #(and (number? (:status %)) (< (:status %) 300)) records))))]
+                  (:id (last (filter #(answered? (:status %)) records))))]
       (doseq [r records
               :when (and (some? cost) (= :settle (get-in r [:settlement :kind]))
                          (not= (bigdec cost) (bigdec (get-in r [:settlement :reported-cost]))))]
@@ -498,26 +547,29 @@
    reaches the provider. An admitted failed/ambiguous dispatch is not refunded.
    Each gateway retry has a new identity, not a replay of the previous effect:
    an admission pays for an egress, not for a result, so unlike a spend debit
-   (`charge-spend!`) its id is fresh on purpose."
+   (`charge-spend!`) its id is fresh on purpose. A scope whose allocation
+   carries no `model-dispatches` (`:admission? false`, a money-governed Run)
+   spends none: its cancellation is still checked."
   []
   (resource/require-model-scope!)
-  (when-let [{:keys [room run-id cancel?]} resource/*model-scope*]
+  (when-let [{:keys [room run-id cancel?] :as scope} resource/*model-scope*]
     (when (or (.isInterrupted (Thread/currentThread)) (and cancel? (cancel?)))
       (throw (java.util.concurrent.CancellationException. "Model admission cancelled")))
-    (let [payer (or (resource/current-payer) {:room room :wallet (resource/run-wallet-id run-id)})
-          command {:id (UUID/randomUUID) :kind :consume
-                   :source (kontor/account-ref (:wallet payer)) :destination kontor/sink-account
-                   :resources {resource/model-dispatches 1M}}
-          record (current-dispatch)]
-      (refuse-root-payer! payer)
-      (if (and record (some #(= (:wallet payer) (:wallet %)) (:leases record)))
+    (when (resource/admission-governed? scope)
+      (let [payer (or (resource/current-payer) {:room room :wallet (resource/run-wallet-id run-id)})
+            command {:id (UUID/randomUUID) :kind :consume
+                     :source (kontor/account-ref (:wallet payer)) :destination kontor/sink-account
+                     :resources {resource/model-dispatches 1M}}
+            record (current-dispatch)]
+        (refuse-root-payer! payer)
+        (if (and record (some #(= (:wallet payer) (:wallet %)) (:leases record)))
         ;; the record's lease on this payer covers the admission
-        (do (update-dispatch! (:id record) assoc :admission-command command :admission-payer payer)
-            (submit-dispatch-command! (:id record) :admission-command payer))
+          (do (update-dispatch! (:id record) assoc :admission-command command :admission-payer payer)
+              (submit-dispatch-command! (:id record) :admission-command payer))
         ;; an egress no record leases: an admission lease of its own, only
         ;; while the payer is open; a sealed payer refuses it
-        (resource/lease-command! :admission payer nil
-                                 (if record
-                                   #(do (update-dispatch! (:id record) assoc :admission-command command :admission-payer payer)
-                                        (submit-dispatch-command! (:id record) :admission-command payer))
-                                   #(store/-transfer-resources! (resource/resource-store! (:room payer)) command)))))))
+          (resource/lease-command! :admission payer nil
+                                   (if record
+                                     #(do (update-dispatch! (:id record) assoc :admission-command command :admission-payer payer)
+                                          (submit-dispatch-command! (:id record) :admission-command payer))
+                                     #(store/-transfer-resources! (resource/resource-store! (:room payer)) command))))))))
