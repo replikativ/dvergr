@@ -129,7 +129,7 @@
         ;; engine-v2 3664bf9 (#37): the GC coordinator awaits adapter completion,
         ;; keeps registry entries on rejection and coordinates snapshot retention
         ;; with registry admission (the storage soak's abrupt-restart probe).
-        org.replikativ/yggdrasil   {:mvn/version "0.4.64"
+        org.replikativ/yggdrasil   {:mvn/version "0.4.65"
                                     :exclusions  [org.babashka/sci]}
 
         ;; Scriptum — CoW Lucene indices for fulltext search
