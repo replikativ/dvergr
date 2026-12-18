@@ -142,6 +142,140 @@
         (lifecycle/fund! handle submit!)
         (submit!)))))
 
+(defn- account-balance
+  "The balance of `wallet` (a uuid), or nil when its account does not exist."
+  [room wallet]
+  (try (balance room (kontor/account-ref wallet))
+       (catch clojure.lang.ExceptionInfo e
+         (if (= :kontor.resource/account-not-found (:type (ex-data e))) nil (throw e)))))
+
+;; ---------------------------------------------------------------------------
+;; Pools (doc/worlds-and-forks.md, Worlds, savepoints and budgets)
+;;
+;; A pool is a closable wallet a trusted host opens as a child of the Room
+;; root (one per agent assignment, say), funds from the root and returns to
+;; it, and that Runs draw from on demand (`allocate-run!` `:draw-from`). Host
+;; API only, never exposed to SCI. Every command carries the host's stable
+;; uuid, so a replay moves nothing new.
+
+(defn- funding-store
+  "`room`'s store when its ledger supports pools and funding chains
+   (`store/PFundingChain`, `store/PWalletSeal`)."
+  [room]
+  (let [st (resource-store! room)]
+    (when-not (and (satisfies? store/PFundingChain st) (satisfies? store/PWalletSeal st))
+      (throw (ex-info "The Room's ledger has no pools or funding chains"
+                      {:type ::funding-chain-unsupported :room-id (:id room)})))
+    st))
+
+(defn- pool-mark [pool-id] (stable-id [:dvergr/pool pool-id]))
+
+(defn pool?
+  "Was wallet uuid `wallet` opened as a pool of `room`'s ledger (`open-pool!`)?"
+  [room wallet]
+  (store/-marked? (resource-store! room) (pool-mark wallet)))
+
+(defn- require-pool! [room pool-id]
+  (when-not (and (uuid? pool-id) (pool? room pool-id))
+    (throw (ex-info "Not a pool of this Room's ledger" {:type ::not-a-pool :pool pool-id})))
+  pool-id)
+
+(defn open-pool!
+  "Trusted host operation: open pool wallet `pool-id` (a uuid the host
+   chooses and keeps) as a child of `room`'s root wallet, empty. It refunds
+   to the root when it closes (`close-pool!`). A replay of an open pool is
+   answered with its account ref; a closing or closed one is not opened again
+   (`::pool-closed`), nor is an id another wallet has (`::pool-conflict`).
+   Like a Run's wallet a pool does not outlive its process: boot recovery
+   seals it and returns its balance to the root, and the host opens a new
+   pool. Returns the pool's account ref."
+  [room pool-id]
+  (when-not (uuid? pool-id)
+    (throw (ex-info "A pool id is a uuid" {:type ::not-a-pool :pool pool-id})))
+  (let [st (funding-store room)
+        root (room-wallet-id (:id room))
+        spec {:id pool-id :purpose :pool :name (str "Pool " pool-id) :refund-to root}
+        replay! #(do (require-pool! room pool-id) (store/-open-resource-wallet! st spec))]
+    (cond
+      (= :open (lifecycle/closure-state pool-id)) (replay!)
+      (or (lifecycle/closure-state pool-id) (lifecycle/wallet-seal room pool-id))
+      (throw (ex-info "The pool is closing or closed" {:type ::pool-closed :pool pool-id}))
+      (account-balance room pool-id)
+      (throw (ex-info "A wallet with this id exists and is not an open pool"
+                      {:type ::pool-conflict :pool pool-id}))
+      :else
+      (do (store/-mark! st (pool-mark pool-id))
+          (if-let [{:keys [funding]} (try (lifecycle/open-wallet! room pool-id root)
+                                          (catch clojure.lang.ExceptionInfo e
+                                            ;; a concurrent open of the same pool
+                                            (when-not (= ::lifecycle/wallet-open (:type (ex-data e))) (throw e))))]
+            (lifecycle/fund! funding #(store/-open-resource-wallet! st spec))
+            (replay!))))
+    (kontor/account-ref pool-id)))
+
+(defn- pool-command!
+  "One host command on pool `pool-id` under the host's stable uuid `id`,
+   leased on the pool while it is open (a replay of a committed one takes no
+   lease)."
+  [room pool-id id spec]
+  (require-pool! room pool-id)
+  (when-not (uuid? id)
+    (throw (ex-info "A pool command needs the host's stable uuid :id" {:type ::invalid-pool-command :id id})))
+  (lease-command! :funding {:room room :wallet pool-id} id
+                  #(store/-transfer-resources! (resource-store! room) (assoc spec :id id))))
+
+(defn fund-pool!
+  "Trusted host operation: move `resources` from `room`'s root wallet into
+   open pool `pool-id`, one conserved grant under the host's stable uuid
+   `id`. Refused when the root holds less (`:kontor.resource/insufficient`)
+   or the pool is closing or closed. Returns the receipt."
+  [room pool-id {:keys [id resources]}]
+  (pool-command! room pool-id id {:kind :grant
+                                  :source (kontor/account-ref (room-wallet-id (:id room)))
+                                  :destination (kontor/account-ref pool-id)
+                                  :resources resources}))
+
+(defn return-from-pool!
+  "Trusted host operation: move `resources` from open pool `pool-id` back to
+   `room`'s root wallet, one conserved return under the host's stable uuid
+   `id`. Refused when the pool holds less, or is closing or closed (its seal
+   returns what it has). Returns the receipt."
+  [room pool-id {:keys [id resources]}]
+  (pool-command! room pool-id id {:kind :return
+                                  :source (kontor/account-ref pool-id)
+                                  :destination (kontor/account-ref (room-wallet-id (:id room)))
+                                  :resources resources}))
+
+(defn pool-balance
+  "What pool `pool-id` holds: `{unit amount}`."
+  [room pool-id]
+  (balance room (kontor/account-ref (require-pool! room pool-id))))
+
+(defn close-pool!
+  "Trusted host operation: close pool `pool-id`. From now it takes no draw
+   and no host command; the ledger seals it, returning what it holds to the
+   root, once its last writer is done and every wallet that drew from it is
+   sealed (a Run's wallet returns its draws first). Never waits; with
+   `timeout-ms` it waits for the seal (`lifecycle/await-closed!`: `{:state
+   :sealed|:absent|:pending}`). Idempotent."
+  ([room pool-id]
+   (lifecycle/close-wallet! room (require-pool! room pool-id)))
+  ([room pool-id timeout-ms]
+   (close-pool! room pool-id)
+   (lifecycle/await-closed! room pool-id timeout-ms)))
+
+;; ---------------------------------------------------------------------------
+;; Run allocation and its dispatch policy
+
+(defn wallet-funding-chain
+  "The funding chain recorded with wallet uuid `wallet` (`allocate-run!`
+   `:draw-from`): a vector of wallet uuids, or nil (also when `room`'s ledger
+   has no funding chains)."
+  [room wallet]
+  (let [st (:store room)]
+    (when (satisfies? store/PFundingChain st)
+      (store/-funding-chain st wallet))))
+
 (defn- policy-mark
   "The durable marker that Run `run-id`'s allocation opted into dispatch
    policy `k` (`:money-governed?`, `:list-price?`)."
@@ -152,11 +286,15 @@
 
 (defn run-dispatch-policy
   "The dispatch policy Run `run-id`'s allocation opted into (`allocate-run!`),
-   read from durable markers in control Room `room`'s ledger:
-   `{:money-governed? bool :list-price? bool}`. Never derived from a balance."
+   read from durable markers in control Room `room`'s ledger and the funding
+   chain recorded with its wallet: `{:money-governed? bool :list-price?
+   bool}`, with `:draw-from [wallet …]` when it has a chain. Never derived
+   from a balance."
   [room run-id]
-  (let [st (resource-store! room)]
-    (into {} (map (fn [k] [k (store/-marked? st (policy-mark run-id k))])) dispatch-policy-keys)))
+  (let [st (resource-store! room)
+        chain (wallet-funding-chain room (run-wallet-id run-id))]
+    (cond-> (into {} (map (fn [k] [k (store/-marked? st (policy-mark run-id k))])) dispatch-policy-keys)
+      chain (assoc :draw-from chain))))
 
 (defn- effective-dispatch-policy
   "The policy a new allocation records: what `opts` ask for, and what its
@@ -164,20 +302,59 @@
    (a governed parent's money stays governed in its child; a child granted
    none, a single-use CLI Run, spends no money). Throws on a policy that
    cannot hold."
-  [room parent-run resources {:keys [money-governed? list-price?] :as opts}]
-  (when-let [unknown (seq (remove (set dispatch-policy-keys) (keys opts)))]
+  [room parent-run resources {:keys [money-governed? list-price? draw-from] :as opts}]
+  (when-let [unknown (seq (remove (conj (set dispatch-policy-keys) :draw-from) (keys opts)))]
     (throw (ex-info "Unknown Run allocation option" {:type ::invalid-dispatch-policy :options unknown})))
-  (let [inherited (when (and parent-run (contains? resources microdollars))
+  (let [inherited (when (and parent-run (or (contains? resources microdollars) (some? draw-from)))
                     (run-dispatch-policy room parent-run))
         policy {:money-governed? (boolean (or money-governed? (:money-governed? inherited)))
                 :list-price? (boolean (or list-price? (:list-price? inherited)))}]
     (when (and (:list-price? policy) (not (:money-governed? policy)))
       (throw (ex-info "List-price charging needs a money-governed Run"
                       {:type ::invalid-dispatch-policy :policy policy})))
-    (when (and (:money-governed? policy) (not (contains? resources microdollars)))
-      (throw (ex-info "A money-governed Run needs a microdollar allocation"
+    (when (and (:money-governed? policy) (not (contains? resources microdollars)) (nil? draw-from))
+      (throw (ex-info "A money-governed Run needs a microdollar allocation or a funding chain"
                       {:type ::invalid-dispatch-policy :policy policy :resources resources})))
+    (when (and (some? draw-from) (not (:money-governed? policy)))
+      (throw (ex-info "A funding chain needs a money-governed Run"
+                      {:type ::invalid-dispatch-policy :policy policy :draw-from draw-from})))
     policy))
+
+(defn- chain-entry
+  "The wallet uuid a funding chain entry names: a uuid or an account ref."
+  [entry]
+  (cond
+    (uuid? entry) entry
+    (and (vector? entry) (= :kontor.resource-account/id (first entry)) (uuid? (second entry))) (second entry)
+    :else (throw (ex-info "A funding chain names wallets by uuid or account ref"
+                          {:type ::invalid-funding-chain :reason :not-a-wallet :entry entry}))))
+
+(defn- funding-chain!
+  "Funding chain `draw-from` of Run `run-id` as wallet uuids, or a typed
+   refusal (`::invalid-funding-chain`). A top-level Run draws from the Room
+   root and pools (`open-pool!`); a child only narrows: each entry is its
+   parent Run's wallet or an entry of its parent's chain."
+  [room run-id parent-run draw-from]
+  (funding-store room)
+  (let [chain (if (sequential? draw-from)
+                (mapv chain-entry draw-from)
+                (throw (ex-info "A funding chain is a sequence of wallets"
+                                {:type ::invalid-funding-chain :reason :not-a-sequence :draw-from draw-from})))
+        refuse! (fn [reason data]
+                  (throw (ex-info "The Run's funding chain is refused"
+                                  (merge {:type ::invalid-funding-chain :reason reason
+                                          :run/id run-id :draw-from chain} data))))
+        root (room-wallet-id (:id room))]
+    (when (empty? chain) (refuse! :empty {}))
+    (when-not (apply distinct? chain) (refuse! :duplicate {}))
+    (when (some #{(run-wallet-id run-id)} chain) (refuse! :own-wallet {}))
+    (if parent-run
+      (let [allowed (into #{(run-wallet-id parent-run)} (wallet-funding-chain room (run-wallet-id parent-run)))]
+        (when-let [wider (seq (remove allowed chain))]
+          (refuse! :not-attenuated {:parent-run parent-run :allowed allowed :not-allowed (vec wider)})))
+      (when-let [other (seq (remove #(or (= root %) (pool? room %)) chain))]
+        (refuse! :not-a-pool {:not-allowed (vec other)})))
+    chain))
 
 (defn allocate-run!
   "Atomically create `run-id`'s wallet and split `resources` from its immediate
@@ -194,20 +371,39 @@
      :list-price?      a subscription model (`:list-price-of`) is reserved
                        and settled at its list price model's prices, so its
                        calls draw the wallet down; needs `:money-governed?`
+     :draw-from        a funding chain: wallets (uuids or account refs) the
+                       Run's wallet draws from on demand. Before each
+                       reservation it cannot cover, the shortfall is drawn
+                       whole from the first entry that covers it
+                       (`top-up!`, `dispatch/reserve-dispatch!`); when none
+                       does, the dispatch is refused before egress
+                       (`::dispatch/insufficient-funds`). At its seal the
+                       wallet returns what it has to the entries it drew
+                       from, in reverse order of the draws and each up to
+                       what it supplied, the rest to its refund-to
+                       (`dvergr.resource.seal`). A top-level Run's entries
+                       are the Room root and pools (`open-pool!`); a child's
+                       are its parent Run's wallet and entries of its
+                       parent's chain (`::invalid-funding-chain`). Needs
+                       `:money-governed?`; `resources` may then hold no
+                       microdollars (zero amounts are dropped), and with
+                       nothing left the wallet opens empty.
    The policy is recorded durably before the allocation commits (markers in
-   the ledger, `run-dispatch-policy`), and a child of a Run that opted in
-   inherits it. A replay that asks for a policy the committed allocation was
-   made without is refused (`::dispatch-policy-conflict`)."
+   the ledger, `run-dispatch-policy`; the chain is written with the wallet),
+   and a child of a Run that opted in inherits it (not the chain). A replay
+   that asks for a policy or a chain the committed allocation was made
+   without is refused (`::dispatch-policy-conflict`)."
   ([room run-id parent-run resources]
    (allocate-run! room run-id parent-run resources nil))
-  ([room run-id parent-run resources opts]
-   (when (seq resources)
-     (let [resource-store (resource-store! room)
+  ([room run-id parent-run resources {:keys [draw-from] :as opts}]
+   (when (or (seq resources) (some? draw-from))
+     (let [resources (if (some? draw-from) (into {} (remove (comp zero? val)) resources) resources)
+           resource-store (resource-store! room)
            parent-wallet (if parent-run
                            (run-wallet-id parent-run)
                            (room-wallet-id (:id room)))
-           started-at (:run/started-at
-                       (store/-load-run resource-store (store/conversation-id room) run-id))
+           run (store/-load-run resource-store (store/conversation-id room) run-id)
+           started-at (:run/started-at run)
            _ (when-not started-at
                (throw (ex-info "Run resource allocation requires a durable Run"
                                {:type ::run-not-durable :run/id run-id})))
@@ -218,7 +414,11 @@
                      :resources resources
                      :effective-date started-at}
            policy (effective-dispatch-policy room parent-run resources opts)
-           committed? (some? (store/-resource-receipt resource-store (:id transfer)))]
+           chain (when (some? draw-from) (funding-chain! room run-id parent-run draw-from))
+           committed? (if (seq resources)
+                        (some? (store/-resource-receipt resource-store (:id transfer)))
+                        ;; an empty chain wallet: its chain is written with it
+                        (some? (wallet-funding-chain room (run-wallet-id run-id))))]
        (if committed?
          ;; a committed allocation's policy was recorded before it: a replay
          ;; asking for more cannot add it after its Run may have dispatched
@@ -226,25 +426,41 @@
            (doseq [k dispatch-policy-keys :when (and (k policy) (not (k recorded)))]
              (throw (ex-info "The Run was allocated without this dispatch policy"
                              {:type ::dispatch-policy-conflict :run/id run-id
-                              :requested policy :recorded recorded}))))
+                              :requested policy :recorded recorded})))
+           (when (and chain (not= chain (:draw-from recorded)))
+             (throw (ex-info "The Run was allocated without this funding chain"
+                             {:type ::dispatch-policy-conflict :run/id run-id
+                              :requested chain :recorded recorded}))))
          ;; recorded before the allocation commits, so no committed
          ;; allocation of an opted-in Run is ever read without its policy
          (doseq [k dispatch-policy-keys :when (k policy)]
            (store/-mark! resource-store (policy-mark run-id k))))
        {:wallet (kontor/account-ref (run-wallet-id run-id))
-        :receipt (let [wallet-spec {:id (run-wallet-id run-id)
-                                    :purpose :run
-                                    :owner [:run/id run-id]
-                                    :name (str "Run " run-id)
-                                    ;; it refunds where its grant came from
-                                    :refund-to parent-wallet}
-                       allocate! #(store/-allocate-resource-wallet! resource-store wallet-spec transfer)]
-                   (if committed?
+        :receipt (let [wallet-spec (cond-> {:id (run-wallet-id run-id)
+                                            :purpose :run
+                                            :owner [:run/id run-id]
+                                            :name (str "Run " run-id)
+                                            ;; it refunds where its grant came from
+                                            :refund-to parent-wallet}
+                                     chain (assoc :draw-from chain))
+                       allocate! (if (seq resources)
+                                   #(store/-allocate-resource-wallet! resource-store wallet-spec transfer)
+                                   ;; nothing granted: the wallet opens empty
+                                   ;; with its chain, and returns no receipt
+                                   #(do (store/-open-resource-wallet! resource-store wallet-spec) nil))]
+                   (cond
                      ;; replay first: a committed command takes no funding
                      ;; lease; its wallet is in custody here, or sealed
+                     committed?
                      (let [receipt (allocate!)]
                        (lifecycle/resume-wallet! room (run-wallet-id run-id))
                        receipt)
+
+                     (and (empty? resources) (contains? store/terminal-run-statuses (:run/status run)))
+                     (throw (ex-info "A terminal Run cannot open its wallet"
+                                     {:type ::run-terminal :run/id run-id :run/status (:run/status run)}))
+
+                     :else
                      (let [{:keys [funding]} (lifecycle/open-wallet! room (run-wallet-id run-id) parent-wallet)]
                        (lifecycle/fund! funding allocate!))))}))))
 
@@ -289,18 +505,23 @@
      :money-governed?  the Run opted in: each dispatch reserves a bound of
                        its cost before egress (`dispatch/reserve-dispatch!`)
      :list-price?      a subscription model is charged at its list price
+     :draw-from        (only when the Run has one) its funding chain: what
+                       a reservation lacks is drawn from it (`top-up!`)
    A scope map without `:admission?` (one a host builds itself) is read as
    admission-governed, as before these keys."
   [room run-id]
   (when (satisfies? store/PResourceStore (:store room))
-    (when-let [allocation (store/-resource-receipt (:store room) (allocation-id run-id))]
-      (let [admission? (contains? (:resources allocation) model-dispatches)
-            {:keys [money-governed? list-price?]} (run-dispatch-policy room run-id)
-            money-governed? (and money-governed? (contains? (:resources allocation) microdollars))]
-        (when (or admission? money-governed?)
-          {:room room :run-id run-id :admission? admission?
-           :money-governed? (boolean money-governed?)
-           :list-price? (boolean (and money-governed? list-price?))})))))
+    (let [receipt (store/-resource-receipt (:store room) (allocation-id run-id))
+          chain (wallet-funding-chain room (run-wallet-id run-id))]
+      (when (or receipt chain)
+        (let [admission? (contains? (:resources receipt) model-dispatches)
+              {:keys [money-governed? list-price?]} (run-dispatch-policy room run-id)
+              money-governed? (and money-governed? (or (contains? (:resources receipt) microdollars) (some? chain)))]
+          (when (or admission? money-governed?)
+            (cond-> {:room room :run-id run-id :admission? admission?
+                     :money-governed? (boolean money-governed?)
+                     :list-price? (boolean (and money-governed? list-price?))}
+              (and money-governed? chain) (assoc :draw-from chain))))))))
 
 (defn admission-governed?
   "Does model scope `scope` spend one `model-dispatches` per egress? A scope
@@ -319,11 +540,12 @@
 
 (defn spend-wallet
   "The spend wallet of `run-id` in control Room `room`: when its allocation
-   carries microdollars."
+   carries microdollars, or it draws them from a funding chain."
   [room run-id]
   (when (satisfies? store/PResourceStore (:store room))
     (let [allocation (store/-resource-receipt (:store room) (allocation-id run-id))]
-      (when (contains? (:resources allocation) microdollars)
+      (when (or (contains? (:resources allocation) microdollars)
+                (some? (wallet-funding-chain room (run-wallet-id run-id))))
         {:room room :run-id run-id :wallet (run-wallet-id run-id)}))))
 
 (defn room-spend-wallet
@@ -620,3 +842,95 @@
        ;; charged where no scope is bound too: in a world with its own wallet
        (when (and (map? usage) (not settled?))
          (charge-spend! (or (:microdollars priced) 0)))))))
+
+;; ---------------------------------------------------------------------------
+;; Drawing on demand from a funding chain (`allocate-run!` `:draw-from`)
+
+(defn- caused-by?
+  "Does `t`'s cause chain carry an `ex-info` of a type in `types`?"
+  [types t]
+  (loop [t t]
+    (cond
+      (nil? t) false
+      (contains? types (:type (ex-data t))) true
+      :else (recur (ex-cause t)))))
+
+(defn draw-id
+  "The id of the draw into `wallet` from `source` for draw key `draw-key`
+   (a dispatch's id and attempt), try `n`."
+  [draw-key wallet source n]
+  (stable-id [:dvergr/draw draw-key wallet source n]))
+
+(defn- draw-once!
+  "One draw of `amount` microdollars from `source` into `wallet` under `id`,
+   leased on `source` while it is open: `:drawn` (also: committed before, or
+   committed with its acknowledgement lost), `:insufficient` (Kontor refused
+   it: the source holds less) or `:unavailable` (the source is closing or
+   sealed). Anything else throws."
+  [room source wallet amount id]
+  (let [st (funding-store room)
+        submit! #(store/-draw-resources! st {:id id
+                                             :source (kontor/account-ref source)
+                                             :destination (kontor/account-ref wallet)
+                                             :resources {microdollars amount}})]
+    (if (store/-resource-receipt st id)
+      (do (submit!) :drawn)
+      (let [handle (try (lifecycle/acquire-lease! room source :draw id)
+                        (catch clojure.lang.ExceptionInfo e
+                          (if (contains? #{::lifecycle/wallet-closing ::lifecycle/wallet-sealed} (:type (ex-data e)))
+                            ::unavailable
+                            (throw e))))]
+        (if (= ::unavailable handle)
+          :unavailable
+          (try
+            (if handle (lifecycle/fund! handle submit!) (submit!))
+            :drawn
+            (catch Throwable t
+              (cond
+                (caused-by? #{:kontor.resource/insufficient} t) :insufficient
+                (caused-by? #{:dvergr.resource.seal/violation} t) :unavailable
+                ;; committed, its acknowledgement lost (a resolver replays it)
+                (store/-resource-receipt st id) :drawn
+                :else (throw t)))))))))
+
+(declare top-up!)
+
+(defn- draw-from!
+  "Draw `amount` microdollars from `source` into `wallet`, whole: the draws
+   made (`[{:id :source :destination :amount}]`), or nil when `source` does
+   not cover it. A source that is itself a wallet drawing on demand (a parent
+   Run with a chain) first tops itself up from its own chain."
+  [room source wallet amount draw-key]
+  (let [draw (fn [n] (let [id (draw-id draw-key wallet source n)]
+                       [(draw-once! room source wallet amount id)
+                        {:id id :source source :destination wallet :amount amount}]))
+        [outcome d] (draw 0)]
+    (case outcome
+      :drawn [d]
+      :unavailable nil
+      :insufficient
+      (when-let [chain (wallet-funding-chain room source)]
+        (when-let [upstream (top-up! room source amount chain draw-key)]
+          (let [[outcome d] (draw 1)]
+            (when (= :drawn outcome) (conj upstream d))))))))
+
+(defn top-up!
+  "Make `wallet` (a wallet drawing on demand from funding chain `chain`,
+   `allocate-run!` `:draw-from`) hold at least `need` microdollars: when it
+   holds less, draw the shortfall from the first wallet of `chain` that
+   covers it whole (the shortfall is never split across sources; a source
+   that is closing, sealed or short is passed over). Each draw is a conserved
+   grant marked as a draw (the wallet's seal returns it), under an id
+   derived from `draw-key` (a dispatch's id and attempt): a replay draws
+   once. Returns the draws made (`[]` when none was needed), or nil when no
+   wallet of the chain covers the shortfall. It takes no lock: its caller
+   serializes the reservations it tops up for (`dispatch/reserve-dispatch!`
+   holds the wallet's lock); a parent's top-up for its child is not
+   serialized with the parent's own reservations, so either may find the
+   other took the money and is refused (the child then tries its next
+   source)."
+  [room wallet need chain draw-key]
+  (let [shortfall (- (bigdec need) (wallet-left {:room room :wallet wallet}))]
+    (if (pos? shortfall)
+      (some #(draw-from! room % wallet shortfall draw-key) chain)
+      [])))

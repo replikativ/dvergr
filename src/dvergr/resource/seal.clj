@@ -10,6 +10,14 @@
    it consumes what its reservations (and a historical pooled hold) have,
    returns what `W` has to its `refund-to`, and records the seal entity.
 
+   A closable wallet that draws on demand from the wallets of its funding
+   chain (`dvergr.resource/allocate-run!` `:draw-from`; each draw a `:grant`
+   marked `:dvergr.resource-transfer/draw`) returns, at its seal, what it
+   has to those sources first: in the reverse order of its draws, each up to
+   what that draw supplied, and only the rest to its `refund-to`. A wallet
+   that was drawn from seals after every wallet that drew from it, as after
+   its children, so those returns always find it unsealed.
+
    One writer-side predicate (`validate-report!`) keeps that record true for
    every later transaction of the store: a seal commits only with every
    member at zero and every child sealed, with no leg but its own; nothing
@@ -37,14 +45,18 @@
 (defn sweep-id "The consume of reservation `r`'s remainder." [r] (stable-id [:dvergr/reservation-sweep r]))
 (defn hold-close-id "The consume of `wallet`'s legacy hold." [wallet] (stable-id [:dvergr/hold-close wallet]))
 (defn return-id "The return of `wallet`'s remainder at its seal." [wallet] (stable-id [:dvergr/wallet-close-return wallet]))
+(defn draw-return-id
+  "The return, at `wallet`'s seal, of what it drew from `source`."
+  [wallet source]
+  (stable-id [:dvergr/wallet-close-draw-return wallet source]))
 
 (def closable
   "Purposes of the wallets that end, and are sealed, when their owner ends."
-  #{:run :world :escrow})
+  #{:run :world :escrow :pool})
 
 (def refund-required
   "Purposes whose new accounts must name where they refund."
-  #{:run :world :reservation})
+  #{:run :world :pool :reservation})
 
 (def exits #{:close :recovery})
 
@@ -58,7 +70,13 @@
    {:db/ident :dvergr.wallet-seal/refund-to
     :db/valueType :db.type/ref :db/cardinality :db.cardinality/one}
    {:db/ident :dvergr.wallet-seal/exit
-    :db/valueType :db.type/keyword :db/cardinality :db.cardinality/one}])
+    :db/valueType :db.type/keyword :db/cardinality :db.cardinality/one}
+   ;; a wallet's funding chain, written with it (`dvergr.resource.ledger`)
+   {:db/ident :dvergr.resource-account/draw-from
+    :db/valueType :db.type/string :db/cardinality :db.cardinality/one}
+   ;; a grant that is a draw: its destination's seal returns it first
+   {:db/ident :dvergr.resource-transfer/draw
+    :db/valueType :db.type/boolean :db/cardinality :db.cardinality/one :db/index true}])
 
 (defn ensure-schema! [conn]
   (let [missing (remove #(d/entity @conn (:db/ident %)) schema)]
@@ -125,6 +143,56 @@
   (when-let [s (seal-eid db wallet)]
     (seal-value db s)))
 
+(defn- draws-into
+  "The draws into wallet `w` (an eid) in the order they were posted:
+   `[[source-eid {symbol amount}] …]`."
+  [db w]
+  (->> (d/q '[:find ?t ?s ?symbol ?amount
+              :in $ ?w
+              :where
+              [?t :dvergr.resource-transfer/draw true]
+              [?t :kontor.resource-transfer/destination ?w]
+              [?t :kontor.transaction/state :posted]
+              [?t :kontor.resource-transfer/source ?s]
+              [?p :kontor.posting/transaction ?t]
+              [?p :kontor.posting/account ?w]
+              [?p :kontor.posting/commodity ?c]
+              [?c :kontor.commodity/symbol ?symbol]
+              [?p :kontor.posting/amount ?amount]]
+            db w)
+       (reduce (fn [m [t s symbol amount]] (assoc-in m [[t s] symbol] amount)) {})
+       (sort-by (comp first key))
+       (mapv (fn [[[_ s] v]] [s v]))))
+
+(defn- drawers
+  "The wallets that drew from wallet `w` (an eid)."
+  [db w]
+  (d/q '[:find [?d ...]
+         :in $ ?w
+         :where
+         [?t :dvergr.resource-transfer/draw true]
+         [?t :kontor.resource-transfer/source ?w]
+         [?t :kontor.resource-transfer/destination ?d]]
+       db w))
+
+(defn return-plan
+  "Where a seal returns `balance` (`{symbol amount}`): to the sources of
+   `draws` (`[[source vector] …]`, in the order they were drawn) in reverse
+   order, each up to what that draw supplied, the rest to `destination`.
+   `{destination vector}`, without empty vectors."
+  [balance draws destination]
+  (let [add (fn [a b] (merge-with + (or a {}) b))
+        [left out] (reduce (fn [[left out] [source v]]
+                             (let [give (into {} (keep (fn [[c n]]
+                                                         (let [g (min n (get left c 0M))]
+                                                           (when (pos? g) [c g]))))
+                                              v)]
+                               [(merge-with - left give) (update out source add give)]))
+                           [balance {}] (reverse draws))
+        left (into {} (filter (comp pos? val)) left)]
+    (into {} (remove (comp empty? val))
+          (cond-> out (seq left) (update destination add left)))))
+
 (defn- members
   "`{:reservations [eid …] :children [eid …] :hold eid-or-nil}` of wallet `w`."
   [db w]
@@ -150,7 +218,13 @@
        :balance (vector w)
        :reservations (into {} (map (fn [r] [(uuid-of db r) (vector r)])) reservations)
        :hold (when hold (vector hold))
-       :children-open (into #{} (comp (remove #(sealed? db %)) (map #(uuid-of db %))) children)
+       ;; a source sealed already takes nothing back (it cannot be: it
+       ;; seals after its drawers); its share goes to the refund-to
+       :draws (into [] (comp (remove (comp #(sealed? db %) first))
+                             (map (fn [[s v]] [(uuid-of db s) v])))
+                    (draws-into db w))
+       :children-open (into #{} (comp (remove #(sealed? db %)) (map #(uuid-of db %)))
+                            (concat children (drawers db w)))
        :seal (wallet-seal db wallet)})))
 
 ;; ---------------------------------------------------------------------------
@@ -160,7 +234,7 @@
   "tx-data of the seal of `sample` with `exit`, refunding to `destination`
    (a uuid, or nil when nothing is returned): one transfer per positive leg,
    then the seal entity."
-  [{:keys [wallet reservations hold balance]} exit destination now]
+  [{:keys [wallet reservations hold balance draws]} exit destination now]
   (let [legs (concat
               (for [[r v] (sort-by (comp str key) reservations) :when (seq v)]
                 {:id (sweep-id r) :kind :consume :source (kontor/account-ref r)
@@ -170,8 +244,10 @@
                   :source (kontor/account-ref (legacy-hold-id wallet))
                   :destination kontor/sink-account :resources hold}])
               (when (seq balance)
-                [{:id (return-id wallet) :kind :return :source (kontor/account-ref wallet)
-                  :destination (kontor/account-ref destination) :resources balance}]))]
+                (for [[dest v] (sort-by (comp str key) (return-plan balance draws destination))]
+                  {:id (if (= dest destination) (return-id wallet) (draw-return-id wallet dest))
+                   :kind :return :source (kontor/account-ref wallet)
+                   :destination (kontor/account-ref dest) :resources v})))]
     (into (vec (mapcat (fn [i leg]
                          (kontor/transfer-tx-data (assoc leg :tx-tempid (str "seal-leg-" i)
                                                          :effective-date now)))
@@ -252,6 +328,15 @@
                              (remove #(sealed? db (account-eid db %))))
                    closable)
         children (reduce (fn [m w] (if-let [p (refund w)] (update m p (fnil conj #{}) w) m)) {} open)
+        ;; a wallet drawn from seals after the wallets that drew from it
+        children (reduce (fn [m [s w]] (if (contains? open w) (update m s (fnil conj #{}) w) m))
+                         children
+                         (d/q '[:find ?sid ?did :where
+                                [?t :dvergr.resource-transfer/draw true]
+                                [?t :kontor.resource-transfer/source ?s]
+                                [?s :kontor.resource-account/id ?sid]
+                                [?t :kontor.resource-transfer/destination ?d]
+                                [?d :kontor.resource-account/id ?did]] db))
         order (loop [done [] left open]
                 (if (empty? left)
                   done
@@ -331,6 +416,7 @@
 (defn- watched? [a]
   (or (contains? #{:kontor.posting/account :kontor.resource-account/id
                    :dvergr.resource-account/refund-to :dvergr.resource-account/purpose} a)
+      (contains? #{:dvergr.resource-account/draw-from :dvergr.resource-transfer/draw} a)
       (= "dvergr.wallet-seal" (namespace a))))
 
 (defn- refuse! [message data]
@@ -353,16 +439,18 @@
     (doseq [m (cond-> (conj reservations w) hold (conj hold))
             :when (seq (balance db-after m))]
       (refuse! "A sealed wallet's members are empty" {:wallet wallet :member (uuid-of db-after m)}))
-    (doseq [c children :when (not (sealed? db-after c))]
-      (refuse! "A wallet seals after the wallets that refund to it" {:wallet wallet :child (uuid-of db-after c)}))
+    (doseq [c (concat children (drawers db-after w)) :when (not (sealed? db-after c))]
+      (refuse! "A wallet seals after the wallets that refund to it or drew from it"
+               {:wallet wallet :child (uuid-of db-after c)}))
     (if own-refund
       (when-not (= own-refund seal-refund)
         (refuse! "A seal refunds to the wallet's own refund-to" {:wallet wallet}))
       (when (and seal-refund (not= :room (purpose db-after seal-refund)))
         (refuse! "A historical wallet refunds to a Room root" {:wallet wallet})))
     ;; the legs this seal may post
+    ;; it returns to its refund-to, and to the wallets it drew from
     {:consume (into #{} (cond-> reservations hold (conj hold)))
-     :return {w seal-refund}
+     :return {w (into #{seal-refund} (map first) (draws-into db-after w))}
      :sink sink}))
 
 (defn validate-report!
@@ -411,6 +499,20 @@
                      {:account (:e dt)}))
           (when (or (sealed? db-before (:v dt)) (sealed? db-after (:v dt)))
             (refuse! "A refund edge points to an existing unsealed wallet" {:account (:e dt)})))
+        ;; a funding chain is written with its wallet and never changed
+        (doseq [dt (by-attr :dvergr.resource-account/draw-from)]
+          (when (or (not (:added dt)) (not (new-account? (:e dt)))
+                    (not (contains? closable (purpose db-after (:e dt)))))
+            (refuse! "A wallet's funding chain is written with it and never changed" {:account (:e dt)})))
+        ;; a draw mark is written with its own new grant into a closable
+        ;; wallet, and never changed
+        (doseq [dt (by-attr :dvergr.resource-transfer/draw)
+                :let [t (d/entity db-after (:e dt))]]
+          (when (or (not (:added dt)) (not (true? (:v dt)))
+                    (:kontor.resource-transfer/id (d/entity db-before (:e dt)))
+                    (not= :grant (:kontor.resource-transfer/kind t))
+                    (not (contains? closable (purpose db-after (:db/id (:kontor.resource-transfer/destination t))))))
+            (refuse! "A draw is marked with its own grant into a closable wallet, never changed" {:transfer (:e dt)})))
         (doseq [dt (added :kontor.resource-account/id)
                 :let [e (:e dt) p (purpose db-after e)]
                 :when (new-account? e)]
@@ -440,7 +542,6 @@
                             source (:db/id (:kontor.resource-transfer/source te))
                             dest (:db/id (:kontor.resource-transfer/destination te))]]
                 (when-not (or (and (= :consume kind) (contains? consume source) (= sink dest))
-                              (and (= :return kind) (contains? returns source)
-                                   (= dest (get returns source))))
+                              (and (= :return kind) (contains? (get returns source) dest)))
                   (refuse! "A seal posts only its own legs" {:transfer (:kontor.resource-transfer/id te)}))))))))
     report))
