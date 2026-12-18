@@ -129,12 +129,7 @@
         ;; engine-v2 3664bf9 (#37): the GC coordinator awaits adapter completion,
         ;; keeps registry entries on rejection and coordinates snapshot retention
         ;; with registry admission (the storage soak's abrupt-restart probe).
-        ;; replikativ/yggdrasil#42: the Datahike merge base is the lowest common
-        ;; ancestor; a sibling world merged after another no longer reverts the
-        ;; parent's newer writes (dvergr.agent.sibling-runs-test). Pinned to the
-        ;; PR's commit until its release.
-        org.replikativ/yggdrasil   {:git/url "https://github.com/replikativ/yggdrasil.git"
-                                    :git/sha "a535010906fc2280b640234d75d9e3f25b25ddb9"
+        org.replikativ/yggdrasil   {:mvn/version "0.4.65"
                                     :exclusions  [org.babashka/sci]}
 
         ;; Scriptum — CoW Lucene indices for fulltext search
