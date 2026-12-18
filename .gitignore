@@ -8,11 +8,6 @@ pom.xml
 *.jar
 *.class
 
-# Clay notebook build artifacts (rendered by notebooks.render → docs/, then
-# published to the gh-pages branch by CI). Not the markdown docs in doc/.
-/docs/
-.clay-temp/
-
 # REPL logs
 nrepl.log
 .nrepl.log

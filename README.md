@@ -3,7 +3,6 @@
 [![Clojars Project](https://img.shields.io/clojars/v/org.replikativ/dvergr.svg)](https://clojars.org/org.replikativ/dvergr)
 [![CircleCI](https://circleci.com/gh/replikativ/dvergr.svg?style=shield)](https://circleci.com/gh/replikativ/dvergr)
 [![Slack](https://img.shields.io/badge/slack-join_chat-brightgreen.svg)](https://clojurians.slack.com/archives/C09622F337D)
-[![Docs](https://img.shields.io/badge/docs-clay_notebooks-blue.svg)](https://replikativ.github.io/dvergr/)
 
 **Program agents in Clojure.** Give a function a message and have it
 reply. Give a running program a stream of messages and it can coordinate a
@@ -13,6 +12,10 @@ A **room** connects participants by name. A reviewer can be a Clojure
 function, a person at a terminal or a model with tools. The coordinator
 sends the same message to each. Your application decides which participants
 to install, where they can send messages and which operations they can request.
+
+dvergr is a library and a developer daemon. [Simmis](https://github.com/replikativ/simmis)
+is the collaborative application built on it. The terminal UI and web dashboard
+here are starting points for developers who integrate dvergr or build on it.
 
 ## REPL quickstart
 
@@ -68,6 +71,30 @@ who got each draft, even when replies arrive out of order. Run the finished
   reuse its work across calls in the same session.
 - **[Forks](doc/worlds-and-forks.md)** let you try a change on branches of
   registered stores and workspaces, inspect the result and merge or discard it.
+
+## Organisations that program themselves
+
+A room can run a program, not only route messages: an ordinary Spindel task
+over the room's inbox that decides who works on what, asks the host for named
+effects and exposes checkpoints. An agent can write such a coordinator, or
+propose a revised agent definition, a new role or a replacement for itself.
+The host installs only reviewed code, pinned by commit and digest, and decides
+which effects each program may cause.
+
+Rooms and Runs execute in forkable worlds, so a supervisor can try candidate
+programs on forks, score them with certified evaluations and keep, resample or
+discard them, using [Foerster](https://github.com/replikativ/foerster) for
+search and inference, before a reviewed activation. Budgets are conserved
+across every fork and delegation.
+
+- **[Programmable rooms](doc/room-programs.md)**: the contract (RP1–RP6, proposed
+  requirements over APIs that are available today)
+- **[Room cookbook](doc/room-cookbook.md#inference-and-review)**: runnable recipes,
+  from a reviewed coordinator to inference over checkpoints
+- **[Speculation and nested inference](doc/design/speculation.md)** and
+  **[Runs as worlds of a search](doc/design/runs-as-worlds.md)**: the proposals for
+  searches inside searches
+- Simmis builds organisation search and team evolution on these.
 
 ## Tools and applications
 
@@ -184,6 +211,8 @@ and [doc/running-benchmarks.md](doc/running-benchmarks.md).
   without credentials, then add effects, speakers or nested rooms
 - **[Programmable rooms](doc/room-programs.md)** — proposed runtime contract
   for reactive workflows, effect authority, recovery and inference
+- **[dvergr on Spindel 0.2](doc/spec-v2.md)** — the accepted, normative contracts
+  (entities, ownership, Runs, forks, budgets); where an older page disagrees, this wins
 - **[Storage and migration](doc/room-recovery.md)** — choose a journal,
   restore a program and check the acceptance evidence
 - **[Runs](doc/runs.md)** — durable agent-turn identity, activity/output
@@ -192,8 +221,11 @@ and [doc/running-benchmarks.md](doc/running-benchmarks.md).
   rosters, Run-backed hiring, Spindel composition, and fork-safe state placement
 - **[CLI Reference](doc/cli.md)** — `dvergr-cli` keys, persistence,
   provider config
-- **[Architecture](doc/architecture.md)** — the formal model: rooms,
-  the pub/sub bus, agents as reactive processes, ToM via substrate fork
+- **[Architecture](doc/architecture.md)** — the L0–L7 layer map and a
+  per-namespace table, for contributors
+- **[Evaluation model](doc/evaluation-model.md)** and
+  **[trajectory semantics](doc/trajectory-semantics.md)** — Attempts, Experiments,
+  Scorecards, and what sampling an agent's trajectory means
 - **[Tools & the SCI sandbox](doc/tools-and-sandbox.md)** — the toolset, the
   workspace agents run code in, and its safety boundaries (incl. credential injection)
 - **[Media — voice, vision & files](doc/media.md)** — speech-to-text across
@@ -202,23 +234,11 @@ and [doc/running-benchmarks.md](doc/running-benchmarks.md).
   — bridging a chat surface into Rooms; per-room recurring / `:code` tasks
 - **[Doc index](doc/README.md)** — full table of contents
 
-## Example notebooks
+## Examples
 
-Literate, live-running [Clay](https://scicloj.github.io/clay/) notebooks — each
-builds and runs a real room inline. Browse them rendered at
-[replikativ.github.io/dvergr](https://replikativ.github.io/dvergr/), or open the
-source in your editor. Build locally with `clj -M:clay -m notebooks.render`
-(needs the `quarto` CLI).
-
-| Notebook | What it shows |
-|----------|---------------|
-| [Getting started](notebooks/notebooks/getting_started.clj) | rooms, participants, `post!`, tagged routing — from zero |
-| [Programming model](notebooks/notebooks/programming_model.clj) | the compositional kernel: capability subscriptions, escalation, per-consumer buffer/SLA policy |
-| [Humans & agents](notebooks/notebooks/humans_and_agents.clj) | humans as participants, background tasks, propose → accept/reject (fork & merge) |
-| [Agents & tools](notebooks/notebooks/agents_and_tools.clj) | a real LLM agent, `clojure_eval` as the SCI sandbox, budgets + context compaction |
-
-The standalone, runnable scenarios these import live in [`examples/`](examples/)
-(`clj -M:examples -m scenario-auditor`).
+Runnable scenarios live in [`examples/`](examples/)
+(`clj -M:examples -m scenario-auditor`); the [room cookbook](doc/room-cookbook.md)
+walks through them.
 
 ## Building blocks
 

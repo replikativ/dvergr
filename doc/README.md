@@ -19,7 +19,8 @@ New to dvergr? Start with **[Getting Started](getting-started.md)**.
 - **[Programming Model](programming-model.md)** — tasks, signals, participants, grants, routing and forks
 - **[Agent harness](agent-harness.md)** — model steps, CLI integration, tools, compaction and usage
 - **[Room cookbook](room-cookbook.md)** — runnable programs, speakers and host adapters
-- **[Programmable rooms](room-programs.md)** — proposed contract and [recovery options](room-recovery.md)
+- **[Programmable rooms](room-programs.md)** — proposed contract and [recovery options](room-recovery.md); programs that coordinate, propose their own revisions and are searched over on forks
+- **[dvergr on Spindel 0.2](spec-v2.md)** — the accepted, normative contracts; where an older page disagrees, this wins
 - **[Architecture](architecture.md)** — the L0–L7 layer map, subsystem graph, inbound message flow, per-namespace table
 - **[Runs](runs.md)** — durable execution identity, kinds, lifecycle and reasons, how a turn ends, cancellation, processes, resuming from checkpoints
 - **[Agent programs](agent-programs.md)** — immutable specialized-agent rosters, Run-backed hiring, Spindel composition, and fork-safe state placement
@@ -40,6 +41,7 @@ New to dvergr? Start with **[Getting Started](getting-started.md)**.
 - **[Benchmarks](benchmarks.md)** — the catalog (tau2-bench's four domains, BFCL, AutomationBench, BIRD, SpreadsheetBench, the wiki, room workflows), the provider contract, results
 - **[Running benchmarks](running-benchmarks.md)** — how to run one, what its report means, resume, faults, cost at list price, held-out discipline
 - **[Evaluation model](evaluation-model.md)** — Attempts, Evaluators, Experiments, Scorecards
+- **[Trajectory semantics](trajectory-semantics.md)** — what sampling, branching and searching an agent's trajectory means across Spindel, Foerster and dvergr
 - Per-benchmark notes in [`benchmarks/doc/`](../benchmarks/doc/):
   [tau2-bench](../benchmarks/doc/tau2.md), [BFCL](../benchmarks/doc/bfcl.md),
   [BIRD](../benchmarks/doc/bird.md), [SpreadsheetBench](../benchmarks/doc/spreadsheetbench.md),
@@ -47,10 +49,13 @@ New to dvergr? Start with **[Getting Started](getting-started.md)**.
   [coding repair](../benchmarks/doc/coding.md), [frozen-web discovery](../benchmarks/doc/discovery.md)
 - **[Reference setups](../benchmarks/reference/README.md)** — BIRD and SpreadsheetBench as their authors run them, on the cases a Dvergr experiment ran, and how to pair the two
 
-## 🗂 Design history
+## 🗂 Design
 
-[`design/`](design/) keeps proposals and plans as they were written, each with a status line
-saying what was built and where the as-built page is:
+Active proposals: [speculation, nested simulation and nested inference](design/speculation.md)
+and [Runs as worlds of a search](design/runs-as-worlds.md) (partly built: `dvergr.agent.search`).
+
+[`design/`](design/) also keeps earlier proposals and plans as they were written, each with a
+status line saying what was built and where the as-built page is:
 [recursive work orchestration](design/orchestration.md),
 [certified conversational episodes](design/conversation-evaluation.md),
 [one algebra for worlds, savepoints and budgets](design/unified-worlds.md),
@@ -60,16 +65,10 @@ saying what was built and where the as-built page is:
 
 - **[CONTRIBUTING](../CONTRIBUTING.md)** — the L0–L7 layer convention, running tests, repo layout, commit style
 
-## 🧪 Examples & notebooks
+## 🧪 Examples
 
-**Literate Clay notebooks** ([`notebooks/notebooks/`](../notebooks/notebooks/)) —
-live-running, browsable at [replikativ.github.io/dvergr](https://replikativ.github.io/dvergr/);
-build with `clj -M:clay -m notebooks.render`. Start with
-[`getting_started.clj`](../notebooks/notebooks/getting_started.clj), then
-`programming_model`, `humans_and_agents` and `agents_and_tools`.
-
-**Runnable scenario scripts** ([`examples/`](../examples/)) — what the notebooks
-import; run with `clj -M:examples -m <ns>` (or `-X:examples humans-and-agents/run`):
+**Runnable scenario scripts** ([`examples/`](../examples/)) — run with
+`clj -M:examples -m <ns>` (or `-X:examples humans-and-agents/run`):
 
 - `humans_and_agents.clj` — humans + scripted agents, background tasks, propose/accept-reject, substrate forks
 - `scenario_manager_escalation.clj` — capability routing for `:escalation/budget` (no hardcoded managers)

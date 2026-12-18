@@ -2,8 +2,11 @@
 
 Dvergr is a Clojure agent harness built on the spindel FRP runtime: rooms, agents and their Runs are
 reactive processes, each attempt runs in a forked world, and benchmarks are experiments over
-certified Attempts. README.md is the product overview; `doc/` holds the design
-(`doc/architecture.md`, `doc/programming-model.md`, `doc/worlds-and-forks.md`, `doc/runs.md`,
+certified Attempts. Rooms can run programs that agents write and that a supervisor searches over
+on forks (`doc/room-programs.md`). Simmis (replikativ/simmis) is the user-facing application; the
+TUI and web dashboard here are developer starting points. README.md is the product overview;
+`doc/spec-v2.md` holds the accepted, normative contracts (it wins over older pages); `doc/` holds
+the design (`doc/architecture.md`, `doc/programming-model.md`, `doc/worlds-and-forks.md`, `doc/runs.md`,
 `doc/evaluation-model.md`, `doc/benchmarks.md`, `doc/room-workflows.md`; per-benchmark notes in
 `benchmarks/doc/`, design history in `doc/design/`). `doc/homes.md` is what a home holds and how
 an experiment uses one. `dvergr.doc-claims-test` checks that the docs' links, backticked
@@ -38,7 +41,7 @@ dvergr.core              public facade (rooms, discourse, personas, Runs)
 dvergr.chat.agent        agent turn loop; dvergr.chat.context per-chat state
 dvergr.model.*           providers (api/{anthropic,openai,codex_subscription,claude_code}), gateway, registry
 dvergr.tools             tool registry; the effect boundary is dvergr.effects
-dvergr.agent.program     Runs: hire, supervisor, workers (blocking work off the engine)
+dvergr.agent.program     Runs: hire, supervisor, host work owned by a Run (on-worker!)
 dvergr.agent.{evaluation,experiment,world,attempt,spend}   evaluation path
 dvergr.agent.experiment.runner   run!/run-in/open-home!: experiments in a home's rooms, resume
 dvergr.catalog.*         room workflows, case packs (casepack-cli), room-run, wiki benchmark, report
@@ -153,9 +156,9 @@ Rules:
 2. **Never block inside a body.** Bodies run on their world's gate, so blocking I/O there stalls
    the world. Run blocking work as the enclosing task's `offload` (`dvergr.runtime.host/blocking`,
    `spindel/await-op` for cancellable host work) or as a demanded `spindel/blocking` computation, as
-   dvergr's evaluation and Run code does. A Run's own native work goes through the supervised
-   workers of `dvergr.agent.program` (`start-worker!`, private to that namespace). Engine
-   threads are never interrupt targets; cancel through the engine (`spindel/cancel-task!`,
+   dvergr's evaluation and Run code does. Host work that belongs to a Run runs as that Run's
+   task (`dvergr.agent.program/on-worker!`, `host/blocking` in its body), so cancelling the Run
+   cancels it. Engine threads are never interrupt targets; cancel through the engine (`spindel/cancel-task!`,
    `spindel/race`, `spindel/timeout`).
 3. **Select the world with `spindel/with-world`** where host code creates tasks, computations or sources; evaluate a
    room's work in the room's world (`dvergr.discourse/with-room`).

@@ -2,8 +2,8 @@
   "The docs point at things that exist.
 
    Reads the repository's markdown (README, CLAUDE.md, CONTRIBUTING, doc/**,
-   benchmarks/** outside the upstream resources, examples/**, notebooks/ and
-   test/ READMEs) and the source trees, without loading any dvergr namespace,
+   benchmarks/** outside the upstream resources, examples/** and the test/
+   README) and the source trees, without loading any dvergr namespace,
    and checks three kinds of claim:
 
    - every relative markdown link resolves to a file or directory, and an
@@ -48,7 +48,7 @@
   []
   (->> (concat (keep #(let [f (io/file root %)] (when (.exists f) f))
                      ["README.md" "CLAUDE.md" "CONTRIBUTING.md"
-                      "notebooks/README.md" "test/README.md"])
+                      "test/README.md"])
                (files-under "doc" md?)
                (remove #(str/starts-with? (rel %) "benchmarks/resources/")
                        (files-under "benchmarks" md?))
