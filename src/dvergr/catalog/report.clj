@@ -23,7 +23,8 @@
    experiment Room stores (its Scorecard and certified Attempts): the
    `experiment/report` op, which every binding (MCP, the REPL, the
    `room-run` shell) reads."
-  (:require [clojure.string :as str]
+  (:require [dvergr.room.evidence :as evidence]
+            [clojure.string :as str]
             [dvergr.agent.experiment :as experiment]
             [dvergr.agent.experiment.stats :as xstats]
             [dvergr.agent.spend :as spend]
@@ -343,9 +344,9 @@
    `experiment-content-id`, or of the room's only one. Faults are left out,
    as in a Scorecard; nil when the room has several experiments and none is named."
   [room experiment-content-id]
-  (let [st (:store room)
+  (let [st (evidence/store-of room)
         attempts (if (satisfies? store/PAttemptStore st)
-                   (store/-list-attempts st (store/conversation-id room) {:limit 1000000})
+                   (store/-list-attempts st (evidence/conversation-id room) {:limit 1000000})
                    [])
         of-exp #(get-in % [:attempt/receipt :attempt/metrics :experiment-content-id])
         ids (set (keep of-exp attempts))
@@ -404,13 +405,13 @@
   "The models the Attempts of ExperimentDef `exp-id` in `room` ran and were
    judged by (no Scorecard yet: the report shows what was certified so far)."
   [room exp-id]
-  (let [st (:store room)]
+  (let [st (evidence/store-of room)]
     (when (and exp-id (satisfies? store/PAttemptStore st))
       (mapcat (fn [a]
                 (let [r (:attempt/receipt a)]
                   (when (= (str exp-id) (str (get-in r [:attempt/metrics :experiment-content-id])))
                     (receipt-models r))))
-              (store/-list-attempts st (store/conversation-id room) {:limit 1000000})))))
+              (store/-list-attempts st (evidence/conversation-id room) {:limit 1000000})))))
 
 (defn room-report
   "The report of an experiment kept in `room`, from its store: the Scorecard
@@ -442,15 +443,15 @@
         exp (:scorecard/experiment sc)
         ;; without a Scorecard or a named one: the room's only ExperimentDef
         exp-id (or (:experiment/content-id exp) experiment
-                   (let [st (:store room)
+                   (let [st (evidence/store-of room)
                          ids (when (satisfies? store/PAttemptStore st)
                                (into #{} (keep #(get-in % [:attempt/receipt :attempt/metrics :experiment-content-id]))
-                                     (store/-list-attempts st (store/conversation-id room) {:limit 1000000})))]
+                                     (store/-list-attempts st (evidence/conversation-id room) {:limit 1000000})))]
                      (when (= 1 (count ids)) (first ids))))
         inputs (when exp-id (inputs-of exp-id))
         inputs-text (when inputs (inputs-note inputs (boolean (and sc (not (current? sc))))))
-        st (:store room)
-        cid (store/conversation-id room)
+        st (evidence/store-of room)
+        cid (evidence/conversation-id room)
         receipts (vec (keep (fn [{:attempt/keys [id]}]
                               (some-> (store/-load-attempt st cid id) :attempt/receipt (assoc :attempt/id id)))
                             (:scorecard/entries sc)))

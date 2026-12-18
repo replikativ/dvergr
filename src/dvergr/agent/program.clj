@@ -47,6 +47,7 @@
             [dvergr.resource.lifecycle :as lifecycle]
             [dvergr.resource.seal :as seal]
             [dvergr.room.effect :as room-effect]
+            [dvergr.room.evidence :as evidence]
             [dvergr.room.store :as room-store]
             [dvergr.runtime.host :as host]
             [dvergr.runtime.host-scope :as host-scope]
@@ -94,6 +95,8 @@
     ;; a Run in a workspace: its reservation, and the operations its
     ;; initiator allows
     (::workspace host-options) (assoc ::workspace (::workspace host-options))
+    ;; the room the Run was hired in: its control room, or a fork below it
+    (::hire-room host-options) (assoc ::hire-room (::hire-room host-options))
     (contains? host-options :operations) (assoc ::operations (:operations host-options))))
 
 (defn- update-llm-metrics! [rc f & args]
@@ -220,7 +223,7 @@
    cleanups run."
   [rc control-room work-room run-id actor initiator]
   (when-let [derive (get-in rc [::workspace :authority :operations])]
-    (when-let [grant (derive {:run/id run-id :room control-room :world work-room
+    (when-let [grant (derive {:run/id run-id :room (::hire-room rc control-room) :world work-room
                               :actor actor :initiator initiator})]
       (let [grant (cond-> grant
                     (contains? rc ::operations)
@@ -1626,7 +1629,7 @@
            (host/blocking
             (reset! allocation-state :attempting)
             (try
-              (let [allocation (resource/allocate-run! control-room id parent-run resources)]
+              (let [allocation (resource/allocate-run! (::hire-room rc control-room) id parent-run resources)]
                 (reset! allocation-state :allocated)
                 allocation)
               (catch Throwable t
@@ -1788,21 +1791,21 @@
    the world's settlement by its policy (which settles the forks it still
    owns, so their wallets close first), the wallet's seal (or its await
    deadline), then the durable end and the result."
-  [{:keys [control-room run-world id rc allocation-state completion outcome
+  [{:keys [control-room admission-room run-world id rc allocation-state completion outcome
            phase prepare-world! returned deadline-at deadline-timer ended execution world-finish]}]
   (try
     (let [cleanup-error
           (try
             (d/with-run-world-use!
-              control-room (:work run-world)
+              admission-room (:work run-world)
               (fn []
                 ;; A Run whose program did not end stops its children before
                 ;; joining them. A completed, waiting or program-failed Run
                 ;; waits for its children as they are.
                 (let [o @outcome]
                   (when (or (nil? o) (::stopped o))
-                    (run/cancel-family! control-room id)))
-                (run/await-family! control-room id)
+                    (run/cancel-family! admission-room id)))
+                (run/await-family! admission-room id)
                 (let [cleanup-error (run-cleanups! rc)]
                   (dispatch/reconcile-dispatch-owner! (:dispatch-owner rc) control-room (resource/run-wallet-id id))
                   (close-run-wallet! control-room id allocation-state)
@@ -1869,7 +1872,9 @@
    `control-room` owns durable Run/message facts. `world-parent` is the
    immediate room whose world the Run's world forks and later settles into.
    They are identical for a top-level hire and intentionally differ for
-   recursive hires inside an already-isolated Run world.
+   recursive hires inside an already-isolated Run world. The Run is admitted
+   in the room it was hired in (`::hire-room`, default `control-room`): a
+   fork room's close cancels and drains it like any Run it admitted.
 
    The preparer runs in the Run's task against the isolated work Room after
    durable admission and before resource allocation or candidate-visible
@@ -1909,6 +1914,7 @@
             (compaction-spec agent (resolve-model-spec agent) (:delegation-policy host-options)))
         actor     (:agent/id agent)
         id        (or preset-id (random-uuid))
+        admission-room (::hire-room host-options control-room)
         chat-id   (run-chat-id id)
         _ (when-not (contains? world/settlement-policies settlement)
             (throw (ex-info "Unknown Run settlement policy" {:type ::invalid-settlement-policy :policy settlement})))
@@ -1934,7 +1940,8 @@
                       (throw (failed-world-construction error @construction-cleanup))))
         work-room (:work run-world)
         _ (some-> (::workspace host-options) (workspace/attach-world! (:id run-world)))
-        rc (run-context control-room id host-options)
+        ;; the Run's family and its children are admitted where it was
+        rc (run-context admission-room id host-options)
         dispose-world! #((if (= :deferred settlement) d/discard-deferred d/discard) work-room)
         ;; The handle's completion lives in the hiring world and is made
         ;; before admission: once the Run is admitted, nothing but its own end
@@ -1972,9 +1979,9 @@
     ;; never miss an orphan trigger between posting and admission.
     (try
       (d/with-run-world-use!
-        control-room work-room
+        admission-room work-room
         (fn []
-          (run/start! control-room actor trigger nil
+          (run/start! admission-room actor trigger nil
                       (cond-> {:id id :kind :agent-task :provenance provenance
                                :native-controls
                                {:world-finish world-finish
@@ -2018,7 +2025,7 @@
     (when-not prepare-world!
       (when (seq resources) (reset! allocation-state :attempting))
       (try
-        (resource/allocate-run! control-room id parent-run resources)
+        (resource/allocate-run! (::hire-room host-options control-room) id parent-run resources)
         (when (seq resources) (reset! allocation-state :allocated))
         (catch Throwable t
           ;; The durable transfer may have committed even when its caller saw an
@@ -2041,7 +2048,8 @@
           deadline-at (atom nil)
           ended (promise)
           execution (atom nil)
-          ctx {:control-room control-room :work-room work-room :run-world run-world
+          ctx {:control-room control-room :admission-room admission-room
+               :work-room work-room :run-world run-world
                :agent (cond-> agent
                         protocol (assoc ::protocol protocol)
                         resume (assoc ::resume (select-keys resume [:from :step :messages :outputs-nudged?])))
@@ -2070,7 +2078,7 @@
         ;; applied at once); its end is written once it joined (R9).
         (run/own! id started {:on-joined #(finish-run! ctx)})
         (host-scope/settle! #(finish-run! ctx)))
-      (RunHandle. id (:id control-room) (some-> owner-world java.lang.ref.WeakReference.) completion started ended execution))))
+      (RunHandle. id (:id admission-room) (some-> owner-world java.lang.ref.WeakReference.) completion started ended execution))))
 
 (defn- reserve-workspace!
   "Reserve the workspace a hire names (`:workspace`, an id or `:default`)
@@ -2092,14 +2100,21 @@
 
 (defn ^:no-doc hire-prepared-in!
   "HOST preparation boundary: acquire parent custody before creating a world.
-   A hire with `:workspace` reserves the workspace first (W3): its Run's world
-   forks the workspace, under the owner's authority intersected with the
-   caller's (`workspace-authority`); a hire that is not admitted releases it."
-  [control-room world-parent roster agent-ref opts prepare-world! & [protocol host-options]]
+   The Run is admitted in `room`, recorded in the control room of `room`
+   (`dvergr.room.evidence/control-room`: `room` itself, or the room a fork's
+   chain started from) and funded from what `room` funds its Runs from
+   (`dvergr.resource/funding-wallet`), or its parent Run's wallet.
+   A hire with `:workspace` reserves a workspace of `room` first (W3): its
+   Run's world forks the workspace, under the owner's authority intersected
+   with the caller's (`workspace-authority`); a hire that is not admitted
+   releases it."
+  [room world-parent roster agent-ref opts prepare-world! & [protocol host-options]]
   (let [id (or (:id host-options) (random-uuid))
+        control-room (evidence/control-room room)
+        host-options (assoc host-options ::hire-room room)
         hire (fn [world-parent host-options]
                (run/call-with-child-admission!
-                control-room (:parent-run opts) id
+                room (:parent-run opts) id
                 (fn [_]
                   (hire-prepared-unowned-in! control-room world-parent roster agent-ref opts prepare-world!
                                              protocol (assoc host-options :id id)))))]
@@ -2107,7 +2122,7 @@
       (hire world-parent host-options)
       (do
         (validate-hire! roster agent-ref (assoc opts :from (:from opts :repl)))
-        (let [active (reserve-workspace! control-room roster agent-ref opts id)]
+        (let [active (reserve-workspace! room roster agent-ref opts id)]
           (try
             (hire (:room active) (assoc (workspace-authority active host-options) ::workspace active))
             (catch Throwable t
@@ -2156,7 +2171,7 @@
    seal returned nothing. A request, not a reservation: the source may have
    spent it since."
   [room tail]
-  (let [st (:store room)]
+  (let [st (evidence/store-of room)]
     (when (satisfies? room-store/PResourceStore st)
       (loop [r tail]
         (if (room-store/-resource-receipt st (resource/allocation-id (:run/id r)))
@@ -2216,10 +2231,10 @@
    (host/refuse-in-body! "program/resume!" {})
    (let [tail (resumable! (chain-tail control-room run-id))
          tail-id (:run/id tail)
-         st (:store control-room)
+         st (evidence/store-of control-room)
          {:keys [record messages]}
          (or (when (satisfies? room-store/PRunCheckpointStore st)
-               (room-store/-load-run-checkpoint st (room-store/conversation-id control-room) tail-id))
+               (room-store/-load-run-checkpoint st (evidence/conversation-id control-room) tail-id))
              (throw (ex-info "The Run holds no checkpoint to resume from"
                              {:type ::no-checkpoint :run/id tail-id})))
          bounds (successor-authority tail-id (:checkpoint/authority record) opts)
@@ -2251,10 +2266,13 @@
 (defn hire-in!
   "Start one AgentDef execution with separate control and work parents.
 
-   `control-room` owns durable Run/message facts. `world-parent` is the
-   immediate Spindel/Yggdrasil world that the child forks and later settles
-   into. They are identical for a top-level hire and intentionally differ for
-   recursive hires inside an already-isolated Run world.
+   The control room of `control-room` (`dvergr.room.evidence/control-room`:
+   itself, or for a fork the room its fork chain started from) owns durable
+   Run/message facts; a top-level Run is funded from what `control-room`
+   funds its Runs from (`dvergr.resource/funding-wallet`). `world-parent` is
+   the immediate Spindel/Yggdrasil world that the child forks and later
+   settles into. They are identical for a top-level hire and intentionally
+   differ for recursive hires inside an already-isolated Run world.
 
    For an LLM AgentDef with :speaker-id, supply matching reviewed source
    as :speaker-source in host-options. Each gap runs a fresh decision task.
@@ -2295,8 +2313,12 @@
 
 (defn hire!
   "Start a top-level AgentDef execution in `room` and return an opaque
-   RunHandle. Recursive runtimes use `hire-in!` so durable control facts remain
-   in the root Room while the child world forks its immediate parent."
+   RunHandle. Its world forks `room`; it is recorded in `room`'s control room
+   (`dvergr.room.evidence`): `room` itself, or for a fork the room its fork
+   chain started from, tagged with its world (`:run/world`, a fork below
+   `room`), and funded there (`dvergr.resource/funding-wallet`). Recursive
+   runtimes use `hire-in!` so durable control facts remain in the control
+   room while the child world forks its immediate parent."
   [room roster agent-ref opts]
   (hire-in! room room roster agent-ref opts))
 

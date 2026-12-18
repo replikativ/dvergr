@@ -25,6 +25,7 @@
   (:require [dvergr.agent.run :as run]
             [dvergr.resource :as resource]
             [dvergr.resource.lifecycle :as wallet]
+            [dvergr.room.evidence :as evidence]
             [dvergr.room.registry :as rreg]
             [dvergr.room.store :as store]
             [dvergr.runtime.host :as host]
@@ -272,7 +273,7 @@
    :parent names a parent Run and :actor the owner (default :dvergr). `finish`
    observes the work value; `reason-of` supplies an optional reason keyword."
   [room {:keys [id kind parent actor observation]} work & {:keys [finish settled reason-of before-finish]}]
-  (when-not (satisfies? store/PRoomStore (:store room))
+  (when-not (satisfies? store/PRoomStore (evidence/store-of room))
     (throw (ex-info "Jobs require a durable Room store" {:type ::durable-store-required})))
   (when-not (contains? kinds kind)
     (throw (ex-info "Unknown job kind" {:type ::unknown-kind :kind kind :kinds kinds})))
@@ -360,7 +361,7 @@
 
 (defn- settlement-observation [room r]
   (let [id (:run/id r)]
-    (when (and (= (:id room) (:run/room r)) (kinds (:run/kind r)))
+    (when (and r (evidence/within? (:id room) (:run/room r)) (kinds (:run/kind r)))
       (let [family? (store/family-return-acknowledged? r)
             core? (store/job-cleanup-acknowledged? r :core)
             adapter? (store/job-cleanup-acknowledged? r :adapter)
@@ -394,7 +395,7 @@
     (when (and owner (not (identical? room (:room owner))))
       (throw (ex-info "Job belongs to another control Room" {:type ::foreign-owner})))
     (let [r (run/run room id)]
-      (when (and (= (:id room) (:run/room r)) (kinds (:run/kind r)))
+      (when (and r (evidence/within? (:id room) (:run/room r)) (kinds (:run/kind r)))
         (let [current (some-> owner :state deref)]
           (cond-> (assoc (job room r)
                          :settled? (true? (:settled? (settlement-observation room r))))

@@ -46,28 +46,10 @@
 ;; Known failures: laws dvergr does not keep yet
 
 (def known-failures
-  [{:id :fork-without-store
-    :reason (str "A :ctx fork of a room whose messages store is not a provisioned Yggdrasil system"
-                 " (a memory or ad-hoc Datahike room) gets no store (`ctx-fork-room!`: fork-store nil):"
-                 " Runs hired in it leave no durable record (observe returns {}), a :sci Run that hires"
-                 " children fails (\"Durable Run causality requires a Room store\") and funded hires"
-                 " are refused (\"no durable conserved-resource store\").")
-    :matches? (fn [{:keys [program]} v]
-                (and (#{:memory :ledger} (:variant program))
-                     (pos? (:depth v 0))
-                     (or (= "a hired Run has no durable record" (:what v))
-                         (str/includes? (str (get-in v [:result :run/error])) "requires a Room store")
-                         (and (= :L-conserve (:law v))
-                              (str/includes? (str (:error v)) "no durable conserved-resource store")))))}
-   {:id :funded-hire-in-fork
-    :reason (str "A hire with :resources inside a :ctx fork room is refused (::resource/funded-hire-in-fork),"
-                 " whether the fork has a grant or not; the same hire in the room itself, or into a workspace,"
-                 " is admitted. The fork's Runs are recorded in its branch of the durable room's store,"
-                 " whose ledger is the one at the fork, while the fork's grant is a wallet on the durable"
-                 " room's ledger, and a wallet's owner is its Run's record in the same database.")
-    :matches? (fn [_ v]
-                (and (= :L-conserve (:law v)) (:fork? v)
-                     (str/includes? (str (:error v)) "is granted no resources")))}])
+  "Each `{:id :reason :matches? (fn [observation violation])}`. None at
+   present: a law dvergr breaks again goes here, with its reason, until it
+   is fixed."
+  [])
 
 (defn- classify
   "Split an observation's violations: `{:unknown [...] :known {id [obs]}}`."

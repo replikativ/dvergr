@@ -28,6 +28,7 @@
             [datahike.versioning :as dv]
             [dvergr.agent.conversation-capture :as capture]
             [dvergr.portable :as portable]
+            [dvergr.room.evidence :as evidence]
             [dvergr.room.store :as store]
             [dvergr.runtime.byte-pool :as byte-pool]
             [dvergr.runtime.host :as host]
@@ -623,7 +624,7 @@
   [{:keys [control-room work-world run-id step agent task limits messages tools family-quiescent?
            text-cache outputs-nudged? delegation-policy authority]}]
   (host/refuse-in-body! "checkpoint/write!" {})
-  (let [room-store (:store control-room)]
+  (let [room-store (evidence/store-of control-room)]
     (cond
       (not (satisfies? store/PRunCheckpointStore room-store))
       {:status :skipped :reason :unsupported-store}
@@ -646,7 +647,7 @@
                                            :agent agent :task task :limits limits :outputs-nudged? outputs-nudged?
                                            :delegation-policy delegation-policy :authority authority
                                            :conversation (capture/manifest prepared) :bases bases})
-                      room-id (store/conversation-id control-room)
+                      room-id (evidence/conversation-id control-room)
                       current (run-record (store/-load-run room-store room-id run-id))]
                   (when (seq bases) (pin-bases! @durable record))
                   (store/-record-run-checkpoint! room-store room-id run-id (:checkpoint/id current)

@@ -4,7 +4,8 @@
    A certified Attempt is the write model. An Episode is later derived by
    joining it with the owning Run and immutable Room evidence; it is not a
    second lifecycle or settlement authority."
-  (:require [dvergr.agent.environment :as environment]
+  (:require [dvergr.room.evidence :as evidence]
+            [dvergr.agent.environment :as environment]
             [dvergr.agent.roster :as roster]
             [dvergr.room.store :as store]
             [hasch.core :as hasch]))
@@ -139,11 +140,11 @@
   ([room value] (persist! room value []))
   ([room value artifacts]
    (validate-attempt value)
-   (if-let [room-store (:store room)]
+   (if-let [room-store (evidence/store-of room)]
      (if (satisfies? store/PAttemptStore room-store)
        (or (if (seq artifacts)
-             (store/-store-attempt! room-store (store/conversation-id room) value artifacts)
-             (store/-store-attempt! room-store (store/conversation-id room) value))
+             (store/-store-attempt! room-store (evidence/conversation-id room) value artifacts)
+             (store/-store-attempt! room-store (evidence/conversation-id room) value))
            (invalid! "Attempt certification was not durable"
                      ::not-durable {:attempt/id (:attempt/id value)}))
        (invalid! "Configured Room store does not support durable Attempts"

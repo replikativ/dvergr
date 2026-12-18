@@ -7,7 +7,8 @@
    `:parallelism` at a time, every cell a child of the experiment's task);
    Runs, worlds, certified Attempts, and settlement retain their existing
    authority."
-  (:require [dvergr.agent.attempt :as attempt]
+  (:require [dvergr.room.evidence :as evidence]
+            [dvergr.agent.attempt :as attempt]
             [dvergr.agent.environment :as environment]
             [dvergr.discourse :as d]
             [dvergr.agent.evaluation :as evaluation]
@@ -388,11 +389,11 @@
   "The certified Attempts of ExperimentDef `content-id` in `room`, newest
    first."
   [room content-id]
-  (let [room-store (:store room)]
+  (let [room-store (evidence/store-of room)]
     (if-not (satisfies? store/PAttemptStore room-store)
       []
       (filterv #(= content-id (get-in % [:attempt/receipt :attempt/metrics :experiment-content-id]))
-               (store/-list-attempts room-store (store/conversation-id room) {:limit 1000000})))))
+               (store/-list-attempts room-store (evidence/conversation-id room) {:limit 1000000})))))
 
 (defn- current-inputs-ids
   "Inputs for each candidate/environment before dispatch. Checkpointed setups
@@ -787,9 +788,9 @@
    boundary."
   [room scorecard]
   (validate-scorecard scorecard)
-  (if-let [room-store (:store room)]
+  (if-let [room-store (evidence/store-of room)]
     (if (satisfies? store/PScorecardStore room-store)
-      (or (store/-store-scorecard! room-store (store/conversation-id room) scorecard)
+      (or (store/-store-scorecard! room-store (evidence/conversation-id room) scorecard)
           (invalid! "Scorecard was not durable"
                     ::scorecard-not-durable
                     {:scorecard/id (:scorecard/content-id scorecard)}))
@@ -800,9 +801,9 @@
 (defn scorecard
   "Load one completed certified Scorecard from `room` by content UUID."
   [room scorecard-id]
-  (if-let [room-store (:store room)]
+  (if-let [room-store (evidence/store-of room)]
     (if (satisfies? store/PScorecardStore room-store)
-      (store/-load-scorecard room-store (store/conversation-id room) scorecard-id)
+      (store/-load-scorecard room-store (evidence/conversation-id room) scorecard-id)
       (invalid! "Configured Room store does not support durable Scorecards"
                 ::unsupported-scorecard-store {:store (class room-store)}))
     nil))
@@ -815,9 +816,9 @@
    (let [budget (read-bounds/limits options)]
      (when-not (uuid? scorecard-id)
        (throw (ex-info "A Scorecard content UUID is required" {:type ::invalid-scorecard-id})))
-     (if-let [room-store (:store room)]
+     (if-let [room-store (evidence/store-of room)]
        (if (satisfies? store/PBoundedScorecardStore room-store)
-         (store/-load-scorecard-bounded room-store (store/conversation-id room) scorecard-id budget)
+         (store/-load-scorecard-bounded room-store (evidence/conversation-id room) scorecard-id budget)
          (throw (ex-info "Room store has no bounded Scorecard reader"
                          {:type ::unsupported-bounded-scorecards})))
        nil))))
@@ -826,9 +827,9 @@
   "List completed certified Scorecards in `room` using indexed exact filters."
   ([room] (scorecards room {}))
   ([room opts]
-   (if-let [room-store (:store room)]
+   (if-let [room-store (evidence/store-of room)]
      (if (satisfies? store/PScorecardStore room-store)
-       (store/-list-scorecards room-store (store/conversation-id room) opts)
+       (store/-list-scorecards room-store (evidence/conversation-id room) opts)
        (invalid! "Configured Room store does not support durable Scorecards"
                  ::unsupported-scorecard-store {:store (class room-store)}))
      [])))
@@ -1055,13 +1056,13 @@
    same view while it runs, after it stops, and from any process holding the
    store."
   [room]
-  (let [room-store (:store room)
+  (let [room-store (evidence/store-of room)
         attempts (if (satisfies? store/PAttemptStore room-store)
-                   (store/-list-attempts room-store (store/conversation-id room) {:limit 1000000})
+                   (store/-list-attempts room-store (evidence/conversation-id room) {:limit 1000000})
                    [])
         mine (filter #(get-in % [:attempt/receipt :attempt/metrics :experiment-content-id]) attempts)
         running (if (satisfies? store/PRoomStore room-store)
-                  (try (store/-list-runs room-store (store/conversation-id room) {:status :running :limit 1000})
+                  (try (store/-list-runs room-store (evidence/conversation-id room) {:status :running :limit 1000})
                        (catch Throwable _ []))
                   [])
         measured (spend/measurements (map #(get-in % [:attempt/receipt :attempt/metrics :spend]) mine))]

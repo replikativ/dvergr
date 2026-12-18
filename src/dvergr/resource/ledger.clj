@@ -10,13 +10,16 @@
 
 (def purposes #{:room :run :world :escrow :pool :reservation :hold})
 
+(def schema
+  "A wallet's purpose and the ledger's markers (`mark!`)."
+  [{:db/ident :dvergr.resource-account/purpose
+    :db/valueType :db.type/keyword :db/cardinality :db.cardinality/one}
+   {:db/ident :dvergr.ledger-marker/id :db/valueType :db.type/uuid
+    :db/cardinality :db.cardinality/one :db/unique :db.unique/value}])
+
 (defn ensure-schema! [conn]
-  (when-not (d/entity @conn :dvergr.resource-account/purpose)
-    (d/transact conn [{:db/ident :dvergr.resource-account/purpose
-                       :db/valueType :db.type/keyword :db/cardinality :db.cardinality/one}]))
-  (when-not (d/entity @conn :dvergr.ledger-marker/id)
-    (d/transact conn [{:db/ident :dvergr.ledger-marker/id :db/valueType :db.type/uuid
-                       :db/cardinality :db.cardinality/one :db/unique :db.unique/value}]))
+  (doseq [attr schema :when (not (d/entity @conn (:db/ident attr)))]
+    (d/transact conn [attr]))
   ;; where a wallet refunds, and the wallet seal (`dvergr.resource.seal`)
   (seal/ensure-schema! conn)
   conn)

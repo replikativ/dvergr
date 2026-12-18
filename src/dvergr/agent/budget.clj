@@ -8,14 +8,15 @@
    reservations and holds, including those inside its funded worlds. Available
    world and escrow balances are not spent. Each child Run starts a separate
    attribution boundary. All resource facts come from one immutable snapshot."
-  (:require [dvergr.agent.run :as run]
+  (:require [dvergr.room.evidence :as evidence]
+            [dvergr.agent.run :as run]
             [dvergr.room.store :as store]
             [dvergr.resource.projection :as projection]))
 
 (defn- ledger
   "One immutable view through the store boundary, never several live reads."
   [room]
-  (let [st (:store room)]
+  (let [st (evidence/store-of room)]
     (when-not (satisfies? store/PResourceReadView st)
       (throw (ex-info "Resource store has no immutable attribution view"
                       {:type ::resource-read-view-unavailable :room-id (:id room)})))

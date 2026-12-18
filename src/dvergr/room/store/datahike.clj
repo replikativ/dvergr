@@ -199,29 +199,55 @@
    Datahike invokes this with the serialized transaction snapshot. A concurrent
    retry therefore either creates the message or observes the winner and emits
    no datoms; it can never upsert over an immutable envelope after an unlocked
-   pre-read. The room timestamp belongs to the same decision."
-  [db entity room-touch]
-  (if (dh/entity db [:message/id (:message/id entity)])
-    []
-    (do
-      (when (some :activity/run-id (:message/activities entity))
-        (let [message-run-id (:message/run-id entity)
-              run            (and message-run-id
-                                  (dh/entity db [:run/id message-run-id]))
-              chat-id        (second (:message/chat entity))]
-          (when-not run
-            (throw (ex-info "Run-correlated activity references a missing Run"
-                            {:type :room-store/orphan-message-activity
-                             :message-id (:message/id entity)
-                             :run-id message-run-id})))
-          (when-not (= chat-id (:chat/id (:run/chat run)))
-            (throw (ex-info "Run-correlated activity crosses Room stores"
-                            {:type :room-store/activity-room-mismatch
-                             :message-id (:message/id entity)
-                             :run-id message-run-id
-                             :message-chat chat-id
-                             :run-chat (:chat/id (:run/chat run))})))))
-      [entity room-touch])))
+   pre-read. The room timestamp belongs to the same decision.
+
+   Run-correlated activity must name a Run of the same conversation: a Run of
+   this database, or, for a store whose Runs are recorded in another
+   (`with-run-store`, a fork's branch), `run-chat`: `{:found? :chat}` of the
+   Run as that store holds it, read before the transaction (a Run record is
+   never removed)."
+  ([db entity room-touch] (store-message-if-absent db entity room-touch nil))
+  ([db entity room-touch run-chat]
+   (if (dh/entity db [:message/id (:message/id entity)])
+     []
+     (do
+       (when (some :activity/run-id (:message/activities entity))
+         (let [message-run-id (:message/run-id entity)
+               run            (if run-chat
+                                (when (:found? run-chat) {:run/chat {:chat/id (:chat run-chat)}})
+                                (and message-run-id
+                                     (dh/entity db [:run/id message-run-id])))
+               chat-id        (second (:message/chat entity))]
+           (when-not run
+             (throw (ex-info "Run-correlated activity references a missing Run"
+                             {:type :room-store/orphan-message-activity
+                              :message-id (:message/id entity)
+                              :run-id message-run-id})))
+           (when-not (= chat-id (:chat/id (:run/chat run)))
+             (throw (ex-info "Run-correlated activity crosses Room stores"
+                             {:type :room-store/activity-room-mismatch
+                              :message-id (:message/id entity)
+                              :run-id message-run-id
+                              :message-chat chat-id
+                              :run-chat (:chat/id (:run/chat run))})))))
+       [entity room-touch]))))
+
+(defn with-run-store
+  "`store` whose Runs are recorded in `run-store` (another DatahikeStore): a
+   fork's branch, whose Runs its control room records
+   (`dvergr.room.evidence`). Its Run-correlated activity is checked against
+   `run-store`."
+  [store run-store]
+  (assoc store ::run-store run-store))
+
+(defn- external-run
+  "For a store with a `with-run-store`, the Run that message `entity`'s
+   activity names, as that store records it; nil otherwise."
+  [store entity]
+  (when-let [run-store (::run-store store)]
+    (when (some :activity/run-id (:message/activities entity))
+      (let [run (some->> (:message/run-id entity) (vector :run/id) (dh/entity @(:conn run-store)))]
+        {:found? (some? run) :chat (some-> run :run/chat :chat/id)}))))
 
 (defn- store-attention-if-absent
   "Transaction function preserving immutable attention identity under races."
@@ -1263,7 +1289,7 @@
          (sort-by #(- (.getTime (or (:updated-at %) (java.util.Date. 0)))))
          vec))
 
-  (-store-message! [_ room-id msg]
+  (-store-message! [this room-id msg]
     (let [slug (store/room-id->slug room-id)]
       (if-let [ent (room-by-slug conn slug)]
         ;; An exact retry cannot need schema work: its durable entity already
@@ -1287,7 +1313,8 @@
                    [[:db.fn/call store-message-if-absent
                      entity
                      {:db/id [:chat/id chat-id]
-                      :chat/updated-at (java.util.Date.)}]]
+                      :chat/updated-at (java.util.Date.)}
+                     (external-run this entity)]]
                    {:op :store-message :room-id room-id :msg-id (:id msg)})]
               (write-status (or (:db-after report) @conn) write-id (:id msg)))))
         (do
@@ -1778,7 +1805,7 @@
         true)))
 
   store/PMessageBatchStore
-  (-store-messages! [_ room-id msgs]
+  (-store-messages! [this room-id msgs]
     (let [slug (store/room-id->slug room-id)]
       (if-let [ent (room-by-slug conn slug)]
         ;; As -store-message!, for several messages in ONE transaction: each
@@ -1801,7 +1828,8 @@
                     report (persist/persist-tx-result!
                             conn
                             (vec (for [m fresh]
-                                   [:db.fn/call store-message-if-absent (message->entity chat-id m write-id) touch]))
+                                   (let [entity (message->entity chat-id m write-id)]
+                                     [:db.fn/call store-message-if-absent entity touch (external-run this entity)])))
                             {:op :store-messages :room-id room-id :msg-id (mapv :id fresh)})]
                 (let [after (or (:db-after report) @conn)
                       statuses (into {} (map (fn [{:keys [id]}]
