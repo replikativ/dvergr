@@ -204,7 +204,9 @@
                               (dispatch/charged-model-def model-def)
                               body
                               (alength (.getBytes ^String (json/write-value-as-string body) "UTF-8"))
-                              (some body [:max_tokens :max_completion_tokens :max_output_tokens])))]
+                              (dispatch/output-limit
+                               model-def
+                               (some body [:max_tokens :max_completion_tokens :max_output_tokens]))))]
                    (make-request (p/provider-id provider) url headers body credentials opts))
         ^java.io.InputStream raw (:body response)
         ;; a cancelled call (its task cancelled, K1, or stalled, K5) closes the

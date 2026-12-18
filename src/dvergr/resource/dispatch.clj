@@ -64,6 +64,18 @@
   (let [charged (charged-model (:id model-def))]
     (if (= charged (:id model-def)) model-def (registry/get-model! charged))))
 
+(defn output-limit
+  "The output limit that bounds a dispatch of `model-def` (the executing
+   model's registry entry) whose request enforces `requested` (nil when it
+   sets none). Under a list-price scope a subscription request without its
+   own limit (Codex sends none) is bounded by the model's `:max-output`: the
+   provider never returns more than that, so the bound is sound without a
+   request field. Otherwise only the request's own limit counts."
+  [model-def requested]
+  (or requested
+      (when (and (:list-price? resource/*model-scope*) (:list-price-of model-def))
+        (:max-output model-def))))
+
 (def ^:dynamic *dispatch-bound*
   "The microdollars a dispatch made now may cost at most, computed from the
    request (`dispatch-bound`), or nil."

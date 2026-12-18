@@ -288,18 +288,36 @@
       (is (= "gpt-5.6-luna" (dispatch/charged-model "gpt-5.6-luna")) "an API model keeps its own price")
       (is (= (dispatch/dispatch-bound (registry/get-model! "claude-haiku-5-5") {} 1000 32000) (bound))))))
 
-(deftest a-list-priced-subscription-without-an-output-limit-is-refused-before-egress
-  (with-run {resource/microdollars 10000000M} list-price
-    (fn [room run-id]
-      (let [calls (atom 0)
-            provider (codex/create {:credentials (gateway/static-credentials :fixture {} #{"https://chatgpt.com"})})]
-        (binding [gateway/*request-fn* (fn [_] (swap! calls inc) {:status 500})]
-          (with-redefs [providers/ensure-initialized! (constantly nil) providers/get-provider! (constantly provider)]
-            (is (= ::dispatch/unbounded-dispatch
-                   (:type (ex-data (try (chat/chat [{:role "user" :content "hello"}] {:model "codex-subscription-sol"})
-                                        nil (catch clojure.lang.ExceptionInfo e e))))))))
-        (is (zero? @calls))
-        (is (= 10000000M (left room run-id)))))))
+(deftest a-list-priced-subscription-without-an-output-limit-is-bounded-by-its-max-output
+  (let [codex-call (fn [room run-id wallet-seen calls]
+                     (let [provider (codex/create {:credentials (gateway/static-credentials :fixture {} #{"https://chatgpt.com"})})]
+                       ;; 400: a definite refusal, released whole, never retried
+                       (binding [gateway/*request-fn* (fn [_] (swap! calls inc) (reset! wallet-seen (left room run-id)) {:status 400})]
+                         (with-redefs [providers/ensure-initialized! (constantly nil) providers/get-provider! (constantly provider)]
+                           (try (chat/chat [{:role "user" :content "hello"}] {:model "codex-subscription-sol"}) nil
+                                (catch clojure.lang.ExceptionInfo e e))))))
+        sub (registry/get-model! "codex-subscription-sol")]
+    (testing "the request sets no limit, so the model's own maximum output bounds it"
+      (binding [resource/*model-scope* {:list-price? true :money-governed? true}]
+        (is (= 128000 (dispatch/output-limit sub nil)))
+        (is (= 1000 (dispatch/output-limit sub 1000)) "a request's own limit wins"))
+      (binding [resource/*model-scope* {:list-price? false :money-governed? true}]
+        (is (nil? (dispatch/output-limit sub nil)) "without list price nothing is inferred")))
+    (testing "a wallet below the bound is refused before egress"
+      (with-run {resource/microdollars 1000M} list-price
+        (fn [room run-id]
+          (let [calls (atom 0)]
+            (is (instance? clojure.lang.ExceptionInfo (codex-call room run-id (atom nil) calls)))
+            (is (zero? @calls))
+            (is (= 1000M (left room run-id)))))))
+    (testing "a covered call reserves at list price before egress; a refusal releases it"
+      (with-run {resource/microdollars 10000000M} list-price
+        (fn [room run-id]
+          (let [calls (atom 0) seen (atom nil)]
+            (codex-call room run-id seen calls)
+            (is (= 1 @calls))
+            (is (< @seen 10000000M) "the bound left the wallet before the request did")
+            (is (= 10000000M (left room run-id)) "the refused dispatch was released whole")))))))
 
 ;; ---------------------------------------------------------------------------
 ;; D3: governed Claude Code calls in explicit text mode
