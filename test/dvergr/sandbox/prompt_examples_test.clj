@@ -510,10 +510,10 @@
        (sort-by str)))
 
 (deftest the-skills-name-what-exists
-  (when-not (stdlib-root)
-    (support/skip! "the-skills-name-what-exists: no ../dvergr-sandbox checkout; intake names unchecked"))
-  (doseq [f (skill-files)]
-    ;; each skill reads in a fresh sandbox: its requires make its aliases
-    (with-agent-sandbox
-      (fn [sci-ctx]
-        (is (empty? (problems sci-ctx (slurp f))) (str f))))))
+  (if-not (stdlib-root)
+    (support/skip! "the-skills-name-what-exists: no ../dvergr-sandbox checkout")
+    (doseq [f (skill-files)]
+      ;; each skill reads in a fresh sandbox: its requires make its aliases
+      (with-agent-sandbox
+        (fn [sci-ctx]
+          (is (empty? (problems sci-ctx (slurp f))) (str f)))))))

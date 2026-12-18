@@ -46,9 +46,10 @@ against Dvergr: 5 and 15 tasks, p = 0.041).
 
 Data: `SPREADSHEETBENCH_ROOT` (default
 `~/.cache/dvergr-bench/spreadsheetbench/data/spreadsheetbench_verified_400`). Experiments
-read the oracle's certification from `~/.cache/dvergr-bench/spreadsheetbench/oracle-verified-400.edn`
-and throw "Run the oracle first" without it; write it once with
-`(spit (experiment/oracle-file) (pr-str (oracle/report)))`.
+run the tasks the oracle certifies (390 of 400 with rechentafel 0.1.11), listed in
+`benchmarks/resources/dvergr/benchmarks/spreadsheetbench/certified-verified-400.edn` for the
+pinned commit; after a rechentafel or data bump write it again from `(oracle/report)`
+(`experiment/certification-resource` shows how).
 
 ```clojure
 (require '[dvergr.benchmarks.spreadsheetbench.experiment :as sbx])

@@ -126,6 +126,20 @@ jobs:
               https://nodejs.org/dist/v22.12.0/node-v22.12.0-linux-x64.tar.xz
             sudo tar -xJf /tmp/node.tar.xz -C /usr/local --strip-components=1 node-v22.12.0-linux-x64/bin/node
             node --version
+      - restore_cache:
+          keys:
+            - v1-sandbox-{{ checksum ".circleci/fetch-sandbox.sh" }}
+      - run:
+          # Every new room imports the sandbox stdlib as its workspace seed:
+          # from this clone instead of from GitHub (1-2 s a room)
+          name: Fetch the sandbox stdlib
+          command: |
+            .circleci/fetch-sandbox.sh ~/dvergr-sandbox
+            echo 'export DVERGR_SANDBOX_REPO=$HOME/dvergr-sandbox' >> "$BASH_ENV"
+      - save_cache:
+          paths:
+            - ~/dvergr-sandbox
+          key: v1-sandbox-{{ checksum ".circleci/fetch-sandbox.sh" }}
       - run:
           name: Run tests (kaocha), this container's share of the namespaces
           command: |
@@ -164,17 +178,19 @@ jobs:
       - install-clojure
       - restore_cache:
           keys:
-            - v1-upstream-{{ checksum ".circleci/fetch-upstream.sh" }}
+            - v2-upstream-{{ checksum ".circleci/fetch-upstream.sh" }}-{{ checksum ".circleci/fetch-sandbox.sh" }}
       - run:
           name: Fetch pinned upstream sources and data
-          command: .circleci/fetch-upstream.sh
+          command: |
+            .circleci/fetch-upstream.sh
+            echo 'export DVERGR_SANDBOX_REPO=$HOME/dvergr-sandbox' >> "$BASH_ENV"
       - save_cache:
           paths:
             - ~/tau2-bench
             - ~/gorilla
             - ~/dvergr-sandbox
             - ~/.cache/dvergr-bench
-          key: v1-upstream-{{ checksum ".circleci/fetch-upstream.sh" }}
+          key: v2-upstream-{{ checksum ".circleci/fetch-upstream.sh" }}-{{ checksum ".circleci/fetch-sandbox.sh" }}
       - run:
           name: Run the tests that need them
           command: |

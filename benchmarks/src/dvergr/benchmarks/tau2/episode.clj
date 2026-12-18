@@ -953,6 +953,9 @@
    (let [{:keys [experiment-room domain task definition agent agent-generate user judge
                  limits timeout-ms repetition experiment-content-id room at pending]
           :or {timeout-ms (* 30 60 1000)}} (merge cp opts)
+         _ (when-not room
+             (throw (ex-info "branch! requires a checkpoint (from run! with :checkpoint-at)"
+                             {:type ::no-checkpoint})))
          parent room
          started-at (System/currentTimeMillis)
          started-nanos (System/nanoTime)

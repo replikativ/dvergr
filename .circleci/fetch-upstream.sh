@@ -1,15 +1,14 @@
 #!/usr/bin/env bash
 # The upstream sources and data that the benchmark and sandbox tests compare
 # against, at pinned revisions. Without them those tests report pending (they
-# skip). CI caches what this fetches, keyed by this file, so a pin bump here
-# fetches again. Run from the dvergr checkout: the checkouts go beside it
-# (../tau2-bench, ../gorilla, ../dvergr-sandbox), the data where the providers
-# read it by default (~/.cache/dvergr-bench).
+# skip). CI caches what this fetches, keyed by this file and
+# fetch-sandbox.sh, so a pin bump fetches again. Run from the dvergr checkout:
+# the checkouts go beside it (../tau2-bench, ../gorilla, ../dvergr-sandbox),
+# the data where the providers read it by default (~/.cache/dvergr-bench).
 set -euo pipefail
 
 TAU2=b7ea9074c1cba482b30687fecdb5c8425fd6f619             # dvergr.benchmarks.tau2.telecom/upstream-revision
 GORILLA=6ea57973c7a6097fd7c5915698c54c17c5b1b6c8          # dvergr.benchmarks.bfcl.core/upstream
-SANDBOX=6e5315f7f96146bfb9205bacd20c868ba1766ae4          # replikativ/dvergr-sandbox, the stdlib
 SPREADSHEETBENCH=49b73a94775fb489063f60ca1865e3a650079a79 # benchmarks/reference/spreadsheetbench/fetch.sh
 BIRD_ZIP=https://bird-bench.oss-cn-beijing.aliyuncs.com/dev.zip
 BIRD_DBS="superhero"                                      # the databases the tests read
@@ -37,7 +36,10 @@ fetch() {
 
 fetch https://github.com/sierra-research/tau2-bench "$TAU2" "$PARENT/tau2-bench" /data/tau2/
 fetch https://github.com/ShishirPatil/gorilla "$GORILLA" "$PARENT/gorilla"
-fetch https://github.com/replikativ/dvergr-sandbox "$SANDBOX" "$PARENT/dvergr-sandbox"
+# The sandbox stdlib whole: rooms import it as their workspace seed
+# (DVERGR_SANDBOX_REPO, else ../dvergr-sandbox), and geschichte refuses to
+# import a shallow repository.
+"$(dirname "$0")/fetch-sandbox.sh" "$PARENT/dvergr-sandbox"
 
 # SpreadsheetBench verified_400, unpacked from the pinned repository's tarball
 SB=$DATA/spreadsheetbench/data/spreadsheetbench_verified_400

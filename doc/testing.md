@@ -74,20 +74,32 @@ Other tests depend on tools or host facilities, and some record missing
 coverage. The default metadata exclusions above are separate and do
 not produce a `P`.
 
-The benchmark and sandbox tests that need upstream sources or data
-(tau2-bench, BFCL, BIRD, SpreadsheetBench, the sandbox stdlib) skip in
-the `test` job. The `upstream-test` job runs them, beside `test`: it
-fetches those at their pinned revisions (`.circleci/fetch-upstream.sh`,
-cached by that file) and runs the namespaces whose skip message names
-one of them (`.circleci/upstream-test-namespaces.sh`) with
-`DVERGR_TEST_NO_SKIP` set, so a test that still skips there fails. To run
-them locally, run the script from the repository, then the same
-namespaces:
+The benchmark tests that need upstream sources or data (tau2-bench,
+BFCL, BIRD, SpreadsheetBench) skip in the `test` job. The
+`upstream-test` job runs them, beside `test`: it fetches those at their
+pinned revisions (`.circleci/fetch-upstream.sh`, cached by that file)
+and runs the namespaces whose skip message names one of them
+(`.circleci/upstream-test-namespaces.sh`) with `DVERGR_TEST_NO_SKIP` set,
+so a test that still skips there fails. To run them locally, run the
+script from the repository, then the same namespaces:
 
 ```bash
 .circleci/fetch-upstream.sh
 DVERGR_TEST_NO_SKIP=1 clojure -M:test $(.circleci/upstream-test-namespaces.sh | sed 's/^/--focus /')
 ```
+
+Both jobs clone the sandbox stdlib (`.circleci/fetch-sandbox.sh`, a full
+clone: geschichte does not import a shallow one) and point
+`DVERGR_SANDBOX_REPO` at it. Every new room imports it as its workspace
+seed; without it each room clones it from GitHub. The tests that read
+the stdlib's sources then run in `test` as well.
+
+These tests run the same on any machine. A test whose model answers are
+scripted (it redefines `dvergr.model.chat/chat`) names
+`dvergr.test-model/scripted-model` under the
+`dvergr.test-model/with-scripted-model` fixture, not a `claude-code-*`
+model: those need the `claude` CLI (the agent formats messages through
+the model's provider, and the experiment runner checks the CLI runs).
 
 CI sets `DVERGR_TEST_JUNIT=test-results/kaocha/results.xml`. The
 `dvergr.test-report` hook uses Kaocha's JUnit formatter and adds a

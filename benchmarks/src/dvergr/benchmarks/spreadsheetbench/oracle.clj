@@ -114,3 +114,13 @@
                 :by-status (frequencies (map :status results))
                 :uncached-cells (reduce + (keep :uncached results))}
       :results results})))
+
+(defn certification
+  "What `dvergr.benchmarks.spreadsheetbench.experiment/certification-resource`
+   holds: the ids `report` certifies (`:certified` or `:certified-gold`),
+   sorted, with the SpreadsheetBench commit the data came from and the
+   report's counts by status."
+  [{:keys [summary results]} spreadsheetbench-commit]
+  {:spreadsheetbench spreadsheetbench-commit
+   :by-status (into (sorted-map) (:by-status summary))
+   :certified (vec (sort (keep #(when (#{:certified :certified-gold} (:status %)) (:id %)) results)))})
