@@ -327,14 +327,17 @@
    the host JVM's classpath."
   [sci-ctx & [effects]]
   (let [add-libs!     deps/add-libs!
-        sync-deps!    deps/sync-deps!
-        make-load-fn* deps/make-load-fn]
+        sync-deps!    deps/sync-deps!]
     ;; Install :load-fn so SCI's `(require ...)` falls through to host
     ;; resolution + lazy namespace mirroring (gated by the denylist).
     ;; Without this, even after add-libs/sync-deps loads JARs onto the
     ;; host classpath, the agent's SCI-side `require` would still fail
-    ;; — SCI has its own namespace map separate from the host.
-    (sci/merge-opts sci-ctx {:load-fn (make-load-fn* sci-ctx)})
+    ;; — SCI has its own namespace map separate from the host. Once per
+    ;; interpreter lineage: `merge-opts` re-creates clojure.core's
+    ;; `global-hierarchy` and `*loaded-libs*`, and a fork inherits the
+    ;; load-fn (it serves whichever interpreter requires).
+    (when-not (identical? deps/load-fn (:load-fn @(:env sci-ctx)))
+      (sci/merge-opts sci-ctx {:load-fn deps/load-fn}))
     (sci/add-namespace! sci-ctx 'clojure.repl.deps
                         {'add-libs  (fn [libs]
                                       ;; Maven fetch + classpath change: host only (Q-6c-6)

@@ -401,6 +401,21 @@ room-effect table for this Run, narrowed to the operation keys the initiator
 names. That table is installed on the Run's world, never on the workspace or a
 fork of it, and revoked when the Run's cleanups run.
 
+**What a session keeps.** Each Run sets its sandbox up again in its fork of
+the session, so the namespaces it installs act in that Run's world, with that
+Run's authority. The session is one SCI lineage, and a lineage keeps every
+Var, volatile and namespace it ever registered, with its value, for as long as
+it lives; each fork copies them. So the setup registers no new Var per Run
+(host libraries such as malli are mirrored once, as built-in Vars every
+interpreter shares; namespaces of plain functions are installed with
+`sci/add-namespace!`, never `sci/merge-opts`, which re-initialises the
+environment and, up to SCI 0.15.60-replikativ.3, re-creates
+`clojure.core/global-hierarchy` and `*loaded-libs*`), and nothing it installs
+holds the Run's context or its Room: the session after a Run keeps no earlier
+Run. In a storeless Room the Run's work database (its Run trace database,
+`dvergr.room.run-traces/scratch-connection`) is created when the Run first
+reads it.
+
 **Laws.**
 
 - W1: a failed or cancelled Run changes nothing in its workspace.

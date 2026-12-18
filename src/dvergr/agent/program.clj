@@ -153,8 +153,11 @@
            ;; never part of portable inputs or world/IO bindings.
            :control-room (:control-room rc)
            ;; Every admitted child is leased to this Run's family before
-           ;; `hire!` returns to agent code (R6).
-           :own-child! #(own-child! rc %)}
+           ;; `hire!` returns to agent code (R6). It closes over the two keys
+           ;; it reads, not the Run's context: the sandbox keeps this value,
+           ;; and a workspace's session outlives the Run.
+           :own-child! (let [family (select-keys rc [:control-room :run-id])]
+                         #(own-child! family %))}
     (contains? rc :experiment-capabilities)
     (assoc :experiment-capabilities (:experiment-capabilities rc))
     (contains? rc :delegation-policy)
@@ -717,10 +720,12 @@
         ;; control-plane evidence. Keep that trace in the parent even when the
         ;; work plane is later discarded.
         ;; A durable control room's work database is the fork's own store.
-        ;; Storeless control rooms provide a scratch database for their work.
+        ;; Storeless control rooms provide a scratch database for their work,
+        ;; created when the Run first uses it (installing the chat schema
+        ;; costs more than most Runs).
         work-db (or (run-traces/connection work-room)
                     (when-not (get-in control-room [:store :conn])
-                      (run-traces/ensure-connection! work-room)))
+                      (run-traces/scratch-connection work-room)))
         trace-db (run-traces/ensure-connection! control-room)
         ws (::workspace rc)
         chat-ctx (turn/new-working-ctx
