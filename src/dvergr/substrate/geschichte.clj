@@ -482,10 +482,17 @@
 (defn workspace-available?
   "Whether world `w` has a workspace for `optional-workspace` to resolve,
    without resolving it (in a fork, resolving branches the parent's). An
-   explicit selection counts: resolving it later throws when it is
-   unavailable."
+   explicit selection must name a system the world holds: a corrupt or
+   missing selection throws here, as resolving it would."
   [w]
-  (boolean (when w (or (workspace-selected? w) (legacy-workspace-id w)))))
+  (boolean
+   (when w
+     (if (workspace-selected? w)
+       (let [sid (selected-system-id w)]
+         (assert-selection-id! sid)
+         (when-not (systems/has? w sid) (selected-system! sid nil))
+         true)
+       (legacy-workspace-id w)))))
 
 (defn filesystem
   "Create a Muschel MountFS rooted in a workspace descriptor. The returned
