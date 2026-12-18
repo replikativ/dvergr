@@ -303,13 +303,6 @@
   ;;   clj -X:examples humans-and-agents/run
   :examples {:extra-paths ["examples" "benchmarks/src" "benchmarks/resources"]}
 
-  ;; Clay notebooks — render the literate notebooks (which import examples/) to
-  ;; browsable HTML (dev-only, never shipped).
-  ;;   clj -M:clay -m notebooks.render        ; build docs/notebooks/*.html
-  :clay {:extra-paths ["notebooks" "examples" "benchmarks/src" "benchmarks/resources"]
-         :extra-deps  {org.scicloj/clay   {:mvn/version "2.0.13"}
-                       org.scicloj/kindly {:mvn/version "4-beta23"}}}
-
   ;; Formatting (cljfmt) — matches the replikativ convention (konserve/datahike).
   ;;   clj -M:format   — check formatting (also run in CI)
   ;;   clj -M:ffix     — fix formatting in place
