@@ -58,9 +58,12 @@ balance. Recovery neither refunds nor sweeps that shared hold, which can also
 serve other calls or Runs. Returning actual available allowance remains a
 separate operation.
 
-This contract covers current-process governed HTTP dispatch ownership. It
-does not reconstruct native closures or unfinished call journals after process
-loss, prove publication/acceptance, or make arbitrary consumer usage charging
-atomic. Evaluation judges and money-only legacy calls do not acquire a new
-governed scope implicitly. Stronger restart and charge-handoff contracts require
+This contract covers current-process governed dispatch ownership: HTTP
+dispatches, and the one CLI call of a Claude Code explicit text execution
+([runs.md](runs.md#explicit-claude-text-execution)), whose process start is its
+provider entry. It does not reconstruct native closures or unfinished call
+journals after process loss, prove publication/acceptance, or make arbitrary
+consumer usage charging atomic. Evaluation judges and money-only Runs that did
+not opt into money governance (`dvergr.resource/allocate-run!`
+`{:money-governed? true}`) do not acquire a new governed scope implicitly. Stronger restart and charge-handoff contracts require
 their own explicit witnesses and integration with their actual native owner.

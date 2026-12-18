@@ -13,6 +13,14 @@
    text: definitions in the system prompt, `<tool_use>` blocks parsed from the
    response, of which only the opening run of calls executes.
 
+   Under a model scope (a dispatch-governed Run, `dvergr.resource/model-scope`)
+   only the explicit text mode (`:execution-mode :text`) runs: one CLI call is
+   one bounded dispatch (`dvergr.model.provider/BoundedDirectChat`), reserved
+   and settled at the list price of the model its tokens are worth
+   (`:list-price-of`, when the Run opted into it) with the output limit set
+   through `CLAUDE_CODE_MAX_OUTPUT_TOKENS` (`dispatch-extent`). The MCP agent
+   mode is refused there: its up to 60 internal turns have no per-call bound.
+
    Subscription usage limits are tracked from the CLI's `rate_limit_event`s:
    `rate-limit-status`, `usage-limited?` and `await-usage-window!` let long
    runs pause until a window resets instead of failing call after call.
@@ -22,6 +30,8 @@
   (:require [dvergr.runtime.host-scope :as host-scope]
             [dvergr.model.provider :as p]
             [dvergr.model.quirks :as quirks]
+            [dvergr.model.registry :as registry]
+            [dvergr.resource.dispatch :as dispatch]
             [dvergr.model.subscription :as subscription]
             [dvergr.chat.tool-schema :as tool-schema]
             [dvergr.substrate.paths :as paths]
@@ -45,6 +55,10 @@
 
 (def ^:dynamic *call-settings* nil)
 (def ^:dynamic *owned-session?* false)
+(def ^:private ^:dynamic *max-output-tokens*
+  "The output token limit set for the CLI of a governed call
+   (`CLAUDE_CODE_MAX_OUTPUT_TOKENS`, `dispatch-extent`), or nil."
+  nil)
 (defn- call-settings [] (or *call-settings* @settings))
 
 (defn configure!
@@ -98,9 +112,11 @@
         allowed #{"CLAUDE_CONFIG_DIR" "CLAUDE_CODE_OAUTH_TOKEN"}]
     (when-not (every? allowed (keys configured))
       (throw (ex-info "Unsupported text-provider environment override" {:type ::invalid-environment})))
-    (merge {"PATH" "/usr/bin:/bin" "HOME" (or (System/getenv "HOME") (System/getProperty "user.home"))}
-           (into {} (keep #(when-let [v (System/getenv %)] [% v])) allowed)
-           configured)))
+    (cond-> (merge {"PATH" "/usr/bin:/bin" "HOME" (or (System/getenv "HOME") (System/getProperty "user.home"))}
+                   (into {} (keep #(when-let [v (System/getenv %)] [% v])) allowed)
+                   configured)
+      ;; a governed call's output limit, which the CLI applies to its request
+      *max-output-tokens* (assoc "CLAUDE_CODE_MAX_OUTPUT_TOKENS" (str *max-output-tokens*)))))
 
 (def ^:private cli-version*
   (memoize
@@ -245,7 +261,7 @@
   [messages]
   (boolean (some #(vector? (:content %)) messages)))
 
-(defn- format-image-input
+(defn- image-input-message
   "One CLI turn, preserving ordered images without granting native tools."
   [messages]
   (doseq [{:keys [role content]} messages]
@@ -253,25 +269,28 @@
                   (and (= "user" (name role)) (vector? content)))
       (throw (ex-info "Inline content requires a user message containing image/text parts"
                       {:type ::invalid-image-role}))))
-  (str (json/write-value-as-string
-        {:type "user"
-         :message {:role "user"
-                   :content
-                   (vec (mapcat
-                         (fn [{:keys [role content] :as message}]
-                           (when-not (= "system" (name role))
-                             (if (vector? content)
-                               (do (when-not (= "user" (name role))
-                                     (throw (ex-info "Inline images require a user message"
-                                                     {:type ::invalid-image-role})))
-                                   (into [{:type "text" :text "Human:\n"}]
-                                         (image-content/anthropic content)))
-                               [{:type "text"
-                                 :text (str "\n" (name role) " "
-                                            (or (:tool-use-id message) (:tool_call_id message) "")
-                                            ":\n" content "\n")}])))
-                         messages))}})
-       "\n"))
+  {:type "user"
+   :message {:role "user"
+             :content
+             (vec (mapcat
+                   (fn [{:keys [role content] :as message}]
+                     (when-not (= "system" (name role))
+                       (if (vector? content)
+                         (do (when-not (= "user" (name role))
+                               (throw (ex-info "Inline images require a user message"
+                                               {:type ::invalid-image-role})))
+                             (into [{:type "text" :text "Human:\n"}]
+                                   (image-content/anthropic content)))
+                         [{:type "text"
+                           :text (str "\n" (name role) " "
+                                      (or (:tool-use-id message) (:tool_call_id message) "")
+                                      ":\n" content "\n")}])))
+                   messages))}})
+
+(defn- format-image-input
+  "`image-input-message` as the CLI's stream-json input line."
+  [messages]
+  (str (json/write-value-as-string (image-input-message messages)) "\n"))
 
 (defn- extract-system-prompt
   "Extract system prompt from messages or opts."
@@ -679,7 +698,12 @@
       (when-let [env (:env (call-settings))]
         (.putAll (.environment pb) ^java.util.Map env)))
     (p/before-dispatch!)
-    (.start pb)))
+    (try (.start pb)
+         (catch java.io.IOException e
+           ;; nothing started: a governed call's reservation is released
+           (try (dispatch/dispatch-status! :refused)
+                (catch Throwable cleanup (.addSuppressed e cleanup)))
+           (throw e)))))
 
 (defn- close-quietly! [resource]
   (when (instance? Closeable resource)
@@ -733,6 +757,21 @@
 
 (declare run-claude-streaming*)
 
+(defn- text-call-input
+  "What one CLI call of `messages` under `opts` sends: its stdin `:prompt`,
+   its `:system` prompt (the tool definitions in it as text, unless `agent`
+   calls them over MCP, and the configured note) and whether it carries
+   images (`:images?`)."
+  [messages opts agent]
+  (let [images? (image-input? messages)
+        system-prompt (extract-system-prompt messages opts)
+        tools-prompt (build-tools-prompt (when-not agent (:tools opts)))
+        note (:system-note (call-settings))]
+    {:images? images?
+     :prompt (if images? (format-image-input messages) (format-conversation messages))
+     :system (some->> [system-prompt tools-prompt (when note (str "\n\n" note))]
+                      (remove nil?) seq (apply str) not-empty)}))
+
 (defn- run-claude-streaming
   "Execute claude -p with streaming. Parses tool_call blocks from the response.
    Returns the final parsed response with :content and :tool-calls. An agent
@@ -740,7 +779,8 @@
    ends with the call, however it ends."
   [messages opts]
   (binding [*call-settings* (or *call-settings* @settings)
-            *owned-session?* (= :text (:execution-mode opts))]
+            *owned-session?* (= :text (:execution-mode opts))
+            *max-output-tokens* (when (= :text (:execution-mode opts)) (::max-output-tokens opts))]
     (when (and (:expected-provider-policy opts)
                (not= (:expected-provider-policy opts) (execution-policy)))
       (throw (ex-info "Claude Code execution policy changed" {:type ::policy-drift})))
@@ -759,15 +799,10 @@
                                                                  :stage stage
                                                                  :elapsed-ms (/ (- (System/nanoTime) started-nanos) 1000000.0)} data))
                    (catch Throwable _ nil)))
-        images? (image-input? messages)
-        prompt (if images? (format-image-input messages) (format-conversation messages))
-        system-prompt (extract-system-prompt messages opts)
-        ;; otherwise the tool definitions go into the system prompt as text
+        ;; without an agent the tool definitions go into the system prompt
+        ;; as text
+        {images? :images? prompt :prompt effective-system :system} (text-call-input messages opts agent)
         tools (when-not agent (:tools opts))
-        tools-prompt (build-tools-prompt tools)
-        note (:system-note (call-settings))
-        effective-system (some->> [system-prompt tools-prompt (when note (str "\n\n" note))]
-                                  (remove nil?) seq (apply str) not-empty)
         opts-with-system (cond-> opts
                            images? (assoc :image-input? true)
                            effective-system (assoc :system effective-system)
@@ -945,6 +980,29 @@
                                                                             :stop-reason (:stop-reason parsed)
                                                                             :tool-calls (mapv :name (:tool-calls parsed))})
       parsed))
+
+  p/BoundedDirectChat
+
+  (dispatch-extent [_ messages opts]
+    ;; Only the explicit text mode is one model call of known input with an
+    ;; output limit the CLI enforces; its agent mode (MCP tools) takes up to
+    ;; `agent-max-turns` turns, and the implicit text mode runs the CLI in
+    ;; the host's environment, where nothing pins its output limit.
+    (when-not (= :text (:execution-mode opts))
+      (throw (ex-info "A governed Claude Code call needs explicit text mode (:execution-mode :text): the CLI's MCP agent mode takes many model turns and cannot be bounded per call"
+                      {:type ::unbounded-cli-call :execution-mode (:execution-mode opts)})))
+    (binding [*call-settings* (or *call-settings* @settings)]
+      (let [{:keys [images? prompt system]} (text-call-input messages opts nil)
+            limit (registry/max-output (:model opts))
+            requested (:max-tokens opts)
+            ;; the CLI caps each request's max_tokens at
+            ;; CLAUDE_CODE_MAX_OUTPUT_TOKENS, which a lower value lowers
+            max-output (if (and (pos-int? requested) (pos-int? limit) (< requested limit)) requested limit)]
+        {:body (if images? (image-input-message messages) {:prompt prompt :system system})
+         :body-bytes (+ (alength (.getBytes ^String (str prompt) "UTF-8"))
+                        (alength (.getBytes ^String (str system) "UTF-8")))
+         :max-output max-output
+         :opts (cond-> opts (pos-int? max-output) (assoc ::max-output-tokens max-output))})))
 
   p/ToolFormatter
 
