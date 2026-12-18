@@ -65,7 +65,7 @@
     (doseq [id (set/union relevant ancestors)
             :let [{:keys [kind purpose run-id]} (accounts id)]]
       (when (and (= :wallet kind)
-                 (or (not (#{:room :run :world :escrow :reservation :hold} purpose))
+                 (or (not (#{:room :run :world :escrow :pool :reservation :hold} purpose))
                      (and (= :run purpose) (not= id run-id))))
         (throw (ex-info "Resource spend needs classified wallet provenance"
                         {:type ::unclassified-wallet :wallet id :purpose purpose}))))

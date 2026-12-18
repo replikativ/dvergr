@@ -1,13 +1,14 @@
 (ns dvergr.resource.ledger
   "Datahike boundary for immutable resource-account classification and views.
    Kontor remains the only authority for balances and governed transfers."
-  (:require [datahike.api :as d]
+  (:require [clojure.edn :as edn]
+            [datahike.api :as d]
             [dvergr.resource.seal :as seal]
             [dvergr.room.store.governance :as governance]
             [kontor.gate :as gate]
             [kontor.resource :as kontor]))
 
-(def purposes #{:room :run :world :escrow :reservation :hold})
+(def purposes #{:room :run :world :escrow :pool :reservation :hold})
 
 (defn ensure-schema! [conn]
   (when-not (d/entity @conn :dvergr.resource-account/purpose)
@@ -65,23 +66,42 @@
   (governance/compose! conn ::purpose validate-report!)
   (governance/compose! conn ::seal seal/validate-report!))
 
+(defn- encode-chain [chain] (pr-str (vec chain)))
+
 (defn account-tx-data
   "tx-data of a new wallet with its immutable `:purpose` and, for a
    closable wallet or a reservation, the wallet it refunds to (`:refund-to`,
-   a uuid; `dvergr.resource.seal`)."
-  [{:keys [id purpose refund-to] :as spec}]
+   a uuid; `dvergr.resource.seal`), and for a closable wallet that draws on
+   demand, its funding chain (`:draw-from`, wallet uuids in order)."
+  [{:keys [id purpose refund-to draw-from] :as spec}]
   (when-not (contains? purposes purpose)
     (throw (ex-info "Dvergr resource wallet requires an explicit purpose"
                     {:type ::invalid-purpose :id id :purpose purpose})))
   (mapv #(cond-> (assoc % :dvergr.resource-account/purpose purpose)
-           refund-to (assoc :dvergr.resource-account/refund-to (kontor/account-ref refund-to)))
+           refund-to (assoc :dvergr.resource-account/refund-to (kontor/account-ref refund-to))
+           (seq draw-from) (assoc :dvergr.resource-account/draw-from (encode-chain draw-from)))
         (kontor/open-account-tx-data spec)))
 
-(defn- assert-purpose! [db {:keys [id purpose] :as spec}]
+(defn funding-chain
+  "The funding chain recorded with wallet uuid `wallet` in `db` (a vector of
+   wallet uuids), or nil."
+  [db wallet]
+  (some-> (d/q '[:find ?c . :in $ ?id
+                 :where [?a :kontor.resource-account/id ?id] [?a :dvergr.resource-account/draw-from ?c]]
+               db wallet)
+          edn/read-string
+          vec))
+
+(defn- assert-purpose! [db {:keys [id purpose draw-from] :as spec}]
   (let [{actual :dvergr.resource-account/purpose refund :dvergr.resource-account/refund-to}
         (d/pull db [:dvergr.resource-account/purpose
                     {:dvergr.resource-account/refund-to [:kontor.resource-account/id]}]
                 (kontor/account-ref id))]
+    ;; a replay naming a funding chain names the one recorded
+    (when (and (seq draw-from) (not= (vec draw-from) (funding-chain db id)))
+      (throw (ex-info "Resource wallet funding chain conflicts with its immutable one"
+                      {:type ::draw-from-conflict :id id :requested (vec draw-from)
+                       :actual (funding-chain db id)})))
     (when-not (= purpose actual)
       (throw (ex-info "Resource wallet purpose conflicts with its immutable classification"
                       {:type ::purpose-conflict :id id :requested purpose :actual actual})))
@@ -119,6 +139,37 @@
                     {:type ::kontor/account-not-found :id (:id spec)})))
   (assert-purpose! @conn spec)
   (kontor/open-account! conn spec))
+
+(defn draw?
+  "Is transfer `id` in `db` a draw (`draw!`)?"
+  [db id]
+  (true? (d/q '[:find ?d . :in $ ?id
+                :where [?t :kontor.resource-transfer/id ?id] [?t :dvergr.resource-transfer/draw ?d]]
+              db id)))
+
+(defn draw!
+  "Commit `spec` (`:id :source :destination :resources`) as a `:grant`
+   marked as a draw (`dvergr.resource.seal`: the destination's seal returns
+   it to its source), in one transaction through the Kontor gate. A replay of
+   the same draw returns `:status :duplicate`; an id committed as anything
+   else is an idempotency conflict."
+  [conn {:keys [id] :as spec}]
+  (let [spec (assoc spec :kind :grant)
+        replay (fn []
+                 (when-not (draw? @conn id)
+                   (throw (ex-info "A draw's id names a transfer that is not a draw"
+                                   {:type ::kontor/idempotency-conflict :id id})))
+                 (kontor/transfer! conn spec))]
+    (if (kontor/receipt conn id)
+      (replay)
+      (let [now (java.util.Date.)]
+        (try
+          (gate/transact-with-validation
+           conn (conj (kontor/transfer-tx-data (assoc spec :tx-tempid "draw" :effective-date now :posted-at now))
+                      {:db/id "draw" :dvergr.resource-transfer/draw true}))
+          (assoc (kontor/receipt conn id) :status :committed)
+          (catch Throwable error
+            (if (kontor/receipt conn id) (replay) (throw error))))))))
 
 (defn- add-vector [a b]
   (into {} (remove (comp zero? val)) (merge-with + a b)))

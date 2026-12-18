@@ -1293,7 +1293,8 @@
           #(recovery/ensure-ledger-recovered! room))
         (is (= {:reservations-forfeited 1 :forfeited {usd 2000M}
                 :root-holds-consumed 1 :consumed {usd 300M}
-                :wallets-sealed 3 :returned {usd 8700M dispatch 1M}}
+                :wallets-sealed 3 :returned {usd 8700M dispatch 1M}
+                :durable-kept 0}
                @plan)
             "the plan, logged before anything was written (returns as sampled then)")
         (is (every? #(some? (room-store/-wallet-seal (:store room) %)) [parent child historical]))

@@ -2178,6 +2178,10 @@
   store/PResourceReadView
   (-resource-read-view [{:keys [conn]}] (resource-ledger/read-view conn))
 
+  store/PFundingChain
+  (-draw-resources! [{:keys [conn]} spec] (resource-ledger/draw! conn spec))
+  (-funding-chain [{:keys [conn]} wallet] (resource-ledger/funding-chain @conn wallet))
+
   store/PWalletSeal
   (-seal-wallet! [{:keys [conn]} spec] (wallet-seal/seal! conn spec))
   (-wallet-seal [{:keys [conn]} wallet] (wallet-seal/wallet-seal @conn wallet))
