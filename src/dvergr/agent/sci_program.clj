@@ -119,7 +119,12 @@
                                                      (do (when-let [e @failure] (throw e)) (check-run!) (memory-check!)))
                                            out (diagnostic-writer failure)
                                            err (diagnostic-writer failure)
-                                           interpreter (sci/merge-opts interpreter {:interrupt-fn check!})
+                                           ;; this evaluation's interrupt-fn on the
+                                           ;; same interpreter (env, world); not
+                                           ;; `merge-opts`, which also re-creates
+                                           ;; clojure.core's `global-hierarchy` and
+                                           ;; `*loaded-libs*` in the shared env
+                                           interpreter (assoc interpreter :interrupt-fn check!)
                                            task (portable-value! task)
                                            args (portable-value! (or args []))
         ;; Inputs are data, never source text. Reader-delimiter symbols are

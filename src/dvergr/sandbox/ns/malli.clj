@@ -72,9 +72,11 @@
                   -deregister-metadata-function-schemas!}
    'malli.registry '#{set-default-registry!}})
 
-(defn- mirrored
+(defn- mirror
   "SCI vars for the publics of host namespace `ns-sym`, keeping :doc and
-   :arglists so `clojure.repl/doc` works on them. Host macros are skipped."
+   :arglists so `clojure.repl/doc` works on them. Host macros are skipped.
+   They are built-in Vars (read-only to agent code, homeless): every
+   interpreter shares them, like SCI's own `clojure.core`."
   [ns-sym]
   (let [sci-ns (sci/create-ns ns-sym nil)]
     (into {}
@@ -82,7 +84,20 @@
                 :let [md (meta v)]
                 :when (not (:macro md))
                 :when (not (contains? (withheld ns-sym) sym))]
-            [sym (sci/new-var sym @v (assoc (select-keys md [:doc :arglists]) :ns sci-ns))]))))
+            [sym (sci/new-var sym @v (assoc (select-keys md [:doc :arglists])
+                                            :ns sci-ns :sci/built-in true))]))))
+
+(def ^:private mirrors
+  ;; Built once per process. Fresh Vars on every sandbox setup would each be
+  ;; a new handle in the interpreter's SCI lineage, which keeps every handle
+  ;; it ever registered (and its value): a Run in a workspace sets up its
+  ;; sandbox again, so a session's lineage, and the cost of each fork of it,
+  ;; would grow with every Run.
+  (delay (into {} (for [n '[malli.core malli.error malli.provider malli.util malli.registry]]
+                    [n (mirror n)]))))
+
+(defn- mirrored [ns-sym]
+  (get @mirrors ns-sym))
 
 (defn add-malli-ns!
   "Inject malli into `sci-ctx` (see the ns doc)."

@@ -35,6 +35,16 @@
                    (db/delete-database cfg)
                    (throw t)))))))))
 
+(defn scratch-connection
+  "The Run trace database of storeless `room` (`ensure-connection!`) as a
+   delay: created when first dereferenced. A Run in a storeless room uses
+   it as its work database, which most Runs never read. It holds only what
+   `ensure-connection!` reads, not the room: a session that keeps it must
+   not keep the Run's world."
+  [room]
+  (let [traces (select-keys room [:id :store :run-traces])]
+    (delay (ensure-connection! traces))))
+
 (defn- close! [{:keys [run-traces]}]
   (when run-traces
     (locking run-traces

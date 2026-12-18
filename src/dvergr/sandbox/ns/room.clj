@@ -178,7 +178,8 @@
    DB surface — `*room*`/`*kb*` (fork-aware conns), `databases`/`db` (discovery),
    and the common-query helpers. Also mounted under the legacy alias `room` for
    back-compat with existing agent profiles. `room-conn` = the room's messages
-   store; `kb-conn` = its knowledge base. Any of `room-conn`/`kb-conn`/`room-id`
+   store (a connection, or a delay of one: created when first read); `kb-conn`
+   = its knowledge base. Any of `room-conn`/`kb-conn`/`room-id`
    may be nil (room-less ctx) — the helpers degrade gracefully.
    `agent-program-ceiling` is forwarded to the room-bound SCI setup; bounded
    delegation itself lives only in the `dvergr.agent` namespace."
@@ -200,7 +201,7 @@
                          (ns-datahike/read-only-connection
                           #(if-let [room-id (current-room-id)]
                              (srooms/room-msgs-conn (selected-ctx) room-id)
-                             room-conn)
+                             (force room-conn))
                           (str "dvergr.room/*room* is the room's messages store; post messages "
                                "with dvergr.room/post!, keep your own data in a database you "
                                "create (d/create-database)")))

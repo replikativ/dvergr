@@ -497,16 +497,16 @@
        :stat! (fn [p] (let [^File f (sr p)]
                         (when (.exists f) {:type (if (.isDirectory f) :dir :file)})))}))
     ;; File CONTENT I/O under the clojure.core names the model reaches for, sandboxed.
-    (sci/merge-opts sci-ctx
-                    {:namespaces
-                     {'clojure.core
-                      {'slurp (fn [p & opts] (fx effects :fs/read {:path (str p)}
-                                                 #(apply clojure.core/slurp (sr p) opts)))
-                       'spit  (fn [p content & opts]
-                                (sized-write-fx effects {:path (str p)} content
-                                                #(let [f (sr p)]
-                                                   (when-let [par (bb-parent f)] (bb-create-dirs par))
-                                                   (apply clojure.core/spit f content opts) (str f))))}}})))
+    ;; `add-namespace!`, not `merge-opts`: merge-opts re-creates clojure.core's
+    ;; `global-hierarchy` and `*loaded-libs*` on every call.
+    (sci/add-namespace! sci-ctx 'clojure.core
+                        {'slurp (fn [p & opts] (fx effects :fs/read {:path (str p)}
+                                                   #(apply clojure.core/slurp (sr p) opts)))
+                         'spit  (fn [p content & opts]
+                                  (sized-write-fx effects {:path (str p)} content
+                                                  #(let [f (sr p)]
+                                                     (when-let [par (bb-parent f)] (bb-create-dirs par))
+                                                     (apply clojure.core/spit f content opts) (str f))))})))
 
 (defn- virtual-path [filesystem path]
   (let [path (str path)]
@@ -699,22 +699,20 @@
                      (relative path)))
          :mkdir! (fn [p] (relative (virtual-mkdirs! filesystem (resolve! p))))
          :stat! (fn [p] (mfs/stat filesystem (resolve! p)))}))
-      (sci/merge-opts
-       sci-ctx
-       {:namespaces
-        {'clojure.core
-         {'slurp (fn [path & _]
-                   (fx effects :fs/read {:path (str path)}
-                       #(let [path (resolve! path)]
-                          (or (mfs/read-file filesystem path)
-                              (throw (ex-info "No such virtual file" {:path path}))))))
-          'spit (fn [path content & options]
-                  (sized-write-fx effects {:path (str path)} content
-                                  #(let [path (resolve! path)
-                                         append? (boolean (:append (first options)))]
-                                     (virtual-mkdirs! filesystem (virtual-parent path))
-                                     (mfs/write-string! filesystem path (str content) append?)
-                                     (relative path))))}}}))))
+      (sci/add-namespace!
+       sci-ctx 'clojure.core
+       {'slurp (fn [path & _]
+                 (fx effects :fs/read {:path (str path)}
+                     #(let [path (resolve! path)]
+                        (or (mfs/read-file filesystem path)
+                            (throw (ex-info "No such virtual file" {:path path}))))))
+        'spit (fn [path content & options]
+                (sized-write-fx effects {:path (str path)} content
+                                #(let [path (resolve! path)
+                                       append? (boolean (:append (first options)))]
+                                   (virtual-mkdirs! filesystem (virtual-parent path))
+                                   (mfs/write-string! filesystem path (str content) append?)
+                                   (relative path))))}))))
 
 (defn- workspace-boundary [boundary workspace-resolver]
   (if-not workspace-resolver

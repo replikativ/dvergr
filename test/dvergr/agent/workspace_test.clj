@@ -5,7 +5,9 @@
    continues from them; W3 one active Run per workspace, and workspaces of
    one actor run concurrently and stay isolated; W4 a Run's authority never
    exceeds its workspace owner's and its initiator's; W5 interpreters never
-   merge."
+   merge. Also what a session keeps across Runs: no earlier Run, no Var per
+   Run, its hierarchy; and a storeless Run's work database exists once the
+   Run reads it."
   (:require [clojure.test :refer [deftest is testing]]
             [dvergr.agent.program :as program]
             [dvergr.agent.roster :as roster]
@@ -15,8 +17,10 @@
             [dvergr.chat.context :as chat-context]
             [dvergr.discourse :as d]
             [dvergr.model.providers :as providers]
+            [dvergr.retention-support :as rs]
             [dvergr.room.effect :as room-effect]
             [dvergr.room.registry :as registry]
+            [dvergr.room.run-traces :as run-traces]
             [dvergr.room.store.memory :as memory]
             [dvergr.runtime.ctx :as rctx]
             [dvergr.sandbox :as sandbox]
@@ -264,4 +268,58 @@
         (is (= :completed (:run/status result)) (pr-str (select-keys result [:run/error])))
         (is (= [[nil 1] [1 2]] (:run/value result)) "the second child continues the first's session")
         (is (= 2 (session-value (ws/interpreter (first (ws/workspaces r :child))) 'user/n))))
+      (finally (d/close-room! r)))))
+
+(defn- lineage-vars
+  "How many Vars the SCI lineage of `interpreter` registers. A lineage keeps
+   every handle it registered for its lifetime (`sci.impl.world`), so a Var
+   minted per Run is a lasting cost of the session and of each fork of it."
+  [interpreter]
+  (let [^sci.impl.world.DenseWorld w (:sci.impl/world interpreter)]
+    (count (filter (comp #{:var} :kind val) (:descriptors @(.-registry w))))))
+
+(deftest a-session-does-not-grow-with-its-runs
+  (let [r (room)]
+    (try
+      (let [w (ws/open! r :worker)
+            run! #(hire! r define-and-write {:task % :workspace (:workspace/id w)})]
+        (run! 1)
+        (run! 2)
+        (let [vars (lineage-vars (ws/interpreter w))
+              earlier (java.lang.ref.WeakReference. (ws/interpreter w))]
+          (doseq [i (range 3 7)]
+            (is (= :completed (:run/status (run! i)))))
+          (testing "a Run's sandbox setup registers no Var in the session's lineage"
+            (is (= vars (lineage-vars (ws/interpreter w)))))
+          (testing "the session keeps no earlier Run: what a Run's sandbox holds (its context, its Room) does not lead to the session it forked"
+            (is (rs/collected? earlier)))
+          (is (= 6 (session-value (ws/interpreter w) 'user/x)))))
+      (finally (d/close-room! r)))))
+
+(deftest a-session-keeps-its-hierarchy
+  (let [r (room)]
+    (try
+      (let [w (ws/open! r :worker)]
+        (hire! r (sci "(defn main [_] (derive ::circle ::shape) :derived)") {:task 1 :workspace (:workspace/id w)})
+        (testing "a Run's sandbox setup keeps clojure.core's global hierarchy (and *loaded-libs*)"
+          (is (true? (:run/value (hire! r (sci "(defn main [_] (isa? ::circle ::shape))")
+                                        {:task 2 :workspace (:workspace/id w)}))))))
+      (finally (d/close-room! r)))))
+
+(deftest a-storeless-run-creates-its-work-database-when-it-reads-it
+  (let [r (room)
+        created (atom [])
+        ensure! run-traces/ensure-connection!]
+    (try
+      (with-redefs [run-traces/ensure-connection!
+                    (fn ([room] (swap! created conj (:id room)) (ensure! room))
+                      ([room k] (ensure! room k)))]
+        (let [w (ws/open! r :worker)
+              work-dbs #(count (remove #{(:id r)} @created))]
+          (is (= :completed (:run/status (hire! r define-and-write {:task 1 :workspace (:workspace/id w)}))))
+          (is (zero? (work-dbs)) "a Run that does not read its work database creates none")
+          (is (= [] (:run/value (hire! r (sci (str "(require '[dvergr.room :as room] '[datahike.api :as d])\n"
+                                                   "(defn main [_] (d/q '[:find [?m ...] :where [?m :message/content _]] @room/*room*))"))
+                                       {:task 2 :workspace (:workspace/id w)}))))
+          (is (= 1 (work-dbs)) "one that reads it creates it")))
       (finally (d/close-room! r)))))

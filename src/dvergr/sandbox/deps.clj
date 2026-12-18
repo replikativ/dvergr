@@ -677,8 +677,9 @@
 (defn make-load-fn
   "Return an SCI :load-fn that mirrors host namespaces on demand.
 
-   Install via `(sci/merge-opts ctx {:load-fn (make-load-fn ctx)})`
-   at ctx-build time. When an agent does `(require '[foo.bar])`
+   It mirrors into the requesting interpreter (the request's `:ctx`, else
+   `sci-ctx`); `load-fn` is the instance the sandbox installs (`(sci/merge-opts
+   ctx {:load-fn load-fn})`). When an agent does `(require '[foo.bar])`
    and foo.bar isn't already in SCI's namespaces map, SCI calls
    this fn. We:
 
@@ -694,7 +695,7 @@
    On host failure (no JAR / no source), return nil; SCI's default
    error path takes over."
   [sci-ctx]
-  (fn [{:keys [namespace libname reload] :as req}]
+  (fn [{:keys [namespace libname reload ctx] :as req}]
     ;; Try the agent's OWN workspace files FIRST (a room repo source), so
     ;; `(require '[my.ns])` of code the agent just wrote resolves. This load-fn
     ;; REPLACES the workspace load-fn set at ctx build (SCI keeps one), so it must
@@ -702,7 +703,11 @@
     ;; require (the bug Phase-1 hit). Fall through to host-namespace mirroring
     ;; (for add-libs'd deps) only when the workspace doesn't have it.
     (or (workspace/load-fn req)
-        (let [ns-sym (or namespace libname)]
+        (let [ns-sym (or namespace libname)
+              ;; the interpreter that requires (SCI passes it), so one
+              ;; load-fn serves every fork of the interpreter it was
+              ;; installed in
+              sci-ctx (or ctx sci-ctx)]
           ;; NEVER mirror over a namespace the ctx already has. SCI documents
           ;; that a registered namespace short-circuits `:load-fn` — "unless
           ;; `:reload` or `:reload-all` are used" — and it passes `reload` in
@@ -735,6 +740,12 @@
             ;; freshly-registered namespace out of its env and creates
             ;; the alias / refers from the original require form.
             {:dvergr/mirrored ns-sym})))))
+
+(def load-fn
+  "The `make-load-fn` every interpreter shares: it mirrors into the
+   interpreter whose code requires (the request's `:ctx`), so installing it
+   once serves every fork of that interpreter."
+  (make-load-fn nil))
 
 (defonce ^:private load-lock
   ;; One add-libs at a time, JVM-wide: the classpath and the basis are

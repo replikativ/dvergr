@@ -111,7 +111,7 @@
         cctx (assoc (cond-> (chat-ctx/create-chat-context
                              (cond-> {:budget-dollars (or budget-dollars 1.0)
                                       :execution-context execution-ctx
-                                      :db-conn        (or trace-conn db-conn)
+                                      :db-conn        (or trace-conn (force db-conn))
                                       :with-sci?      true
                                       :title          (or title "agent")}
                                chat-id (assoc :chat-id chat-id)
