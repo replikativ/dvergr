@@ -674,6 +674,12 @@ was hired in: the view of a fork (`dvergr.agent.run/runs`, `run`) shows the
 Runs whose world is the fork or a fork below it, the view of a control room
 every Run of its plane, its forks' tagged by their world.
 
+What a Run posts in the world it runs in (an agent's replies and tool
+activity in its conversation) is that world's work and settles with it. A
+fork's messages store checks the Run-correlated activity posted there
+against the Run as its control room records it
+(`dvergr.room.store.datahike/with-run-store`).
+
 A fork of a room that has no store keeps today's behaviour: it has no control
 room with a store, so it is its own control room and records only what its
 own store (if any) holds. A Run hired there leaves no durable record, and a
@@ -697,7 +703,7 @@ so a fork of it records its Runs in the memory room.
   anything is written), so no merge can add, change or revert evidence. The
   evidence attributes are those of the Run, Attempt, Scorecard and Review
   schemas and of the conserved-resource ledger, derived from their schemas in
-  one place (`dvergr.room.evidence/attribute-namespaces`).
+  one place (`dvergr.room.evidence.attributes/attribute-namespaces`).
 - **A5 grants.** A fork's grant (`:fork-opts {:grant …}`) is a wallet in its
   control room owned by the fork's world; it returns to its funder when the
   fork settles, either way. A top-level Run hired in a fork is funded from

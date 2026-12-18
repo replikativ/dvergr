@@ -40,6 +40,7 @@
             [dvergr.runtime.room-scope :as room-scope]
             [dvergr.agent.run :as agent-run]
             [dvergr.sandbox.work :as sandbox-work]
+            [dvergr.room.evidence :as evidence]
             [dvergr.room.store :as rstore]
             [dvergr.room.store.datahike :as store-dh]
             [dvergr.room.registry :as rreg]
@@ -2687,8 +2688,11 @@
     (let [conv-id (conversation-id room)
           origin-slug (or (:origin-slug @(:meta room)) (:slug room))
           ;; the fork's messages persist under the conversation of the fork
-          ;; chain's root, on the messages store branched in the child
-          fork-store (some-> (srooms/msgs-conn-for-slug child-world origin-slug) store-dh/make)
+          ;; chain's root, on the messages store branched in the child; its
+          ;; Runs are recorded in its control room's (`dvergr.room.evidence`)
+          run-store (evidence/store-of room)
+          fork-store (some-> (srooms/msgs-conn-for-slug child-world origin-slug) store-dh/make
+                             (cond-> (:conn run-store) (store-dh/with-run-store run-store)))
           _ (claim-room-world! child-world new-id)
           runtime-owner (room-scope/start! child-world)
           _ (vreset! owner runtime-owner)
