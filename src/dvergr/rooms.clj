@@ -332,22 +332,25 @@
    of every hydrated Room's ledger, so every one completes before any Room
    admits work again. A Room whose recovery fails is not admitted; its
    construction in `hydrate-registry!` tries again and, failing, leaves it
-   unloaded. Returns the boot report, also logged: `:recovered` and
-   `:failed` slugs, and the `:archived` ones, whose ledgers recover when they
-   are admitted again."
+   unloaded. A Room that failed to hydrate is withheld: no recovery, no
+   admission (`srooms/withheld-rooms` says why). Returns the boot report, also
+   logged: `:recovered`, `:failed` and `:withheld` slugs, and the `:archived`
+   ones, whose ledgers recover when they are admitted again."
   []
   (let [report (reduce
-                (fn [report {:room/keys [slug]}]
-                  (if-let [store (some-> (sdb/room-by-slug slug) :room/id srooms/room-ctx-for (room-store slug))]
-                    (try (recovery/ensure-ledger-recovered!
-                          {:id (rstore/slug->room-id slug) :store store})
-                         (update report :recovered conj slug)
-                         (catch Throwable _ (update report :failed conj slug)))
-                    report))
-                {:recovered [] :failed []
+                (fn [report {:room/keys [id slug]}]
+                  (if (srooms/withheld? id)
+                    (update report :withheld conj slug)
+                    (if-let [store (some-> (srooms/room-ctx-for id) (room-store slug))]
+                      (try (recovery/ensure-ledger-recovered!
+                            {:id (rstore/slug->room-id slug) :store store})
+                           (update report :recovered conj slug)
+                           (catch Throwable _ (update report :failed conj slug)))
+                      report)))
+                {:recovered [] :failed [] :withheld []
                  :archived (into {} (map (fn [slug] [slug :recovers-on-re-admission])) (sdb/archived-room-slugs))}
                 (sdb/all-rooms))]
-    (log/log (if (seq (:failed report)) :warn :info) :rooms/ledgers-recovered "Boot: the hydrated Rooms' ledgers recovered before any admits work" report)
+    (log/log (if (seq (concat (:failed report) (:withheld report))) :warn :info) :rooms/ledgers-recovered "Boot: the hydrated Rooms' ledgers recovered before any admits work" report)
     report))
 
 (defn released-ledgers

@@ -30,7 +30,9 @@
             [dvergr.orchestration.daemon :as daemon]
             [dvergr.substrate.config :as config]
             [dvergr.substrate.log :as dvergr-log]
+            [dvergr.system.rooms :as srooms]
             [nrepl.server :as nrepl]
+            [replikativ.logging :as log]
             [dvergr.substrate.load :as load])
   ;; AOT-compiled to a real Java entry class so the harness uberjar runs as
   ;; `java -jar dvergr-…-harness.jar` (see build.clj `harness`).
@@ -105,6 +107,20 @@
       (.deleteOnExit f)
       (catch Throwable _))))
 
+(defn- report-withheld-rooms!
+  "Tell the console which Rooms could not be opened at the start, and why
+   (`srooms/withheld-rooms`); the daemon runs without them."
+  [^java.io.PrintStream console]
+  (when-let [withheld (seq (srooms/withheld-rooms))]
+    (.println console (str "\n[dvergr] " (count withheld) " room(s) could not be opened; "
+                           "dvergr runs without them and leaves their data as it is:"))
+    (doseq [{:room/keys [slug id] :keys [reason]} withheld]
+      (.println console (str "[dvergr]   " (or slug id) ": " reason)))
+    (when (some :stale? withheld)
+      (.println console (str "[dvergr] Stores written by an older dvergr are not migrated. "
+                             "To start fresh, stop dvergr and remove " (paths/home))))
+    (.flush console)))
+
 (defn -main [& args]
   (let [{:keys [options errors summary]} (cli/parse-opts args cli-options)]
     (cond
@@ -162,6 +178,7 @@
                       ;; the log, so the error would otherwise vanish and the
                       ;; process would linger as a bare nREPL (no TUI, no message).
                       ;; Surface it on the captured real console, tear down, EXIT.
+                      (log/error :daemon/start-failed "The daemon failed to start" {:error t})
                       (.println console (str "\n[dvergr] FAILED to start — " (.getMessage t)))
                       (.println console (str "[dvergr] full stack trace in the log: "
                                              (dvergr-log/default-log-file)))
@@ -171,6 +188,7 @@
                       (try (nrepl/stop-server nrepl-server) (catch Throwable _))
                       (System/exit 1)))]
             (reset! d-ref d)
+            (report-withheld-rooms! console)
             (when web-start
               (try (let [st (web-start d :port web-port :ip web-bind
                                        :allowed-hosts (:allowed-hosts (config/http-config))

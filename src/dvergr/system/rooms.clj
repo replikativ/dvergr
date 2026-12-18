@@ -89,6 +89,42 @@
                     {:type ::room-runtime-held :room/id id})))
   entry)
 
+(defn withheld?
+  "Whether the Room `room-id` failed to hydrate and is withheld."
+  [room-id]
+  (contains? @room-hydration-errors room-id))
+
+(defn- causes [^Throwable t]
+  (take-while some? (iterate ex-cause t)))
+
+(defn hydration-failure
+  "Why a Room failed to hydrate, from its error's cause chain:
+   `{:reason \"…\" :stale? bool}`. `:stale?` marks a store an older dvergr
+   wrote that this one does not read (no migration)."
+  [^Throwable error]
+  (let [by-type (into {} (keep (fn [t] (when-let [type (:type (ex-data t))] [type t]))) (reverse (causes error)))]
+    (cond
+      (by-type :config-does-not-match-stored-db)
+      {:stale? true
+       :reason (str "its store was written with another Datahike configuration"
+                    (when-let [[current stored] (:diff (ex-data (by-type :config-does-not-match-stored-db)))]
+                      (str " (now " (pr-str current) ", stored " (pr-str stored) ")")))}
+
+      (by-type :secondary/invalid-scriptum-generation)
+      {:stale? true :reason "its fulltext index is in an older Scriptum format"}
+
+      :else
+      {:stale? false :reason (ex-message (last (causes error)))})))
+
+(defn withheld-rooms
+  "The Rooms that failed to hydrate, each `{:room/id :room/slug :reason
+   :stale?}` (see `hydration-failure`)."
+  []
+  (vec (for [[id error] @room-hydration-errors]
+         (merge {:room/id id
+                 :room/slug (:room/slug (d/entity @(sdb/get-conn) [:room/id id]))}
+                (hydration-failure error)))))
+
 (defn room-ctx-for
   "The room's own execution context (created by provision/hydrate), or nil.
    A known hydration failure is not allowed to fall back to the daemon root."
@@ -681,12 +717,13 @@
    per newly hydrated room."
   ([] (hydrate-rooms! {}))
   ([options]
-   (doseq [{:room/keys [id] :as room} (sdb/all-rooms)
+   (doseq [{:room/keys [id slug] :as room} (sdb/all-rooms)
            :when (needs-hydration? id)]
      (try
        (hydrate-room! room options)
        (catch Throwable error
-         (log/error :rooms/hydrate-failed "Room hydration failed — context was withheld" {:room id :error (ex-message error)}))))))
+         (log/error :rooms/hydrate-failed "Room hydration failed — context was withheld"
+                    {:room id :slug slug :reason (:reason (hydration-failure error)) :error error}))))))
 
 (defn provision-profiled-room!
   "HOST ONLY explicit creation, not a transport/authorization API. Options are
