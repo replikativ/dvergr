@@ -1502,12 +1502,10 @@
         (d/close-room! r)))))
 
 (defn- with-isolated-model-registry [f]
-  ;; Lazy loading updates these together; restoring only model definitions can
-  ;; leave a true loaded flag attached to an earlier, cold registry.
+  ;; The copy carries the registry's models.edn mark (its metadata) with it.
   (with-redefs-fn {#'model-registry/registry (atom @model-registry/registry)
                    #'model-registry/aliases (atom @model-registry/aliases)
                    #'model-registry/defaults (atom @model-registry/defaults)
-                   #'model-registry/models-loaded? (atom @@#'model-registry/models-loaded?)
                    #'model-providers/providers (atom @model-providers/providers)}
     f))
 
@@ -1552,16 +1550,15 @@
   (with-redefs-fn {#'model-registry/registry (atom model-registry/default-models)
                    #'model-registry/aliases (atom {})
                    #'model-registry/defaults (atom {})
-                   #'model-registry/models-loaded? (atom false)
                    #'model-providers/providers (atom {})}
     #(let [fireworks-model "accounts/fireworks/models/kimi-k2p5"]
        (with-isolated-model-registry
          (fn []
            (model-registry/ensure-models-loaded!)
-           (is (true? @@#'model-registry/models-loaded?))
+           (is (true? (model-registry/models-loaded?)))
            (is (some? (model-registry/get-model fireworks-model)))))
-       (is (false? @@#'model-registry/models-loaded?)
-           "The outer lazy-load flag is restored with its model registry")
+       (is (false? (model-registry/models-loaded?))
+           "The outer registry stays cold: the load went into the isolated copy")
        (is (= model-registry/default-models @model-registry/registry))
        (is (empty? @model-registry/aliases))
        (is (empty? @model-registry/defaults))

@@ -34,10 +34,8 @@
   (fn [f]
     (with-redefs-fn {#'registry/registry (atom registry/default-models)
                      #'registry/aliases (atom @registry/aliases)
-                     #'registry/defaults (atom @registry/defaults)
-                     #'registry/models-loaded? (atom false)}
+                     #'registry/defaults (atom @registry/defaults)}
       #(do (registry/load-models-resource!)
-           (reset! @#'registry/models-loaded? true)
            (f)))))
 
 (defn- with-run

@@ -698,35 +698,63 @@
 ;; Forward declare for use in load-models-from-edn
 (declare register-alias!)
 
+(defn- read-models-edn [source]
+  (if (string? source)
+    (edn/read-string (slurp source))
+    (edn/read-string (slurp (io/reader source)))))
+
+(defn- models-edn-loaded? [models]
+  (true? (::models-edn (meta models))))
+
+(defn- install-models!
+  "Install `data` (models.edn's shape) into `registry-atom`: aliases and
+   defaults first, then every model in one swap that, with `mark?`, also marks
+   the map as holding models.edn. A reader that sees the mark sees all of it."
+  [registry-atom data mark?]
+  (let [models (for [[id model-def] (:models data)]
+                 [(name id) (assoc model-def :id (name id))])]
+    (doseq [[alias-name model-id] (:aliases data)]
+      (register-alias! alias-name model-id))
+    (when-let [edn-defaults (:defaults data)]
+      (swap! defaults merge edn-defaults))
+    (swap! registry-atom
+           (fn [m] (cond-> (into m models)
+                     mark? (vary-meta assoc ::models-edn true))))
+    (count models)))
+
 (defn load-models-from-edn
   "Load model definitions, aliases, and defaults from an EDN file or resource.
    Merges with existing registry."
   [source]
-  (let [data (if (string? source)
-               (edn/read-string (slurp source))
-               (edn/read-string (slurp (io/reader source))))
-        models (:models data)
-        edn-aliases (:aliases data)
-        edn-defaults (:defaults data)]
-    (doseq [[id model-def] models]
-      (register-model! (assoc model-def :id (name id))))
-    (doseq [[alias-name model-id] edn-aliases]
-      (register-alias! alias-name model-id))
-    (when edn-defaults
-      (swap! defaults merge edn-defaults))
-    (count models)))
+  (install-models! registry (read-models-edn source) false))
+
+(defonce ^:private models-lock (Object.))
+
+(defn- load-models-into!
+  "Load models.edn (the classpath resource, else resources/models.edn) into
+   `registry-atom` and mark it loaded. Returns the number of models, or nil
+   when there is no models.edn (the registry is marked all the same: there is
+   nothing to load)."
+  [registry-atom]
+  (locking models-lock
+    (if-let [source (or (io/resource "models.edn")
+                        (let [f (io/file "resources/models.edn")]
+                          (when (.exists f) (.getPath f))))]
+      (install-models! registry-atom (read-models-edn source) true)
+      (do (swap! registry-atom vary-meta assoc ::models-edn true) nil))))
 
 (defn load-models-resource!
   "Load models.edn from classpath resources or fallback to file path."
   []
-  (if-let [r (io/resource "models.edn")]
-    (load-models-from-edn r)
-    (let [f (io/file "resources/models.edn")]
-      (when (.exists f)
-        (load-models-from-edn (.getPath f))))))
+  (load-models-into! registry))
 
-(defonce ^:private models-loaded? (atom false))
-(defonce ^:private models-lock (Object.))
+(defn models-loaded?
+  "Whether the registry holds models.edn. The mark is metadata of the
+   registry's map, so it travels with the models: a copy of the registry
+   (`(atom @registry)`) is loaded exactly when the registry was, and a map
+   without the models (`default-models`, `reset-to-defaults!`) is not."
+  []
+  (models-edn-loaded? @registry))
 
 (defn ensure-models-loaded!
   "Idempotently load models.edn into the registry. Model pickers and pricing read from the registry, which otherwise holds only the
@@ -736,17 +764,23 @@
    the models, aliases and defaults are all in (a concurrent first caller
    waits for the load): an experiment's prediction of a Run's inputs and the
    Run itself must read the same registry. A load that fails is tried again
-   by the next caller."
+   by the next caller.
+
+   Whether it is loaded is read from, and the models are loaded into, the one
+   registry atom this call found, so the mark and the models cannot end up in
+   different maps (a test redefining `registry` meanwhile only changes which
+   atom a later call finds)."
   []
-  (when-not @models-loaded?
-    (locking models-lock
-      (when-not @models-loaded?
-        (try (load-models-resource!)
-             (reset! models-loaded? true)
-             (catch Throwable _ nil))))))
+  (let [registry-atom registry]
+    (when-not (models-edn-loaded? @registry-atom)
+      (locking models-lock
+        (when-not (models-edn-loaded? @registry-atom)
+          (try (load-models-into! registry-atom)
+               (catch Throwable _ nil)))))))
 
 (defn reset-to-defaults!
-  "Reset the registry to default models only."
+  "Reset the registry to default models only (no models.edn: the next
+   `ensure-models-loaded!` loads it again)."
   []
   (reset! registry default-models))
 

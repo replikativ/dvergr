@@ -210,32 +210,35 @@
 
 (deftest a-cold-model-registry-is-read-only-once-loaded
   ;; a caller that arrives while models.edn loads waits for the whole load
-  (let [loaded? @#'registry/models-loaded?
-        before @loaded?
-        started (promise)
+  (let [started (promise)
         release (promise)
-        load! @#'registry/load-models-resource!]
-    (try
-      (reset! loaded? false)
-      (with-redefs [registry/load-models-resource! (fn [] (deliver started true) @release (load!))]
-        (let [first-caller (future (registry/ensure-models-loaded!) :done)
-              _ (is (deref started 5000 nil) "the first caller is loading")
-              second-thread (promise)
-              second-caller (future (deliver second-thread (Thread/currentThread))
-                                    (registry/ensure-models-loaded!) @loaded?)
-              ^Thread t (deref second-thread 5000 nil)
-              ;; until it has returned or blocks on the load
-              blocked? (loop [n 0]
-                         (cond (realized? second-caller) false
-                               (= Thread$State/BLOCKED (.getState t)) true
-                               (< n 500) (do (Thread/sleep 10) (recur (inc n)))
-                               :else false))]
-          (is blocked? "the second caller waits for the load")
-          (is (not (realized? second-caller)))
-          (deliver release true)
-          (is (= :done (deref first-caller 5000 nil)))
-          (is (true? (deref second-caller 5000 nil)) "and returns once it is complete")))
-      (finally (reset! loaded? (or before @loaded?))))))
+        load! @#'registry/load-models-into!]
+    (with-redefs-fn {#'registry/registry (atom registry/default-models)
+                     #'registry/aliases (atom @registry/aliases)
+                     #'registry/defaults (atom @registry/defaults)
+                     #'registry/load-models-into! (fn [r] (deliver started true) @release (load! r))}
+      (fn []
+        (try
+          (let [first-caller (future (registry/ensure-models-loaded!) :done)
+                _ (is (deref started 30000 nil) "the first caller is loading")
+                second-thread (promise)
+                second-caller (future (deliver second-thread (Thread/currentThread))
+                                      (registry/ensure-models-loaded!)
+                                      (registry/models-loaded?))
+                ^Thread t (deref second-thread 30000 nil)
+                ;; until it has returned or blocks on the load
+                blocked? (loop [n 0]
+                           (cond (realized? second-caller) false
+                                 (= Thread$State/BLOCKED (.getState t)) true
+                                 (< n 3000) (do (Thread/sleep 10) (recur (inc n)))
+                                 :else false))]
+            (is blocked? "the second caller waits for the load")
+            (is (not (realized? second-caller)))
+            (deliver release true)
+            (is (= :done (deref first-caller 30000 nil)))
+            (is (true? (deref second-caller 30000 nil)) "and returns once it is complete")
+            (is (some? (registry/get-model "accounts/fireworks/models/glm-5p3-flash"))))
+          (finally (deliver release true)))))))
 
 (deftest program-effort-is-in-the-resolved-model-inputs
   (with-redefs [providers/ensure-initialized! (constantly nil)]

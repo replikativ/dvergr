@@ -31,15 +31,12 @@
 (use-fixtures :each
   (fn [f]
     ;; Funded dispatch tests mock provider initialization, but still need the
-    ;; shipped model identities and prices. Keep the registry and its lazy-load
-    ;; flag together so neither this fixture nor an earlier test seeds the other.
+    ;; shipped model identities and prices.
     (with-redefs-fn {#'registry/registry (atom registry/default-models)
                      #'registry/aliases (atom @registry/aliases)
-                     #'registry/defaults (atom @registry/defaults)
-                     #'registry/models-loaded? (atom false)}
+                     #'registry/defaults (atom @registry/defaults)}
       #(do
          (registry/load-models-resource!)
-         (reset! @#'registry/models-loaded? true)
          (f)))))
 
 (defn- with-funded-run
