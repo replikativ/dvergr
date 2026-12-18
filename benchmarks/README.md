@@ -66,7 +66,7 @@ Task data is not vendored. Tests that need it report as pending without it.
 | BFCL | a pinned `../gorilla` checkout (https://github.com/ShishirPatil/gorilla; file digests are checked) |
 | AutomationBench | `AUTOMATIONBENCH_ROOT`, default `~/.cache/dvergr-bench/automationbench`: `git clone https://github.com/zapier/AutomationBench`, check out `4a8e1061254004d9dac807054eed33fad7d1ff14`, then `uv sync && uv pip install --python .venv/bin/python time-machine` in it |
 | BIRD | `BIRD_ROOT`, default `~/.cache/dvergr-bench/bird/dev_20240627`: BIRD's `dev.zip` (https://bird-bench.github.io) unpacked, with `dev_databases.zip` unpacked in it |
-| SpreadsheetBench | `SPREADSHEETBENCH_ROOT`, default `~/.cache/dvergr-bench/spreadsheetbench/data/spreadsheetbench_verified_400`; experiments also need the oracle's certification at `~/.cache/dvergr-bench/spreadsheetbench/oracle-verified-400.edn`, written once with `(spit (spreadsheetbench.experiment/oracle-file) (pr-str (spreadsheetbench.oracle/report)))` |
+| SpreadsheetBench | `SPREADSHEETBENCH_ROOT`, default `~/.cache/dvergr-bench/spreadsheetbench/data/spreadsheetbench_verified_400`; experiments run the tasks the oracle certifies, committed at `resources/dvergr/benchmarks/spreadsheetbench/certified-verified-400.edn` (`spreadsheetbench.experiment/certification-resource` says how to write it again) |
 | Bank booking | none: the bundle is in `examples/workflows/bank-booking/`; its DATEV export is not checked in, and `bankbooking/write-example!` writes it (that bundle's README) |
 | Company cash | none: four regression cases are in `examples/workflows/company-cash/`; the versioned generator creates more development/held-out businesses |
 

@@ -3,11 +3,12 @@
    boundary, the conversation hosted by the Run in a forked world that is
    discarded after certification, experiments through `experiment/run` with
    resume. Scripted models replay the gold actions."
-  (:require [dvergr.runtime.ctx :as rctx]
+  (:require [dvergr.test-model :as test-model]
+            [dvergr.runtime.ctx :as rctx]
             [dvergr.test-support :as support]
             [clojure.java.io :as io]
             [clojure.string :as str]
-            [clojure.test :refer [deftest is testing]]
+            [clojure.test :refer [deftest is testing use-fixtures]]
             [dvergr.agent.episode :as attempts]
             [dvergr.agent.evaluation :as evaluation]
             [dvergr.agent.experiment :as experiment]
@@ -24,6 +25,8 @@
             [dvergr.room.store.memory :as memory]
             [dvergr.runtime.preparation :as preparation]
             [org.replikativ.spindel.core :as spindel]))
+
+(use-fixtures :each test-model/with-scripted-model)
 
 (def ^:private checkout?
   (.exists (io/file t2/default-root "data/tau2/domains/telecom/db.toml")))
@@ -65,7 +68,7 @@
            (if (and a (user? a)) (emit task) {:content "Done on my side."}))))}))
 
 (defn- team []
-  (tx/candidate-roster [{:id :gold :harness :reference :model "claude-code-sonnet"}]))
+  (tx/candidate-roster [{:id :gold :harness :reference :model test-model/scripted-model}]))
 
 (deftest retail-gold-through-evaluate
   (if-not checkout?
@@ -212,7 +215,7 @@
           (let [caps (provider/capabilities dom {:user-fn (constantly {:content "I need help with an exchange."})})
                 env (provider/environment-def dom "0" caps {:timeout-ms 120000})
                 team (tx/candidate-roster [{:id :dv :harness :dvergr :action-space action-space
-                                            :model "claude-code-sonnet"}] dom)
+                                            :model test-model/scripted-model}] dom)
                 room (d/make-room {:ctx (rctx/world) :id (keyword "tau2" (str "provider-dv-" (name action-space)))
                                    :store (memory/make)})]
             (try
@@ -263,7 +266,7 @@
                 caps (provider/capabilities dom {:user-fn (constantly {:content "I need help with an exchange."})})
                 env (provider/environment-def dom "0" caps {:timeout-ms 120000})
                 team (tx/candidate-roster [{:id :dv :harness :dvergr :action-space action-space
-                                            :model "claude-code-sonnet"}] dom)
+                                            :model test-model/scripted-model}] dom)
                 room (d/make-room {:ctx (rctx/world) :id (keyword "tau2" (str "greeting-race-" (name action-space)))
                                    :store (memory/make)})
                 preparing (promise)
@@ -331,7 +334,7 @@
     (let [dom (without-nl (t2/load-domain "retail"))
           caps (provider/capabilities dom {:user-fn (constantly {:content "I need help with an exchange."})})
           env (provider/environment-def dom "0" caps {:timeout-ms 120000})
-          team (tx/candidate-roster [{:id :dv :harness :dvergr :model "claude-code-sonnet"}] dom)
+          team (tx/candidate-roster [{:id :dv :harness :dvergr :model test-model/scripted-model}] dom)
           room (d/make-room {:ctx (rctx/world) :id :tau2/provider-dv-outage :store (memory/make)})]
       (try
         (with-redefs [model-chat/chat (fn [_ _] (throw (ex-info "HTTP 503 unavailable" {})))]
@@ -356,7 +359,7 @@
     (let [dom (without-nl (t2/load-domain "retail"))
           caps (provider/capabilities dom {:user-fn (constantly {:content "I need help with an exchange."})})
           env (provider/environment-def dom "0" caps {:timeout-ms 120000})
-          team (tx/candidate-roster [{:id :dv :harness :dvergr :action-space :repl :model "claude-code-sonnet"}] dom)
+          team (tx/candidate-roster [{:id :dv :harness :dvergr :action-space :repl :model test-model/scripted-model}] dom)
           room (d/make-room {:ctx (rctx/world) :id :tau2/provider-dv-repl-setup :store (memory/make)})
           calls (atom 0)]
       (try
@@ -378,7 +381,7 @@
 (deftest repl-guidance-is-part-of-the-candidate
   ;; Specs that differ only in :repl-guidance are distinct AgentDefs (and,
   ;; with a domain, carry distinct system-prompt hashes).
-  (let [spec {:harness :dvergr :action-space :repl :model "claude-code-sonnet"}
+  (let [spec {:harness :dvergr :action-space :repl :model test-model/scripted-model}
         meta-of (fn [team id] (:agent/metadata (roster/agent team id)))
         team (tx/candidate-roster [(assoc spec :id :a :repl-guidance :compute)
                                    (assoc spec :id :b :repl-guidance :inspect)
@@ -410,7 +413,7 @@
         caps (provider/capabilities dom (cond-> {:user-fn (constantly {:content "I need help with an exchange."})}
                                           agent-generate (assoc :agent-generate (constantly agent-generate))))
         env (provider/environment-def dom "0" caps (merge {:timeout-ms 120000} env-opts))
-        team (tx/candidate-roster [(assoc spec :id :limited :model "claude-code-sonnet")] dom)
+        team (tx/candidate-roster [(assoc spec :id :limited :model test-model/scripted-model)] dom)
         room (d/make-room {:ctx (rctx/world) :id (keyword "tau2" (str "limited-" (random-uuid)))
                            :store (memory/make)})]
     (try

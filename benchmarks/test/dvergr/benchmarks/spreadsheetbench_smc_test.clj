@@ -40,7 +40,7 @@
   []
   (->> (sb/tasks)
        ;; the oracle-certified tasks: their gold files are there and grade
-       (filter (let [ids (experiment/certified-ids)] #(and ids (contains? ids (:id %)))))
+       (filter (comp (experiment/certified-ids) :id))
        (keep (fn [t]
                (let [cs (answer-cells t)]
                  (when (and (<= 3 (count cs) 6)
@@ -51,7 +51,7 @@
        first))
 
 (deftest steering-by-the-partial-grade-beats-best-of-n
-  (if-not (and (sb/available?) (experiment/certified-ids))
+  (if-not (sb/available?)
     (support/skip! "steering-by-the-partial-grade-beats-best-of-n: no SpreadsheetBench data")
     (let [[task cells] (task-with-numeric-answers)
           k (count cells)
@@ -81,7 +81,7 @@
   (is (= 0.01 (smc/parse-probability "no idea"))))
 
 (deftest the-judge-scores-each-state-once
-  (if-not (and (sb/available?) (experiment/certified-ids))
+  (if-not (sb/available?)
     (support/skip! "the-judge-scores-each-state-once: no SpreadsheetBench data")
     (let [[task cells] (task-with-numeric-answers)
           k (count cells)
@@ -98,7 +98,7 @@
       (is (every? #(str/includes? % "ANSWER POSITION NOW") @prompts)))))
 
 (deftest searches-export-training-records
-  (if-not (and (sb/available?) (experiment/certified-ids))
+  (if-not (sb/available?)
     (support/skip! "searches-export-training-records: no SpreadsheetBench data")
     (let [[task cells] (task-with-numeric-answers)
           k (count cells)

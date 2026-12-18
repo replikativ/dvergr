@@ -2,12 +2,15 @@
   "Dvergr's agent loop as a tau2 candidate, with a scripted model: tool
    traffic reaches the benchmark world and the graded trajectory in both
    action spaces."
-  (:require [dvergr.test-support :as support]
+  (:require [dvergr.test-model :as test-model]
+            [dvergr.test-support :as support]
             [clojure.java.io :as io]
-            [clojure.test :refer [deftest is testing]]
+            [clojure.test :refer [deftest is testing use-fixtures]]
             [dvergr.benchmarks.tau2.core :as t2]
             [dvergr.benchmarks.tau2.harness :as harness]
             [dvergr.model.chat :as model-chat]))
+
+(use-fixtures :each test-model/with-scripted-model)
 
 (def ^:private checkout?
   (.exists (io/file t2/default-root "data/tau2/domains/retail/db.json")))
@@ -26,7 +29,7 @@
 (defn- episode [dom task action-space responses]
   (with-redefs [model-chat/chat (scripted responses)]
     (let [{:keys [turn close]} (harness/make-agent-turn
-                                dom {:model "claude-code-sonnet" :action-space action-space})]
+                                dom {:model test-model/scripted-model :action-space action-space})]
       (try
         (t2/run-episode dom task {:agent-turn turn
                                   :user (constantly {:content "Please update my address."})})
@@ -68,7 +71,7 @@
     (let [dom (t2/load-domain "retail")
           task (get-in dom [:tasks "0"])]
       (with-redefs [model-chat/chat (fn [_ _] (throw (ex-info "HTTP 503 unavailable" {})))]
-        (let [{:keys [turn close]} (harness/make-agent-turn dom {:model "claude-code-sonnet"})]
+        (let [{:keys [turn close]} (harness/make-agent-turn dom {:model test-model/scripted-model})]
           (try
             (is (thrown-with-msg? clojure.lang.ExceptionInfo #"Model provider failed"
                                   (t2/run-episode dom task {:agent-turn turn

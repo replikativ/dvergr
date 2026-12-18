@@ -61,6 +61,10 @@
     (f)))
 
 (defn- call-with-host-operation! [room {:keys [exclusive-key] :as options} purpose f]
+  ;; The room's :meta atom is the lock every HOST operation takes.
+  (when (nil? (:meta room))
+    (throw (ex-info "HOST operation requires an open Room"
+                    {:type ::no-room :room-id (:id room) :purpose purpose})))
   (when (spindel/in-run?)
     (throw (ex-info "HOST operations require a worker thread"
                     {:type ::blocking-host-operation :room-id (:id room)})))

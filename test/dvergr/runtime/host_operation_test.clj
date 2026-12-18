@@ -197,3 +197,10 @@
       (is (false? @dispatched))
       (is (empty? (get @(:meta room) preparation/leases-key)))
       (finally (discourse/close-room! room)))))
+
+(deftest a-host-operation-needs-an-open-room
+  (is (= ::preparation/no-room
+         (failure-type #(preparation/with-host-operation! nil (constantly :never))))
+      "no Room (e.g. a checkpoint that was never taken): a refusal, not an NPE")
+  (is (= ::preparation/no-room
+         (failure-type #(preparation/with-fork-construction! {:id :closed} (constantly :never))))))

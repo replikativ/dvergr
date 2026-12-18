@@ -3,7 +3,8 @@
    forks copy-on-write into independent certified continuations. Branches
    inherit the world, dialogue, customer history and the candidate's REPL
    heap, never see each other, and leave the checkpoint unchanged."
-  (:require [dvergr.runtime.ctx :as rctx]
+  (:require [dvergr.test-model :as test-model]
+            [dvergr.runtime.ctx :as rctx]
             [dvergr.test-support :as support]
             [clojure.java.io :as io]
             [clojure.string :as str]
@@ -22,7 +23,9 @@
 (def ^:private checkout?
   (.exists (io/file t2/default-root "data/tau2/domains/retail/db.json")))
 
-(use-fixtures :each (fn [f] (try (f) (finally (paths/set-home! nil) (sdb/reset-conn!)))))
+(use-fixtures :each
+  test-model/with-scripted-model
+  (fn [f] (try (f) (finally (paths/set-home! nil) (sdb/reset-conn!)))))
 
 (defn- temp-dir []
   (str (java.nio.file.Files/createTempDirectory "tau2-lab" (make-array java.nio.file.attribute.FileAttribute 0))
@@ -64,7 +67,7 @@
     (support/skip! "reference-branches-diverge-from-one-checkpoint: no ../tau2-bench checkout")
     (let [dom (without-nl (t2/load-domain "retail"))
           {:keys [xs room team definition task] :as l}
-          (lab (temp-dir) dom "0" [{:id :ref :harness :reference :model "claude-code-sonnet"}])
+          (lab (temp-dir) dom "0" [{:id :ref :harness :reference :model test-model/scripted-model}])
           agent (roster/agent team :ref)
           user (constantly {:content "I need help with an exchange."})]
       (try
@@ -118,7 +121,7 @@
     (support/skip! "dvergr-branches-inherit-and-isolate-the-repl-heap: no ../tau2-bench checkout")
     (let [dom (without-nl (t2/load-domain "retail"))
           {:keys [xs room team definition task] :as l}
-          (lab (temp-dir) dom "0" [{:id :dv :harness :dvergr :action-space :repl :model "claude-code-sonnet"}])
+          (lab (temp-dir) dom "0" [{:id :dv :harness :dvergr :action-space :repl :model test-model/scripted-model}])
           agent (roster/agent team :dv)
           user (constantly {:content "One more thing."})
           branch-with (fn [cp responses]
@@ -132,17 +135,18 @@
                                                            (atom []))]
                 (ep/run! {:experiment-room room :store (:store xs) :domain dom :task task
                           :definition definition :agent agent :user user
-                          :checkpoint-at 2 :timeout-ms 60000}))
-              _ (is (some? checkpoint) "paused before the second customer message")
-              [a seen-a] (branch-with checkpoint [(eval-call "(inc helper)") {:content "Done. ###STOP###" :usage usage}])
-              [b seen-b] (branch-with checkpoint [(eval-call "(do (def helper 99) helper)") {:content "Done. ###STOP###" :usage usage}])
-              [c seen-c] (branch-with checkpoint [(eval-call "helper") {:content "Done. ###STOP###" :usage usage}])]
-          (testing "a branch inherits the checkpoint's REPL definitions"
-            (is (= "42" (last-eval-value seen-a))))
-          (testing "a redefinition in one branch is invisible to the others"
-            (is (= "99" (last-eval-value seen-b)) "the redefinition happened in its own branch")
-            (is (= "41" (last-eval-value seen-c))))
-          (testing "every branch completes and is certified"
-            (is (every? #(= :agent-stop (:termination %)) [a b c])))
-          (ep/release-checkpoint! checkpoint))
+                          :checkpoint-at 2 :timeout-ms 60000}))]
+          ;; without a checkpoint (the episode failed) there is nothing to branch
+          (when (is (some? checkpoint) "paused before the second customer message")
+            (let [[a seen-a] (branch-with checkpoint [(eval-call "(inc helper)") {:content "Done. ###STOP###" :usage usage}])
+                  [b seen-b] (branch-with checkpoint [(eval-call "(do (def helper 99) helper)") {:content "Done. ###STOP###" :usage usage}])
+                  [c seen-c] (branch-with checkpoint [(eval-call "helper") {:content "Done. ###STOP###" :usage usage}])]
+              (testing "a branch inherits the checkpoint's REPL definitions"
+                (is (= "42" (last-eval-value seen-a))))
+              (testing "a redefinition in one branch is invisible to the others"
+                (is (= "99" (last-eval-value seen-b)) "the redefinition happened in its own branch")
+                (is (= "41" (last-eval-value seen-c))))
+              (testing "every branch completes and is certified"
+                (is (every? #(= :agent-stop (:termination %)) [a b c])))
+              (ep/release-checkpoint! checkpoint))))
         (finally (close-lab! l))))))

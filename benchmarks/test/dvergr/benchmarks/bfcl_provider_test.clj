@@ -1,6 +1,7 @@
 (ns dvergr.benchmarks.bfcl-provider-test
   "BFCL on the generic evaluation path, with scripted candidates (no model)."
-  (:require [dvergr.test-support :as support]
+  (:require [dvergr.test-model :as test-model]
+            [dvergr.test-support :as support]
             [clojure.java.io :as io]
             [clojure.string :as str]
             [clojure.test :refer [deftest is testing use-fixtures]]
@@ -13,35 +14,14 @@
             [dvergr.benchmarks.bfcl.harness :as harness]
             [dvergr.benchmarks.bfcl.provider :as provider]
             [dvergr.discourse :as d]
-            [dvergr.model.api.claude-code :as claude-code]
             [dvergr.model.chat :as model-chat]
-            [dvergr.model.providers :as model-providers]
-            [dvergr.model.registry :as model-registry]
             [dvergr.room.store.memory :as memory]
             [dvergr.runtime.ctx :as ctx]
             [org.replikativ.spindel.core :as spindel]))
 
-(def ^:private scripted-model
-  "The candidates' model. Its answers come from `model-chat/chat`
-   redefinitions, so it needs only a registered provider with a message
-   formatter, never a CLI, an API key or a subscription."
-  "bfcl-scripted-model")
+(def ^:private scripted-model test-model/scripted-model)
 
-(defn- with-scripted-model
-  "Register `scripted-model` on its own provider key, formatted by the Claude
-   Code formatter (an instance, not its CLI), in registries isolated from the
-   host's. A `claude-code-*` model would instead require the host's `claude`
-   CLI: the experiment runner checks it is runnable and the provider registry
-   only holds that provider when it is installed."
-  [f]
-  (with-redefs-fn {#'model-registry/registry (atom @model-registry/registry)
-                   #'model-providers/providers (atom @model-providers/providers)}
-    (fn []
-      (model-registry/register-model! {:id scripted-model :provider :bfcl-scripted})
-      (model-providers/register! :bfcl-scripted (claude-code/create {}))
-      (f))))
-
-(use-fixtures :each with-scripted-model)
+(use-fixtures :each test-model/with-scripted-model)
 
 (def ^:private checkout?
   (.exists (io/file bfcl/default-root (:path bfcl/upstream) "bfcl_eval" "data")))

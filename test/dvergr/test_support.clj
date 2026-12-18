@@ -12,9 +12,13 @@
 (defn skip!
   "Report the running test as pending. A test that needs a checkout the machine
    does not have (CI) must say so: kaocha fails a test that ran without
-   assertions."
+   assertions. Where the checkouts are provided (CI's `upstream-test` job sets
+   `DVERGR_TEST_NO_SKIP`), a skip is a failure: what was meant to run did not."
   [message]
-  (t/do-report {:type :kaocha/pending :message message}))
+  (if (System/getenv "DVERGR_TEST_NO_SKIP")
+    (t/do-report {:type :fail :message (str "skipped where it must run: " message)
+                  :expected 'ran :actual 'skipped})
+    (t/do-report {:type :kaocha/pending :message message})))
 
 (def ^:private join-ms
   "How long a fixture waits for what it released to complete."

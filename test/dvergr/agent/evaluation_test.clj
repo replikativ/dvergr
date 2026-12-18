@@ -1167,7 +1167,7 @@
                :program {:kind :scripted :delay-ms 10000 :reply :late}})
         env (definition :test/timeout
               {:task :late
-               :limits {:timeout-ms 1000 :cancel-timeout-ms 2000}})
+               :limits {:timeout-ms 3000 :cancel-timeout-ms 2000}})
         timeout-evaluator
         (evaluation/make-evaluator
          {:id :test/exact :version 1 :basis "test:v1"

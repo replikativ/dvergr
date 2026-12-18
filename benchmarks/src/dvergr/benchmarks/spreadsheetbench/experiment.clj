@@ -1,6 +1,6 @@
 (ns dvergr.benchmarks.spreadsheetbench.experiment
   "SpreadsheetBench experiments (`dvergr.agent.experiment.runner`), over the
-   tasks the oracle certifies (`oracle-file`, written by
+   tasks the oracle certifies (`certification-resource`, written from
    `spreadsheetbench.oracle/report`):
 
      (run! {:dir \"~/.cache/dvergr-bench/sb-dev\" :split :dev :sample 20 :repetitions 2
@@ -24,8 +24,15 @@
             [hasch.core :as hasch])
   (:import [java.util ArrayList Collections Random]))
 
-(defn oracle-file []
-  (str (System/getProperty "user.home") "/.cache/dvergr-bench/spreadsheetbench/oracle-verified-400.edn"))
+(def certification-resource
+  "The oracle's certification of SpreadsheetBench verified_400 at the pinned
+   commit (`.circleci/fetch-upstream.sh`), on the classpath. After a
+   rechentafel or data bump, write it again:
+
+     (spit \"benchmarks/resources/dvergr/benchmarks/spreadsheetbench/certified-verified-400.edn\"
+           (with-out-str (clojure.pprint/pprint
+                          (oracle/certification (oracle/report) \"<commit>\"))))"
+  "dvergr/benchmarks/spreadsheetbench/certified-verified-400.edn")
 
 (def upstream-faults
   "Tasks whose gold answer is wrong upstream, with the evidence: never
@@ -35,15 +42,11 @@
                  "row (an independent recomputation; Opus and Sonnet both answered the 12).")})
 
 (defn certified-ids
-  "The ids the oracle certified, or nil without an oracle run, less the
+  "The ids the oracle certified (`certification-resource`), less the
    `upstream-faults`."
   []
-  (let [f (io/file (oracle-file))]
-    (when (.exists f)
-      (set (keep #(when (and (#{:certified :certified-gold} (:status %))
-                             (not (contains? upstream-faults (str (:id %)))))
-                    (:id %))
-                 (:results (edn/read-string {:default tagged-literal} (slurp f))))))))
+  (let [{:keys [certified]} (edn/read-string (slurp (io/resource certification-resource)))]
+    (into #{} (remove #(contains? upstream-faults (str %))) certified)))
 
 (defn split-of
   "`:dev` (a third) or `:eval`, fixed by the digest of the task id."
@@ -52,7 +55,7 @@
 
 (defn select-tasks
   [{:keys [split sample seed ids] :or {seed 20260930}}]
-  (let [certified (or (certified-ids) (throw (ex-info "Run the oracle first (spreadsheetbench.oracle/report)" {})))
+  (let [certified (certified-ids)
         ts (cond->> (filter #(certified (:id %)) (sb/tasks))
              split (filter #(= split (split-of %)))
              ids (filter #((set ids) (:id %))))]
