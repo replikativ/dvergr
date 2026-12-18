@@ -15,7 +15,7 @@
             [jsonista.core :as json]
             [clojure.java.io :as io]
             [clojure.string :as str]
-            [taoensso.telemere :as log]
+            [replikativ.logging :as log]
             [dvergr.model.pricing :as pricing])
   (:import [java.io BufferedReader]
            [java.net SocketTimeoutException]
@@ -269,12 +269,10 @@
             (cond-> (:success result) uncertain? (assoc :usage-incomplete? true))
             (let [delay-ms (calculate-backoff attempt nil)]
               (when (> attempt 0)
-                (log/log! {:level :warn :id :model/chat-retry
-                           :data {:attempt (inc attempt)
-                                  :max-retries (:max-retries retry-config)
-                                  :delay-ms delay-ms
-                                  :error (.getMessage (:error result))}}
-                          "Retrying model chat after retryable error"))
+                (log/warn :model/chat-retry "Retrying model chat after retryable error" {:attempt (inc attempt)
+                                                                                         :max-retries (:max-retries retry-config)
+                                                                                         :delay-ms delay-ms
+                                                                                         :error (.getMessage (:error result))}))
               (Thread/sleep (long delay-ms))
               ;; A refused HTTP request has an explicit status. Without
               ;; a dispatch ledger, a transport failure has no such evidence.
@@ -397,10 +395,8 @@
                                    {:retry e}
                                    (throw e))))]
                     (if-let [e (:retry r)]
-                      (do (log/log! {:level :warn :id :model/stream-retry
-                                     :data {:attempt (inc attempt) :provider provider-key :model model-id
-                                            :error (.getMessage ^Exception e)}}
-                                    "The response stream broke; asking again")
+                      (do (log/warn :model/stream-retry "The response stream broke; asking again" {:attempt (inc attempt) :provider provider-key :model model-id
+                                                                                                   :error (.getMessage ^Exception e)})
                           (Thread/sleep (long (calculate-backoff attempt nil)))
                           (recur (inc attempt)))
                       (cond-> (assoc (:response r) :model model-id)

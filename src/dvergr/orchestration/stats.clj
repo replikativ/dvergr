@@ -26,7 +26,7 @@
             [dvergr.room.registry :as rreg]
             [dvergr.agent.room-context :as room-context]
             [clojure.string :as str]
-            [taoensso.telemere :as tel])
+            [replikativ.logging :as log])
   (:import [java.util.concurrent TimeUnit]
            [java.util.concurrent.locks ReentrantReadWriteLock]))
 
@@ -112,8 +112,7 @@
                     db chat-id)]
       (/ (double (or (ffirst res) 0)) 1000000.0))
     (catch Exception e
-      (tel/log! {:level :warn :id ::cost-query-failed
-                 :data {:chat-id chat-id :error (.getMessage e)}})
+      (log/warn ::cost-query-failed {:chat-id chat-id :error (.getMessage e)})
       nil)))
 
 (defn- query-cost
@@ -173,9 +172,7 @@
                       :last-active-str     (age-str last-at)
                       :cost-refreshed-at   (System/currentTimeMillis)}))
     (catch Exception e
-      (tel/log! {:level :warn :id :stats/cost-error
-                 :data {:agent-id agent-id :error (.getMessage e)}}
-                "Stats cost refresh failed"))))
+      (log/warn :stats/cost-error "Stats cost refresh failed" {:agent-id agent-id :error (.getMessage e)}))))
 
 (defn- start-refresh! [{:keys [world stats-refreshes]} start!]
   ;; Shutdown fences admission under this lock before it snapshots the tasks.
@@ -245,9 +242,7 @@
                              :summary              summary
                              :summary-refreshed-at (System/currentTimeMillis))))))
       (catch Exception e
-        (tel/log! {:level :warn :id :stats/summary-error
-                   :data {:agent-id agent-id :error (.getMessage e)}}
-                  "Stats summary refresh failed")))))
+        (log/warn :stats/summary-error "Stats summary refresh failed" {:agent-id agent-id :error (.getMessage e)})))))
 
 ;; ============================================================================
 ;; Public API

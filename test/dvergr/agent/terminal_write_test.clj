@@ -5,20 +5,20 @@
   (:require [clojure.test :refer [deftest is]]
             [dvergr.agent.program :as program]
             [dvergr.agent.run :as run]
-            [taoensso.telemere :as tel]))
+            [dvergr.substrate.log :as log]))
 
 (deftest a-refused-terminal-write-is-retried-loudly-then-published
   (let [attempts (atom 0)
         published (atom [])
         id (random-uuid)
         result {:run/id id :run/status :completed}
-        {signals :signals value :value}
+        {signals :logs value :value}
         (with-redefs [run/retain-finished! (fn [_ _ _]
                                              (if (< (swap! attempts inc) 4)
                                                (throw (ex-info "No space left on device" {}))
                                                {:run/id id}))
                       run/publish-finished! (fn [run-id _ r] (swap! published conj [run-id r]))]
-          (tel/with-signals (#'program/publish-result-and-release! id nil (promise) result {})))
+          (log/with-logs (#'program/publish-result-and-release! id nil (promise) result {})))
         ids (map :id signals)]
     (is (= result value))
     (is (= 4 @attempts))

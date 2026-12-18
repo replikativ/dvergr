@@ -35,7 +35,7 @@
 "
   (:require [org.replikativ.spindel.core :as spindel]
             [dvergr.runtime.host :as host]
-            [taoensso.telemere :as tel]))
+            [replikativ.logging :as log]))
 
 (defrecord Owner [world task control joined])
 
@@ -129,7 +129,7 @@
   [{:keys [task joined]} timeout-ms]
   (try (spindel/cancel-task! task)
        (catch Throwable t
-         (tel/log! {:level :debug :id ::cancel-refused :data {:error (ex-message t)}})))
+         (log/debug ::cancel-refused {:error (ex-message t)})))
   (true? (deref joined timeout-ms false)))
 
 (defn joined?

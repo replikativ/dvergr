@@ -42,7 +42,7 @@
             [muschel.fs :as mfs]
             [dvergr.runtime.peer-bus :as peer-bus]
             [org.replikativ.spindel.core :as spindel]
-            [taoensso.telemere :as tel]
+            [replikativ.logging :as log]
             [clojure.java.basis :as basis]
             [clojure.repl.deps :as repl-deps]
             [sci.core :as sci]))
@@ -158,9 +158,7 @@
                     :requested-at (java.util.Date.)
                     :deferred     d}]
     (record-pending! req)
-    (tel/log! {:id :sandbox.deps/approval-requested
-               :data {:request-id request-id :coord coord}}
-              "Agent requested off-list dep — awaiting manager decision")
+    (log/info :sandbox.deps/approval-requested "Agent requested off-list dep — awaiting manager decision" {:request-id request-id :coord coord})
     (try
       (peer-bus/post! {:type      :dvergr/dep-approval-requested
                        :request-id request-id
@@ -642,11 +640,9 @@
   [sci-ctx ns-sym]
   (cond
     (not (namespace-mirrorable? ns-sym))
-    (do (tel/log! {:id :sandbox.deps/ns-denied
-                   :data {:ns ns-sym}}
-                  (str "Namespace mirror denied — not on the sandbox allowlist. "
-                       "If an agent legitimately needs it, add it via an approved "
-                       "add-libs! (provenance) or widen set-namespace-allowlist!."))
+    (do (log/info :sandbox.deps/ns-denied (str "Namespace mirror denied — not on the sandbox allowlist. "
+                                               "If an agent legitimately needs it, add it via an approved "
+                                               "add-libs! (provenance) or widen set-namespace-allowlist!.") {:ns ns-sym})
         false)
 
     :else
@@ -657,14 +653,11 @@
       (let [ns* (find-ns ns-sym)]
         (when ns*
           (sci/add-namespace! sci-ctx ns-sym (ns->sci-entries ns*))
-          (tel/log! {:id :sandbox.deps/ns-mirrored
-                     :data {:ns ns-sym
-                            :public-count (count (ns-publics ns*))}}
-                    "Namespace mirrored into SCI")
+          (log/info :sandbox.deps/ns-mirrored "Namespace mirrored into SCI" {:ns ns-sym
+                                                                             :public-count (count (ns-publics ns*))})
           true))
       (catch Throwable t
-        (tel/log! {:level :warn :id :sandbox.deps/ns-mirror-failed
-                   :data {:ns ns-sym :error (.getMessage t)}})
+        (log/warn :sandbox.deps/ns-mirror-failed {:ns ns-sym :error (.getMessage t)})
         false))))
 
 (defn- mirror-namespaces-into-sci!
@@ -781,9 +774,7 @@
     (cond
       (seq denials)
       (let [[coord {:keys [deny]}] (first denials)]
-        (tel/log! {:id :sandbox.deps/denied
-                   :data {:coord coord :reason deny}}
-                  "Dep denied by policy")
+        (log/info :sandbox.deps/denied "Dep denied by policy" {:coord coord :reason deny})
         (throw (ex-info (str "Dep denied: " coord " — " deny)
                         {:type   :dvergr/dep-denied
                          :coord  coord
@@ -824,9 +815,7 @@
                                            (map (fn [n] [n prefixes]) namespaces)))))
                              coords)]
           (allow-added-lib-namespaces! provided)
-          (tel/log! {:id :sandbox.deps/approved
-                     :data {:coords coords :added (vec added) :namespaces (set (keys provided))}}
-                    "Deps approved + loaded")
+          (log/info :sandbox.deps/approved "Deps approved + loaded" {:coords coords :added (vec added) :namespaces (set (keys provided))})
           (let [new-nss (mirror-namespaces-into-sci! sci-ctx pre-ns)]
             {:status :loaded
              :coords (vec coords)
@@ -851,8 +840,7 @@
         (when (and (.isFile f) (workspace/under-root? (io/file worktree) f))
           (edn/read-string (slurp f)))))
     (catch Throwable t
-      (tel/log! {:level :warn :id :sandbox.deps/deps-edn-read-failed
-                 :data {:worktree worktree :error (.getMessage t)}})
+      (log/warn :sandbox.deps/deps-edn-read-failed {:worktree worktree :error (.getMessage t)})
       nil)))
 
 (defn- maven-coord?
@@ -891,8 +879,6 @@
            :reason "only :local/root deps — already on classpath"
            :worktree worktree}
           (do
-            (tel/log! {:id :sandbox.deps/sync-deps-starting
-                       :data {:worktree worktree
-                              :candidate-count (count candidates)}}
-                      "sync-deps reading worktree deps.edn")
+            (log/info :sandbox.deps/sync-deps-starting "sync-deps reading worktree deps.edn" {:worktree worktree
+                                                                                              :candidate-count (count candidates)})
             (add-libs! sci-ctx candidates)))))))

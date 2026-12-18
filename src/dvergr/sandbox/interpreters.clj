@@ -41,7 +41,7 @@
             [dvergr.runtime.host-scope :as host-scope]
             [org.replikativ.spindel.core :as spindel]
             [sci.core :as sci]
-            [taoensso.telemere :as tel]))
+            [replikativ.logging :as log]))
 
 ;; {:entries {key {wk entry}}  entry: {:interp i | :share {:origin wk :gen g}
 ;;                                     :world w :rev n :policy p :share-gen g
@@ -121,8 +121,7 @@
         (try (sci/retire! (get-in old [:retire id :interp]))
              (swap! registry update :retire dissoc id)
              (catch Throwable t
-               (tel/log! {:level :warn :id ::retire-failed :data {:error (ex-message t)}}
-                         "An interpreter could not be retired; kept for retry")
+               (log/warn ::retire-failed "An interpreter could not be retired; kept for retry" {:error (ex-message t)})
                (swap! registry update-in [:retire id] assoc :claimed? false :error t)))))))
 
 (defn- retire-soon!
@@ -202,9 +201,7 @@
                              #(try (when-not (.containsKey ^java.util.Map room-cleanup-acks w)
                                      (@cleanup-owner w))
                                    (catch Throwable t
-                                     (tel/log! {:level :warn :id ::world-cleanup-failed
-                                                :data {:error (ex-message t)}}
-                                               "A world's interpreter cleanup failed"))))))
+                                     (log/warn ::world-cleanup-failed "A world's interpreter cleanup failed" {:error (ex-message t)}))))))
                        (catch Throwable t
                          (swap! registry (fn [m] (if (identical? claim (get-in m [:worlds wk])) (update m :worlds dissoc wk) m)))
                          (throw t)))]

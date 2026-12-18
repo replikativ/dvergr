@@ -36,7 +36,7 @@
             [clojure.java.io :as io]
             [hiccup2.core :as h]
             [hiccup.util :as hu]
-            [taoensso.telemere :as tel]
+            [replikativ.logging :as log]
             [dvergr.audio.stt :as stt]
             [dvergr.discourse :as discourse]
             [dvergr.discourse.commands :as commands]
@@ -194,7 +194,7 @@
                                  :remote-addr (:remote-addr req)
                                  :headers (:headers req)})
                (catch Exception e
-                 (tel/log! {:level :warn :id ::authenticate-failed :data {:error (ex-message e)}})
+                 (log/warn ::authenticate-failed {:error (ex-message e)})
                  nil))]
     (when-not (principal/pinned? p) p)))
 
@@ -653,9 +653,9 @@
    Returns the server state map."
   [daemon & {:keys [port ip allowed-hosts allowed-origins authenticate] :or {port 17880 ip "127.0.0.1"}}]
   (when @server-state
-    (tel/log! {:level :warn :id ::already-running :data {:port (:port @server-state)}})
+    (log/warn ::already-running {:port (:port @server-state)})
     (throw (ex-info "Server already running" {:port (:port @server-state)})))
-  (tel/log! {:level :info :id ::starting :data {:ip ip :port port}} "Starting HTTP server")
+  (log/info ::starting "Starting HTTP server" {:ip ip :port port})
   (let [authn (or authenticate (principal/authenticator (:config daemon)))
         stop-fn (http/run-server
                  (handler daemon {:ip ip :allowed-hosts allowed-hosts
@@ -669,8 +669,7 @@
                           :ip ip
                           :daemon daemon
                           :started-at (System/currentTimeMillis)})
-    (tel/log! {:level :info :id ::started :data {:url (str "http://" ip ":" port)}}
-              "HTTP server started (start! returns its login URL, :login-url)")
+    (log/info ::started "HTTP server started (start! returns its login URL, :login-url)" {:url (str "http://" ip ":" port)})
     ;; Jupyter-style: open it once, the session does the rest. Returned to the
     ;; caller (the CLI prints it), never kept in the server state.
     (assoc @server-state
@@ -681,10 +680,10 @@
   "Stop the HTTP server."
   []
   (when-let [state @server-state]
-    (tel/log! {:level :info :id ::stopping} "Stopping HTTP server")
+    (log/info ::stopping "Stopping HTTP server")
     ((:stop-fn state))
     (reset! server-state nil)
-    (tel/log! {:level :info :id ::stopped} "HTTP server stopped")
+    (log/info ::stopped "HTTP server stopped")
     :stopped))
 
 (defn running?

@@ -25,7 +25,7 @@
             [clojure.string :as str]
             [clojure.set :as set]
             [datahike.api :as dh]
-            [taoensso.telemere :as tel])
+            [replikativ.logging :as log])
   (:import))
 
 ;; Forward declarations for functions used before definition
@@ -529,8 +529,7 @@ Summary:")
                                   :compaction-snapshot/payload-ref ref}])))
         id)
       (catch Exception e
-        (tel/log! {:level :warn :id :compaction/ghost-snapshot-failed :error e}
-                  "Failed to save ghost snapshot")
+        (log/warn :compaction/ghost-snapshot-failed "Failed to save ghost snapshot" {:error e})
         nil))))
 
 (defn snapshot
@@ -674,21 +673,16 @@ Summary:")
                 retry? (recur false)
                 :else 0)))]
       (when (pos? tokens-recovered)
-        (tel/log! {:level :info :id :compaction/pruned
-                   :data {:tokens-recovered tokens-recovered}}
-                  "Pruned old tool outputs"))
+        (log/info :compaction/pruned "Pruned old tool outputs" {:tokens-recovered tokens-recovered}))
 
       ;; Phase 2: Check if pruning was enough
       (if (apply should-compact? chat-ctx opts)
         (do
-          (tel/log! {:level :info :id :compaction/triggered}
-                    "Pruning insufficient, running full compaction")
+          (log/info :compaction/triggered "Pruning insufficient, running full compaction")
           (let [result (apply compact! chat-ctx opts)]
-            (tel/log! {:level :info :id :compaction/done
-                       :data {:compacted (:compacted-count result)
-                              :tokens-saved (:tokens-saved result)
-                              :wiki-links (count (:wiki-links result))}}
-                      "Compaction complete")
+            (log/info :compaction/done "Compaction complete" {:compacted (:compacted-count result)
+                                                              :tokens-saved (:tokens-saved result)
+                                                              :wiki-links (count (:wiki-links result))})
             result))
         ;; Pruning was enough
         {:compacted-count 0

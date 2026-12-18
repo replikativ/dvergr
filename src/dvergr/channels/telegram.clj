@@ -23,7 +23,7 @@
             [dvergr.actors :as actors]
             [dvergr.channels.telegram-commands :as tc]
             [dvergr.discourse.commands :as commands]
-            [taoensso.telemere :as tel]
+            [replikativ.logging :as log]
             [clojure.string :as str]))
 
 (def ^:private json-mapper
@@ -61,11 +61,9 @@
   (try
     (let [menu (tc/menu)]
       (api-call token "setMyCommands" {:commands menu})
-      (tel/log! {:level :info :id :telegram/commands-registered
-                 :data {:count (count menu)}}))
+      (log/info :telegram/commands-registered {:count (count menu)}))
     (catch Throwable e
-      (tel/log! {:level :warn :id :telegram/commands-failed
-                 :data {:error (.getMessage e)}}))))
+      (log/warn :telegram/commands-failed {:error (.getMessage e)}))))
 
 (defn send-chat-action!
   "Send a chat action (e.g. \"typing\") to `chat-id` — the native, ephemeral
@@ -138,8 +136,7 @@
         (when (= 200 (:status resp))
           {:bytes (:body resp) :path file-path})))
     (catch Exception e
-      (tel/log! {:level :warn :id :telegram/file-download-failed
-                 :data {:file-id file-id :error (.getMessage e)}})
+      (log/warn :telegram/file-download-failed {:file-id file-id :error (.getMessage e)})
       nil)))
 
 ;; ============================================================================
@@ -213,7 +210,7 @@
     (catch Exception e
       ;; Inbound boundary — a poll failure (transient 409 during restart, network)
       ;; means we briefly stopped receiving. :warn (recoverable, we back off + retry).
-      (tel/log! {:level :warn :id :telegram/poll-failed :data {:error (.getMessage e)}})
+      (log/warn :telegram/poll-failed {:error (.getMessage e)})
       ;; Back off on error
       (Thread/sleep 5000)
       [])))
@@ -244,8 +241,7 @@
                     (on-msg msg)
                     (catch Throwable e
                       ;; An inbound message failed to route — visible, not lost.
-                      (tel/log! {:level :error :id :telegram/inbound-failed
-                                 :data {:chat-id (:chat-id msg) :error (.getMessage e)}})))))))
+                      (log/error :telegram/inbound-failed {:chat-id (:chat-id msg) :error (.getMessage e)})))))))
           (recur new-offset))))))
 
 ;; ============================================================================
@@ -611,9 +607,7 @@
       ;; wouldn't process anyway (stickers etc.) stays silent as before.
     (if-not (allowlist/allowed? user-info)
       (when (and chat-id (or (:text msg) (:voice msg) (:document msg) (:photo msg)))
-        (tel/log! {:level :warn :id :telegram/unauthorized
-                   :data {:user-id (:id user-info) :username (:username user-info)}}
-                  "Rejected unauthorized user")
+        (log/warn :telegram/unauthorized "Rejected unauthorized user" {:user-id (:id user-info) :username (:username user-info)})
         (reply! "Access denied. You are not authorized to use this bot."))
       (if-not who
           ;; let in by the allowlist, but no principal: before any side effect too
@@ -631,9 +625,7 @@
                                                       :duration duration
                                                       :chat-id (:chat-id msg)})
                                       (catch Exception e
-                                        (tel/log! {:level :warn
-                                                   :id :telegram/transcription-failed
-                                                   :data {:error (.getMessage e)}})
+                                        (log/warn :telegram/transcription-failed {:error (.getMessage e)})
                                         nil)))))
               ;; transcribe-fn returns a transcript string, or a map
               ;; {:text s :attachment {...}} carrying e.g. a stored-audio ref
@@ -657,9 +649,7 @@
                                                      :chat-id (:chat-id msg)
                                                      :photo? (some? (:photo msg))})
                                      (catch Exception e
-                                       (tel/log! {:level :warn
-                                                  :id :telegram/store-file-failed
-                                                  :data {:error (.getMessage e)}})
+                                       (log/warn :telegram/store-file-failed {:error (.getMessage e)})
                                        nil)))))
               file-text (when file-result
                           (str "📎 " (:note file-result)

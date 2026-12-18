@@ -11,7 +11,7 @@
             [clojure.java.shell :as shell]
             [dvergr.runtime.threads :as threads]
             [clojure.string :as str]
-            [taoensso.telemere :as tel]
+            [replikativ.logging :as log]
             [dvergr.substrate.config :as cfg])
   (:import))
 
@@ -115,9 +115,7 @@
         (if (zero? (:exit res))
           (seed-git "-C" (str root) "remote" "rename" "origin" "upstream")
           (let [sh (fn [& args] (apply seed-git "-C" (str root) args))]
-            (tel/log! {:level :warn :id :workspace/seed-clone-failed
-                       :data {:source src :err (:err res)}}
-                      "Sandbox stdlib clone failed — creating an empty workspace repo")
+            (log/warn :workspace/seed-clone-failed "Sandbox stdlib clone failed — creating an empty workspace repo" {:source src :err (:err res)})
             (sh "init" "-q" "-b" "main")
             (spit (io/file root "user.clj") "(ns user)\n")
             (sh "add" "-A")

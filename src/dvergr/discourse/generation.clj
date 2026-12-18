@@ -14,7 +14,7 @@
      streaming-handle — fold a stream of deltas into a final result."
   (:require [dvergr.runtime.host :as host]
             [org.replikativ.spindel.core :as spindel]
-            [taoensso.telemere :as tel]))
+            [replikativ.logging :as log]))
 
 ;; ============================================================================
 ;; Record
@@ -53,8 +53,7 @@
        (spindel/deliver! done
                          (try (f)
                               (catch Throwable t
-                                (tel/log! {:level :error :id ::sync-handle-error
-                                           :data {:err (.getMessage t)}})
+                                (log/error ::sync-handle-error {:err (.getMessage t)})
                                 {::error (.getMessage t)})))))
     (->GenerationHandle nil nil done (constantly nil))))
 
@@ -81,8 +80,7 @@
                (spindel/deliver! done (host/stall-bounded (f)))
                (catch Throwable t
                  (when-not (spindel/cancelled? t)
-                   (tel/log! {:level :warn :id ::future-handle-error
-                              :data {:err (.getMessage t)}})
+                   (log/warn ::future-handle-error {:err (.getMessage t)})
                    (spindel/deliver! done {::error (.getMessage t)}))
                  (throw t)))))]
     ;; a cancelled call (also one cancelled before it started) delivers an
@@ -124,8 +122,7 @@
                     acc)))
                (catch Throwable t
                  (when-not (spindel/cancelled? t)
-                   (tel/log! {:level :warn :id ::streaming-handle-error
-                              :data {:err (.getMessage t)}})
+                   (log/warn ::streaming-handle-error {:err (.getMessage t)})
                    (spindel/deliver! done {::error (.getMessage t)}))
                  (throw t)))))]
     (host/after-join! t #(try (spindel/deliver! done {::cancelled true}) (catch Throwable _ nil)))

@@ -25,7 +25,7 @@
             [kontor.gate :as kontor-gate]
             [kontor.resource :as resource]
             [hasch.core :as hasch]
-            [taoensso.telemere :as tel]
+            [replikativ.logging :as log]
             [dvergr.substrate.load :as load]))
 
 (defn- validate-scorecard [value]
@@ -1172,8 +1172,7 @@
                            {:db/id [:chat/id (:chat/id tx)]
                             :chat/updated-at (java.util.Date.)}])
         (catch Throwable t
-          (tel/log! {:level :warn :id :room-store/datahike-store-room-failed
-                     :data {:room-id room-id :error (.getMessage t)}})))))
+          (log/warn :room-store/datahike-store-room-failed {:room-id room-id :error (.getMessage t)})))))
 
   (-load-room [_ id-or-slug]
     (let [slug (cond
@@ -1281,9 +1280,7 @@
                    {:op :store-message :room-id room-id :msg-id (:id msg)})]
               (write-status (or (:db-after report) @conn) write-id (:id msg)))))
         (do
-          (tel/log! {:level :error :id :room-store/datahike-missing-room
-                     :data {:room-id room-id :msg-id (:id msg)}}
-                    "message for unknown room — not persisted (dropped)")
+          (log/error :room-store/datahike-missing-room "message for unknown room — not persisted (dropped)" {:room-id room-id :msg-id (:id msg)})
           :failed))))
 
   (-message-thread-root [_ room-id message-id]
@@ -1790,9 +1787,7 @@
                                      [(conj out s) (if (= :inserted s) (dissoc remaining id) remaining)]))
                                  [[] statuses] msgs)))))))
         (do
-          (tel/log! {:level :error :id :room-store/datahike-missing-room
-                     :data {:room-id room-id :msg-ids (mapv :id msgs)}}
-                    "messages for unknown room — not persisted (dropped)")
+          (log/error :room-store/datahike-missing-room "messages for unknown room — not persisted (dropped)" {:room-id room-id :msg-ids (mapv :id msgs)})
           (mapv (constantly :failed) msgs)))))
 
   store/PAttemptStore

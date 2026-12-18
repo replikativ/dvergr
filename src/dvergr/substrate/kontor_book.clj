@@ -24,7 +24,7 @@
             [kontor.core :as kontor]
             [kontor.settlement :as settlement]
             [dvergr.substrate.systems :as systems]
-            [taoensso.telemere :as tel]
+            [replikativ.logging :as log]
             [yggdrasil.adapters.datahike :as dh-adapter]
             [yggdrasil.protocols :as yp]))
 
@@ -71,7 +71,7 @@
                      ;; the same intent reached twice is one
                      (reduce (fn [acc i] (if (some #(= (:intent/id i) (:intent/id %)) acc) acc (conj acc i))) [])
                      (sort-by (juxt :effective-date #(str (:intent/id %))))))]
-    (tel/log! {:level :info :id ::stamped :data {:system sid :stamps stamps}})
+    (log/info ::stamped {:system sid :stamps stamps})
     stamps))
 
 (def settlement-policy

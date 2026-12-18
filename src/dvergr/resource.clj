@@ -10,7 +10,7 @@
             [dvergr.room.store :as store]
             [kontor.resource.identity :as kontor]
             [dvergr.resource.world :as world]
-            [taoensso.telemere :as tel]
+            [replikativ.logging :as log]
             [dvergr.model.pricing :as pricing]
             [dvergr.substrate.load :as load])
   (:import [java.nio.charset StandardCharsets]
@@ -120,8 +120,7 @@
   "The refusal of `what` (a charge, an admission) against sealed `wallet`,
    logged: the provider usage it stood for stays in the usage records."
   [what wallet subject]
-  (tel/log! {:level :warn :id ::charge-after-seal :data {:wallet wallet :what what :subject subject}}
-            "A charge or admission against a sealed wallet is refused")
+  (log/warn ::charge-after-seal "A charge or admission against a sealed wallet is refused" {:wallet wallet :what what :subject subject})
   (ex-info "The wallet is sealed: nothing is charged to it any more"
            {:type ::wallet-sealed :wallet wallet :what what}))
 

@@ -8,7 +8,7 @@
             [dvergr.drive.blobs :as blobs]
             [dvergr.intake.bash :as bash]
             [dvergr.system.db :as sdb]
-            [taoensso.telemere :as tel]))
+            [replikativ.logging :as log]))
 
 (defn store-upload!
   "Store an uploaded file into `room`'s drive under `subdir`, returning
@@ -43,8 +43,7 @@
        ;; step 6 decides the shell session's world; the chat's owner for now
        (try {"/drive" (dfs/make (drive/ensure-room-drive! (:spindel-ctx chat-ctx) rid))}
             (catch Throwable t
-              (tel/log! {:level :warn :id ::drive-mount-failed
-                         :data {:room-id rid :error (.getMessage t)}})
+              (log/warn ::drive-mount-failed {:room-id rid :error (.getMessage t)})
               nil))))))
 
 (defn install!
@@ -56,6 +55,4 @@
   (when-let [f (:drive-conn-fn config)]
     (drive/set-conn-resolver! f))
   (install-mounts!)
-  (tel/log! {:id ::drive-installed
-             :data {:blob-store (get-in config [:blob-store :backend] :file)}}
-            "Room drive installed (/drive mount + blob store)"))
+  (log/info ::drive-installed "Room drive installed (/drive mount + blob store)" {:blob-store (get-in config [:blob-store :backend] :file)}))

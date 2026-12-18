@@ -53,7 +53,7 @@
             [hasch.core :as hasch]
             [org.replikativ.spindel.core :as spindel]
             [sci.interrupt :as interrupt]
-            [taoensso.telemere :as tel])
+            [replikativ.logging :as log])
   (:import [java.nio.charset StandardCharsets]
            [java.util UUID]))
 
@@ -480,8 +480,7 @@
    Scorecard (a resume runs its cell again)."
   [rc run-id before specs]
   (when (not= before (mapv #(some-> % model-inputs) specs))
-    (tel/log! {:level :warn :id ::model-entry-changed :data {:run/id run-id :models (mapv :model specs)}}
-              "A model's registry entry changed during the Run: it records no inputs id")
+    (log/warn ::model-entry-changed "A model's registry entry changed during the Run: it records no inputs id" {:run/id run-id :models (mapv :model specs)})
     (update-llm-metrics! rc #(-> % (dissoc :inputs-id) (assoc :inputs-drifted? true)))))
 
 (defmacro ^:private with-model-entry-checked
@@ -962,10 +961,8 @@
                              :text-cache text-cache}))
                           (catch Throwable t
                             (rethrow-cancelled t)
-                            (tel/log! {:level :warn :id ::checkpoint/checkpoint-not-written
-                                       :data {:run/id run-id :model-step model-step
-                                              :type (:type (ex-data t)) :error (ex-message t)}}
-                                      "A Run checkpoint was not written; the Run goes on")
+                            (log/warn ::checkpoint/checkpoint-not-written "A Run checkpoint was not written; the Run goes on" {:run/id run-id :model-step model-step
+                                                                                                                               :type (:type (ex-data t)) :error (ex-message t)})
                             nil))
                   decision (if-let [source (:speaker-source rc)]
                              (host/cancellable
@@ -1322,28 +1319,22 @@
               since (or failing-since now)
               log? (or (nil? logged-at) (<= 60000 (- now logged-at)))]
           (when log?
-            (tel/log! {:level (if (zero? attempt) :warn :error)
-                       :id ::terminal-write-failing
-                       :data {:run/id id :run/status (:run/status result)
-                              :attempts (inc attempt) :failing-ms (- now since)
-                              :error (ex-message retained)}}
-                      "A finished Run's terminal state could not be written; retrying"))
+            (log/log (if (zero? attempt) :warn :error) ::terminal-write-failing "A finished Run's terminal state could not be written; retrying" {:run/id id :run/status (:run/status result)
+                                                                                                                                                  :attempts (inc attempt) :failing-ms (- now since)
+                                                                                                                                                  :error (ex-message retained)}))
           (Thread/sleep (long delay-ms))
           (recur (inc attempt) (min 5000 (* 2 delay-ms)) since (if log? now logged-at)))
 
         retained
         (do (when failing-since
-              (tel/log! {:level :info :id ::terminal-write-recovered
-                         :data {:run/id id :attempts (inc attempt)}}
-                        "A finished Run's terminal state was written after retries"))
+              (log/info ::terminal-write-recovered "A finished Run's terminal state was written after retries" {:run/id id :attempts (inc attempt)}))
             (run/publish-finished!
              id
              (fn [r]
                ;; the hirer's world may have ended: the result is durable
                (try (spindel/deliver! completion r)
                     (catch Throwable t
-                      (tel/log! {:level :debug :id ::result-not-delivered
-                                 :data {:run/id id :error (ex-message t)}}))))
+                      (log/debug ::result-not-delivered {:run/id id :error (ex-message t)}))))
              result)
             ;; the host's witness of the end, whatever became of the hirer's
             ;; world (`await-ended`)
@@ -1357,11 +1348,9 @@
         (try
           (world/settle! run-world (:run/status result))
           (catch Throwable t
-            (tel/log! {:level :error :id ::world-settlement-failed
-                       :data {:run/id (:run/id result)
-                              :run/world (:id run-world)
-                              :error (ex-message t)}}
-                      "Run world settlement failed; retaining its canonical settlement state")
+            (log/error ::world-settlement-failed "Run world settlement failed; retaining its canonical settlement state" {:run/id (:run/id result)
+                                                                                                                          :run/world (:id run-world)
+                                                                                                                          :error (ex-message t)})
             (world/settlement-failure run-world :settlement-failed t)))]
     {:result (cond-> (assoc result
                             :run/world (:id run-world)
@@ -1395,8 +1384,7 @@
     (let [{:keys [state]} (lifecycle/await-closed! room (resource/run-wallet-id id)
                                                    lifecycle/*close-await-ms*)]
       (when (= :pending state)
-        (tel/log! {:level :warn :id ::run-wallet-unsealed :data {:run/id id}}
-                  "A Run's wallet was not sealed in time; the Run publishes without waiting longer"))
+        (log/warn ::run-wallet-unsealed "A Run's wallet was not sealed in time; the Run publishes without waiting longer" {:run/id id}))
       state)))
 
 (defn- execution-failure-reason [error]
@@ -1656,9 +1644,7 @@
                                        (merge execution-opts finish-opts)))))
     (catch Throwable t
       (deliver ended {::finish-failed t})
-      (tel/log! {:level :error :id ::run-finish-failed
-                 :data {:run/id id :error (ex-message t)}}
-                "A Run's host finish failed; its live entry stays for recovery"))))
+      (log/error ::run-finish-failed "A Run's host finish failed; its live entry stays for recovery" {:run/id id :error (ex-message t)}))))
 
 (defn- failed-world-construction
   "Drive the original failed constructor's disposal on its HOST caller.

@@ -13,7 +13,7 @@
             [dvergr.model.image-content :as image-content]
             [dvergr.model.quirks :as quirks]
             [jsonista.core :as json]
-            [taoensso.telemere :as tel])
+            [replikativ.logging :as log])
   (:import [java.io BufferedReader InputStreamReader]
            [java.nio.charset StandardCharsets]
            [java.nio.file Files]
@@ -305,18 +305,14 @@
 
   p/DirectChat
   (direct-chat [_ messages opts]
-    (tel/log! {:id :codex-subscription-cli/chat-start
-               :data {:model (:model opts)
-                      :message-count (count messages)
-                      :tools (count (:tools opts))}}
-              "Codex subscription CLI chat")
+    (log/info :codex-subscription-cli/chat-start "Codex subscription CLI chat" {:model (:model opts)
+                                                                                :message-count (count messages)
+                                                                                :tools (count (:tools opts))})
     (let [response (run-codex config messages opts)]
-      (tel/log! {:id :codex-subscription-cli/chat-complete
-                 :data {:model (:model response)
-                        :usage (:usage response)
-                        :stop-reason (:stop-reason response)
-                        :tool-calls (mapv :name (:tool-calls response))}}
-                "Codex subscription CLI chat complete")
+      (log/info :codex-subscription-cli/chat-complete "Codex subscription CLI chat complete" {:model (:model response)
+                                                                                              :usage (:usage response)
+                                                                                              :stop-reason (:stop-reason response)
+                                                                                              :tool-calls (mapv :name (:tool-calls response))})
       response))
 
   p/ToolFormatter

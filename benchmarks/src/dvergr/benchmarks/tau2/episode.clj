@@ -45,7 +45,7 @@
             [malli.core :as m]
             [malli.error :as me]
             [org.replikativ.spindel.core :as spindel]
-            [taoensso.telemere :as tel]))
+            [replikativ.logging :as log]))
 
 (def ^:private world-path [::world])
 
@@ -669,8 +669,7 @@
   [experiment-room definition agent run-id opened room-id started-at started-nanos metrics t]
   (let [failure {:source :orchestration :class (.getName (class t)) :message (.getMessage ^Throwable t)
                  :stack (stack-head t)}]
-    (tel/log! {:level :error :id ::episode-fault :error t :data {:room room-id}}
-              "tau2 episode orchestration failed")
+    (log/error ::episode-fault "tau2 episode orchestration failed" {:room room-id :error t})
     (try (conv/finish-episode! run-id :failed :infrastructure-error) (catch Throwable _ nil))
     {:attempt (conv/certify!
                experiment-room definition agent
@@ -784,9 +783,7 @@
   (when room
     (try (d/close-room! room)
          (catch Throwable t
-           (tel/log! {:level :warn :id ::episode-room-close-failed
-                      :data {:room (:id room) :error (.getMessage t)}}
-                     "episode Room teardown failed")))))
+           (log/warn ::episode-room-close-failed "episode Room teardown failed" {:room (:id room) :error (.getMessage t)})))))
 
 (defn episode-snapshot
   "The tau2 world and episode state of `room`, read under its context:

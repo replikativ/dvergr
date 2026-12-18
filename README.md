@@ -287,7 +287,7 @@ a bounded assignment with its own tools and budget.
 | [SCI](https://github.com/babashka/sci) | Sandbox for `clojure_eval` and agent code |
 | [spindel-tui](https://github.com/replikativ/spindel-tui) | Terminal UI built on JLine + Spindel signals |
 | [babashka/http-client](https://github.com/babashka/http-client) | HTTP client for provider APIs |
-| [Telemere](https://github.com/taoensso/telemere) | Structured logging + observability |
+| [replikativ/logging](https://github.com/replikativ/logging) | Structured logging (the replikativ facade over Trove) |
 
 > **SCI fork.** Dvergr uses the [replikativ SCI build pinned in deps.edn](deps.edn)
 > for resource interruption and forkable interpreter worlds.

@@ -7,7 +7,7 @@
             [dvergr.resource.lifecycle :as lifecycle]
             [dvergr.room.store :as store]
             [kontor.resource.identity :as kontor]
-            [taoensso.telemere :as tel])
+            [replikativ.logging :as log])
   (:import [java.nio.charset StandardCharsets]
            [java.util UUID]))
 
@@ -479,16 +479,12 @@
           (let [handed? (some-> (lifecycle/ledger-of room)
                                 (lifecycle/start-resolver! wallet {:attempt! #(reconcile-exited! owner)
                                                                    :describe #(dispatch-accounting-state owner)}))]
-            (tel/log! {:level :warn :id ::settlement-unresolved
-                       :data {:wallet wallet :resolver? (boolean handed?) :owes (dispatch-accounting-state owner)}}
-                      "A dispatch settlement is unresolved at its owner's end: it is replayed, and boot forfeits what a stop leaves")
+            (log/warn ::settlement-unresolved "A dispatch settlement is unresolved at its owner's end: it is replayed, and boot forfeits what a stop leaves" {:wallet wallet :resolver? (boolean handed?) :owes (dispatch-accounting-state owner)})
             :pending)
 
           :else
           (do (when (zero? (mod n 20))
-                (tel/log! {:level :warn :id ::settlement-retrying
-                           :data {:wallet wallet :attempts n :owes (dispatch-accounting-state owner)}}
-                          "A dispatch settlement keeps failing; it is retried"))
+                (log/warn ::settlement-retrying "A dispatch settlement keeps failing; it is retried" {:wallet wallet :attempts n :owes (dispatch-accounting-state owner)}))
               (try (Thread/sleep (long (lifecycle/backoff-ms n))) (catch InterruptedException _ nil))
               (recur (inc n))))))))
 

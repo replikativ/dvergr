@@ -6,7 +6,7 @@
             [dvergr.audio.stt :as stt]
             [dvergr.model.provider-errors :as provider-errors]
             [babashka.http-client :as hc]
-            [taoensso.telemere :as tel]))
+            [dvergr.substrate.log :as log]))
 
 (def audio {:bytes (byte-array 10) :mime "audio/wav"})
 
@@ -35,8 +35,8 @@
            (failure #(stt/transcribe audio))))))
 
 (deftest fallback-logs-failure
-  (let [{:keys [value signals error]}
-        (tel/with-signals
+  (let [{:keys [value error] signals :logs}
+        (log/with-logs
           (with-redefs [stt/backends http-backends
                         hc/post (fn [url _]
                                   (if (= url "groq")
@@ -157,8 +157,8 @@
 (deftest secret-bearing-failures
   (doseq [mode [:response :http-exception :native-exception :local-stderr]]
     (testing (str mode)
-      (let [{:keys [value signals error]}
-            (tel/with-signals
+      (let [{:keys [value error] signals :logs}
+            (log/with-logs
               (with-redefs [stt/backends (case mode
                                            :native-exception [{:name :native :native? true}]
                                            :local-stderr [{:name :local :local? true}]
@@ -195,7 +195,7 @@
               create-file @#'stt/chunk-file
               create-directory @#'stt/chunk-directory
               {:keys [value error]}
-              (tel/with-signals
+              (log/with-logs
                 (with-redefs [stt/chunk-directory (fn []
                                                     (let [directory (create-directory)]
                                                       (swap! directories conj directory)
@@ -240,8 +240,8 @@
 (deftest cleanup-failures-are-logged-and-do-not-mask-result
   (let [deleted (atom [])
         delete-path @#'stt/delete-chunk-path!
-        {:keys [value signals error]}
-        (tel/with-signals
+        {:keys [value error] signals :logs}
+        (log/with-logs
           (with-redefs [stt/delete-chunk-path! (fn [path]
                                                  (delete-path path)
                                                  (swap! deleted conj path)

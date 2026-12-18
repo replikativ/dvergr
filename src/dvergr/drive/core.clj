@@ -15,7 +15,7 @@
             [dvergr.effects :as effects]
             [dvergr.system.rooms :as srooms]
             [clojure.string :as str]
-            [taoensso.telemere :as log]))
+            [replikativ.logging :as log]))
 
 (def fs-node-schema
   [{:db/ident :fs.node/id     :db/valueType :db.type/uuid
@@ -140,8 +140,7 @@
                           :fs.node/mtime (java.util.Date.) :fs.node/source source}
                    parent-id (assoc :fs.node/parent [:fs.node/id parent-id]))]
     (d/transact conn [node])
-    (log/log! {:level :info :id ::file-put
-               :data {:name name :size (count bytes) :blob (:blob/id blob)}})
+    (log/info ::file-put {:name name :size (count bytes) :blob (:blob/id blob)})
     node))
 
 (defn link-blob!

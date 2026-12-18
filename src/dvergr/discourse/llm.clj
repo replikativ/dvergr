@@ -69,7 +69,7 @@
             [dvergr.system.rooms :as srooms]
             [dvergr.model.registry :as model-registry]
             [dvergr.model.quirks :as quirks]
-            [taoensso.telemere :as tel]
+            [replikativ.logging :as log]
             [dvergr.tools :as tools]))
 
 ;; ============================================================================
@@ -97,8 +97,7 @@
   (let [failed (reduce (fn [failed release!]
                          (try (release!) failed
                               (catch Throwable error
-                                (tel/log! {:level :warn :id ::preparation-cleanup-failed
-                                           :data {:participant (:id participant) :error (ex-message error)}})
+                                (log/warn ::preparation-cleanup-failed {:participant (:id participant) :error (ex-message error)})
                                 (conj failed [release! error]))))
                        [] @cleanups)]
     (reset! cleanups (mapv first failed))
@@ -386,12 +385,9 @@
         plan (try
                (attention/execution-plan attention-decision llm-attention-capabilities)
                (catch Throwable error
-                 (tel/log! {:level :warn
-                            :id ::invalid-attention-decision
-                            :data {:agent agent
-                                   :decision attention-decision
-                                   :error (.getMessage error)}}
-                           "Invalid attention decision retained for diagnosis")
+                 (log/warn ::invalid-attention-decision "Invalid attention decision retained for diagnosis" {:agent agent
+                                                                                                             :decision attention-decision
+                                                                                                             :error (.getMessage error)})
                  {:status :invalid}))]
     (if (= :ready (:status plan))
       (let [{:keys [memory activation control at] :as decision} (:decision plan)
@@ -438,13 +434,9 @@
       (do
         (record-attention! room agent incoming plan run-id)
         (when (= :deferred (:status plan))
-          (tel/log!
-           {:level :warn
-            :id ::unsupported-attention-decision
-            :data {:agent agent
-                   :decision (:decision plan)
-                   :unsupported (:unsupported plan)}}
-           "Unsupported attention decision retained as durable deferred attention"))
+          (log/warn ::unsupported-attention-decision "Unsupported attention decision retained as durable deferred attention" {:agent agent
+                                                                                                                              :decision (:decision plan)
+                                                                                                                              :unsupported (:unsupported plan)}))
         {}))))
 
 (defn- final-reply!
@@ -470,8 +462,7 @@
                   (and room fragment?)
                   "emitted code instead of a reply — the tool call never reached the tool channel, so nothing ran")]
     (when fragment?
-      (tel/log! {:level :warn :id ::reply-was-code-fragment :data {:agent agent}}
-                "Suppressed a code fragment posing as a reply"))
+      (log/warn ::reply-was-code-fragment "Suppressed a code fragment posing as a reply" {:agent agent}))
     (when failure (turn/post-turn-error! room agent failure run-id msg))
     (cond
       cancelled? {:outcome [:cancelled {:reason :cancel-requested}]}
@@ -715,8 +706,7 @@
                                    chat-ctx :model model :provider provider :context-window capacity
                                    :on-response (ca/summary-accounting chat-ctx model)))
                                 (catch Exception e
-                                  (tel/log! {:level :warn :id :compaction/race-failed :error e}
-                                            "Background compaction failed")))))))
+                                  (log/warn :compaction/race-failed "Background compaction failed" {:error e})))))))
                   (if (host/blocking (cc/budget-exceeded? chat-ctx))
                      ;; A charge from a racing summary also stops new calls.
                     (do

@@ -20,7 +20,7 @@
             [hasch.core :as hasch]
             [dvergr.runtime.host :as host]
             [org.replikativ.spindel.core :as spindel]
-            [taoensso.telemere :as tel]))
+            [replikativ.logging :as log]))
 
 (defn- invalid! [message type data]
   (throw (ex-info message (assoc data :type type))))
@@ -357,12 +357,10 @@
                       (and a (not= predicted (inputs-id a)))
                       (assoc :unpredicted? true))]
          (when (:unpredicted? result)
-           (tel/log! {:level :warn :id ::inputs-not-predicted
-                      :data {:experiment (:experiment/content-id experiment)
-                             :candidate (:candidate/id candidate)
-                             :environment (:environment/content-id definition)
-                             :predicted predicted :recorded (inputs-id a)}}
-                     "A cell's Run recorded other inputs than predicted: it enters no Scorecard"))
+           (log/warn ::inputs-not-predicted "A cell's Run recorded other inputs than predicted: it enters no Scorecard" {:experiment (:experiment/content-id experiment)
+                                                                                                                         :candidate (:candidate/id candidate)
+                                                                                                                         :environment (:environment/content-id definition)
+                                                                                                                         :predicted predicted :recorded (inputs-id a)}))
          (when on-result
            (host/blocking (try (on-result result) (catch Throwable _ nil))))
          result)))))
@@ -957,9 +955,7 @@
                  (let [current (current-inputs-ids room team experiment protocols world-setups opts)
                        {:keys [done stale]} (if resume? (completed-cells room experiment current) {:done {} :stale #{}})]
                    (when (seq stale)
-                     (tel/log! {:level :info :id ::inputs-changed
-                                :data {:experiment (:experiment/content-id experiment) :cells (count stale)}}
-                               "Cells made with other inputs run again"))
+                     (log/info ::inputs-changed "Cells made with other inputs run again" {:experiment (:experiment/content-id experiment) :cells (count stale)}))
                    {:current current :done done :stale stale}))]
      ;; the cells' world-parent's runtime owns it on the host (F9)
      (d/owned-task

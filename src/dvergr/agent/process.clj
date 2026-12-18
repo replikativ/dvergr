@@ -21,7 +21,7 @@
             [org.replikativ.spindel.core :as spindel]
             [dvergr.chat.context :as chat-ctx]
             [dvergr.chat.accounting :as acct]
-            [taoensso.telemere :as tel])
+            [replikativ.logging :as log])
   (:import [java.util Collections IdentityHashMap Map]
            [java.util.concurrent CancellationException CountDownLatch TimeUnit]
            [java.util.concurrent.atomic AtomicReference]))
@@ -84,8 +84,7 @@
 
 (defmethod run-effect! :default
   [_chat-ctx op]
-  (tel/log! {:level :warn :id :process/unknown-effect :data {:op op}}
-            "Unknown effect op — skipping")
+  (log/warn :process/unknown-effect "Unknown effect op — skipping" {:op op})
   {:op (:op op) :status :skipped})
 
 (defn- run-effects!
@@ -118,9 +117,7 @@
     {:type :continue
      :effects ((get sugar-types (:type directive)) directive)}
     :else
-    (do (tel/log! {:level :warn :id :process/unknown-directive
-                   :data {:type (:type directive)}}
-                  "Unknown directive type — treating as :continue with no effects")
+    (do (log/warn :process/unknown-directive "Unknown directive type — treating as :continue with no effects" {:type (:type directive)})
         {:type :continue :effects []})))
 
 ;; ============================================================================
@@ -430,11 +427,8 @@
              (catch Throwable e
                (reset! (:status-signal process) :aborted)
                (mark-terminated! process)
-               (tel/log! {:level :error :id :process/error
-                          :data {:process-id pid
-                                 :description description}
-                          :error e}
-                         "Process threw")
+               (log/error :process/error "Process threw" {:process-id pid
+                                                          :description description :error e})
                (when on-abort (on-abort (.getMessage e)))
                nil))))))
     process))

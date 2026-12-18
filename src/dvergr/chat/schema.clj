@@ -8,7 +8,7 @@
    durable as `post!` appends them (`dvergr.room.store`), and a chat-ctx's
    messages signal is a projection of that log."
   (:require [datahike.api :as d]
-            [taoensso.telemere :as tel]
+            [replikativ.logging :as log]
             [dvergr.kb.schema :as kb]
             [dvergr.io.acquisition :as acquisition]
             [dvergr.chat.tool-schema :as tool-schema]
@@ -1877,9 +1877,7 @@
         entity    (when (and tool-def (map? input))
                     (try (tool-schema/tool-input->entity tool-def input)
                          (catch Throwable e
-                           (tel/log! {:level :warn :id :schema/tool-input-unconvertible
-                                      :data {:tool-name tool-name :error (.getMessage e)}}
-                                     "tool input could not be structured — falling back to raw EDN")
+                           (log/warn :schema/tool-input-unconvertible "tool input could not be structured — falling back to raw EDN" {:tool-name tool-name :error (.getMessage e)})
                            nil)))]
     (cond
       entity
@@ -1891,10 +1889,8 @@
       (some? input)
       (do
         (when-not tool-def
-          (tel/log! {:level :warn :id :schema/unregistered-tool-use
-                     :data {:tool-name tool-name :available (keys registry)}}
-                    (str "tool-use for unregistered tool '" tool-name
-                         "' stored with raw-EDN input (likely a model hallucination)")))
+          (log/warn :schema/unregistered-tool-use (str "tool-use for unregistered tool '" tool-name
+                                                       "' stored with raw-EDN input (likely a model hallucination)") {:tool-name tool-name :available (keys registry)}))
         (assoc tool-use :tool-use/input (tool-schema/raw-input->entity tool-name input)))
 
       ;; No input at all — a legitimately arg-less call.

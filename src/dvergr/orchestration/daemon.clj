@@ -79,7 +79,7 @@
             [clojure.string :as str]
             [clojure.set]
             [clojure.java.io :as io]
-            [taoensso.telemere :as tel]
+            [replikativ.logging :as log]
             [dvergr.agent.experiment.runner :as experiment-runner]
             [dvergr.agent.review :as review]
             [dvergr.agent.tool-commands :as tool-commands]
@@ -385,8 +385,7 @@
               (let [room-id (keyword (str slug))]
                 (if-let [pr-room (rreg/lookup room-id)]
                   (join-agent-to-room! daemon safe-config pr-room)
-                  (tel/log! {:level :warn :id :daemon/agent-room-not-found
-                             :data {:agent-id agent-id :slug slug}})))))
+                  (log/warn :daemon/agent-room-not-found {:agent-id agent-id :slug slug})))))
       ;; Ensure a durable actor row exists for this agent (idempotent) — this is
       ;; the SINGLE materialization point for every hosted agent (config-declared,
       ;; file-autostarted, or runtime-created), so the actors ⋈ membership view
@@ -637,10 +636,9 @@
         ;; the retention also expires the checkpoints of stopped Runs
         opts (cond-> {} remove-before (assoc :remove-before remove-before :release-before remove-before))]
     (try (let [r (srooms/gc-stores! opts)]
-           (tel/log! {:id :rooms/gc-sweep :data r} "Storage GC sweep complete"))
+           (log/info :rooms/gc-sweep "Storage GC sweep complete" r))
          (catch Throwable e
-           (tel/log! {:level :warn :id :rooms/gc-failed :data {:error (.getMessage e)}}
-                     "Storage GC sweep failed")))))
+           (log/warn :rooms/gc-failed "Storage GC sweep failed" {:error (.getMessage e)})))))
 
 (defn- start-gc-loop!
   "The storage GC loop: a boot sweep, then one every `interval-ms`, as a task
@@ -674,8 +672,7 @@
     (do (try (spindel/cancel-task! h) (catch Throwable _ nil))
         (if (true? (spindel/await-joined h gc-join-ms false))
           (do (compare-and-set! gc-task h nil) true)
-          (do (tel/log! {:level :warn :id :rooms/gc-not-joined}
-                        "A storage GC sweep did not end in time; it stays owned for the next stop")
+          (do (log/warn :rooms/gc-not-joined "A storage GC sweep did not end in time; it stays owned for the next stop")
               false)))
     true))
 
@@ -723,9 +720,7 @@
                                                     :profile profile :toolsets toolsets
                                                     :authenticate (principal/authenticator (:config daemon))))
                 (catch java.net.BindException e
-                  (tel/log! {:level :warn :id :daemon/mcp-bind-failed
-                             :data {:port port :error (.getMessage e)}}
-                            "MCP server bind failed; continuing without MCP")
+                  (log/warn :daemon/mcp-bind-failed "MCP server bind failed; continuing without MCP" {:port port :error (.getMessage e)})
                   daemon))
         ;; `:http {:port 17889 :bind "127.0.0.1" :allowed-origins #{…}}`: MCP over
         ;; Streamable HTTP too, with a bearer token in <state>/mcp/http-token
@@ -738,13 +733,10 @@
                            {:port hport :bind hbind :allowed-origins origins
                             :profile profile :toolsets toolsets
                             :authenticate (principal/authenticator (:config daemon))})]
-                    (tel/log! {:level :info :id :daemon/mcp-http :data {:port (:port h) :bind hbind}}
-                              "MCP over HTTP")
+                    (log/info :daemon/mcp-http "MCP over HTTP" {:port (:port h) :bind hbind})
                     (assoc d :mcp-http h))
                   (catch java.net.BindException e
-                    (tel/log! {:level :warn :id :daemon/mcp-http-bind-failed
-                               :data {:port hport :error (.getMessage e)}}
-                              "MCP HTTP bind failed; continuing without it")
+                    (log/warn :daemon/mcp-http-bind-failed "MCP HTTP bind failed; continuing without it" {:port hport :error (.getMessage e)})
                     d))))))))
 
 (defn- configure-claude-code!
@@ -763,10 +755,8 @@
       (do (cc/configure! (cond-> {:env (cc/token-env (paths/path "claude-config") (slurp f))
                                   :system-note experiment-runner/host-context-note}
                            cli (assoc :cli cli)))
-          (tel/log! {:level :info :id :daemon/claude-code-isolated :data {:token-file (.getPath f)}}
-                    "Claude Code runs isolated on its setup token"))
-      (tel/log! {:level :warn :id :daemon/claude-code-not-isolated}
-                "No Claude Code setup token: claude-code-* models use the interactive login, whose account details the CLI adds to every prompt"))))
+          (log/info :daemon/claude-code-isolated "Claude Code runs isolated on its setup token" {:token-file (.getPath f)}))
+      (log/warn :daemon/claude-code-not-isolated "No Claude Code setup token: claude-code-* models use the interactive login, whose account details the CLI adds to every prompt"))))
 
 (defn report-interrupted-fork!
   "Boot (F6a): tell the parent room of a fork whose settlement a crash
@@ -818,13 +808,12 @@
 
    Returns Daemon record."
   [config]
-  (tel/log! {:id :daemon/starting} "Starting dvergr daemon")
+  (log/info :daemon/starting "Starting dvergr daemon")
   ;; Optional mail intake: register its tool only if clojure-mail is on the
   ;; classpath (it isn't for a library consumer that didn't add the mail deps).
   (try (apply load/require! intake/mail-libs)
        (catch Throwable _
-         (tel/log! {:level :info :id :daemon/mail-intake-unavailable}
-                   "mail intake unavailable (clojure-mail not on classpath)")))
+         (log/info :daemon/mail-intake-unavailable "mail intake unavailable (clojure-mail not on classpath)")))
   ;; Load the model registry from models.edn (the configured Fireworks set +
   ;; pricing/defaults). Without this the registry holds only the built-in
   ;; Anthropic defaults, so cost tracking and the model dropdowns are wrong.
@@ -900,11 +889,9 @@
       (try
         (let [cleaned (forks/cleanup-fork-rows! {:report! report-interrupted-fork!})]
           (when (seq cleaned)
-            (tel/log! {:id :rooms/fork-rows-cleaned :data {:forks cleaned}}
-                      (str "Cleaned " (count cleaned) " fork(s) left by the last run"))))
+            (log/info :rooms/fork-rows-cleaned (str "Cleaned " (count cleaned) " fork(s) left by the last run") {:forks cleaned})))
         (catch Throwable e
-          (tel/log! {:level :warn :id :rooms/fork-rows-cleanup-failed :data {:error (.getMessage e)}}
-                    "Fork row cleanup failed")))
+          (log/warn :rooms/fork-rows-cleanup-failed "Fork row cleanup failed" {:error (.getMessage e)})))
         ;; Run checkpoint pins no checkpoint names (port step 7, §4.4):
         ;; after the fork rows, before any collection. With a configured
         ;; `:gc :retention-days` the stopped Runs' checkpoints older than it
@@ -913,22 +900,18 @@
         (let [cutoff (when (map? (:gc config)) (retention-cutoff (:gc config)))
               {:keys [deleted released]} (checkpoint/sweep-pins! (cond-> {} cutoff (assoc :release-before cutoff)))]
           (when (or (seq deleted) (seq released))
-            (tel/log! {:id :rooms/checkpoint-pins-swept :data {:deleted deleted :released released}}
-                      (str "Released " (count released) " expired Run checkpoint(s), deleted "
-                           (count deleted) " unneeded pin(s)"))))
+            (log/info :rooms/checkpoint-pins-swept (str "Released " (count released) " expired Run checkpoint(s), deleted "
+                                                        (count deleted) " unneeded pin(s)") {:deleted deleted :released released})))
         (catch Throwable e
-          (tel/log! {:level :warn :id :rooms/checkpoint-pin-sweep-failed :data {:error (.getMessage e)}}
-                    "Run checkpoint pin sweep failed")))
+          (log/warn :rooms/checkpoint-pin-sweep-failed "Run checkpoint pin sweep failed" {:error (.getMessage e)})))
         ;; P3: GC abandoned fork worktrees/branches. Fork rooms are in-memory only,
         ;; so any fork branch on disk now is an orphan from a prior run — prune it.
       (try
         (let [n (srooms/gc-orphan-fork-branches!)]
           (when (pos? n)
-            (tel/log! {:id :rooms/fork-gc :data {:pruned n}}
-                      (str "Pruned " n " orphan fork branch(es) on boot"))))
+            (log/info :rooms/fork-gc (str "Pruned " n " orphan fork branch(es) on boot") {:pruned n})))
         (catch Throwable e
-          (tel/log! {:level :warn :id :rooms/fork-gc-failed :data {:error (.getMessage e)}}
-                    "Orphan-fork GC failed")))
+          (log/warn :rooms/fork-gc-failed "Orphan-fork GC failed" {:error (.getMessage e)})))
 
         ;; Storage GC loop (datahike index reclamation) on a dedicated thread —
         ;; boot sweep + periodic. Prevents the unbounded `.dvergr` growth that
@@ -941,7 +924,7 @@
         (do (srooms/enable-storage-gc! true)
             (start-gc-loop! control (:gc config)))
         (do (srooms/enable-storage-gc! false)
-            (tel/log! {:id :rooms/gc-off} "Storage GC is off (enable with :gc {:enabled? true})")))
+            (log/info :rooms/gc-off "Storage GC is off (enable with :gc {:enabled? true})")))
 
         ;; Auto-create THE global room — the single default channel
         ;; every registered agent auto-joins. Slug is configurable via
@@ -955,9 +938,7 @@
            {:title global-title
             :slug  global-slug
             :type  :internal})
-          (tel/log! {:id :daemon/global-room-created
-                     :data {:slug global-slug}}
-                    "Created global room")))
+          (log/info :daemon/global-room-created "Created global room" {:slug global-slug})))
 
         ;; Optional additional rooms from config (:bootstrap-rooms).
         ;; Each entry: {:slug "..." :title "..." :parent-slug "..."}.
@@ -969,8 +950,7 @@
                     :slug  slug
                     :type  :internal}
              parent-slug (assoc :parent-id parent-slug)))
-          (tel/log! {:id :daemon/bootstrap-room-created :data {:slug slug}}
-                    "Created bootstrap room")))
+          (log/info :daemon/bootstrap-room-created "Created bootstrap room" {:slug slug})))
 
 ;; (RF5: the calendar folded into the per-room scheduler — `scheduler/*`
         ;; schedules ARE the calendar (`:once` at `:schedule/next-fire` = an event),
@@ -980,7 +960,7 @@
 
     ;; Create configured agents (after bus init so room sources can subscribe)
     (doseq [[agent-id agent-config] (:agents config)]
-      (tel/log! {:id :daemon/create-agent :data {:agent-id agent-id}} "Creating agent")
+      (log/info :daemon/create-agent "Creating agent" {:agent-id agent-id})
       (create-agent! daemon (assoc agent-config :id agent-id)))
 
     ;; Host durable agents created at RUNTIME (via the agent-management UI /
@@ -994,8 +974,7 @@
               :when (and (not (get-in config [:agents aid]))
                          (not= :retired (:status a)))]
         (when-let [cfg (agent-join-config daemon aid)]
-          (tel/log! {:id :daemon/host-durable-agent :data {:agent-id aid}}
-                    "Hosting durable runtime-created agent")
+          (log/info :daemon/host-durable-agent "Hosting durable runtime-created agent" {:agent-id aid})
           (create-agent! daemon cfg))))
 
     ;; File-driven autostart agents: any `agents/*.md` flagged `autostart: true`
@@ -1015,8 +994,7 @@
         (let [cfg (cond-> cfg
                     (some #{"*"} (:rooms cfg))
                     (assoc :rooms (vec (remove #{"*"} (concat (:rooms cfg) all-slugs)))))]
-          (tel/log! {:id :daemon/autostart-agent :data {:agent-id aid :rooms (:rooms cfg)}}
-                    "Autostarting file-defined agent")
+          (log/info :daemon/autostart-agent "Autostarting file-defined agent" {:agent-id aid :rooms (:rooms cfg)})
           (create-agent! daemon cfg))))
 
     ;; Restore ROOM-side membership. An agent added to a UI-created room is
@@ -1049,7 +1027,7 @@
           (if-let [tg-config (:telegram config)]
             (do
               (check-telegram-owners! tg-config)
-              (tel/log! {:id :daemon/telegram-connecting} "Connecting Telegram bot")
+              (log/info :daemon/telegram-connecting "Connecting Telegram bot")
               (let [token   (:token tg-config)
                     default-agent-id (or (:default-agent config) :var)
                     ;; Telegram medium adapter (dvergr.channels.telegram) —
@@ -1068,12 +1046,11 @@
                                              (try
                                                (tg/handle-inbound! adapter msg caps)
                                                (catch Exception e
-                                                 (tel/log! {:level :error :id :daemon/dispatch-error
-                                                            :data {:error (.getMessage e)}} "Dispatch error")))))]
+                                                 (log/error :daemon/dispatch-error "Dispatch error" {:error (.getMessage e)})))))]
                 ;; Egress is the adapter's `mirror-room!` (set up per tg-room by
                 ;; `adapters/inbound!`): every agent reply on a Telegram room's bus
                 ;; relays back to the venue. No response-sink, no `:_system` drain.
-                (tel/log! {:id :daemon/telegram-connected :data {:channel-id (:id connected)}} "Telegram connected")
+                (log/info :daemon/telegram-connected "Telegram connected" {:channel-id (:id connected)})
                 (assoc daemon :telegram-ch connected)))
             daemon)]
 
@@ -1093,8 +1070,7 @@
                            (catch Throwable _ nil)))]
                 (cond
                   (nil? start-fn)
-                  (do (tel/log! {:level :info :id :daemon/web-server-skipped}
-                                "dvergr.web.server not on classpath — running headless (add the :web alias, e.g. -M:local:web, for the dashboard)")
+                  (do (log/info :daemon/web-server-skipped "dvergr.web.server not on classpath — running headless (add the :web alias, e.g. -M:local:web, for the dashboard)")
                       daemon-with-tg)
                   :else
                   (try
@@ -1102,21 +1078,13 @@
                               :allowed-hosts (:allowed-hosts http-config)
                               :allowed-origins (:allowed-origins http-config))
                     ;; the token stays out of the log: it is in <home>/local-token
-                    (tel/log! {:level :info :id :daemon/web-login
-                               :data {:url (str "http://" ip ":" port "/?token=<" (paths/path "local-token") ">")}}
-                              "Web dashboard: open its URL with ?token= the content of the local-token file")
+                    (log/info :daemon/web-login "Web dashboard: open its URL with ?token= the content of the local-token file" {:url (str "http://" ip ":" port "/?token=<" (paths/path "local-token") ">")})
                     (assoc daemon-with-tg :http-server @@server-state-var)
                     (catch java.net.BindException e
-                      (tel/log! {:level :warn
-                                 :id    :daemon/web-server-bind-failed
-                                 :data  {:port port :error (.getMessage e)}}
-                                "Web server bind failed; continuing without web UI")
+                      (log/warn :daemon/web-server-bind-failed "Web server bind failed; continuing without web UI" {:port port :error (.getMessage e)})
                       daemon-with-tg)
                     (catch Exception e
-                      (tel/log! {:level :warn
-                                 :id    :daemon/web-server-start-failed
-                                 :data  {:port port :error (.getMessage e)}}
-                                "Web server start failed; continuing without web UI")
+                      (log/warn :daemon/web-server-start-failed "Web server start failed; continuing without web UI" {:port port :error (.getMessage e)})
                       daemon-with-tg))))
               daemon-with-tg)]
 
@@ -1133,8 +1101,7 @@
         (try
           (subsystems/start-room-subsystems! config)
           (catch Exception e
-            (tel/log! {:level :warn :id :daemon/subsystems-start-failed
-                       :data {:error (.getMessage e)}} "Room subsystems failed to start")))
+            (log/warn :daemon/subsystems-start-failed "Room subsystems failed to start" {:error (.getMessage e)})))
 
         ;; Optional mail: attach the configured mailbox to its room + start the
         ;; daemon-side READ-ONLY IMAP pull (local-only; fork/merge never touches the
@@ -1145,16 +1112,14 @@
             (if-let [r (rreg/lookup (rstore/slug->room-id room))]
               (mail/start-integration! {:account-id account :room-ctx (:ctx r)
                                         :interval-ms sync-interval-ms})
-              (tel/log! {:level :warn :id :mail/room-not-found :data {:room room}}
-                        "Mail room not found; mailbox not attached"))
+              (log/warn :mail/room-not-found "Mail room not found; mailbox not attached" {:room room}))
             (catch Throwable e
-              (tel/log! {:level :warn :id :mail/integration-failed :data {:error (.getMessage e)}}
-                        "Mail integration failed to start"))))
+              (log/warn :mail/integration-failed "Mail integration failed to start" {:error (.getMessage e)}))))
 
         (let [daemon-final (start-mcp! daemon-with-http (:mcp config))]
           (reset! status-a :running)
           (reset! starting-room nil)
-          (tel/log! {:id :daemon/started :data {:agent-count (count (:agents config))}} "Daemon started")
+          (log/info :daemon/started "Daemon started" {:agent-count (count (:agents config))})
           (reset! current-daemon daemon-final))))))
 
 (defn- release-rooms-after-forks!
@@ -1169,13 +1134,11 @@
                    (d/resume-settlement-closes! nil (max 0 (quot (- deadline (System/nanoTime)) 1000000))))]
     (cond
       (seq stuck)
-      (do (tel/log! {:level :warn :id :daemon/rooms-stuck :data {:rooms stuck}}
-                    "Rooms did not stop in time: they stay registered and reachable; stop again to resume")
+      (do (log/warn :daemon/rooms-stuck "Rooms did not stop in time: they stay registered and reachable; stop again to resume" {:rooms stuck})
           stuck)
 
       (seq settling)
-      (do (tel/log! {:level :warn :id :daemon/settlement-closes-open :data {:forks settling}}
-                    "Settled forks' work did not stop in time: their stores stay; stop again to resume")
+      (do (log/warn :daemon/settlement-closes-open "Settled forks' work did not stop in time: their stores stay; stop again to resume" {:forks settling})
           {:settlement-closes settling})
 
       :else
@@ -1187,8 +1150,7 @@
           ;; to touch a released store, and what is unsealed is boot's
           (if-let [stuck (lifecycle/drain! (into (lifecycle/stopping-ledgers) (rooms/released-ledgers))
                                            (:deadline-ms opts d/default-close-deadline-ms))]
-            (do (tel/log! {:level :warn :id :daemon/ledgers-stopping :data {:ledgers stuck}}
-                          "Ledgers did not stop: their stores stay; stop again to resume")
+            (do (log/warn :daemon/ledgers-stopping "Ledgers did not stop: their stores stay; stop again to resume" {:ledgers stuck})
                 {:ledgers stuck})
             (do (srooms/release-room-stores!)
                 nil))))))
@@ -1198,14 +1160,12 @@
   ;; records are left to boot cleanup (F6a), before their parents close
   (let [{:keys [not-abandoned held]} (d/stop-forks! {:deadline-ms (remaining)})]
     (when (seq not-abandoned)
-      (tel/log! {:level :warn :id :daemon/forks-not-abandoned :data {:forks not-abandoned}}
-                "The layer cannot abandon forks at stop: their parents' end discards them"))
+      (log/warn :daemon/forks-not-abandoned "The layer cannot abandon forks at stop: their parents' end discards them" {:forks not-abandoned}))
     (if (seq held)
       ;; a Run still lives in a fork tree, which was neither abandoned nor
       ;; closed: closing the rooms now would end its parent and discard
       ;; forks never abandoned to boot cleanup
-      (do (tel/log! {:level :warn :id :daemon/run-worlds-held :data {:run-worlds held}}
-                    "Runs did not stop in time: their fork trees stay; stop again to resume")
+      (do (log/warn :daemon/run-worlds-held "Runs did not stop in time: their fork trees stay; stop again to resume" {:run-worlds held})
           {:run-worlds held})
       (release-rooms-after-forks! opts (remaining)))))
 
@@ -1228,8 +1188,7 @@
         remaining #(max 0 (quot (- deadline (System/nanoTime)) 1000000))
         result (stats/with-refreshes-drained! remaining #(release-forks-and-rooms! opts remaining))]
     (if (= ::stats/running result)
-      (do (tel/log! {:level :warn :id :daemon/stats-running}
-                    "Stats refreshes did not stop in time; stop again to resume")
+      (do (log/warn :daemon/stats-running "Stats refreshes did not stop in time; stop again to resume")
           {:stats :running})
       result)))
 
@@ -1256,7 +1215,7 @@
 
   ;; Disconnect Telegram
   (when-let [tg-ch (:telegram-ch daemon)]
-    (tel/log! {:id :daemon/telegram-disconnecting} "Disconnecting Telegram")
+    (log/info :daemon/telegram-disconnecting "Disconnecting Telegram")
     (channels/disconnect! (:id tg-ch)))
   nil)
 
@@ -1292,7 +1251,7 @@
      (cond
        (and daemon (identical? daemon @current-daemon))
        (do
-         (tel/log! {:id :daemon/stopping} "Stopping daemon")
+         (log/info :daemon/stopping "Stopping daemon")
          (when-not (= :stuck @(:status daemon))
            (stop-ingress! daemon))
          (let [stuck! (fn [what] (reset! (:status daemon) :stuck) (assoc what :status :stuck))]
@@ -1305,14 +1264,13 @@
                    (try (messages/clear-all!) (catch Throwable _)))
                  (rreg/set-discourse-root! nil)
                  (if-not (control-stopped? (:control daemon))
-                   (do (tel/log! {:level :warn :id :daemon/control-not-complete}
-                                 "The control world did not complete: the home stays; stop again to resume")
+                   (do (log/warn :daemon/control-not-complete "The control world did not complete: the home stays; stop again to resume")
                        (stuck! {:control :running}))
                    (do
                      (release-home!)
                      (reset! (:status daemon) :stopped)
                      (reset! current-daemon nil)
-                     (tel/log! {:id :daemon/stopped} "Daemon stopped")
+                     (log/info :daemon/stopped "Daemon stopped")
                      :stopped)))))))
 
        (= :stopped (some-> daemon :status deref))

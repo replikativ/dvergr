@@ -35,7 +35,7 @@
             [dvergr.chat.accounting :as acct]
             [dvergr.system.db :as sdb]
             [dvergr.system.rooms :as srooms]
-            [taoensso.telemere :as tel]
+            [replikativ.logging :as log]
             [dvergr.sandbox.ns.data :as ns-data]))
 
 ;; [room-id agent-id] → {:chat-ctx ChatContext :seen java.util.Set
@@ -581,9 +581,8 @@
                                         (:ts m)
                                         ;; feed back only the agent's own reasoning
                                         (when (= agent-id (:from m)) (:reasoning m))))
-                  (tel/log! {:level :debug :id ::created
-                             :data {:room room-id :agent agent-id
-                                    :seeded (count (chat-ctx/get-messages cctx))}})
+                  (log/debug ::created {:room room-id :agent agent-id
+                                        :seeded (count (chat-ctx/get-messages cctx))})
                   ;; Publication is the commit point. Before this swap, no
                   ;; concurrent fast path can observe partially hydrated state.
                   (swap! room-agent-ctxs assoc k entry)
@@ -802,6 +801,5 @@
            :when (identical? w execution-ctx)]
      (try (chat-ctx/release-sci-in! chat-ctx w)
           (catch Throwable t
-            (tel/log! {:level :warn :id ::completion-cleanup-failed :data {:error (ex-message t)}}
-                      "A completed world's working-context cleanup failed"))))
+            (log/warn ::completion-cleanup-failed "A completed world's working-context cleanup failed" {:error (ex-message t)}))))
    (interpreters/release-world-entries! w)))

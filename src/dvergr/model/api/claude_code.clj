@@ -31,7 +31,7 @@
             [dvergr.model.image-content :as image-content]
             [jsonista.core :as json]
             [clojure.string :as str]
-            [taoensso.telemere :as tel]
+            [replikativ.logging :as log]
             [dvergr.substrate.load :as load])
   (:import [java.io BufferedReader Closeable InputStreamReader]
            [java.util.concurrent CancellationException TimeUnit]))
@@ -211,9 +211,7 @@
   [{:keys [threshold max-wait-ms] :or {threshold 0.97 max-wait-ms (* 8 24 3600 1000)}}]
   (let [wait (min (usage-wait-ms threshold) max-wait-ms)]
     (when (pos? wait)
-      (tel/log! {:level :warn :id :claude-code/usage-pause
-                 :data {:wait-ms wait :status (rate-limit-status)}}
-                "Pausing until the Claude subscription usage window resets")
+      (log/warn :claude-code/usage-pause "Pausing until the Claude subscription usage window resets" {:wait-ms wait :status (rate-limit-status)})
       (Thread/sleep (long wait)))
     wait))
 
@@ -351,9 +349,7 @@
                  (contains? tool-names (:name parsed))
                  (every? #{:name :input} (keys parsed))
                  (or (nil? (:input parsed)) (map? (:input parsed))))
-        (tel/log! {:level :info :id :claude-code/bare-tool-call-recovered
-                   :data {:name (:name parsed)}}
-                  "Recovered unwrapped tool call")
+        (log/info :claude-code/bare-tool-call-recovered "Recovered unwrapped tool call" {:name (:name parsed)})
         {:id (str "tc_" (java.util.UUID/randomUUID))
          :name (:name parsed)
          :input (or (:input parsed) {})}))))
@@ -478,9 +474,7 @@
          (let [invoked (invoke-calls cleaned tool-names)]
            (cond
              (seq invoked)
-             (do (tel/log! {:level :info :id :claude-code/invoke-calls-parsed
-                            :data {:names (mapv :name invoked)}}
-                           "Parsed native-format tool calls")
+             (do (log/info :claude-code/invoke-calls-parsed "Parsed native-format tool calls" {:names (mapv :name invoked)})
                  {:text (str/trim (str/replace (first-block cleaned) invoke-markup-pattern ""))
                   :tool-calls (dedupe-file-writes invoked)})
              :else
@@ -498,9 +492,7 @@
                                    :name (:name parsed)
                                    :input (tool-use-input parsed)})
                                 (catch Exception e
-                                  (tel/log! {:level :warn :id :claude-code/tool-call-parse-error
-                                             :data {:json json-str :error (.getMessage e)}}
-                                            "Failed to parse tool call JSON")
+                                  (log/warn :claude-code/tool-call-parse-error "Failed to parse tool call JSON" {:json json-str :error (.getMessage e)})
                                   nil)))))
                      matches)
                tool-calls (dedupe-file-writes (->> raw-calls (group-by (juxt :name :input)) vals (map first)
@@ -763,10 +755,9 @@
                  ;; Bounded metadata only: never log argv, environment, prompt,
                  ;; response, MCP config or stderr (all can contain secrets).
                  (try
-                   (tel/log! {:level :debug :id :claude-code/lifecycle
-                              :data (merge {:run/id (:run-id opts) :room/id (:room-id opts)
-                                            :stage stage
-                                            :elapsed-ms (/ (- (System/nanoTime) started-nanos) 1000000.0)} data)})
+                   (log/debug :claude-code/lifecycle nil (merge {:run/id (:run-id opts) :room/id (:room-id opts)
+                                                                 :stage stage
+                                                                 :elapsed-ms (/ (- (System/nanoTime) started-nanos) 1000000.0)} data))
                    (catch Throwable _ nil)))
         images? (image-input? messages)
         prompt (if images? (format-image-input messages) (format-conversation messages))
@@ -931,12 +922,10 @@
   p/DirectChat
 
   (direct-chat [_ messages opts]
-    (tel/log! {:id :claude-code/chat-start
-               :data {:model (:model opts)
-                      :message-count (count messages)
-                      :tools (count (:tools opts))
-                      :streaming? (some? (:on-text opts))}}
-              "Claude Code CLI chat")
+    (log/info :claude-code/chat-start "Claude Code CLI chat" {:model (:model opts)
+                                                              :message-count (count messages)
+                                                              :tools (count (:tools opts))
+                                                              :streaming? (some? (:on-text opts))})
     ;; Don't spend a subprocess on a call the subscription will reject.
     (when (usage-limited?)
       (throw (usage-limit-error "Claude subscription usage limit active" {})))
@@ -950,13 +939,11 @@
                              " for " wanted)
                         {:status 502 ::model-mismatch true
                          :wanted wanted :served (:served parsed)})))
-      (tel/log! {:id :claude-code/chat-complete
-                 :data {:model (:model parsed)
-                        :usage (:usage parsed)
-                        :cost-usd (:cost-usd parsed)
-                        :stop-reason (:stop-reason parsed)
-                        :tool-calls (mapv :name (:tool-calls parsed))}}
-                "Claude Code CLI chat complete")
+      (log/info :claude-code/chat-complete "Claude Code CLI chat complete" {:model (:model parsed)
+                                                                            :usage (:usage parsed)
+                                                                            :cost-usd (:cost-usd parsed)
+                                                                            :stop-reason (:stop-reason parsed)
+                                                                            :tool-calls (mapv :name (:tool-calls parsed))})
       parsed))
 
   p/ToolFormatter

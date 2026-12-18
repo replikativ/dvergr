@@ -16,7 +16,7 @@
             [dvergr.chat.persist :as persist]
             [dvergr.sandbox :as sandbox]
             [dvergr.sandbox.extensions :as extensions]
-            [taoensso.telemere :as tel]
+            [replikativ.logging :as log]
             [datahike.api :as dh]
             [dvergr.model.pricing :as pricing]
             [dvergr.model.provider :as provider]
@@ -452,7 +452,7 @@
                   db-conn
                   ;; Use explicitly provided connection (e.g. per-room DB)
                   (do
-                    (tel/log! {:level :debug :id :chat-ctx/explicit-db-conn} "Using explicitly provided Datahike connection")
+                    (log/debug :chat-ctx/explicit-db-conn "Using explicitly provided Datahike connection")
                     (schema/ensure-full-schema! db-conn)
                     db-conn)
 
@@ -621,9 +621,7 @@
                 (dh/pull db '[*] eid))
               ordered))
       (catch Exception e
-        (tel/log! {:level :warn :id :chat-ctx/load-messages-error
-                   :data {:chat-id chat-id :error (.getMessage e)}}
-                  "Failed to load persisted messages")
+        (log/warn :chat-ctx/load-messages-error "Failed to load persisted messages" {:chat-id chat-id :error (.getMessage e)})
         []))))
 
 (comment

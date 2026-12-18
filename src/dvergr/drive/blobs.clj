@@ -16,7 +16,7 @@
             [konserve.core :as k]
             [dvergr.substrate.paths :as paths]
             [dvergr.substrate.store-ids :as store-ids]
-            [taoensso.telemere :as log])
+            [replikativ.logging :as log])
   (:import [java.security MessageDigest]))
 
 (defonce ^:private store-config (atom nil))
@@ -70,8 +70,7 @@
   [^bytes bytes mime]
   (let [id (sha256-hex bytes)]
     (k/bassoc (the-store) id bytes {:sync? true})
-    (log/log! {:level :debug :id ::blob-stored
-               :data {:blob id :size (count bytes) :mime mime}})
+    (log/debug ::blob-stored {:blob id :size (count bytes) :mime mime})
     {:blob/id id :blob/mime mime :blob/size (count bytes)}))
 
 (defn get-bytes

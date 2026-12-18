@@ -28,7 +28,7 @@
             [hasch.core :as hasch]
             [org.replikativ.spindel.core :as spindel]
             [org.replikativ.spindel.yggdrasil :as ygg]
-            [taoensso.telemere :as tel]))
+            [replikativ.logging :as log]))
 
 (defrecord Evaluator [ref observe verify capture tier])
 
@@ -533,9 +533,7 @@
   (when fork
     (let [r (forks/discard-deferred! fork reason)]
       (when-not (:ok? r)
-        (tel/log! {:level :warn :id ::uncertified-world-not-discarded
-                   :data {:fork (:id fork) :reason reason :error (:error r)}}
-                  "An uncertified evaluation world could not be discarded; it stays deferred for recovery"))
+        (log/warn ::uncertified-world-not-discarded "An uncertified evaluation world could not be discarded; it stays deferred for recovery" {:fork (:id fork) :reason reason :error (:error r)}))
       r)))
 
 (defn- uncertified-world
@@ -838,8 +836,7 @@
         ;; the evaluation, and so this custody.
         (try (spindel/deliver! admitted outcome)
              (catch Throwable t
-               (tel/log! {:level :debug :id ::admission-not-delivered
-                          :data {:error (ex-message t)}})))))))
+               (log/debug ::admission-not-delivered {:error (ex-message t)})))))))
 
 (defn- scored-attempt
   "Observe and verify the ended Run while its deferred stores are held."

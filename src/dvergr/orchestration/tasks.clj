@@ -20,7 +20,7 @@
    (as :task/content) AND as a posted message in the room (so it
    appears in the chat transcript). The dispatcher does both."
   (:require [datahike.api :as dh]
-            [taoensso.telemere :as tel]))
+            [replikativ.logging :as log]))
 
 (def ^:private pull-pattern
   [:task/id :task/actor-id :task/from-actor :task/room-id
@@ -58,9 +58,7 @@
              skill      (assoc :task/skill skill)
              from-actor (assoc :task/from-actor from-actor))]
     (dh/transact conn [tx])
-    (tel/log! {:id :tasks/created
-               :data {:task-id id :actor-id actor-id :skill skill}}
-              "Task created")
+    (log/info :tasks/created "Task created" {:task-id id :actor-id actor-id :skill skill})
     (ent->task (dh/q '[:find (pull ?e pattern) .
                        :in $ ?id pattern
                        :where [?e :task/id ?id]]

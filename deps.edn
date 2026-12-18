@@ -173,12 +173,9 @@
         ;; aliases, not here, so library consumers don't pull its tree.
         hiccup/hiccup              {:mvn/version "2.0.0"}
 
-        ;; Structured logging
-        com.taoensso/telemere      {:mvn/version "1.2.1"}
-        ;; dvergr.substrate.log configures timbre (routed to telemere). It
-        ;; arrived transitively through spindel → anglican until inference
-        ;; moved to foerster; the version it resolved to then.
-        com.taoensso/timbre        {:mvn/version "4.10.0"}
+        ;; Logging: the replikativ facade over Trove (as datahike, konserve
+        ;; and spindel log); dvergr.substrate.log is the file backend
+        org.replikativ/logging     {:mvn/version "0.1.5"}
 
         ;; katzen (Catlab/GATlab port) — the shared categorical schema
         ;; substrate: the KB + Clojure-code ACSet schemas live in

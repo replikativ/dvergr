@@ -19,7 +19,7 @@
      (remove-user! \"@spammer\")
      (list-users)"
   (:require [clojure.string :as str]
-            [taoensso.telemere :as tel]))
+            [replikativ.logging :as log]))
 
 ;; ============================================================================
 ;; State
@@ -110,11 +110,10 @@
                     :strict? (boolean strict)}]
     (reset! policy new-policy)
     (when (and telegram? (open-policy? new-policy))
-      (tel/log! {:level :warn :id ::open-telegram}
-                (str "SECURITY: Telegram is enabled with an empty :allowed-users and "
-                     ":strict-allowlist? off — ANY Telegram user who finds the bot can use "
-                     "it and spend agent budget. Add :allowed-users or set "
-                     ":strict-allowlist? true.")))
+      (log/warn ::open-telegram (str "SECURITY: Telegram is enabled with an empty :allowed-users and "
+                                     ":strict-allowlist? off — ANY Telegram user who finds the bot can use "
+                                     "it and spend agent budget. Add :allowed-users or set "
+                                     ":strict-allowlist? true.")))
     (assoc new-policy :open? (open-policy? new-policy))))
 
 ;; ============================================================================
@@ -141,6 +140,5 @@
       (contains? s (str "@" (:username user-info))) true
       (seq s) false
       strict false
-      :else (do (tel/log! {:level :warn :id ::open-allowlist}
-                          "Allowlist is empty — permitting all users (open access). Set :strict-allowlist? or add users to lock down.")
+      :else (do (log/warn ::open-allowlist "Allowlist is empty — permitting all users (open access). Set :strict-allowlist? or add users to lock down.")
                 true))))

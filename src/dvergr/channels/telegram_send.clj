@@ -10,7 +10,7 @@
    under `channels/` next to `channels.telegram`.)"
   (:require [dvergr.channels.telegram :as tg]
             [clojure.string :as str]
-            [taoensso.telemere :as tel]))
+            [replikativ.logging :as log]))
 
 ;; ============================================================================
 ;; Telegram Message Chunking
@@ -219,25 +219,21 @@
                       {:chat_id chat-id
                        :text chunk
                        :parse_mode "HTML"})
-         (tel/log! {:level :debug :id :telegram/sent
-                    :data {:chat-id chat-id :chars (count chunk) :mode :html}})
+         (log/debug :telegram/sent {:chat-id chat-id :chars (count chunk) :mode :html})
          (catch Exception e1
           ;; HTML parse rejected (e.g. bad entities) — retry as plain text. This
           ;; is recoverable, so :warn (not lost): a recurring warn here means our
           ;; markdown→HTML is producing entities Telegram won't accept.
-           (tel/log! {:level :warn :id :telegram/html-rejected
-                      :data {:chat-id chat-id :chars (count chunk)
-                             :error (.getMessage e1)}})
+           (log/warn :telegram/html-rejected {:chat-id chat-id :chars (count chunk)
+                                              :error (.getMessage e1)})
            (try
              (tg/api-call token "sendMessage"
                           {:chat_id chat-id
                            :text (str/replace chunk #"<[^>]+>" "")})
-             (tel/log! {:level :debug :id :telegram/sent
-                        :data {:chat-id chat-id :chars (count chunk) :mode :plain-fallback}})
+             (log/debug :telegram/sent {:chat-id chat-id :chars (count chunk) :mode :plain-fallback})
              (catch Exception e2
               ;; Both HTML and plain failed → the message is DROPPED. This is a
               ;; real, user-visible loss (e.g. a 429 rate-limit) — never swallow.
-               (tel/log! {:level :error :id :telegram/send-failed
-                          :data {:chat-id chat-id :chars (count chunk)
-                                 :error (.getMessage e2)}})))))))))
+               (log/error :telegram/send-failed {:chat-id chat-id :chars (count chunk)
+                                                 :error (.getMessage e2)})))))))))
 

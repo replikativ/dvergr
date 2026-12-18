@@ -21,7 +21,7 @@
   (:require [dvergr.runtime.bus :as bus]
             [dvergr.runtime.ctx :as rctx]
             [org.replikativ.spindel.core :as spindel]
-            [taoensso.telemere :as tel]))
+            [replikativ.logging :as log]))
 
 (defrecord Control [world peer-bus tree stats-refreshes])
 
@@ -50,7 +50,7 @@
       (spindel/release-world! w)
       (throw (ex-info "A daemon control plane is already running in this process"
                       {:type ::already-running})))
-    (tel/log! {:id ::created} "Daemon control plane created")
+    (log/info ::created "Daemon control plane created")
     c))
 
 (defn stop!

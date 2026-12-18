@@ -22,7 +22,7 @@
             [dvergr.model.providers :as providers]
             [clojure.string :as str]
             [jsonista.core :as json]
-            [taoensso.telemere :as tel]))
+            [replikativ.logging :as log]))
 
 (defn- system-env [key] (System/getenv key))
 
@@ -229,8 +229,7 @@
                    (catch Throwable t
                      (when (= :dvergr.model.chat/model-not-found (:type (ex-data t)))
                        (throw t))
-                     (tel/log! {:level :warn :id ::extract-failed
-                                :data {:error (.getMessage t)}})
+                     (log/warn ::extract-failed {:error (.getMessage t)})
                      nil))
         parsed   (when reply (parse-json reply))]
     (cond

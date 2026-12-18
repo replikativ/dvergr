@@ -30,7 +30,7 @@
             [dvergr.runtime.room-scope :as room-scope]
             [dvergr.runtime.host :as host]
             [hasch.core :as hasch]
-            [taoensso.telemere :as tel]))
+            [replikativ.logging :as log]))
 
 ;; room-id → {:incarnation uuid :clock Clock :task scheduler-task}: one
 ;; record per Room incarnation (a replacement gets its own), dropped when the
@@ -126,9 +126,7 @@
                                   :schedule/last-run now}
                            next-fire        (assoc :schedule/next-fire next-fire)
                            (nil? next-fire) (assoc :schedule/active? false))]))
-    (tel/log! {:id :scheduler/fired
-               :data {:room (:slug room) :agent aid :schedule (:schedule/id s)}}
-              "Scheduled task fired")))
+    (log/info :scheduler/fired "Scheduled task fired" {:room (:slug room) :agent aid :schedule (:schedule/id s)})))
 
 (defn- wall-clock-room?
   [room]
@@ -149,10 +147,8 @@
                   (try (fire-one! room conn now s)
                        (when (:schedule/code s) s)
                        (catch Throwable t
-                         (tel/log! {:level :warn :id :scheduler/fire-one-error
-                                    :data {:room (:slug room) :schedule (:schedule/id s)
-                                           :error (.getMessage t)}}
-                                   "Scheduled fire failed")
+                         (log/warn :scheduler/fire-one-error "Scheduled fire failed" {:room (:slug room) :schedule (:schedule/id s)
+                                                                                      :error (.getMessage t)})
                          nil))))
           (due-schedules conn now))))
 
@@ -219,9 +215,7 @@
                     (let [code (host/blocking
                                 (try (fire-due! room now)
                                      (catch Throwable t
-                                       (tel/log! {:level :warn :id :scheduler/tick-error
-                                                  :data {:room (:slug room) :error (.getMessage t)}}
-                                                 "Scheduler tick failed")
+                                       (log/warn :scheduler/tick-error "Scheduler tick failed" {:room (:slug room) :error (.getMessage t)})
                                        nil)))]
                       ;; code schedules: children of this task (S3)
                       (run! (fn [s] (code-task! room (:schedule/agent-id s) s)) code))

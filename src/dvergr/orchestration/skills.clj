@@ -36,7 +36,7 @@
             [clojure.string :as str]
             [dvergr.actors :as actors]
             [dvergr.discourse.definitions :as defs]
-            [taoensso.telemere :as tel]
+            [replikativ.logging :as log]
             [dvergr.substrate.load :as load]))
 
 ;; ============================================================================
@@ -186,16 +186,14 @@
      (if-let [section (skill-prompt-section eligible)]
        (do
          (doseq [s (->> (load-all room-dir) vals (remove #(eligible? % available-tool-names env-lookup)))]
-           (tel/log! {:id :skills/ineligible
-                      :data {:file (:file s)
-                             :disabled (boolean (:disabled s))
-                             :missing (clojure.set/difference
-                                       (set (:requires-tools s))
-                                       (set (map name available-tool-names)))
-                             :missing-env (set (remove env-lookup (:requires-env s)))}}
-                     (if (:disabled s)
-                       "Skill not loaded — disabled"
-                       "Skill not loaded — tools unavailable")))
+           (log/info :skills/ineligible (if (:disabled s)
+                                          "Skill not loaded — disabled"
+                                          "Skill not loaded — tools unavailable") {:file (:file s)
+                                                                                   :disabled (boolean (:disabled s))
+                                                                                   :missing (clojure.set/difference
+                                                                                             (set (:requires-tools s))
+                                                                                             (set (map name available-tool-names)))
+                                                                                   :missing-env (set (remove env-lookup (:requires-env s)))}))
          (str system-prompt section))
        system-prompt))))
 

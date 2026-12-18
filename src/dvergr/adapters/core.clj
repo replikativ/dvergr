@@ -37,7 +37,7 @@
    network or persistence. Concrete media (Telegram, …) supply those fns."
   (:require [dvergr.discourse :as d]
             [clojure.string :as str]
-            [taoensso.telemere :as tel]
+            [replikativ.logging :as log]
             [org.replikativ.spindel.core :as spindel]
             [dvergr.runtime.host :as host]))
 
@@ -113,15 +113,13 @@
             out   (if (and label (string? text)) (str "[" label "] " text) text)
             send! (fn [] (try ((:send-fn adapter) chat-id out)
                               (catch Throwable e
-                                (tel/log! {:level :error :id :egress/send-failed
-                                           :data {:chat-id chat-id :from from :error (.getMessage e)}}))))
+                                (log/error :egress/send-failed {:chat-id chat-id :from from :error (.getMessage e)}))))
             ^java.util.concurrent.ExecutorService ex (:sender adapter)
             relay? (and (string? text) (not (str/blank? text)))]
         (when relay?
           ;; The egress relays every message it receives. Log the relay so a gap
           ;; (a message in the room that never reached the channel) is visible.
-          (tel/log! {:level :debug :id :egress/relay
-                     :data {:chat-id chat-id :from from :chars (count out)}}))
+          (log/debug :egress/relay {:chat-id chat-id :from from :chars (count out)}))
         ;; The BLOCKING send goes to the adapter's ordered sender thread, or
         ;; off the world (`spindel/blocking`) — never on the room's world, isolated
         ;; so a send failure (e.g. a Telegram 429) can't stop this participant.
@@ -169,11 +167,9 @@
                                      out   (if label (str "[" label "] " text) text)
                                      send  (fn [] (try ((:send-fn adapter) chat-id out)
                                                        (catch Throwable e
-                                                         (tel/log! {:level :error :id :egress/send-failed
-                                                                    :data {:chat-id chat-id :from from
-                                                                           :error (.getMessage e)}}))))]
-                                 (tel/log! {:level :debug :id :egress/relay
-                                            :data {:chat-id chat-id :from from :chars (count out)}})
+                                                         (log/error :egress/send-failed {:chat-id chat-id :from from
+                                                                                         :error (.getMessage e)}))))]
+                                 (log/debug :egress/relay {:chat-id chat-id :from from :chars (count out)})
                                  (if ex (.submit ex ^Runnable send) (send))))))))))
 
 (defn inbound!
