@@ -35,6 +35,12 @@
             [org.replikativ.spindel.core :as spindel])
   (:import [java.util.concurrent ExecutorService Executors]))
 
+(def ^:private wait-ms
+  "The bound on a wait for something that must happen (doc/testing.md): a
+   passing test never waits it out, and a loaded host or a cold JVM can be
+   slow. A check that something does not happen keeps its own short window."
+  30000)
+
 (defn- test-roster []
   (-> (roster/make-roster {:id :test-team})
       (roster/make-agent {:id :analyst
@@ -136,12 +142,12 @@
                         room room team :candidate
                         {:task "work" :settlement :discard :resources {resource/microdollars 100M}}
                         (constantly nil) nil {:deadline-nanos (+ (System/nanoTime) 500000000)})]
-            (is (= true (deref entered 2000 ::timeout)))
+            (is (= true (deref entered wait-ms ::timeout)))
             ;; Deliberately no evaluation timer: the physical entry fence
             ;; must prevent execution even when graph cancellation is late.
             (Thread/sleep 600)
             (deliver release true)
-            (let [result (deref handle 5000 ::timeout)]
+            (let [result (deref handle wait-ms ::timeout)]
               (is (not= ::timeout result))
               (is (= :failed (:run/status result)))
               (is (= :world-setup-cancelled
@@ -205,6 +211,15 @@
         (>= (System/currentTimeMillis) deadline) false
         :else (do (Thread/sleep 5) (recur))))))
 
+(defn- terminal-status
+  "The Run's durable status once it is terminal, or nil if it is not within
+   `wait-ms`. Waiting for a terminal status, not for the one expected, ends the
+   wait as soon as the Run has ended either way."
+  [room handle]
+  (let [status #(:run/status (program/observe room handle))]
+    (when (wait-until #(contains? room-store/terminal-run-statuses (status)) wait-ms)
+      (status))))
+
 (deftest hire-is-run-backed-and-output-correlated
   (let [room (test-room :program-hire)
         team (test-roster)]
@@ -255,7 +270,7 @@
                                      :resources {resource/microdollars 4M}}))]
         (is (wait-until #(= {resource/microdollars 4M}
                             (resource/run-balance room (program/run-id handle)))
-                        2000))
+                        wait-ms))
         (is (= {resource/microdollars 6M} (resource/balance room)))
         (is (= :completed
                (:run/status
@@ -301,7 +316,7 @@
             "consume retry does not acquire a new timestamp")
         (is (= :duplicate (:status consume-b))))
       (let [close! #(do (lifecycle/close-wallet! room run-id)
-                        (lifecycle/await-closed! room run-id 10000))
+                        (lifecycle/await-closed! room run-id wait-ms))
             close-a (close!)
             close-b (close!)]
         (is (= :sealed (:state close-a) (:state close-b))
@@ -407,7 +422,7 @@
                           room team :parent
                           {:task :coordinate
                            :resources {resource/microdollars 10M}})
-                  [rc parent-work] (deref parent-runtime 2000
+                  [rc parent-work] (deref parent-runtime wait-ms
                                           [::timeout nil])
                   child (spindel/with-world (:ctx parent-work)
                           (#'program/own-child!
@@ -429,8 +444,8 @@
               (is (= :child-done
                      (:run/value
                       (spindel/with-world (:ctx parent-work)
-                        (deref child 5000 ::timeout)))))
-              (is (= :parent-done (:run/value (deref parent 5000 ::timeout))))
+                        (deref child wait-ms ::timeout)))))
+              (is (= :parent-done (:run/value (deref parent wait-ms ::timeout))))
               (is (= {resource/microdollars 10M} (resource/balance room)))
               (is (= {} (resource/run-balance room (program/run-id parent))))
               (is (= {} (resource/run-balance room (program/run-id child))))))))
@@ -471,7 +486,7 @@
                           room team :parent
                           {:task :coordinate
                            :resources {resource/microdollars 10M}})
-                  [rc parent-work] (deref parent-runtime 2000
+                  [rc parent-work] (deref parent-runtime wait-ms
                                           [::timeout nil])
                   child-future
                   (future
@@ -487,21 +502,21 @@
                             :parent-run (program/run-id parent)
                             :resources {resource/microdollars 4M}})))))]
               (is (not= ::timeout rc))
-              (is (= true (deref admission-entered 2000 ::timeout)))
+              (is (= true (deref admission-entered wait-ms ::timeout)))
               (is (program/cancel! parent))
               (is (= ::timeout (deref parent 100 ::timeout))
                   "the admission reservation prevents early parent settlement")
               (deliver release-admission true)
-              (let [child (deref child-future 3000 ::timeout)]
+              (let [child (deref child-future wait-ms ::timeout)]
                 (is (not= ::timeout child))
                 (is (run/cancel-requested? (program/run-id child)))
                 (let [child-result
                       (spindel/with-world (:ctx parent-work)
-                        (deref child 4000 ::timeout))]
+                        (deref child wait-ms ::timeout))]
                   (is (= :cancelled (:run/status child-result))
                       (pr-str {:result child-result
                                :durable (program/observe room child)})))
-                (is (= :cancelled (:run/status (deref parent 5000 ::timeout))))
+                (is (= :cancelled (:run/status (deref parent wait-ms ::timeout))))
                 (is (= {resource/microdollars 10M} (resource/balance room)))
                 (is (= {} (resource/run-balance room (program/run-id parent))))
                 (is (= {} (resource/run-balance room (program/run-id child)))))))))
@@ -588,7 +603,7 @@
                (fn [_]
                  (throw (ex-info "fixture failed" {})))))
             result (spindel/with-world (:ctx room)
-                     (deref handle 5000 ::timeout))
+                     (deref handle wait-ms ::timeout))
             durable (program/observe room handle)]
         (is (not= ::timeout result))
         (is (= :failed (:run/status result)))
@@ -611,7 +626,7 @@
                 :resources {resource/microdollars 1M}}
                (constantly nil)))
             result (spindel/with-world (:ctx room)
-                     (deref handle 5000 ::timeout))
+                     (deref handle wait-ms ::timeout))
             durable (program/observe room handle)]
         (is (not= ::timeout result))
         (is (= :failed (:run/status result)))
@@ -646,16 +661,16 @@
                  {:task :allocated-off-drain
                   :resources {resource/microdollars 1M}}
                  (constantly nil)))]
-          (is (= true (deref allocation-entered 2000 ::timeout)))
+          (is (= true (deref allocation-entered wait-ms ::timeout)))
           (spindel/with-world (:ctx room)
             (spindel/task (deliver drain-progress true)))
-          (is (= true (deref drain-progress 500 ::timeout))
+          (is (= true (deref drain-progress wait-ms ::timeout))
               "the Room execution context remains reactive during allocation")
           (deliver release-allocation true)
           (is (= :completed
                  (:run/status
                   (spindel/with-world (:ctx room)
-                    (deref handle 5000 ::timeout)))))))
+                    (deref handle wait-ms ::timeout)))))))
       (finally
         (deliver release-allocation true)
         (d/close-room! room)))))
@@ -909,14 +924,14 @@
                                            (catch InterruptedException _ false))
                               (recur))))
                         (register! #(deliver cleaned true))))]
-          (is (= true (deref entered 5000 ::timeout)))
+          (is (= true (deref entered wait-ms ::timeout)))
           (is (true? (program/cancel! handle)))
           (is (= ::pending (deref cleaned 100 ::pending)))
           (is (= ::timeout (deref handle 100 ::timeout)) "the Run ends only once its setup joined")
           (.countDown release-worker)
-          (let [result (deref handle 5000 ::timeout)]
+          (let [result (deref handle wait-ms ::timeout)]
             (is (= :cancelled (:run/status result)))
-            (is (= true (deref cleaned 5000 ::timeout))))))
+            (is (= true (deref cleaned wait-ms ::timeout))))))
       (finally
         (.countDown release-worker)
         (d/close-room! room)))))
@@ -942,10 +957,10 @@
                         (register! #(deliver cleaned true))))
               ;; Keep a finite envelope while testing executor independence
               ;; rather than scheduler latency under the full suite.
-              result (deref handle 20000 ::timeout)]
+              result (deref handle wait-ms ::timeout)]
           (is (= :completed (:run/status result)))
           (is (= :discarded (:run/settlement-status result)))
-          (is (= true (deref cleaned 20000 ::timeout)))
+          (is (= true (deref cleaned wait-ms ::timeout)))
           (is (empty? (run/active-runs (:id room))))))
       (finally
         (set-agent-send-off-executor! original-executor)
@@ -967,10 +982,10 @@
                  (register! #(swap! cleaned conj :first))
                  (register! #(swap! cleaned conj :second))
                  (deliver entered true)
-                 (Thread/sleep 10000)))]
-          (is (= true (deref entered 2000 ::timeout)))
+                 (Thread/sleep (* 4 wait-ms))))]
+          (is (= true (deref entered wait-ms ::timeout)))
           (is (true? (program/cancel! handle)))
-          (let [result (deref handle 2000 ::timeout)]
+          (let [result (deref handle wait-ms ::timeout)]
             (is (= :cancelled (:run/status result)))
             (is (= [:second :first] @cleaned))
             (is (= :discarded (:run/settlement-status result))))))
@@ -1010,16 +1025,16 @@
                    (register! #(deliver cleanup-entered true))))]
             ;; These positive waits tolerate a loaded randomized suite. The
             ;; bounded negative wait below is the actual ordering assertion.
-            (is (= true (deref allocation-entered 15000 ::timeout)))
+            (is (= true (deref allocation-entered wait-ms ::timeout)))
             (is (true? (program/cancel! handle)))
             (is (= ::timeout (deref cleanup-entered 500 ::timeout))
                 "sealing cancellation is not permission to release a resource")
             (is (not (realized? allocation-returned)))
             (.countDown release-allocation)
-            (is (= true (deref allocation-returned 15000 ::timeout)))
-            (let [result (deref handle 15000 ::timeout)]
+            (is (= true (deref allocation-returned wait-ms ::timeout)))
+            (let [result (deref handle wait-ms ::timeout)]
               (is (= :cancelled (:run/status result)))
-              (is (= true (deref cleanup-entered 15000 ::timeout)))
+              (is (= true (deref cleanup-entered wait-ms ::timeout)))
               (is (= :discarded (:run/settlement-status result)))))))
       (finally
         ;; Never strand the Room executor if an earlier assertion fails.
@@ -1121,10 +1136,10 @@
               (future
                 (spindel/with-world (:ctx room)
                   (program/hire! room team :slow {:task "racing close"})))
-              _ (is (= true (deref entered-post 5000 ::timeout)))
+              _ (is (= true (deref entered-post wait-ms ::timeout)))
               admitted-id (:run/id (first (run/active-runs (:id room))))
               close-future (future (d/close-room! room))]
-          (is (wait-until #(run/cancel-requested? admitted-id) 5000)
+          (is (wait-until #(run/cancel-requested? admitted-id) wait-ms)
               "close fenced admission and found the reserved Run")
           (is (false? (realized? close-future))
               "teardown waits for the admitted Run")
@@ -1132,10 +1147,10 @@
           ;; The close released the room's world (L2) while the hire posted
           ;; its trigger: the post fails and the hire ends its admitted Run
           ;; itself, so the close finds it terminal and no Run is orphaned.
-          (let [outcome (try (deref hire-future 2000 ::timeout)
+          (let [outcome (try (deref hire-future wait-ms ::timeout)
                              (catch java.util.concurrent.ExecutionException e (.getCause e)))]
             (is (not= ::timeout outcome))
-            (is (nil? (deref close-future 2000 ::timeout)))
+            (is (nil? (deref close-future wait-ms ::timeout)))
             (is (contains? #{:cancelled :failed}
                            (:run/status (run/run room admitted-id))))
             (is (empty? (run/active-runs (:id room)))))))
@@ -1166,11 +1181,11 @@
                                    (let [r (original-post target message)]
                                      (deliver posted true)
                                      ;; the close releases the world now
-                                     (deref released 5000 nil)
+                                     (deref released wait-ms nil)
                                      r))
                        ;; the close releases the world once the trigger landed
                        #'d/cancel-room! (fn [& args]
-                                          (deref posted 5000 nil)
+                                          (deref posted wait-ms nil)
                                           (try (apply original-cancel args)
                                                (finally (deliver released true))))}
         (fn []
@@ -1178,16 +1193,16 @@
                 (future
                   (spindel/with-world (:ctx room)
                     (program/hire! room team :slow {:task "racing close"})))
-                _ (is (= true (deref entered-post 5000 ::timeout)))
+                _ (is (= true (deref entered-post wait-ms ::timeout)))
                 admitted-id (:run/id (first (run/active-runs (:id room))))
                 close-future (future (d/close-room! room))]
-            (is (wait-until #(run/cancel-requested? admitted-id) 5000))
+            (is (wait-until #(run/cancel-requested? admitted-id) wait-ms))
             (deliver release-post true)
-            (is (= true (deref released 5000 ::timeout)))
-            (let [outcome (try (deref hire-future 5000 ::timeout)
+            (is (= true (deref released wait-ms ::timeout)))
+            (let [outcome (try (deref hire-future wait-ms ::timeout)
                                (catch java.util.concurrent.ExecutionException e (.getCause e)))]
               (is (not= ::timeout outcome))
-              (is (nil? (deref close-future 5000 ::timeout)) "the close is not left waiting")
+              (is (nil? (deref close-future wait-ms ::timeout)) "the close is not left waiting")
               (is (contains? #{:cancelled :failed}
                              (:run/status (run/run room admitted-id))))
               (is (empty? (run/active-runs (:id room))))))))
@@ -1209,12 +1224,10 @@
           (let [handle (program/hire! room team :slow {:task "race"})]
             (is (= :winner (spindel/value (spindel/task (spindel/await-any [(spindel/task :winner)
                                                                             (program/owned-result handle)])))))
-            (is (wait-until #(= :cancelled
-                                (:run/status (program/observe room handle)))
-                            1000))))
+            (is (= :cancelled (terminal-status room handle)))))
         ;; a cancelled Run's durable status is written before its live
         ;; lease is released: no Run stays active, eventually
-        (is (wait-until #(empty? (run/active-runs (:id room))) 2000)))
+        (is (wait-until #(empty? (run/active-runs (:id room))) wait-ms)))
       (finally
         (d/close-room! room)))))
 
@@ -1233,12 +1246,10 @@
           (let [handle (program/hire! room team :slow {:task "race"})
                 consumer (program/owned-result (random-uuid) handle)]
             (spindel/cancel-task! consumer)
-            (is (wait-until #(= :cancelled
-                                (:run/status (program/observe room handle)))
-                            1000))))
+            (is (= :cancelled (terminal-status room handle)))))
         ;; the durable :cancelled is written before the live lease is
         ;; released: no Run stays active, eventually
-        (is (wait-until #(empty? (run/active-runs (:id room))) 2000)))
+        (is (wait-until #(empty? (run/active-runs (:id room))) wait-ms)))
       (finally
         (d/close-room! room)))))
 
@@ -1261,11 +1272,9 @@
                    (spindel/task
                     (spindel/await-any [(program/owned-result fast)
                                         (program/owned-result slow)]))))))
-          (is (wait-until #(= :cancelled
-                              (:run/status (program/observe room slow)))
-                          1000))
+          (is (= :cancelled (terminal-status room slow)))
           (is (= :completed (:run/status (program/observe room fast))))
-          (is (empty? (run/active-runs (:id room))))))
+          (is (wait-until #(empty? (run/active-runs (:id room))) wait-ms))))
       (finally
         (d/close-room! room)))))
 
@@ -1302,7 +1311,7 @@
           (is (= 1 (count (run/active-runs (:id room))))
               "the live lease makes the recovery boundary observable")
           (reset! unavailable? false)
-          (is (= "durable" (:run/value (deref handle 2000 ::timeout))))
+          (is (= "durable" (:run/value (deref handle wait-ms ::timeout))))
           (is (= :completed (:run/status (program/observe room handle))))
           (is (empty? (run/active-runs (:id room))))))
       (finally
@@ -1484,7 +1493,7 @@
             (let [parent (program/hire! room team :parent
                                         {:task :coordinate :resources {resource/microdollars 1000M}})
                   parent-id (program/run-id parent)
-                  [rc parent-work] (deref parent-runtime 5000 [::timeout nil])
+                  [rc parent-work] (deref parent-runtime wait-ms [::timeout nil])
                   grants (budget/split {resource/microdollars 1000M} {:candidate 1/2 :judge 1/4})
                   child (fn [role]
                           (spindel/with-world (:ctx parent-work)
@@ -1508,10 +1517,10 @@
                        (budget/spend-by-role room parent-id))))
               (deliver release-workers true)
               (spindel/with-world (:ctx parent-work)
-                (deref candidate 5000 ::timeout)
-                (deref judge 5000 ::timeout))
+                (deref candidate wait-ms ::timeout)
+                (deref judge wait-ms ::timeout))
               (deliver release-parent true)
-              (is (= :parent-done (:run/value (deref parent 10000 ::timeout))))
+              (is (= :parent-done (:run/value (deref parent wait-ms ::timeout))))
               (testing "after every wallet returned what it left"
                 (is (= {:candidate {resource/microdollars 120M}
                         :judge {resource/microdollars 30M}
@@ -1550,7 +1559,7 @@
         (with-redefs [run/runs (fn [& args]
                                  (when (compare-and-set! returned? false true)
                                    (lifecycle/close-wallet! room c)
-                                   (lifecycle/await-closed! room c 10000))
+                                   (lifecycle/await-closed! room c wait-ms))
                                  (apply runs args))]
           (is (= {} (budget/spend-by-role room r))))
         (is @returned?))
@@ -1574,7 +1583,7 @@
       (resource/allocate-run! room c r (md 80M))
       (resource/consume! room c {:id (random-uuid) :resources (md 5M)})
       (lifecycle/close-wallet! room c)
-      (is (= :sealed (:state (lifecycle/await-closed! room c 10000))))
+      (is (= :sealed (:state (lifecycle/await-closed! room c wait-ms))))
       (is (= (md 5M) (budget/spend-of room c)) "it returned 75 and consumed 5")
       (is (= {} (budget/spend-of room r)))
       (is (= {:judge (md 5M)} (budget/spend-by-role room r)))
@@ -1597,7 +1606,7 @@
       (resource/consume! room p {:id (random-uuid) :resources (md 20M)})
       (run/finish! p :failed)
       (lifecycle/close-wallet! room p)
-      (is (= :sealed (:state (lifecycle/await-closed! room p 10000))))
+      (is (= :sealed (:state (lifecycle/await-closed! room p wait-ms))))
       (is (= (md 80M) (resource/run-balance room r)) "the predecessor's remainder returned to the parent")
       (ledger-runs! room [{:id s :parent r :role :candidate}])
       (let [request (#'program/resume-request room (run/run room p))]
@@ -1605,7 +1614,7 @@
         (resource/allocate-run! room s r request))
       (resource/consume! room s {:id (random-uuid) :resources (md 10M)})
       (lifecycle/close-wallet! room s)
-      (is (= :sealed (:state (lifecycle/await-closed! room s 10000))))
+      (is (= :sealed (:state (lifecycle/await-closed! room s wait-ms))))
       (is (= (md 20M) (budget/spend-of room p)) "the predecessor spent what it consumed")
       (is (= (md 10M) (budget/spend-of room s)))
       (is (= {} (budget/spend-of room r)) "the parent consumed nothing")
@@ -2140,23 +2149,23 @@
                                                     {:task "pending accounting" :settlement :discard
                                                      :resources {resource/model-dispatches 2M}} nil protocol))
                 id (program/run-id handle)
-                dispatch-owner (deref owner 10000 nil)]
+                dispatch-owner (deref owner wait-ms nil)]
             (spindel/with-world (:ctx room)
               (let [owned (program/owned-result handle)]
                 (future (deliver finished (try (spindel/value owned) (catch Throwable t t))))))
             (is (some? dispatch-owner))
-            (is (wait-until #(and dispatch-owner (:sealed? @dispatch-owner)) 10000))
+            (is (wait-until #(and dispatch-owner (:sealed? @dispatch-owner)) wait-ms))
             (is (= ::pending (deref finished 20 ::pending)))
             (is (= :pending (:reservation-reconciliation (run/observe-settlement room id))))
             ;; the Run's work has joined (5d: its task; the supervisor's
             ;; `:workers-quiesced?` is gone) while the return waits
-            (is (true? (some-> (run/task id) (spindel/await-joined 1000 false))))
+            (is (true? (some-> (run/task id) (spindel/await-joined wait-ms false))))
             (is (nil? (room-store/-wallet-seal st id)) "the wallet is not sealed while its admission is pending")
             (is (seq (filter #(= id (:run/id %)) (run/active-runs (:id room)))))
             (is (= :open (:run/settlement-status (run/run room id))))
             (is (zero? @entered))
             (reset! fail? false)
-            (let [result (deref finished 10000 ::timeout)]
+            (let [result (deref finished wait-ms ::timeout)]
               (is (= :failed (:run/status result)))
               (is (= :discarded (:run/settlement-status result))))
             (is (= {resource/model-dispatches 1M} (resource/balance room)))
@@ -2165,7 +2174,7 @@
             (is (empty? (run/active-runs (:id room)))))))
       (finally
         (reset! fail? false)
-        (when (realized? owner) (deref finished 10000 nil))
+        (when (realized? owner) (deref finished wait-ms nil))
         (close-resource-test-room! room conn)))))
 
 (deftest llm-program-cancellation-aborts-the-live-turn
@@ -2187,9 +2196,9 @@
                           (do (Thread/sleep 5) (recur)))))]
         (spindel/with-world (:ctx room)
           (let [handle (program/hire! room team :worker {:task "stop"})]
-            (is (= true (deref started 10000 ::timeout)))
+            (is (= true (deref started wait-ms ::timeout)))
             (is (true? (program/cancel! handle)))
-            (is (= :cancelled (:run/status (deref handle 2000 ::timeout))))
+            (is (= :cancelled (:run/status (deref handle wait-ms ::timeout))))
             (is (= :cancelled (:run/status (program/observe room handle)))))))
       (finally
         (d/close-room! room)))))
@@ -2217,11 +2226,11 @@
                               (do (Thread/sleep 5) (recur)))))))]
         (spindel/with-world (:ctx room)
           (let [handle (program/hire! room team :worker {:task "stop structurally"})]
-            (is (= true (deref entered-second 10000 ::timeout)))
+            (is (= true (deref entered-second wait-ms ::timeout)))
             (is (= :winner
                    @(spindel/task (spindel/await-any [(spindel/task :winner)
                                                       (program/owned-result handle)]))))
-            (let [result (deref handle 2000 ::timeout)]
+            (let [result (deref handle wait-ms ::timeout)]
               (is (= :cancelled (:run/status result)))
               (is (= {:provider :test
                       :model "stub"
@@ -2318,14 +2327,14 @@
                       :complete)]
         (spindel/with-world (:ctx room)
           (let [handle (program/hire! room team :worker {:task "initialize"})]
-            (is (= true (deref entered 10000 ::timeout)))
+            (is (= true (deref entered wait-ms ::timeout)))
             (let [unrelated (future
                               (spindel/with-world (:ctx room)
                                 @(spindel/task :responsive)))]
-              (is (= :responsive (deref unrelated 1000 ::timeout))
+              (is (= :responsive (deref unrelated wait-ms ::timeout))
                   "an unrelated Spin drains while context/schema/SCI setup blocks"))
             (deliver release true)
-            (is (= "ready" (:run/value (deref handle 10000 ::timeout)))))))
+            (is (= "ready" (:run/value (deref handle wait-ms ::timeout)))))))
       (finally
         (deliver release true)
         (d/close-room! room)))))
@@ -2353,18 +2362,18 @@
         (let [hiring (future
                        (spindel/with-world (:ctx room)
                          (program/hire! room team :worker {:task "stop"})))
-              _ (is (= true (deref entered-post 5000 ::timeout)))
+              _ (is (= true (deref entered-post wait-ms ::timeout)))
               run-id (:run/id (first (run/active-runs (:id room))))
               closing (future (d/close-room! room))]
-          (is (wait-until #(run/cancel-requested? run-id) 5000))
+          (is (wait-until #(run/cancel-requested? run-id) wait-ms))
           (deliver release-post true)
           ;; 5d (as teardown-cannot-miss-a-hire…): the close releases the
           ;; room's world before it waits for admitted Runs, so the hire
           ;; blocked in its trigger post may fail and end its own Run
           ;; (:failed), or return a handle of a cancelled Run, by timing
-          (is (not= ::timeout (try (deref hiring 2000 ::timeout)
+          (is (not= ::timeout (try (deref hiring wait-ms ::timeout)
                                    (catch java.util.concurrent.ExecutionException _ :failed))))
-          (is (nil? (deref closing 3000 ::timeout)))
+          (is (nil? (deref closing wait-ms ::timeout)))
           (is (zero? @init-calls) "the cancelled Run never initialized its working context")
           (is (#{:failed :cancelled} (:run/status (run/run room run-id))))))
       (finally
@@ -2391,10 +2400,10 @@
                                                @release)]
         (spindel/with-world (:ctx room)
           (let [handle (program/hire! room team :worker {:task "observe"})]
-            (is (= true (deref between 10000 ::timeout)))
+            (is (= true (deref between wait-ms ::timeout)))
             (is (true? (program/cancel! handle)))
             (deliver release true)
-            (is (= :cancelled (:run/status (deref handle 3000 ::timeout))))
+            (is (= :cancelled (:run/status (deref handle wait-ms ::timeout))))
             (is (= 1 @calls)))))
       (finally
         (deliver release true)
@@ -2426,16 +2435,16 @@
                             (recur)))))]
         (spindel/with-world (:ctx room)
           (let [handle (program/hire! room team :worker {:task "drain"})]
-            (is (= true (deref started 10000 ::timeout)))
+            (is (= true (deref started wait-ms ::timeout)))
             (let [closing (future (d/close-room! room))]
-              (is (wait-until #(run/cancel-requested? (program/run-id handle)) 1000))
+              (is (wait-until #(run/cancel-requested? (program/run-id handle)) wait-ms))
               (Thread/sleep 50)
               (is (false? (realized? closing))
                   "Room substrate stays open while the interrupted worker is live")
               (is (some #(= (program/run-id handle) (:run/id %))
                         (run/active-runs (:id room))))
               (deliver release true)
-              (is (nil? (deref closing 3000 ::timeout)))
+              (is (nil? (deref closing wait-ms ::timeout)))
               (is (= :cancelled
                      (:run/status (program/observe room handle))))))))
       (finally
@@ -2463,7 +2472,7 @@
             (spindel/task
              (deliver parent-runtime [supervisor work-room])
              (spindel/sleep 100)
-             (host/blocking (deref release-parent 10000 nil))
+             (host/blocking (deref release-parent 60000 nil))
              {status-key :completed value-key :parent-done})
             (execute control-room work-room run-id chat-id agent task trigger supervisor)))
         funded {resource/microdollars 400000M resource/model-dispatches 4M}]
@@ -2488,7 +2497,7 @@
                                          :resources {resource/microdollars 1000000M
                                                      resource/model-dispatches 10M}})
                   parent-id (program/run-id parent)
-                  [supervisor parent-work] (deref parent-runtime 5000 [::timeout nil])
+                  [supervisor parent-work] (deref parent-runtime wait-ms [::timeout nil])
                   ceiling (#'program/child-program-authority parent-id supervisor)
                   sci-ctx (sandbox/fork-for-session (:ctx parent-work))
                   hire (fn [resources]
@@ -2506,7 +2515,7 @@
                                  "      h (agent/hire! team :child (cond-> {:task \"answer\"} "
                                  (pr-str (some? resources)) " (assoc :resources " (pr-str resources) ")))] "
                                  "  (agent/run-id h))")
-                            :timeout-ms 15000)))]
+                            :timeout-ms wait-ms)))]
               (is (not= ::timeout supervisor))
               (agent-ns/add-programming-ns! sci-ctx (:id parent-work) (:ctx parent-work) ceiling)
               (testing "an unfunded model child is refused"
@@ -2522,15 +2531,15 @@
                       child-id (:value r)]
                   (is (:success r) (pr-str (:error r)))
                   (is (uuid? child-id))
-                  (is (wait-until #(= :completed (:run/status (run/run room child-id))) 10000))
+                  (is (wait-until #(= :completed (:run/status (run/run room child-id))) wait-ms))
                   (is (= {:model-scope? true :spend-wallet? true} @seen)
                       "its model calls are admitted and paid from its own grant")
                   (is (wait-until #(= {resource/microdollars 1000000M resource/model-dispatches 10M}
                                       (resource/run-balance room parent-id))
-                                  5000)
+                                  wait-ms)
                       "what the child did not spend returns to the parent")))
               (deliver release-parent true)
-              (is (= :parent-done (:run/value (deref parent 10000 ::timeout))))))))
+              (is (= :parent-done (:run/value (deref parent wait-ms ::timeout))))))))
       (finally
         (deliver release-parent true)
         (deliver parent-runtime [::closed nil])
@@ -2578,7 +2587,7 @@
             (spindel/task
              (deliver parent-runtime [supervisor work-room])
              (spindel/sleep 100)
-             (host/blocking (deref release-parent 20000 nil))
+             (host/blocking (deref release-parent 60000 nil))
              {status-key :completed value-key :parent-done})
             (execute control-room work-room run-id chat-id agent task trigger supervisor)))]
     (try
@@ -2602,7 +2611,7 @@
                                          :resources {resource/microdollars 1000000M
                                                      resource/model-dispatches 10M}})
                   parent-id (program/run-id parent)
-                  [supervisor parent-work] (deref parent-runtime 5000 [::timeout nil])
+                  [supervisor parent-work] (deref parent-runtime wait-ms [::timeout nil])
                   sci-ctx (sandbox/fork-for-session (:ctx parent-work))
                   hire (fn [resources]
                          (spindel/with-world (:ctx parent-work)
@@ -2613,7 +2622,7 @@
                                   "(agent/run-id (agent/hire! (agent/make-agent (agent/roster) "
                                   (pr-str child) ") :child {:task \"answer\" :resources "
                                   (pr-str resources) "}))")
-                             :timeout-ms 15000))))
+                             :timeout-ms wait-ms))))
                   ended? (fn [id] (contains? #{:completed :failed :cancelled}
                                              (:run/status (run/run room id))))]
               (is (not= ::timeout supervisor))
@@ -2622,24 +2631,24 @@
               (testing "a grant that cannot cover a call's bound sends nothing"
                 (let [id (hire {resource/microdollars 1000M resource/model-dispatches 2M})]
                   (is (uuid? id))
-                  (is (wait-until #(ended? id) 15000))
+                  (is (wait-until #(ended? id) wait-ms))
                   (is (zero? @egress) "refused before egress")
                   (is (wait-until #(= {resource/microdollars 1000000M resource/model-dispatches 10M}
                                       (resource/run-balance room parent-id))
-                                  5000)
+                                  wait-ms)
                       "the whole grant, admissions included, returns")))
               (testing "a funded child pays its call from its grant and returns the rest"
                 (let [id (hire {resource/microdollars 400000M resource/model-dispatches 2M})]
-                  (is (wait-until #(ended? id) 15000))
+                  (is (wait-until #(ended? id) wait-ms))
                   (is (= :completed (:run/status (run/run room id))))
                   (is (= 1 @egress))
                   (is (wait-until #(= {resource/microdollars (- 1000000M (bigdec cost))
                                        resource/model-dispatches 9M}
                                       (resource/run-balance room parent-id))
-                                  5000)
+                                  wait-ms)
                       "the parent is left with its grant less the call's cost and admission")))
               (deliver release-parent true)
-              (is (= :parent-done (:run/value (deref parent 10000 ::timeout))))))))
+              (is (= :parent-done (:run/value (deref parent wait-ms ::timeout))))))))
       (finally
         (deliver release-parent true)
         (deliver parent-runtime [::closed nil])
@@ -2711,8 +2720,8 @@
             (fn []
               (spindel/with-world (:ctx room)
                 (let [parent (program/hire! room team :parent {:task :coordinate})]
-                  (deref parent 10000 ::timeout)
-                  (is (= expected (:run/status (run/run room (deref child-id 1000 nil))))
+                  (deref parent wait-ms ::timeout)
+                  (is (= expected (:run/status (run/run room (deref child-id wait-ms nil))))
                       "the child's end")))))
           (finally (d/close-room! room)))))))
 

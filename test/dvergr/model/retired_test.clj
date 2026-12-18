@@ -23,7 +23,7 @@
 
 (use-fixtures :each
   (fn [f]
-    ;; Keep the global loaded flag consistent with the registry we restore.
+    ;; Load models.edn into the real registry, so the copy below carries it.
     (registry/ensure-models-loaded!)
     (with-redefs [registry/registry (atom @registry/registry)
                   registry/aliases (atom @registry/aliases)

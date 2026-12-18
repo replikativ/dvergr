@@ -35,22 +35,18 @@
     (let [before-providers @providers/providers
           before-models @registry/registry
           before-aliases @registry/aliases
-          before-defaults @registry/defaults
-          loaded? @#'registry/models-loaded?
-          before-loaded? @loaded?]
+          before-defaults @registry/defaults]
       (try
         (reset! providers/providers {})
+        ;; models.edn's mark is the registry map's metadata: the reset unloads
+        ;; it, and restoring the map restores its mark.
         (registry/reset-to-defaults!)
-        ;; Lazy loading during this fixture must not leave a true loaded flag
-        ;; paired with the pre-fixture (possibly still cold) restored registry.
-        (reset! loaded? false)
         (f)
         (finally
           (reset! providers/providers before-providers)
           (reset! registry/registry before-models)
           (reset! registry/aliases before-aliases)
-          (reset! registry/defaults before-defaults)
-          (reset! loaded? before-loaded?))))))
+          (reset! registry/defaults before-defaults))))))
 
 (defn- native-provider []
   (openai/create {:api-key "test-openai-key"} {}))
