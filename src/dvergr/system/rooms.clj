@@ -1062,21 +1062,26 @@
   (systems/require-world! w "room-msgs-conn")
   (some->> (room-msgs-path room-id) msgs-system-name (conn-of w)))
 
+(defn msgs-system-for-slug
+  "The Yggdrasil system id of the OWN messages store of the system-DB room
+   with `slug`, or nil if it isn't provisioned."
+  [slug]
+  (when-let [r (sdb/room-by-slug slug)]
+    (some-> (room-msgs-path (:room/id r)) msgs-system-name)))
+
 (defn msgs-conn-for-slug
   "Fork-aware conn, in world `w`, to the OWN messages store of the system-DB
    room with `slug`, or nil if it isn't provisioned. The conn a Room's
-   `:store` wraps."
+   `:store` wraps. In a fork the first call branches the store."
   [w slug]
   (systems/require-world! w "msgs-conn-for-slug")
-  (when-let [r (sdb/room-by-slug slug)]
-    (room-msgs-conn w (:room/id r))))
+  (some->> (msgs-system-for-slug slug) (conn-of w)))
 
 (defn holds-msgs-store?
   "Whether world `w` holds the OWN messages store of the system-DB room with
    `slug`, without branching it: `msgs-conn-for-slug` would return a conn."
   [w slug]
-  (boolean (when-let [r (sdb/room-by-slug slug)]
-             (some->> (room-msgs-path (:room/id r)) msgs-system-name (systems/has? w)))))
+  (boolean (some->> (msgs-system-for-slug slug) (systems/has? w))))
 
 (defn writable-kbs
   "The room's writable KBs, `:owner` first — every one `knowledge_add` MAY
@@ -1544,7 +1549,10 @@
                     (when-not (and (= id (ygg-protocols/system-id system))
                                    (= :datahike (ygg-protocols/system-type system))
                                    (:conn system)
-                                   (= (:store cfg) (get-in @(:conn system) [:config :store]))
+                                   ;; the physical store; a connection's stored config
+                                   ;; also records defaults (its encoding)
+                                   (= (select-keys (:store cfg) [:backend :path :id])
+                                      (select-keys (get-in @(:conn system) [:config :store]) [:backend :path :id]))
                                    (= (:branch cfg) (get-in @(:conn system) [:config :branch])))
                       (throw (ex-info "KB runtime adapter has a conflicting physical identity"
                                       {:type ::conflicting-kb-adapter :system/id system-id})))

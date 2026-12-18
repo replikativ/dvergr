@@ -241,10 +241,8 @@
         local (d/message :human nil "after")]
     (d/post! parent prior)
     ;; Replace only the system-db slug lookup. The fork really branches Datahike.
-    (with-redefs [srooms/msgs-conn-for-slug
-                  (fn [world slug]
-                    (when (= "history" slug)
-                      (:conn (dvergr.substrate.systems/system world sid))))]
+    (with-redefs [srooms/msgs-system-for-slug
+                  (fn [slug] (when (= "history" slug) sid))]
       (let [child (d/fork-room parent {:isolation :ctx})]
         (is (= :history (d/conversation-id child)))
         (is (some? (:store child)))
