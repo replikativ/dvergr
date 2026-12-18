@@ -14,7 +14,8 @@
    Trove's console backend prints them; after, they go to the log file
    (default `.dvergr/dvergr.log`, see `dvergr.substrate.paths`), records below
    the minimum level (`:info`) dropped, the file rotated at 4 MiB with 8 old
-   parts kept."
+   parts kept. One background thread writes them, so code that logs (a
+   Spindel body, say) does no file I/O."
   (:require [clojure.java.io :as io]
             [clojure.string :as str]
             [dvergr.substrate.paths :as paths]
@@ -41,10 +42,10 @@
   (>= (level-rank level 0) (level-rank @min-level)))
 
 (defn- record
-  "A Trove call as a map: `{:level :ns :coords :id :msg :data :error}`."
+  "A Trove call as a map: `{:inst :level :ns :coords :id :msg :data :error}`."
   [ns coords level id lazy_]
   (let [{:keys [msg data error]} (force lazy_)]
-    (cond-> {:level level :ns ns}
+    (cond-> {:inst (java.time.Instant/now) :level level :ns ns}
       coords (assoc :coords coords)
       id (assoc :id id)
       msg (assoc :msg msg)
@@ -59,8 +60,8 @@
 (defn format-record
   "One record as log-file text: a line with time, level, namespace and line,
    id and message; then the data and the exception's stack trace, if any."
-  ^String [{:keys [level ns coords id msg data error]}]
-  (str (str/join " " (remove nil? [(str (java.time.Instant/now))
+  ^String [{:keys [inst level ns coords id msg data error]}]
+  (str (str/join " " (remove nil? [(str (or inst (java.time.Instant/now)))
                                    (str/upper-case (name level))
                                    (str ns (when-let [[line] coords] (str ":" line)))
                                    (some-> id str)
@@ -81,29 +82,87 @@
       (.renameTo from (part (inc i))))
     (.renameTo file (part 1))))
 
+(defn- file-writer
+  "A function writing one record to the file at `path`, rotating it when it
+   grows past `max-bytes` and keeping `parts` old files (`path.1` the newest)."
+  [path {:keys [max-bytes parts] :or {max-bytes (* 4 1024 1024) parts 8}}]
+  (let [^java.io.File file (.getAbsoluteFile (io/file (str path)))
+        lock (Object.)
+        writer (volatile! nil)]
+    (fn write! [record]
+      (let [text (format-record record)]
+        (locking lock
+          (when (and @writer (> (.length file) (long max-bytes)))
+            (.close ^java.io.Writer @writer)
+            (vreset! writer nil)
+            (rotate! file parts))
+          (when-not @writer
+            (some-> (.getParentFile file) .mkdirs)
+            (vreset! writer (io/writer file :append true :encoding "UTF-8")))
+          (doto ^java.io.Writer @writer
+            (.write text)
+            (.flush)))))))
+
+(defonce ^:private background (atom nil))
+
+(defn- stop-background!
+  "Stop the current background writer after it wrote what it holds."
+  []
+  (when-let [{:keys [^java.util.concurrent.BlockingQueue queue ^Thread thread]} @background]
+    (reset! background nil)
+    (.put queue ::stop)
+    (.join thread 5000)))
+
+(defonce ^:private shutdown-hook
+  (delay (.addShutdownHook (Runtime/getRuntime) (Thread. ^Runnable stop-background!))))
+
+(defn- background-log-fn
+  "A Trove log-fn that hands loggable records to one background thread
+   calling `write!`, as Telemere's handlers did: a body that logs does no
+   I/O. The record (its data forced, its time taken) is made on the calling
+   thread. Holds up to `buffer` records; past that a record is dropped, and
+   the next written one is preceded by a warning with the count."
+  [write! {:keys [buffer] :or {buffer 1024}}]
+  (stop-background!)
+  @shutdown-hook
+  (let [queue (java.util.concurrent.ArrayBlockingQueue. (int buffer))
+        dropped (java.util.concurrent.atomic.AtomicLong.)
+        write-safely! #(try (write! %) (catch Throwable _ nil))
+        thread (doto (Thread. ^Runnable
+                      (fn []
+                        (loop []
+                          (let [r (.take queue)]
+                            (when-not (= ::stop r)
+                              (let [n (.getAndSet dropped 0)]
+                                (when (pos? n)
+                                  (write-safely! {:inst (java.time.Instant/now) :level :warn
+                                                  :ns "dvergr.substrate.log" :id ::dropped
+                                                  :msg (str n " log record(s) dropped: the writer fell behind")})))
+                              (write-safely! r)
+                              (recur)))))
+                              "dvergr-log-writer")
+                 (.setDaemon true)
+                 (.start))]
+    (reset! background {:queue queue :thread thread})
+    (fn log-fn:background [ns coords level id lazy_]
+      (when (loggable? level)
+        (when-not (.offer queue (record ns coords level id lazy_))
+          (.incrementAndGet dropped))))))
+
 (defn file-log-fn
   "A Trove log-fn that appends loggable records to the file at `path`,
-   rotating it when it grows past `:max-bytes` and keeping `:parts` old
-   files (`path.1` the newest)."
+   rotating it when it grows past `:max-bytes` (4 MiB) and keeping `:parts`
+   (8) old files (`path.1` the newest). With `:background? true` (what
+   `to-file!` uses) one background thread writes, see `background-log-fn`;
+   otherwise the calling thread does."
   ([path] (file-log-fn path {}))
-  ([path {:keys [max-bytes parts] :or {max-bytes (* 4 1024 1024) parts 8}}]
-   (let [^java.io.File file (.getAbsoluteFile (io/file (str path)))
-         lock (Object.)
-         writer (volatile! nil)]
-     (fn log-fn:file [ns coords level id lazy_]
-       (when (loggable? level)
-         (let [text (format-record (record ns coords level id lazy_))]
-           (locking lock
-             (when (and @writer (> (.length file) (long max-bytes)))
-               (.close ^java.io.Writer @writer)
-               (vreset! writer nil)
-               (rotate! file parts))
-             (when-not @writer
-               (some-> (.getParentFile file) .mkdirs)
-               (vreset! writer (io/writer file :append true :encoding "UTF-8")))
-             (doto ^java.io.Writer @writer
-               (.write text)
-               (.flush)))))))))
+  ([path {:keys [background?] :as opts}]
+   (let [write! (file-writer path opts)]
+     (if background?
+       (background-log-fn write! opts)
+       (fn log-fn:file [ns coords level id lazy_]
+         (when (loggable? level)
+           (write! (record ns coords level id lazy_))))))))
 
 (defn capture
   "Calls `f` with this thread's log records (those at or above the minimum
@@ -154,7 +213,7 @@
     (doseq [h (into [] (.getHandlers root))]
       (.removeHandler root h))
     (.addHandler root (jul-handler)))
-  (trove/set-log-fn! (file-log-fn path)))
+  (trove/set-log-fn! (file-log-fn path {:background? true})))
 
 (defn init!
   "Configure logging. Call once at program entry before starting the daemon.

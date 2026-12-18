@@ -56,3 +56,29 @@
     (is (nil? value))
     (is (= "x" (ex-message error)))
     (is (= [::w] (map :id logs)))))
+
+(deftest background-writer
+  (testing "records reach the file from the background thread, in order"
+    (let [path (io/file (temp-dir) "bg.log")]
+      (binding [trove/*log-fn* (log/file-log-fn path {:background? true})]
+        (dotimes [i 3] (rlog/info ::bg (str "record " i))))
+      (#'log/stop-background!)
+      (is (= ["record 0" "record 1" "record 2"] (re-seq #"record \d" (slurp path))))))
+  (testing "a full buffer drops records and says how many"
+    (let [entered (promise)
+          release (promise)
+          written (atom [])
+          log-fn (#'log/background-log-fn
+                  (fn [r]
+                    (deliver entered true)
+                    @release
+                    (swap! written conj (or (:msg r) (str (:id r)))))
+                  {:buffer 1})]
+      (binding [trove/*log-fn* log-fn]
+        (rlog/info ::a "first")
+        @entered
+        (rlog/info ::b "second")
+        (rlog/info ::c "third"))
+      (deliver release true)
+      (#'log/stop-background!)
+      (is (= ["first" "1 log record(s) dropped: the writer fell behind" "second"] @written)))))
