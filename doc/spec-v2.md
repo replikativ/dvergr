@@ -285,9 +285,11 @@ conflict), then the book, then the datahike stores. Each per-store step is idemp
 contract); a failure mid-plan leaves the record `:incomplete` and `recover!` resumes it in the
 process. Hooks run once and are retryable.
 
-**F6a Durable fork rows.** At fork creation dvergr writes a durable row per `:ctx` fork: fork id,
+**F6a Durable fork rows.** A `:ctx` fork has a durable row from the moment it holds something durable
+(a store branch, a Geschichte workspace, a child-only store, a wallet, a settlement plan): fork id,
 parent room, store locators (branch names, bases, child-only store configs), wallet, and later the
-settlement plan and done set. At boot, before GC, the rows of forks that did not reach a terminal
+settlement plan and done set. A fork's stores branch on first use, so a fork that never writes a
+store has no branch and no row. At boot, before GC, the rows of forks that did not reach a terminal
 state are used to report interrupted settlements to the parent room (which stores landed), delete
 exactly the listed branches and stores. Their wallets are the ledger's: its cold-start recovery seals
 them before the Room is admitted. Settlements are not resumed across a restart; forks do not survive

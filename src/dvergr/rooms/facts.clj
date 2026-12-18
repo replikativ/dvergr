@@ -11,8 +11,9 @@
    changed; what changed is always read from the facts, so a view is a
    function of the store and never of the events.
 
-   Like the room message signal (`dvergr.rooms.messages`) it lives in the
-   room's world: created when the room registers, gone when the room closes.
+   It lives in the room's world: created when the room registers, gone when
+   the room closes. A fork's store resolves on first use; until then there is
+   nothing to hear, and its listener attaches when it resolves.
    The store's listener (host code, on the committing thread) bumps it with
    `send-world!`."
   (:require [dvergr.room.registry :as rreg]

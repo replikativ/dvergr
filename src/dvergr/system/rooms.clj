@@ -1071,6 +1071,13 @@
   (when-let [r (sdb/room-by-slug slug)]
     (room-msgs-conn w (:room/id r))))
 
+(defn holds-msgs-store?
+  "Whether world `w` holds the OWN messages store of the system-DB room with
+   `slug`, without branching it: `msgs-conn-for-slug` would return a conn."
+  [w slug]
+  (boolean (when-let [r (sdb/room-by-slug slug)]
+             (some->> (room-msgs-path (:room/id r)) msgs-system-name (systems/has? w)))))
+
 (defn writable-kbs
   "The room's writable KBs, `:owner` first — every one `knowledge_add` MAY
    target, not just the one it does by default."

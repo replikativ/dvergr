@@ -2,7 +2,7 @@
   "What a `:ctx` fork owes beyond its layer settlement (port step 5c-2):
 
    - **Durable fork rows (F6a).** One system-db row per fork that holds
-     something durable: store locators, a plan or done set, or a wallet
+     something durable: a store branch, a child-only store, a plan or done set
      (`dvergr.system.db/write-fork-row!`), written through the layer's
      `:journal` at creation and at every change of status, plan, done set and
      branches: parent room, the durable room its stores belong to, the
@@ -61,23 +61,63 @@
                      (str v)))
                  x))
 
+(defonce ^:private journaled
+  ;; fork id -> the locators of its last written row, while it is not terminal
+  (atom {}))
+
+(def ^:private discard-steps
+  "Events of a discard that change nothing boot cleanup reads: it deletes
+   every branch a non-terminal row lists, at whatever step it stopped."
+  #{:claimed :plan :cleaned :cleanup})
+
+(defn- durable-locators
+  "The locators of something durable: a store branch, a Geschichte
+   workspace, a child-only store. A
+   locator with only a base names a store the fork has not branched."
+  [locators]
+  (into {} (filter (fn [[_ l]] (or (:branch l) (:child-only l) (:workspace-id l)))) locators))
+
+(defn holds-durable?
+  "Whether a fork with these `:fork/locators` (`dvergr.discourse/fork-descriptor`)
+   holds something durable a crash during its settlement would leave behind:
+   a store branch, a Geschichte workspace, a child-only store."
+  [locators]
+  (boolean (seq (durable-locators locators))))
+
+(defn- row-needed? [{:keys [locators plan done operation event] :as descriptor}]
+  (let [id (:fork/id descriptor)
+        prior (get @journaled id ::none)]
+    (cond
+      (= ::none prior) (boolean (or (seq (durable-locators locators)) (seq plan) (seq done)
+                                    (sdb/fork-row id)))
+      (and (= :discard operation) (discard-steps event) (= prior (plain locators))) false
+      :else true)))
+
 (defn journal!
   "The layer's `:journal` hook of a fork room: the fork's row from its
    descriptor (`org.replikativ.spindel.yggdrasil/describe` + `:event`). A
    throw fails the step the layer journals (durability first). A fork that
-   holds nothing a crash would leave behind (no store locators, no plan, no
-   done set, no wallet row) has no row: boot cleanup would find nothing to
-   settle, and a memory room's forks are the common case."
+   holds nothing a crash would leave behind (no store branch, no child-only
+   store, no plan, no done set) has no row: boot cleanup would find nothing
+   to settle. Most forks are such: a memory room's, and a durable room's
+   whose Run never wrote a store (its stores branch on first use). A discard writes
+   its claim, plan and cleanup steps only when they change the locators:
+   boot cleanup of a discard deletes what the row lists at any step."
   [descriptor]
-  (let [{:keys [room-id parent-id origin-slug]} (:meta descriptor)]
-    (when (or (seq (:locators descriptor)) (seq (:plan descriptor)) (seq (:done descriptor))
-              (sdb/fork-row (:fork/id descriptor)))
-      (sdb/write-fork-row! (:fork/id descriptor)
+  (when (row-needed? descriptor)
+    (let [{:keys [room-id parent-id origin-slug]} (:meta descriptor)
+          id (:fork/id descriptor)
+          status (if (= :abandoned (:event descriptor)) :abandoned (:status descriptor))
+          locators (plain (:locators descriptor))]
+      (sdb/write-fork-row! id
                            (cond-> {:room room-id :parent-room parent-id :origin-slug origin-slug
-                                    :status (if (= :abandoned (:event descriptor)) :abandoned (:status descriptor))
-                                    :locators (plain (:locators descriptor))
+                                    :status status
+                                    :locators locators
                                     :plan (plain (:plan descriptor)) :done (plain (:done descriptor))}
-                             (:operation descriptor) (assoc :operation (:operation descriptor)))))))
+                             (:operation descriptor) (assoc :operation (:operation descriptor))))
+      (if (contains? (conj sdb/fork-row-terminal :abandoned) status)
+        (swap! journaled dissoc id)
+        (swap! journaled assoc id locators)))))
 
 ;; ---------------------------------------------------------------------------
 ;; Wallets

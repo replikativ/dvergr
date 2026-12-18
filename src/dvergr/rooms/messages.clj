@@ -214,8 +214,6 @@
 ;; One hook covers every room teardown path (delete, fork discard).
 (rreg/add-unregister-hook! ::drop-room drop-room!)
 
-;; Establish the fold at room registration, so every frontend finds it.
-;; Idempotent: messages-signal is get-or-create.
-(rreg/add-register-hook! ::eager-signal
-                         (fn [room]
-                           (try (messages-signal room) (catch Throwable _ nil))))
+;; The fold starts when a frontend first asks for it (`messages-signal`):
+;; seeding reads the store, and a fork's first read branches its messages
+;; store, which a Run's world that never reads it must not pay for.

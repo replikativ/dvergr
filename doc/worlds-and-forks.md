@@ -338,8 +338,10 @@ use `:sci-ctx`; supply the interpreter returned by one of those resolvers.
 ## What a `:isolation :ctx` fork forks
 
 `dvergr.discourse/fork-room` calls `spindel.yggdrasil/fork!`, retains its
-process-local `ForkHandle`, and branches every registered system of the room as
-a unit:
+process-local `ForkHandle`, and forks every registered system of the room as
+a unit. Each system is branched when the fork first uses it (a fork's room
+store resolves on first use, `dvergr.room.store.datahike/lazy`); a fork that
+never touches a store leaves no branch to settle or clean up:
 
 - **the messages store** → branched: messages, Runs, Attempt indexes, all
   isolated until merge. The fork's own store wraps the branched

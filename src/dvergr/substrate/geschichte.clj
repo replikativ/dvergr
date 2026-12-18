@@ -479,6 +479,14 @@
           (when (or selected? (workspace-selected? w)) (throw e))
           nil)))))
 
+(defn workspace-available?
+  "Whether world `w` has a workspace for `optional-workspace` to resolve,
+   without resolving it (in a fork, resolving branches the parent's). An
+   explicit selection counts: resolving it later throws when it is
+   unavailable."
+  [w]
+  (boolean (when w (or (workspace-selected? w) (legacy-workspace-id w)))))
+
 (defn filesystem
   "Create a Muschel MountFS rooted in a workspace descriptor. The returned
   filesystem is fully virtual and supports nested Geschichte worktree mounts."
