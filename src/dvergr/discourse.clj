@@ -2657,7 +2657,7 @@
                    (ensure-room-work-admitted! room :fork-room)
                    (preparation/assert-quiescent! room true)
                    ((load/resolve! 'dvergr.agent.room-context/fork-plan)
-                    room (cond (= :empty plan) :empty clone-participants? :copy :else :share-only)))
+                    room (cond (or (= :empty plan) (map? plan)) plan clone-participants? :copy :else :share-only)))
         _ (host-call-uninterruptibly (:ctx room) #(interpreters/fork-batch! (:ctx room) sci-plan token))
         _ (when *after-fork-copies* (*after-fork-copies* room))
         ;; until the child is stamped and attached, any failure drops the

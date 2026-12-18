@@ -309,6 +309,88 @@ clojure -Sdeps "$probe_alias" -M:test:capture-probe write "$config" "$run_id"
 clojure -Sdeps "$probe_alias" -M:test:capture-probe read "$config" "$run_id"
 ```
 
+## Runs in a workspace
+
+A hired Run's world is a fork of the world that hired it, settled once when the
+Run ends ([Execution and world settlement](agent-programs.md#execution-and-world-settlement)).
+What its code defines lives in that world's interpreter and ends with it. A
+**workspace** (`dvergr.agent.workspace`) is a fork that one actor holds across
+Runs: a `:ctx` fork of a Room holding the actor's REPL session (an SCI
+interpreter registered in the fork's world) and the fork's branched stores. An
+actor may hold several workspaces in a Room, one of them its default.
+
+```clojure
+(require '[dvergr.agent.program :as program]
+         '[dvergr.agent.workspace :as workspace])
+
+(def ws (workspace/open! room :analyst))   ; or (workspace/default! room :analyst)
+@(program/hire! room team :analyst {:task t1 :workspace (:workspace/id ws)})
+@(program/hire! room team :analyst {:task t2 :workspace (:workspace/id ws)}) ; sees t1's defs
+(workspace/adopt! ws)                       ; a reviewed merge of its stores into the Room
+```
+
+A Run in a workspace is a transaction on it:
+
+| The Run | The workspace |
+|---|---|
+| starts | is reserved for it; the Run's world forks it with a copy of the session (`dvergr.agent.room-context/fork-plan` `{:copy #{key}}`), so the Run's code sees what the Runs before it defined |
+| completes | moves forward: the Run world's stores merge into it, and the Run's session replaces its session |
+| fails or is cancelled | is unchanged: the Run's world is discarded |
+| waits, or its world is retained for review | stays reserved while that world is open; settling the world through `dvergr.rooms.forks` ends the reservation, and only a completed Run moves the session |
+
+`hire!` (host and SCI `agent/hire!`) takes `:workspace`, a workspace id or
+`:default`: the hired agent's default workspace in the Room, opened when it
+has none. A workspace runs only its owner's agent (`::workspace/not-owner`) and
+belongs to the Room that records its Runs. Its Runs settle `:automatic` (the
+default) or `:discard`. A second hire while a Run is active in the workspace is
+refused (`::workspace/busy`); concurrency comes from holding more workspaces.
+`resume!` with `:workspace` continues a stopped Run there, with the session the
+workspace holds: the stopped Run's own session was discarded with its world.
+
+**Fast-forward.** One active Run per workspace means nothing else moves the
+workspace while its Run runs, so the merge has the workspace's head as its base.
+It is also checked. At the reservation the workspace's stores are branched and
+its state token taken (`dvergr.rooms.forks/state-token`: every store's snapshot
+id and the uncommitted files). The merge's precheck runs on the stopped Run
+world before any store is written; when the token or the session differ it
+refuses with `::workspace/moved`, writes nothing and retains the Run's world
+for review. The session then moves by a compare-and-set on the interpreter
+registry (`dvergr.sandbox.interpreters/replace!`), refused when the workspace's
+session is no longer the one the Run copied.
+
+**Authority.** The owner's authority is given when the workspace is opened
+(`:experiment-capabilities`, `:delegation-policy`, `:operations`); the
+initiator's is the hire's host options. A Run in the workspace gets their
+intersection: delegation policies intersect
+(`dvergr.agent.authority/intersect-policies`), a capability scope the initiator
+supplies may offer no ref the owner's lacks (`::program/capabilities-widened`)
+and without one the owner's applies, and the owner's `:operations` derives a
+room-effect table for this Run, narrowed to the operation keys the initiator
+names. That table is installed on the Run's world, never on the workspace or a
+fork of it, and revoked when the Run's cleanups run.
+
+**Laws.**
+
+- W1: a failed or cancelled Run changes nothing in its workspace.
+- W2: after a completed Run the workspace has the Run world's final stores and
+  session; the next Run continues from them.
+- W3: at most one active Run per workspace.
+- W4: a Run's authority never exceeds its workspace owner's and its initiator's.
+- W5: interpreters never merge: adoption merges a workspace's stores into its
+  Room, the Room's session and other workspaces' keep their own heaps, and the
+  adopted workspace's session ends with it.
+
+`dvergr.agent.workspace-test` checks each law, for SCI and model Runs and for
+the SCI `agent/hire!` path.
+
+A workspace's session starts with its first Run that has one (an `:sci` or
+`:llm` program). Inspecting it (`workspace/interpreter`) is not running code in
+it: code runs there only through a Run. Workspaces are process-local, like the
+interpreters they hold: a daemon restart ends them, and their forks are cleaned
+at boot like every unsettled fork. Transient Spindel state of a Run's world
+outside its registered systems and its session does not settle, as for every
+Run.
+
 ## Processes: checkpoints and directives
 
 A process (the record `dvergr.agent.process.Proc`, named so it does not collide with

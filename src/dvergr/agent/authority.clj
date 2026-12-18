@@ -25,6 +25,30 @@
     (throw (ex-info "Invalid host delegation policy" {:type ::invalid-policy})))
   policy)
 
+(defn intersect-policies
+  "The delegation policy both `a` and `b` allow: each set the intersection,
+   each bound the lower. nil stands for no policy (no bound), so the other
+   one is returned."
+  [a b]
+  (cond
+    (nil? a) (some-> b validate-policy!)
+    (nil? b) (validate-policy! a)
+    :else
+    (let [a (validate-policy! a) b (validate-policy! b)]
+      (validate-policy!
+       (merge
+        {:tools (set/intersection (:tools a) (:tools b))
+         :sandboxes (set/intersection (:sandboxes a) (:sandboxes b))
+         :providers (set/intersection (:providers a) (:providers b))}
+        (when (or (contains? a :program-kinds) (contains? b :program-kinds))
+          ;; an absent set means `check-agent!`'s default
+          {:program-kinds (set/intersection (get a :program-kinds #{:echo :scripted :llm})
+                                            (get b :program-kinds #{:echo :scripted :llm}))})
+        (into {} (for [k [:max-attempts :max-parallelism]
+                       :let [vs (keep k [a b])]
+                       :when (seq vs)]
+                   [k (apply min vs)])))))))
+
 (defn- tool-name [k] (str/replace (name k) "-" "_"))
 
 (defn check-agent!
