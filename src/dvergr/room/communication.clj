@@ -7,7 +7,8 @@
             [dvergr.room.program :as program]
             [dvergr.room.resident :as resident]
             [dvergr.runtime.host :as host]
-            [org.replikativ.spindel.core :as sp]))
+            [org.replikativ.spindel.core :as sp]
+            [replikativ.logging :as log]))
 
 (defn envelope
   "Expose conversation data only. In particular, no caller metadata,
@@ -56,14 +57,15 @@
                           (d/message actor to text))]
                 (:id (d/post! target out))))}])))
 
-(defn- handle! [p msg source routes]
+(defn- handle! [p msg {:keys [source routes timeout-ms]}]
   (let [room (:room p)
         actor (:id p)
         event (envelope msg)]
     (program/execute!
-     {:source source :timeout-ms nil
-      :grant {:room (:id room) :actor actor
-              :operations (sends {:room room :actor actor :message msg} routes)}}
+     (cond-> {:source source
+              :grant {:room (:id room) :actor actor
+                      :operations (sends {:room room :actor actor :message msg} routes)}}
+       timeout-ms (assoc :timeout-ms timeout-ms))
      [event])))
 
 (defn- validate-reply! [result]
@@ -76,7 +78,17 @@
   (when (some? result)
     {:to (:from msg) :content (:reply result)}))
 
-(defn- join-program! [room {:keys [id source routes receive-from continuous? operations] :as opts} ready]
+(defn- failed
+  "The answer to `msg` when the program failed on it: logged, then a failure
+   reply to the sender. A failure reply that itself fails is only logged."
+  [id msg t]
+  (log/error ::handler-failed "Room program failed on a message"
+             {:participant id :message-id (:id msg) :from (:from msg)
+              :data (ex-data t) :error t})
+  (when-not (d/handler-failure? msg)
+    (d/handler-failure id msg t)))
+
+(defn- join-program! [room {:keys [id routes receive-from continuous? operations] :as opts} ready]
   (let [p (d/participant
            {:id id
             :on-message
@@ -85,12 +97,17 @@
                          (not= id (:from msg))
                          (or (nil? receive-from) (contains? receive-from (:from msg))))
                 (sp/task
-                 (host/cancellable
-                  (reply msg (if continuous?
-                               (let [r @ready]
-                                 (resident/await-ready! r)
-                                 (resident/step! r (envelope msg)))
-                               (handle! p msg source routes)))))))})
+                 (try
+                   (reply msg (host/cancellable
+                               (if continuous?
+                                 (let [r @ready]
+                                   (resident/await-ready! r)
+                                   (resident/step! r (envelope msg)))
+                                 (handle! p msg opts))))
+                   (catch Throwable t
+                     (if (d/spin-cancellation? t)
+                       (throw t)
+                       (failed id msg t)))))))})
         open! (fn []
                 (let [grant {:room (:id room) :actor id
                              :operations (merge operations (sends {:room room :actor id} routes))}
@@ -105,13 +122,18 @@
   "Join reviewed SCI to the native inbox. With :continuous? true the
    returned :resident spans the participant lifetime. Commit once per
    input with room/commit, yielding nil or {:reply text}. Finite handlers
-   return their reply directly. A fork must install its own grants."
+   return their reply directly; their result wait is bounded by
+   :timeout-ms (default `program/execute!`'s). When a step fails the sender
+   gets a failure reply (`dvergr.discourse/handler-failure`) naming the
+   input; a failure reply that fails is not answered. A fork must install
+   its own grants."
   [room {:keys [id source routes receive-from continuous? operations] :as opts}]
   (host/refuse-in-body! "Join room program" {})
   (when-not (and (keyword? id) (not (effects/full-reach? id))
                  (string? source) (or (nil? routes) (map? routes))
                  (or (nil? continuous?) (boolean? continuous?))
-                 (or continuous? (not-any? #(contains? opts %) [:initial :storage :preference :revision :timeout-ms]))
+                 (or continuous? (not-any? #(contains? opts %) [:initial :storage :preference :revision]))
+                 (or (nil? (:timeout-ms opts)) (pos-int? (:timeout-ms opts)))
                  (or (nil? operations) (and continuous? (map? operations) (every? keyword? (keys operations))))
                  (or (nil? receive-from) (and (set? receive-from) (every? keyword? receive-from))))
     (throw (ex-info "Invalid room program participant" {})))

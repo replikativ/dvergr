@@ -255,6 +255,33 @@
     :db/index true
     :db/doc "Stable application object identity named by this message"}
 
+   ;; A handler failure that answers the message it failed on
+   ;; (`dvergr.discourse/handler-failure`): `:metadata :failure`.
+   {:db/ident :message/failure-kind
+    :db/valueType :db.type/keyword
+    :db/cardinality :db.cardinality/one}
+
+   {:db/ident :message/failure-participant
+    :db/valueType :db.type/keyword
+    :db/cardinality :db.cardinality/one}
+
+   {:db/ident :message/failure-input
+    :db/valueType :db.type/uuid
+    :db/cardinality :db.cardinality/one}
+
+   {:db/ident :message/failure-message
+    :db/valueType :db.type/string
+    :db/cardinality :db.cardinality/one}
+
+   {:db/ident :message/failure-class
+    :db/valueType :db.type/string
+    :db/cardinality :db.cardinality/one}
+
+   {:db/ident :message/failure-data
+    :db/valueType :db.type/string
+    :db/cardinality :db.cardinality/one
+    :db/doc "The failure's plain ex-data, as EDN"}
+
    ;; Background-task notification envelope.
    {:db/ident :message/notification-type
     :db/valueType :db.type/keyword

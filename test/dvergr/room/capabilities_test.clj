@@ -139,7 +139,7 @@
         attrs [:fixture/op :fixture/evidence]
         workflow (random-uuid)
         op {:id (random-uuid) :digest (random-uuid) :resources {usd 2M}}
-        opts {:storage {:conn conn :workflow workflow} :revision :v1
+        opts {:storage {:conn conn :workflow workflow} :revision :v1 :preference nil
               :source "(require '[org.replikativ.spindel.core :as sp] '[room :as room])
                        (sp/task (loop [cursor inbox]
                                   (when-let [[event tail] (sp/await cursor)]

@@ -246,6 +246,16 @@ checkpoint is dvergr's own record (`dvergr.agent.checkpoint`).
   chain's steps); its world forks the world parent at the record's bases; its conversation is
   the captured one, system prompt included (its inputs id names that prompt); its steps
   count on from the record's. A child Run resumes only while its parent admits children.
+- **Authority.** A successor's authority is at most its predecessor's. A Run with a host
+  capability scope (`:experiment-capabilities`; none means the whole host catalog) or a
+  deadline writes version 4 records with `:checkpoint/authority`: the scope's refs by kind
+  (`:capability-refs`) and the deadline as epoch ms (`:deadline-at`). `resume!` then requires
+  a scope offering no ref the record lacks (`::capabilities-required`,
+  `::capabilities-widened`) and gives the successor the earlier of the caller's
+  `:deadline-nanos` and the recorded deadline; a recorded deadline that passed refuses the
+  resume (`::deadline-passed`). Both are checked before anything is written. A record
+  without authority (an unscoped Run with no deadline, or a record written before
+  version 4) leaves the caller's options as given.
 - **After the claim.** A successor that fails (trigger post, allocation, spawn, a base lost
   after the preflight, a crash) holds the record and is resumed in turn. A lost claim
   acknowledgement leaves a `:running` successor that the Room's next opening fails

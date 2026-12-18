@@ -152,6 +152,58 @@
     (merge (select-keys (:delegation-policy rc) [:max-attempts :max-parallelism])
            {:delegation-policy (:delegation-policy rc)})))
 
+(defn- cause-chain [^Throwable t]
+  (take-while some? (iterate #(.getCause ^Throwable %) t)))
+
+(defn- capability-refs
+  "The refs a host capability scope offers, by kind: what a successor's
+   scope may not exceed."
+  [scope]
+  (cond-> {:evaluators (set (keys (:evaluators scope)))
+           :world-setups (set (keys (:world-setups scope)))}
+    (contains? scope :invocations) (assoc :invocations (invocations/refs scope))))
+
+(defn- checkpoint-authority
+  "What bounds a successor of the Run of `rc` (`resume!`): the refs of its
+   host capability scope when it has one (none means the whole host
+   catalog), and its deadline in epoch ms."
+  [rc]
+  (cond-> {}
+    (contains? rc :experiment-capabilities)
+    (assoc :capability-refs (capability-refs (:experiment-capabilities rc)))
+    (:deadline-nanos rc)
+    (assoc :deadline-at (+ (System/currentTimeMillis)
+                           (quot (- (long (:deadline-nanos rc)) (System/nanoTime)) 1000000)))))
+
+(defn- successor-authority
+  "The capability scope and deadline of a successor of a Run whose
+   checkpoint recorded `authority`, given the caller's `opts`: never more
+   than the predecessor had. A recorded scope requires the caller's scope,
+   within its refs; a recorded deadline bounds the caller's, and one that
+   passed refuses the resume. A checkpoint that recorded neither (or one
+   written before authority was recorded) leaves the caller's opts as given."
+  [run-id {recorded-refs :capability-refs deadline-at :deadline-at :as authority} opts]
+  (let [refuse! (fn [message type] (throw (ex-info message {:type type :run/id run-id})))
+        scope? (contains? authority :capability-refs)
+        given? (contains? opts :experiment-capabilities)]
+    (when scope?
+      (when-not given?
+        (refuse! "The stopped Run had a host capability scope: supply one no wider" ::capabilities-required))
+      (let [given (capability-refs (:experiment-capabilities opts))]
+        (when-not (every? (fn [[kind refs]]
+                            (and (contains? recorded-refs kind)
+                                 (every? (set (get recorded-refs kind)) refs)))
+                          (filter (fn [[_ refs]] (seq refs)) given))
+          (refuse! "A successor's host capability scope cannot exceed its predecessor's" ::capabilities-widened))))
+    (let [remaining-ms (when deadline-at (- (long deadline-at) (System/currentTimeMillis)))
+          _ (when (and remaining-ms (<= remaining-ms 0))
+              (refuse! "The stopped Run's deadline has passed" ::deadline-passed))
+          recorded (when remaining-ms (+ (System/nanoTime) (* 1000000 (long remaining-ms))))
+          given (:deadline-nanos opts)]
+      (cond-> {}
+        given? (assoc :experiment-capabilities (:experiment-capabilities opts))
+        (or given recorded) (assoc :deadline-nanos (if (and given recorded) (min given recorded) (or given recorded)))))))
+
 (defn- program-result
   ([status value] {::status status ::value value})
   ([status value reason] {::status status ::value value ::reason reason})
@@ -955,6 +1007,7 @@
                              :step model-step :agent (dissoc agent ::protocol ::resume ::limits) :task task
                              :outputs-nudged? (:outputs-nudged? @activity)
                              :delegation-policy (:delegation-policy rc)
+                             :authority (checkpoint-authority rc)
                              :limits (::limits agent)
                              :messages (chat-context/get-messages chat-ctx) :tools (:tools opts)
                              :family-quiescent? #(run/family-quiescent? run-id)
@@ -1028,6 +1081,11 @@
    `*turn-failure*` itself decides for its own turns; one whose turns run on
    other threads must make such a failure fail its `:run`.
 
+   Any other failure of the protocol is a fault, unless its cause chain
+   carries ex-data `:failure {:kind :program ...}`: the protocol's
+   attribution of the failure to its candidate (its program or its handler,
+   `dvergr.discourse/failure-data`), a verdict.
+
    An LLM AgentDef's candidate gets its model-step bound as
    `:max-model-steps` (`candidate-max-model-steps`: the environment's
    override applied), which the protocol applies to the candidate's model
@@ -1072,6 +1130,12 @@
                       :cancelled? (fn [] (cancel-requested? rc))}))))))
            (catch Throwable t
              (rethrow-cancelled t)
+             ;; the protocol attributes a failure to its candidate (its
+             ;; program or handler) by carrying `:failure {:kind :program}`
+             (when-let [f (some #(let [f (:failure (ex-data %))]
+                                   (when (and (map? f) (= :program (:kind f)) (roster/data-value? f)) f))
+                                (cause-chain t))]
+               (update-llm-metrics! rc assoc :failure f))
              (throw (ex-info (str "Environment protocol failed: " (ex-message t))
                              {:type ::protocol-failed
                               :agent/id (:agent/id agent)}
@@ -1106,12 +1170,42 @@
 
        :else (program-result :completed outcome)))))
 
+(defn- host-fault?
+  "Whether failure `t`, raised while a candidate's SCI program ran, is the
+   host's rather than the program's: I/O (a store, a transport), an
+   interrupt, a JVM error other than a stack overflow, or an error its
+   thrower marked `:dvergr/fault true`."
+  [t]
+  (some (fn [e]
+          (or (instance? java.io.IOException e)
+              (instance? InterruptedException e)
+              (= :thread-interrupt (:cause (ex-data e)))
+              (and (instance? Error e) (not (instance? StackOverflowError e)))
+              (true? (:dvergr/fault (ex-data e)))))
+        (cause-chain t)))
+
+(defn- program-failure
+  "The `:failure` of a candidate program that failed with `t`: `{:kind
+   :program}`, its message, the class of its root cause and that cause's
+   portable ex-data."
+  [^Throwable t]
+  (let [root (last (cause-chain t))
+        data (into {} (filter (fn [entry] (roster/data-value? (into {} [entry]))))
+                   (ex-data root))]
+    (cond-> {:kind :program
+             :cause (or (ex-message t) (.getName (class root)))
+             :class (.getName (class root))}
+      (seq data) (assoc :data data))))
+
 (defn- execute-sci-program
   "Run a pinned SCI program as a task (a child of the Run's task): its
    evaluation is cancellable host work, interrupted when the Run is
    cancelled. Its `:timeout-ms` bounds it inside the Run's own deadline: the
    Run has one deadline (K5), so the program's is the earlier of the two,
-   raced by the Run's task. The SCI working context comes with port step 6."
+   raced by the Run's task. A failure of the program itself (its code threw,
+   an operation it requested was denied, its result is not portable) fails
+   the Run with `:failure {:kind :program}`, the candidate's; a stop or a
+   host fault (`host-fault?`) fails it without one."
   [control-room work-room run-id chat-id agent task rc]
   (let [program (:agent/program agent)]
     (spindel/task
@@ -1133,10 +1227,23 @@
                     result (spindel/with-world (:ctx work-room)
                              (let [sci-ctx (chat-context/sci-context-in chat-ctx (:ctx work-room))]
                                (enter-candidate! rc)
-                               (sci-program/execute!
-                                sci-ctx program task
-                                #(when (or @stopped? (.isInterrupted (Thread/currentThread)))
-                                   (interrupt/interrupt! "SCI program interrupted")))))]
+                               ;; A failure of the program itself (its code
+                               ;; threw, an operation it requested was
+                               ;; denied, its result is not portable) is the
+                               ;; candidate's; a stop or a host fault is not.
+                               (try
+                                 (sci-program/execute!
+                                  sci-ctx program task
+                                  #(when (or @stopped? (.isInterrupted (Thread/currentThread)))
+                                     (interrupt/interrupt! "SCI program interrupted")))
+                                 (catch Throwable t
+                                   (when (or @stopped? (host-fault? t))
+                                     (throw t))
+                                   (let [f (program-failure t)]
+                                     (update-llm-metrics! rc assoc :failure f)
+                                     (throw (ex-info (str "SCI program failed: " (:cause f))
+                                                     {:type ::program-failed :failure f}
+                                                     t)))))))]
                 (select-keys result [:value]))))]
        (program-result :completed (:value outcome))))))
 
@@ -1971,10 +2078,18 @@
    `:deadline-nanos` is the successor's deadline. For a programmed hire,
    supply the same reviewed `:speaker-source` before claiming its checkpoint.
 
+   A successor's authority is at most its predecessor's
+   (`successor-authority`): when the stopped Run had a host capability
+   scope (`:experiment-capabilities`), the caller supplies one offering no
+   more refs, else the resume is refused (`::capabilities-required`,
+   `::capabilities-widened`); the stopped Run's deadline bounds the
+   successor's, and a deadline that passed refuses the resume
+   (`::deadline-passed`).
+
    The step the predecessor stopped in is redone from the checkpoint; its
    `:once` effects are the caller's to reconcile."
   ([control-room world-parent run-id] (resume! control-room world-parent run-id {}))
-  ([control-room world-parent run-id {:keys [resources deadline-nanos speaker-source]}]
+  ([control-room world-parent run-id {:keys [resources speaker-source] :as opts}]
    (host/refuse-in-body! "program/resume!" {})
    (let [tail (resumable! (chain-tail control-room run-id))
          tail-id (:run/id tail)
@@ -1984,6 +2099,7 @@
                (room-store/-load-run-checkpoint st (room-store/conversation-id control-room) tail-id))
              (throw (ex-info "The Run holds no checkpoint to resume from"
                              {:type ::no-checkpoint :run/id tail-id})))
+         bounds (successor-authority tail-id (:checkpoint/authority record) opts)
          resources (or resources (resume-request control-room tail))
          _ (checkpoint/preflight! control-room world-parent record)
          agent (:checkpoint/agent record)]
@@ -2006,7 +2122,7 @@
         (:checkpoint/delegation-policy record)
         (assoc :delegation-policy (:checkpoint/delegation-policy record))
         speaker-source (assoc :speaker-source speaker-source)
-        deadline-nanos (assoc :deadline-nanos deadline-nanos))))))
+        true (merge bounds))))))
 
 (defn hire-in!
   "Start one AgentDef execution with separate control and work parents.

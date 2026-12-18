@@ -662,3 +662,57 @@
           via-ask    (await-spin r #(d/ask     % :bot   {:content "hi"}))]
       (is (= 1 (count via-fanout)))
       (is (= (:content (first via-fanout)) (:content via-ask))))))
+
+;; ============================================================================
+;; Handler failures answer their caller
+;; ============================================================================
+
+(defn- throwing [id]
+  (d/participant {:id id :on-message (fn [_ _] (spindel/task (throw (ex-info "handler bug" {:id id}))))}))
+
+(defn- failure-of
+  "What `(spin-fn room)` failed with, within 5 s: its ex-data, ::timeout,
+   or ::no-failure."
+  [r spin-fn]
+  (try (let [v (await-spin r spin-fn 5000)]
+         (if (= ::timeout v) ::timeout ::no-failure))
+       (catch clojure.lang.ExceptionInfo e (ex-data e))))
+
+(deftest ask-fails-when-the-target-handler-throws
+  (let [r (room :t)]
+    (try
+      (spindel/with-world (:ctx r)
+        (d/join r (throwing :bad))
+        (d/join r (throwing :worse))
+        (d/join r (d/echo :good)))
+      (testing "ask fails promptly with the handler's error"
+        (is (= {:id :bad} (failure-of r #(d/ask % :bad {:content "q"})))))
+      (testing "fan-out fails with it"
+        (is (= {:id :bad} (failure-of r #(d/fan-out % [:good :bad] {:content "q"})))))
+      (testing "race fails when every target fails"
+        (is (map? (failure-of r #(d/race % [:bad :worse] {:content "q"})))))
+      (testing "quorum fails instead of waiting for a reply that never comes"
+        (is (map? (failure-of r #(d/quorum % [:good :bad] {:content "q"} 2)))))
+      (testing "pipeline fails at the failing stage"
+        (is (= {:id :bad} (failure-of r #(d/pipeline % [:good :bad] {:content "q"})))))
+      (testing "the participants survive and the asker stubs are gone"
+        (is (= "echo: again" (:content (await-spin r #(d/ask % :good {:content "again"})))))
+        (is (= #{:bad :worse :good} (set (keys @(:participants r))))))
+      (finally (d/close-room! r)))))
+
+(deftest synchronous-on-message-throw-keeps-the-participant-alive
+  (let [r (room :t)
+        calls (atom 0)]
+    (try
+      (spindel/with-world (:ctx r)
+        (d/join r (d/participant
+                   {:id :sync-bad
+                    :on-message (fn [_ msg]
+                                  (swap! calls inc)
+                                  (when (= "boom" (:content msg))
+                                    (throw (ex-info "sync bug" {:sync true})))
+                                  (spindel/task {:to (:from msg) :content "ok"}))})))
+      (is (= {:sync true} (failure-of r #(d/ask % :sync-bad {:content "boom"}))))
+      (is (= "ok" (:content (await-spin r #(d/ask % :sync-bad {:content "again"})))))
+      (is (= 2 @calls))
+      (finally (d/close-room! r)))))

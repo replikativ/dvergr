@@ -191,11 +191,12 @@
         conn (dh/connect cfg)
         room (make-room :recovery)
         answer (promise)
+        failure (promise)
         bad (d/message :host :worker "bad")
         good (d/message :host :worker "good")]
     (try
-      (capture! room :host #(deliver answer %))
-      (let [p (comm/join! room {:id :worker :continuous? true :revision :v1
+      (capture! room :host #(if (d/handler-failure? %) (deliver failure %) (deliver answer %)))
+      (let [p (comm/join! room {:id :worker :continuous? true :revision :v1 :preference nil
                                 :storage {:conn conn :workflow (random-uuid)}
                                 :source (str imports "(sp/task (loop [cursor inbox]
                                                        (when-let [[m tail] (sp/await cursor)]
@@ -209,9 +210,69 @@
         (d/post! room good)
         (is (true? (deref paused 10000 false)))
         (is (zero? (:position (resident/observe r))))
+        (is (= {:kind :handler :input (:id bad)}
+               (select-keys (get-in (deref failure 10000 nil) [:metadata :failure]) [:kind :input]))
+            "the sender learns that its input failed")
         (is (not (realized? answer)))
         (resident/resolve! r (:id bad) {:action :abandon :evidence {:actor :operator :reason :invalid}})
         (is (= (:id good) (:in-reply-to (deref answer 10000 nil))))
         (is (= "good" (:state (resident/observe r))))
         (is (= 2 (:position (resident/observe r)))))
       (finally (d/close-room! room) (dh/release conn) (dh/delete-database cfg)))))
+
+(deftest joined-resident-step-failure-answers-the-sender
+  (let [room (make-room :resident-failure)
+        got (java.util.concurrent.LinkedBlockingQueue.)
+        bad (d/message :host :worker "bad")
+        good (d/message :host :worker "good")]
+    (try
+      (capture! room :host #(.offer got %))
+      (comm/join! room {:id :worker :continuous? true :initial nil :revision :v1 :preference nil
+                        :source (str imports "(sp/task (loop [cursor inbox]
+                                               (when-let [[m tail] (sp/await cursor)]
+                                                 (when (= \"bad\" (:content m))
+                                                   (room/perform :missing nil))
+                                                 (room/commit (:id m) nil {:reply \"ok\"})
+                                                 (recur tail))))")})
+      (d/post! room bad)
+      (let [reply (.poll got 10 java.util.concurrent.TimeUnit/SECONDS)]
+        (is (d/handler-failure? reply))
+        (is (= (:id bad) (:in-reply-to reply)))
+        (is (= {:kind :handler :participant :worker :input (:id bad)}
+               (select-keys (get-in reply [:metadata :failure]) [:kind :participant :input]))))
+      (d/post! room good)
+      (let [reply (.poll got 10 java.util.concurrent.TimeUnit/SECONDS)]
+        (is (= ["ok" (:id good)] [(:content reply) (:in-reply-to reply)])
+            "the participant handles its next message"))
+      (sp/with-world (:ctx room)
+        (let [e (try (sp/value (d/ask room :worker {:content "bad"}) 10000 ::timeout)
+                     (catch clojure.lang.ExceptionInfo e e))]
+          (is (= :dvergr.discourse/handler-failed (:type (ex-data e))) "an ask fails with the cause")
+          (is (= :worker (:participant (ex-data e))))))
+      (finally (d/close-room! room)))))
+
+(deftest finite-program-failure-answers-the-sender
+  (let [room (make-room :finite-failure)
+        got (java.util.concurrent.LinkedBlockingQueue.)]
+    (try
+      (capture! room :host #(.offer got %))
+      (comm/join! room {:id :worker :receive-from #{:host :worker-b}
+                        :source (str imports "(sp/task (let [[m _] (sp/await inbox)]
+                                               (if (= \"bad\" (:content m))
+                                                 (throw (ex-info \"program bug\" {:case :bad}))
+                                                 {:reply \"ok\"})))")})
+      (comm/join! room {:id :worker-b :receive-from #{:worker}
+                        :source (str imports "(sp/task (throw (ex-info \"always\" {})))")})
+      (d/post! room (d/message :host :worker "bad"))
+      (let [reply (.poll got 10 java.util.concurrent.TimeUnit/SECONDS)]
+        (is (d/handler-failure? reply))
+        (is (re-find #"program bug" (:content reply))))
+      (d/post! room (d/message :host :worker "fine"))
+      (is (= "ok" (:content (.poll got 10 java.util.concurrent.TimeUnit/SECONDS))))
+      (let [before (count (d/messages room))]
+        ;; :worker-b fails on a failure reply from :worker: logged, not answered
+        (d/post! room (d/message :worker :worker-b "Handling message failed" nil
+                                 {:failure {:kind :handler :participant :worker}}))
+        (Thread/sleep 500)
+        (is (= (inc before) (count (d/messages room))) "a failure reply is not answered"))
+      (finally (d/close-room! room)))))

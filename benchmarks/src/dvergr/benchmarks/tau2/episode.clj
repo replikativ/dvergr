@@ -110,6 +110,25 @@
                      :stack (when (instance? Throwable error) (stack-head error))})
   (end! episode :infrastructure-error))
 
+(defn- faulting
+  "Participant `p` whose handler failure outside its generation, a throw
+   from on-message or its task that is not a cancellation, ends the open
+   episode as a fault of `source` with its cause, instead of leaving the
+   episode to run into its timeout."
+  [episode source p]
+  (let [on-message (:on-message p)]
+    (assoc p :on-message
+           (fn [participant msg]
+             (spindel/task
+              (try
+                (when-let [h (on-message participant msg)]
+                  (spindel/await h))
+                (catch Throwable t
+                  (when (d/spin-cancellation? t) (throw t))
+                  (when-not (ended? episode)
+                    (host/blocking (fault! episode source t)))
+                  nil)))))))
+
 (defn- bound-exceeded!
   "End the episode when tau2's step or error bound is reached."
   [{:keys [room state limits] :as episode}]
@@ -715,13 +734,17 @@
   "Join the candidate and the customer. Returns the candidate."
   [episode agent agent-generate user]
   (let [room (:room episode)
-        candidate (case (get-in agent [:agent/metadata :conversation/harness] :dvergr)
+        harness (get-in agent [:agent/metadata :conversation/harness] :dvergr)
+        candidate (case harness
                     :dvergr (dvergr-candidate episode agent)
                     :reference (reference-candidate episode agent agent-generate))]
     (spindel/with-world (:ctx room)
-      ;; Branches attach fresh handlers bound to their own episode.
-      (d/join room (assoc (:participant candidate) :factory nil))
-      (d/join room (customer episode user)))
+      ;; Branches attach fresh handlers bound to their own episode. The
+      ;; harness's own handlers fault the episode when they throw; the dvergr
+      ;; candidate's Runs end it through `watch-candidate-runs!`.
+      (d/join room (cond->> (assoc (:participant candidate) :factory nil)
+                     (= :reference harness) (faulting episode :agent-handler)))
+      (d/join room (faulting episode :customer-handler (customer episode user))))
     candidate))
 
 (defn- conclude!

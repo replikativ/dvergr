@@ -44,7 +44,7 @@
             [dvergr.room.registry :as rreg]
             [dvergr.substrate.load :as load]))
 
-(def version 3)
+(def version 4)
 
 (def record-keys
   #{:checkpoint/version :checkpoint/run :checkpoint/control-room :checkpoint/step
@@ -78,14 +78,26 @@
                    1 record-keys
                    2 (conj record-keys :checkpoint/outputs-nudged?)
                    3 (conj record-keys :checkpoint/outputs-nudged? :checkpoint/delegation-policy)
+                   4 (conj record-keys :checkpoint/outputs-nudged? :checkpoint/delegation-policy
+                           :checkpoint/authority)
                    (invalid! "Unsupported checkpoint version" {:version v}))]
     (when-not (and (map? record) (= required (set (keys record))))
       (invalid! "Checkpoint record keys" {:keys (when (map? record) (set (keys record)))}))
-    (when (and (= v 3) (not (and (map? (:checkpoint/delegation-policy record))
-                                 (portable/data-value? (:checkpoint/delegation-policy record)))))
+    (when (and (#{3 4} v)
+               (not (or (and (= v 4) (nil? (:checkpoint/delegation-policy record)))
+                        (and (map? (:checkpoint/delegation-policy record))
+                             (portable/data-value? (:checkpoint/delegation-policy record))))))
       (invalid! "Invalid delegation policy" {}))
+    (when (= v 4)
+      (let [{:keys [capability-refs deadline-at] :as authority} (:checkpoint/authority record)]
+        (when-not (and (map? authority) (seq authority)
+                       (every? #{:capability-refs :deadline-at} (keys authority))
+                       (or (not (contains? authority :capability-refs))
+                           (and (map? capability-refs) (portable/data-value? capability-refs)))
+                       (or (not (contains? authority :deadline-at)) (integer? deadline-at)))
+          (invalid! "Invalid checkpoint authority" {}))))
     (when (or (and (= v 2) (not (true? (:checkpoint/outputs-nudged? record))))
-              (and (= v 3) (not (boolean? (:checkpoint/outputs-nudged? record)))))
+              (and (#{3 4} v) (not (boolean? (:checkpoint/outputs-nudged? record)))))
       (invalid! "Invalid output reminder state" {})))
   (let [{:checkpoint/keys [run control-room step agent task limits conversation bases id]} record]
     (when-not (and (uuid? run) (keyword? control-room) (uuid? id))
@@ -108,8 +120,12 @@
 
 (defn make-record
   "A validated checkpoint record of the gap after model step `step` (0-based)
-   of Run `run`, recorded by `control-room`."
-  [{:keys [run control-room step agent task limits conversation bases outputs-nudged? delegation-policy]}]
+   of Run `run`, recorded by `control-room`. `authority` bounds a successor
+   (`dvergr.agent.program/resume!`): `:capability-refs`, the refs of the
+   Run's host capability scope (`dvergr.agent.evaluators/offered`; absent
+   when the Run had none), and `:deadline-at`, its deadline in epoch ms."
+  [{:keys [run control-room step agent task limits conversation bases outputs-nudged? delegation-policy
+           authority]}]
   (let [record {:checkpoint/version 1
                 :checkpoint/run run
                 :checkpoint/control-room control-room
@@ -122,7 +138,11 @@
         ;; Preserve existing encodings for unrestricted runs. Older
         ;; readers must refuse a delegated resume they cannot constrain.
         record (cond
-                 delegation-policy (assoc record :checkpoint/version version
+                 (seq authority) (assoc record :checkpoint/version 4
+                                        :checkpoint/authority authority
+                                        :checkpoint/delegation-policy delegation-policy
+                                        :checkpoint/outputs-nudged? (boolean outputs-nudged?))
+                 delegation-policy (assoc record :checkpoint/version 3
                                           :checkpoint/delegation-policy delegation-policy
                                           :checkpoint/outputs-nudged? (boolean outputs-nudged?))
                  outputs-nudged? (assoc record :checkpoint/version 2 :checkpoint/outputs-nudged? true)
@@ -601,7 +621,7 @@
    Returns `{:status :written :record r}` or `{:status :skipped :reason k}`;
    throws when a pin or the write fails (the caller logs it: the Run goes on)."
   [{:keys [control-room work-world run-id step agent task limits messages tools family-quiescent?
-           text-cache outputs-nudged? delegation-policy]}]
+           text-cache outputs-nudged? delegation-policy authority]}]
   (host/refuse-in-body! "checkpoint/write!" {})
   (let [room-store (:store control-room)]
     (cond
@@ -624,7 +644,7 @@
                 {:status :skipped :reason :inexact :systems inexact}
                 (let [record (make-record {:run run-id :control-room (:id control-room) :step step
                                            :agent agent :task task :limits limits :outputs-nudged? outputs-nudged?
-                                           :delegation-policy delegation-policy
+                                           :delegation-policy delegation-policy :authority authority
                                            :conversation (capture/manifest prepared) :bases bases})
                       room-id (store/conversation-id control-room)
                       current (run-record (store/-load-run room-store room-id run-id))]

@@ -471,3 +471,32 @@
                nil
                (catch clojure.lang.ExceptionInfo e e))]
     (is (= :dvergr.agent.environment/retired-limit (:type (ex-data e))) (ex-message e))))
+
+(deftest tau2-handler-throw-is-a-fault-not-a-timeout
+  ;; The customer's handler throws outside its generation: the episode ends at
+  ;; once as a fault naming that cause, not at its timeout as `:timeout`.
+  (if-not checkout?
+    (support/skip! "tau2-handler-throw-is-a-fault-not-a-timeout: no ../tau2-bench checkout")
+    (let [dom (without-nl (t2/load-domain "retail"))
+          task (get-in dom [:tasks "0"])
+          {:keys [agent-generate user-fn-for]} (gold-pair)
+          caps (provider/capabilities dom {:user-fn (user-fn-for task)
+                                           :agent-generate agent-generate})
+          env (provider/environment-def dom "0" caps {:timeout-ms 120000})
+          room (d/make-room {:ctx (rctx/world) :id :tau2/provider-handler-throw :store (memory/make)})
+          started (System/nanoTime)]
+      (try
+        (with-redefs-fn {#'episode/bound-exceeded! (fn [& _] (throw (ex-info "handler bug" {:where :customer})))}
+          #(spindel/with-world (:ctx room)
+             (let [result @(evaluation/evaluate room (team) :gold env (:evaluator caps)
+                                                {:world-setup (:world-setup caps)
+                                                 :protocol (:protocol caps)})
+                   attempt (first (attempts/attempts room {:limit 10}))
+                   evidence (:attempt/evidence attempt)]
+               (is (< (/ (- (System/nanoTime) started) 1e9) 60) "not at the episode's timeout")
+               (is (= :infrastructure-error (get-in evidence [:result :termination])) (pr-str (:result evidence)))
+               (is (re-find #"customer-handler.*handler bug" (str (get-in evidence [:failure :message])))
+                   "the fault names its source and cause")
+               (is (not (experiment/verdict? attempt)))
+               (is (some? result)))))
+        (finally (d/close-room! room))))))

@@ -141,5 +141,7 @@
         primary (gen/sync-handle w (constantly {::gen/error "retry"}))
         h (gen/fallback-handle w primary (fn [_] (throw (ex-info "failed recovery" {}))))]
     (try
-      (is (= {::gen/error "failed recovery"} (await-ctx w (:done h))))
+      (is (= {::gen/error "failed recovery" ::gen/class "clojure.lang.ExceptionInfo"}
+             (await-ctx w (:done h)))
+          "the error result keeps the exception's class")
       (finally (spindel/release-world! w)))))

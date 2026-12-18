@@ -207,32 +207,56 @@
             0
             @room-agent-ctxs)))
 
+(defn- addressed-to?
+  "True when message `m` is from or to `agent-id`, a broadcast (`:to nil`
+   without recipients) or a multicast naming it."
+  [agent-id m]
+  (or (= agent-id (:from m))
+      (= agent-id (:to m))
+      (and (nil? (:to m))
+           (let [recipients (get-in m [:metadata :dvergr/recipients])]
+             (or (empty? recipients) (contains? (set recipients) agent-id))))))
+
 (defn- hydration-messages!
   "Complete all fallible durable hydration before allocating live signals.
 
-   Attention baseline writes are deterministic/idempotent, so an interrupted
-   attempt can retry. The returned messages are pure data ready to project into
-   a newly constructed ChatContext without further store access."
+   The context holds the agent's own messages, its Run triggers and the
+   messages an attention decision included. A room whose store records no
+   attention keeps the messages addressed to the agent (`addressed-to?`).
+   Neither admits a message addressed to another participant, such as
+   another Run's `:_runs` trigger.
+
+   An agent with Runs in the room but no attention fact predates attention
+   support: it gets a one-time baseline, an include admission for each
+   message in the window addressed to it. The baseline writes are
+   deterministic and idempotent, so an interrupted attempt can retry. The
+   returned messages are pure data ready to project into a newly constructed
+   ChatContext without further store access."
   [room agent-id limit]
   (let [messages (d/messages room {:limit (or limit 100)})
         attention-store? (satisfies? rstore/PAttentionStore (:store room))
         conversation-id (d/conversation-id room)
+        list-facts #(rstore/-list-attention (:store room) conversation-id
+                                            {:participant agent-id :limit 1000})
+        agent-runs (run/runs room {:actor agent-id :limit 1000})
+        trigger-ids (into #{} (map :run/trigger) agent-runs)
+        prior-facts (when attention-store? (list-facts))
         baseline-message-id
         (rstore/attention-id conversation-id agent-id nil nil
                              :legacy-baseline-message)
         baseline-marker-id
         (rstore/attention-id conversation-id agent-id baseline-message-id
                              nil :legacy-baseline-complete)
-        baseline-complete?
-        (and attention-store?
-             (seq (rstore/-list-attention (:store room)
-                                          conversation-id
-                                          {:id baseline-marker-id})))
-        ;; Upgrade cutover: pre-attention rooms already have Runs but no
-        ;; participant projection. Materialize their exact provider baseline
-        ;; before any new policy decision can make the projection non-empty.
-        _ (when (and attention-store? (not baseline-complete?))
-            (doseq [m messages :when (conversational? m)]
+        ;; Upgrade cutover: a room from before attention support already has
+        ;; this agent's Runs but no participant projection. Admit what was
+        ;; addressed to the agent before any new policy decision can make the
+        ;; projection non-empty.
+        ;; Only baseline facts so far: an interrupted cutover completes.
+        pre-attention? (and (seq agent-runs)
+                            (every? #(= :migration/provider-baseline (:attention/reason %)) prior-facts)
+                            (not-any? #(= baseline-marker-id (:attention/id %)) prior-facts))
+        _ (when (and attention-store? pre-attention?)
+            (doseq [m messages :when (and (conversational? m) (addressed-to? agent-id m))]
               (let [decision-id
                     (rstore/attention-id conversation-id agent-id (:id m) nil
                                          :legacy-baseline-decision)
@@ -270,12 +294,7 @@
               :attention/status :baseline-complete
               :attention/reason :migration/provider-baseline
               :attention/created-at (java.util.Date.)}))
-        attention-facts
-        (if attention-store?
-          (rstore/-list-attention (:store room)
-                                  conversation-id
-                                  {:participant agent-id :limit 1000})
-          [])
+        attention-facts (if attention-store? (list-facts) [])
         ;; Admission is monotone: once a fact entered provider context (most
         ;; notably when queued work becomes a Run trigger), a later observation
         ;; cannot silently erase it. Deliberate forgetting is compaction policy.
@@ -284,18 +303,13 @@
               (keep #(when (and (= :applied (:attention/status %))
                                 (= :include (:attention/memory %)))
                        (:attention/message-id %)))
-              attention-facts)
-        agent-runs (run/runs room {:actor agent-id :limit 1000})
-        trigger-ids (into #{} (map :run/trigger) agent-runs)
-        ;; Ephemeral/custom stores without the projection retain historical
-        ;; full-transcript behavior for compatibility.
-        legacy-history? (not attention-store?)]
+              attention-facts)]
     (into []
           (filter #(and (conversational? %)
                         (or (= agent-id (:from %))
                             (contains? included-message-ids (:id %))
                             (contains? trigger-ids (:id %))
-                            legacy-history?)))
+                            (and (not attention-store?) (addressed-to? agent-id %)))))
           messages)))
 
 (defn- retain-entry-cleanup! [room key entry cleanups release!]

@@ -116,6 +116,7 @@
         attachment   (:attachment metadata)
         provenance   (:provenance metadata)
         object       (:object metadata)
+        failure      (:failure metadata)
         blob-id      (:blob-id attachment)
         role         (store/infer-role msg)
         source-user  (or (:source-user metadata)
@@ -156,6 +157,14 @@
       (:source provenance) (assoc :message/provenance-source (:source provenance))
       (:kind object) (assoc :message/object-kind (:kind object))
       (:id object) (assoc :message/object-id (:id object))
+      (:kind failure) (assoc :message/failure-kind (:kind failure))
+      (:participant failure) (assoc :message/failure-participant (:participant failure))
+      (:input failure) (assoc :message/failure-input (:input failure))
+      (:message failure) (assoc :message/failure-message (:message failure))
+      (:class failure) (assoc :message/failure-class (:class failure))
+      (some? (:data failure)) (assoc :message/failure-data
+                                     (binding [*print-length* nil *print-level* nil]
+                                       (pr-str (:data failure))))
       (:notification/type metadata)
       (assoc :message/notification-type (:notification/type metadata))
       (:notification/agent metadata)
@@ -411,6 +420,8 @@
     :message/provenance-mode
     :message/provenance-source
     :message/object-kind :message/object-id
+    :message/failure-kind :message/failure-participant :message/failure-input
+    :message/failure-message :message/failure-class :message/failure-data
     :message/notification-type
     :message/notification-agent
     :message/notification-task
@@ -1432,6 +1443,19 @@
                                  (assoc :kind (:message/object-kind m))
                                  (:message/object-id m)
                                  (assoc :id (:message/object-id m)))
+                        failure (cond-> {}
+                                  (:message/failure-kind m)
+                                  (assoc :kind (:message/failure-kind m))
+                                  (:message/failure-participant m)
+                                  (assoc :participant (:message/failure-participant m))
+                                  (:message/failure-input m)
+                                  (assoc :input (:message/failure-input m))
+                                  (:message/failure-message m)
+                                  (assoc :message (:message/failure-message m))
+                                  (:message/failure-class m)
+                                  (assoc :class (:message/failure-class m))
+                                  (:message/failure-data m)
+                                  (assoc :data (edn/read-string (:message/failure-data m))))
                         metadata (cond-> {:role (:message/role m)}
                                    (:message/source-user m)
                                    (assoc :source-user (:message/source-user m))
@@ -1448,6 +1472,7 @@
                                    (seq attachment) (assoc :attachment attachment)
                                    (seq provenance) (assoc :provenance provenance)
                                    (seq object) (assoc :object object)
+                                   (seq failure) (assoc :failure failure)
                                    (:message/metadata-kind m)
                                    (assoc :kind (:message/metadata-kind m))
                                    (:message/context-from m)

@@ -112,6 +112,16 @@ on record, never delivered).
 **M11 Asks.** An ask takes its reply position before posting; race/quorum losers lose demand and
 asks they created are cancelled.
 
+**M12 Handler failures.** Every request answers its caller with a value or an error. A handler that
+fails, also by throwing from `on-message` before it returns its task, is logged with the message
+id, the sender, the participant, the error's ex-data and the error itself; the participant handles
+its next message. An ask waiting on the failed handler fails with the handler's error, and so do
+`fan-out`, `race`, `quorum` and `pipeline` built on it. A joined room program answers its sender
+with a failure reply (`dvergr.discourse/handler-failure`: `:metadata {:failure {:kind :handler
+:input id ...}}`); an ask receiving one fails with `::handler-failed`. A failure reply is not
+answered with another one, and an LLM participant admits it into its context without starting a
+turn.
+
 ---
 
 ## 3. Room lifecycle
@@ -191,7 +201,8 @@ identity, never by re-running a callback.
 transaction admits the successor and moves the checkpoint onto it; each Run has at most one committed
 successor. Nothing is reserved or withdrawn. The old wallet sealed at its end; the successor is an
 ordinary allocation from the same grant source, by default asking for the sealed return
-(`doc/runs.md`, "Resuming a Run").
+(`doc/runs.md`, "Resuming a Run"). A successor's authority is at most its predecessor's: no
+wider host capability scope, no later deadline.
 
 **J1 Jobs.** A job is a durable Run plus a process-local owner; finishing order and the two
 append-only acknowledgement witnesses of `doc/jobs-lifecycle.md` hold; recovery is a host

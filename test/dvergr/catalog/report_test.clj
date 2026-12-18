@@ -175,3 +175,17 @@
             c (first (:comparisons (report/paired result)))]
         (is (= [2 0 1] ((juxt :cases :excluded-cases :excluded-cells) c)))
         (is (str/includes? (report/markdown {:title "t" :result result}) "a / b: 1 cell without a counterpart"))))))
+
+(deftest report-counts-crashes-against-the-candidate
+  (let [entries (vec (concat (cell-entries :a "1111") (cell-entries :b "1110")))
+        ok #(hash-map :attempt/id % :attempt/status :completed)
+        crash #(hash-map :attempt/id % :attempt/status :failed
+                         :attempt/metrics {:failure {:kind :program :cause "bug on hard case"}})
+        host #(hash-map :attempt/id % :attempt/status :failed
+                        :attempt/metrics {:failure {:kind :infrastructure}})
+        pair #(first (:comparisons (report/paired {:scorecard {:scorecard/entries entries} :receipts %})))
+        base (mapv ok [:a-0-0 :a-1-0 :a-2-0 :a-3-0 :b-0-0 :b-1-0 :b-2-0])]
+    (testing "a candidate program's crash is a failed case, compared like any other"
+      (is (= [4 0] ((juxt :cases :excluded-cases) (pair (conj base (crash :b-3-0)))))))
+    (testing "a host failure leaves the case out"
+      (is (= [3 1] ((juxt :cases :excluded-cases) (pair (conj base (host :b-3-0)))))))))

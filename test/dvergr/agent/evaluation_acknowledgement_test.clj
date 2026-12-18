@@ -13,9 +13,11 @@
             [datahike.gc :as gc]
             [dvergr.agent.environment :as environment]
             [dvergr.agent.evaluation :as evaluation]
+            [dvergr.agent.experiment :as experiment]
             [dvergr.agent.grounds :as grounds]
             [dvergr.agent.program :as program]
             [dvergr.agent.roster :as roster]
+            [dvergr.agent.sci-program :as sci-program]
             [dvergr.agent.run :as run]
             [dvergr.agent.trajectory :as trajectory]
             [dvergr.agent.world :as world]
@@ -724,3 +726,67 @@
            (grounds/attempt-effects room {:attempt/receipt {:attempt/metrics {}}})))
     (is (= [] (:receipts (grounds/attempt-effects room {:attempt/receipt
                                                         {:attempt/metrics {:effects {:count 0 :retained 0}}}}))))))
+
+(defn- sci [body]
+  {:kind :sci :source (str "(ns example.program)\n" body)
+   :entrypoint 'example.program/main :args [] :timeout-ms 4000})
+
+(deftest candidate-program-exception-is-a-verdict
+  (doseq [[label body data]
+          [["its code throws" "(defn main [task] (throw (ex-info \"bug on hard case\" {:case 7})))" {:case 7}]
+           ["it returns a malformed result" "(defn main [task] (atom 1))" nil]]]
+    (testing (str "a candidate program whose " label " is scored at reward 0")
+      (let [room (test-room "ack-program-failure")
+            r (evaluate! room (team (sci body)) (definition :test/program-failure {}) (evaluator (atom 0)) {})
+            receipt (get-in r [:value :attempt-receipt])
+            failure (get-in receipt [:attempt/metrics :failure])]
+        (is (= :failed (:attempt/status receipt)) (some-> (:error r) ex-message))
+        (is (= 0.0 (:attempt/reward receipt)))
+        (is (= :program (:kind failure)))
+        (is (string? (:cause failure)))
+        (is (string? (:class failure)))
+        (when data (is (= data (:data failure))))
+        (is (experiment/verdict? (get-in r [:value :attempt]))))))
+  (testing "a host failure while the program runs stays a fault"
+    (let [room (test-room "ack-program-host-failure")
+          r (with-redefs [sci-program/execute! (fn [& _] (throw (java.io.IOException. "store unavailable")))]
+              (evaluate! room (team (sci "(defn main [task] task)")) (definition :test/host-failure {})
+                         (evaluator (atom 0)) {}))
+          receipt (get-in r [:value :attempt-receipt])]
+      (is (nil? (get-in receipt [:attempt/metrics :failure])))
+      (is (not (experiment/verdict? (get-in r [:value :attempt])))))))
+
+(deftest silent-participant-failure-is-a-fault-with-its-cause
+  (doseq [[label attribute? verdict?] [["a participant's handler failure is a fault" false false]
+                                       ["one the protocol attributes to its candidate is a verdict" true true]]]
+    (testing label
+      (let [room (test-room "ack-handler-failure")
+            started (System/nanoTime)
+            protocol (evaluation/make-protocol
+                      {:id :test/asks-a-failing-handler
+                       :run (fn [{work :room}]
+                              (let [p (d/join work (d/participant
+                                                    {:id :worker
+                                                     :on-message (fn [_ _] (spindel/task (throw (ex-info "handler bug" {:step 3}))))}))]
+                                (try
+                                  (spindel/with-world (:ctx work)
+                                    (spindel/value (d/ask work :worker {:content "work"}) 20000 ::no-answer))
+                                  (catch Exception e
+                                    (throw (if attribute?
+                                             (ex-info "The candidate's handler failed"
+                                                      {:failure (assoc (d/failure-data :worker {:id (random-uuid)} e) :kind :program)}
+                                                      e)
+                                             e)))
+                                  (finally (d/leave work :worker (:participant/incarnation p))))))})
+            env (definition :test/handler-failure
+                  {:world {:settlement :discard :protocol (evaluation/protocol-ref protocol)}
+                   :limits {:timeout-ms 30000 :cancel-timeout-ms 1000}})
+            r (evaluate! room (team {:kind :echo}) env (evaluator (atom 0)) {:protocol protocol})
+            receipt (get-in r [:value :attempt-receipt])]
+        (is (< (/ (- (System/nanoTime) started) 1e9) 15) "promptly, not at a deadline")
+        (is (= :failed (:attempt/status receipt)) (some-> (:error r) ex-message))
+        (is (= verdict? (experiment/verdict? (get-in r [:value :attempt]))))
+        (if attribute?
+          (is (= :program (get-in receipt [:attempt/metrics :failure :kind])))
+          (is (re-find #"handler bug" (str (:run/error (run/run room (get-in r [:value :run/id])))))
+              "the Run names the handler's failure"))))))

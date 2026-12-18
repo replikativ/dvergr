@@ -29,9 +29,13 @@
 (defn open!
   "Open passively. Supply :source, :grant, optional :preference, :initial,
    :revision and :timeout-ms. With :storage {:conn conn :workflow uuid}
-   and :revision, reopen the last committed checkpoint under a new claim."
+   and :revision, reopen the last committed checkpoint under a new claim.
+   The journal holds committed state, not configuration: a stored resident
+   requires an explicit :preference (nil allowed), the value the supervisor
+   last set with `prefer!`, and takes its :timeout-ms from the opener."
   [{:keys [storage source revision grant initial] :as opts}]
   (host/refuse-in-body! "Open resident" {})
+  (require! (or (nil? storage) (contains? opts :preference)) ::preference-required)
   (let [opts (configuration! opts)
         store (when storage
                 (journal/open! (merge storage (select-keys grant [:room :actor])
@@ -157,10 +161,20 @@
                            (doseq [id (keys (.getWatches ^clojure.lang.IRef view))] (remove-watch view id))
                            (when-let [db @store] (journal/close! db)))))
 
+(def ^:private inherited
+  "Configuration a successor keeps unless its opts name the key (nil
+   included): the live preference, the result wait and the result check."
+  [:preference :timeout-ms :validate-result!])
+
+(defn- successor-config [config opts]
+  (merge (select-keys config inherited) opts))
+
 (defn replace!
   "Wait for a safe boundary and compare the supervisor's expected revision.
    Join the old task before migrating to reviewed source. The new grant is
-   mandatory, even for the same actor. Activation is lazy."
+   mandatory, even for the same actor. The successor keeps the current
+   :preference, :timeout-ms and :validate-result! unless opts name them
+   (an explicit nil resets). Activation is lazy."
   [{:keys [owner view store config] :as resident} expected
    {:keys [source grant revision migrate] :or {migrate identity} :as opts}]
   (host/refuse-in-body! "Replace resident" {})
@@ -172,8 +186,8 @@
                         (select-keys (:grant @config) identity-keys))) ::stale)
       (require! (nil? (:pending old)) ::pending)
       (let [state (portable! (migrate (:state old)))
-            next-config (configuration! (assoc (dissoc opts :migrate) :initial state
-                                               :validate-result! (:validate-result! @config)))]
+            next-config (configuration! (assoc (successor-config @config (dissoc opts :migrate))
+                                               :initial state))]
         (delivery/retire! owner)
         (locking (:state owner)
           (delivery/ensure-open! owner)
@@ -186,14 +200,18 @@
 
 (defn fork!
   "Branch at an acknowledged gap. The child gets portable state, a fresh
-   SCI world and only the grant supplied here. Durable children require
-   their own :workflow UUID and share the parent's authoritative writer."
-  [{:keys [owner view store config]} {:keys [grant workflow preference]}]
+   SCI world and only the grant supplied here. It keeps the parent's
+   source, revision, current :preference, :timeout-ms and :validate-result!
+   unless opts name :preference or :timeout-ms (an explicit nil resets).
+   Durable children require their own :workflow UUID and share the
+   parent's authoritative writer."
+  [{:keys [owner view store config]} {:keys [grant workflow] :as fork-opts}]
   (host/refuse-in-body! "Fork resident" {})
   (delivery/with-delivery owner
     (let [parent @view
-          opts (configuration! (assoc (select-keys @config [:source :revision :timeout-ms :validate-result!])
-                                      :grant grant :initial (:state parent) :preference preference))]
+          opts (configuration! (merge (select-keys @config [:source :revision])
+                                      (successor-config @config (select-keys fork-opts [:preference :timeout-ms]))
+                                      {:grant grant :initial (:state parent)}))]
       (require! (nil? (:pending parent)) ::pending)
       (if-let [db @store]
         (let [child (journal/fork! db (assoc (select-keys grant [:room :actor]) :workflow workflow))]

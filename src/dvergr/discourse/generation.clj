@@ -36,6 +36,13 @@
   [v]
   (and (map? v) (contains? v ::error)))
 
+(defn error-result
+  "The error result for exception `t`: `::error` its message, `::class` its
+   class name and `::data` its ex-data."
+  [t]
+  (cond-> {::error (.getMessage ^Throwable t) ::class (.getName (class t))}
+    (seq (ex-data t)) (assoc ::data (ex-data t))))
+
 ;; ============================================================================
 ;; Adapters
 ;; ============================================================================
@@ -53,8 +60,8 @@
        (spindel/deliver! done
                          (try (f)
                               (catch Throwable t
-                                (log/error ::sync-handle-error {:err (.getMessage t)})
-                                {::error (.getMessage t)})))))
+                                (log/error ::sync-handle-error "Generation failed" {:error t})
+                                (error-result t))))))
     (->GenerationHandle nil nil done (constantly nil))))
 
 (defn future-handle
@@ -80,8 +87,8 @@
                (spindel/deliver! done (host/stall-bounded (f)))
                (catch Throwable t
                  (when-not (spindel/cancelled? t)
-                   (log/warn ::future-handle-error {:err (.getMessage t)})
-                   (spindel/deliver! done {::error (.getMessage t)}))
+                   (log/warn ::future-handle-error "Generation failed" {:error t})
+                   (spindel/deliver! done (error-result t)))
                  (throw t)))))]
     ;; a cancelled call (also one cancelled before it started) delivers an
     ;; error once it has joined
@@ -122,8 +129,8 @@
                     acc)))
                (catch Throwable t
                  (when-not (spindel/cancelled? t)
-                   (log/warn ::streaming-handle-error {:err (.getMessage t)})
-                   (spindel/deliver! done {::error (.getMessage t)}))
+                   (log/warn ::streaming-handle-error "Generation failed" {:error t})
+                   (spindel/deliver! done (error-result t)))
                  (throw t)))))]
     (host/after-join! t #(try (spindel/deliver! done {::cancelled true}) (catch Throwable _ nil)))
     (->GenerationHandle token-source nil done
@@ -174,6 +181,6 @@
                 (and recover (error-result? v)) (recur (recover v) nil)
                 :else v)))
           (catch Throwable t
-            (if (spindel/cancelled? t) (throw t) {::error (.getMessage t)}))))))
+            (if (spindel/cancelled? t) (throw t) (error-result t)))))))
     (->GenerationHandle nil nil done
                         (fn [] (spindel/deliver! stop cancelled) nil))))

@@ -433,3 +433,50 @@
           (reset! provider :codex-subscription)
           (is (= :completed (:run/status (await-handle room (resume)))))))
       (finally (d/close-room! room)))))
+
+(deftest resume-preserves-experiment-capability-scope-and-deadline
+  (let [room (durable-room :resume-authority)]
+    (try
+      (let [deadline-nanos (+ (System/nanoTime) (* 600 1000000000))
+            first-run
+            (with-redefs [providers/ensure-initialized! (constantly nil)
+                          chat-agent/run-agent-turn!
+                          (fn [chat-ctx opts]
+                            (if (zero? (:turn-number opts))
+                              (tool-step! chat-ctx 0)
+                              (throw (ex-info "the process stopped" {}))))]
+              (let [h (in-world room #(program/hire-prepared-in! room room team :worker {:task "calculate"} nil nil
+                                                                 {:experiment-capabilities {}
+                                                                  :deadline-nanos deadline-nanos}))]
+                (is (= :failed (:run/status (await-handle room h))))
+                (program/run-id h)))
+            {:keys [capability-refs deadline-at]} (:checkpoint/authority (checkpoint/run-record (run/run room first-run)))
+            resume-with #(in-world room (fn [] (program/resume! room room first-run %)))]
+        (testing "the checkpoint records the scope's refs and the deadline"
+          (is (= {:evaluators #{} :world-setups #{}} capability-refs))
+          (is (< (Math/abs (- deadline-at (+ (System/currentTimeMillis) 600000))) 5000)))
+        (testing "a successor without a scope, or with a wider one, is refused before its claim"
+          (is (= ::program/capabilities-required (error-type #(resume-with {}))))
+          (is (= ::program/capabilities-widened
+                 (error-type #(resume-with {:experiment-capabilities {:evaluators {{:id :test/judge} :judge}}}))))
+          (is (nil? (:run/resumed-by (run/run room first-run)))))
+        (testing "the same empty scope resumes, under the predecessor's deadline"
+          (let [hosted (atom nil)
+                original @#'program/hire-prepared-in!]
+            (with-redefs-fn {#'program/hire-prepared-in!
+                             (fn [& args] (reset! hosted (last args)) (apply original args))
+                             #'providers/ensure-initialized! (constantly nil)
+                             #'chat-agent/run-agent-turn! (fn [ctx _] (answer! ctx))}
+              (fn []
+                (let [result (await-handle room (resume-with {:experiment-capabilities {}
+                                                              :deadline-nanos (+ deadline-nanos (* 3600 1000000000))}))]
+                  (is (= :completed (:run/status result)))
+                  (is (= {} (:experiment-capabilities @hosted)))
+                  (is (<= (:deadline-nanos @hosted) (+ deadline-nanos 5000000000))
+                      "a later deadline from the caller does not widen the predecessor's")))))))
+      (finally (d/close-room! room))))
+  (testing "a recorded deadline that passed refuses the resume"
+    (is (= ::program/deadline-passed
+           (error-type #(#'program/successor-authority (random-uuid) {:deadline-at (- (System/currentTimeMillis) 1000)} {})))))
+  (testing "an unscoped predecessor without a deadline leaves the caller's options"
+    (is (= {:deadline-nanos 7} (#'program/successor-authority (random-uuid) nil {:deadline-nanos 7})))))
