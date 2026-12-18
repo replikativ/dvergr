@@ -376,7 +376,8 @@ Var, volatile and namespace it ever registered, with its value, for as long as
 it lives; each fork copies them. So the setup registers no new Var per Run
 (host libraries such as malli are mirrored once, as built-in Vars every
 interpreter shares; namespaces of plain functions are installed with
-`sci/add-namespace!`, never `sci/merge-opts`, which also re-creates
+`sci/add-namespace!`, never `sci/merge-opts`, which re-initialises the
+environment and, up to SCI 0.15.60-replikativ.3, re-creates
 `clojure.core/global-hierarchy` and `*loaded-libs*`), and nothing it installs
 holds the Run's context or its Room: the session after a Run keeps no earlier
 Run. In a storeless Room the Run's work database (its Run trace database,
