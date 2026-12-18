@@ -1,7 +1,8 @@
 (ns dvergr.system.forks
   "What a `:ctx` fork owes beyond its layer settlement (port step 5c-2):
 
-   - **Durable fork rows (F6a).** One system-db row per fork
+   - **Durable fork rows (F6a).** One system-db row per fork that holds
+     something durable: store locators, a plan or done set, or a wallet
      (`dvergr.system.db/write-fork-row!`), written through the layer's
      `:journal` at creation and at every change of status, plan, done set and
      branches: parent room, the durable room its stores belong to, the
@@ -63,15 +64,20 @@
 (defn journal!
   "The layer's `:journal` hook of a fork room: the fork's row from its
    descriptor (`org.replikativ.spindel.yggdrasil/describe` + `:event`). A
-   throw fails the step the layer journals (durability first)."
+   throw fails the step the layer journals (durability first). A fork that
+   holds nothing a crash would leave behind (no store locators, no plan, no
+   done set, no wallet row) has no row: boot cleanup would find nothing to
+   settle, and a memory room's forks are the common case."
   [descriptor]
   (let [{:keys [room-id parent-id origin-slug]} (:meta descriptor)]
-    (sdb/write-fork-row! (:fork/id descriptor)
-                         (cond-> {:room room-id :parent-room parent-id :origin-slug origin-slug
-                                  :status (if (= :abandoned (:event descriptor)) :abandoned (:status descriptor))
-                                  :locators (plain (:locators descriptor))
-                                  :plan (plain (:plan descriptor)) :done (plain (:done descriptor))}
-                           (:operation descriptor) (assoc :operation (:operation descriptor))))))
+    (when (or (seq (:locators descriptor)) (seq (:plan descriptor)) (seq (:done descriptor))
+              (sdb/fork-row (:fork/id descriptor)))
+      (sdb/write-fork-row! (:fork/id descriptor)
+                           (cond-> {:room room-id :parent-room parent-id :origin-slug origin-slug
+                                    :status (if (= :abandoned (:event descriptor)) :abandoned (:status descriptor))
+                                    :locators (plain (:locators descriptor))
+                                    :plan (plain (:plan descriptor)) :done (plain (:done descriptor))}
+                             (:operation descriptor) (assoc :operation (:operation descriptor)))))))
 
 ;; ---------------------------------------------------------------------------
 ;; Wallets
