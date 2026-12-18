@@ -485,6 +485,23 @@ Runs cannot be resumed; a new task requires a new admission. The bounded model
 steps count corrective replies too. This is not internal HTTP-request accounting
 or a dollar-spend guarantee, and it does not authorize recursive provider work.
 
+Explicit text mode is also the one Claude Code call a dispatch-governed Run
+(`dvergr.resource/model-scope`) may make: the CLI runs once with no agent
+loop, so the call is one dispatch, accounted as an HTTP dispatch is
+(`dvergr.model.provider/BoundedDirectChat`). Before the CLI starts, a bound of
+its cost is reserved: its prompt and system prompt bytes plus
+`dispatch/dispatch-overhead-tokens` and each image, and its output limit (the
+registry's `:max-output`, or a lower requested `:max-tokens`), which the CLI is
+given as `CLAUDE_CODE_MAX_OUTPUT_TOKENS`, at the prices of the model its tokens
+are worth when the Run opted into list-price charging. A call refused before
+its process starts releases the reservation; a call that returns settles the
+usage the CLI reported and returns the rest; any other outcome forfeits it. The
+CLI's usage covers its internal retries; a cost beyond the bound is debited from
+the wallet, what is left of it. Without `:execution-mode :text` a governed call
+is refused (`::claude-code/unbounded-cli-call`): the CLI's MCP agent mode takes
+up to 60 model turns in one call, and nothing pins the implicit mode's output
+limit.
+
 Explicit text execution currently requires Linux `setsid` and procfs. The CLI
 is a trusted inference executable, not an untrusted native-code sandbox. Its
 owned process session is stopped before the provider returns; unreadable process
