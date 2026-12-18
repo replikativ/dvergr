@@ -4,7 +4,7 @@
    Agents react to inbox messages directly; they don't need a task row.
    Humans and externals, however, need a persistent record of what
    was asked of them so:
-     - the dashboard can show \"pending tasks\" for a human
+     - an application can show a human their \"pending tasks\"
      - retries are possible (an :ignored task can be re-dispatched)
      - audit answers \"did var ever ask Alice to do the legal review?\"
 

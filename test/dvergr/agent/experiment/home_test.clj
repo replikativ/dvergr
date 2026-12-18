@@ -27,12 +27,12 @@
 (deftest a-home-is-opened-headless-and-closed-whatever-happens
   (let [prev (paths/home)
         dir (tmp)]
-    (testing "a headless daemon: no Telegram, web or MCP listener"
+    (testing "a headless daemon: no Telegram or MCP listener"
       (let [h (runner/open-home! dir)]
         (try
           (is (= (.getCanonicalPath (io/file dir)) (paths/home)))
           (is (identical? (:daemon h) @daemon/current-daemon))
-          (is (every? nil? (map #(get (:daemon h) %) [:telegram-ch :http-server :mcp-server :mcp-http])))
+          (is (every? nil? (map #(get (:daemon h) %) [:telegram-ch :mcp-server :mcp-http])))
           (is (not (:running (mcp/status))) "no MCP server on a fixed port")
           (testing "its rooms run no schedules"
             (ops/invoke (:daemon h) dvergr.principal/local-principal :room/create {:title "Deployed" :slug "deployed"})
