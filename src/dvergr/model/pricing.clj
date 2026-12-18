@@ -17,7 +17,7 @@
    - The band (`registry/long-context-pricing`) is chosen by the whole
      request's input, and each component is rounded once."
   (:require [dvergr.model.registry :as registry]
-            [taoensso.telemere :as tel]))
+            [replikativ.logging :as log]))
 
 (defn- count-of [usage k]
   (let [v (get usage k)]
@@ -31,15 +31,11 @@
         creation (count-of usage :cache-creation-tokens)
         writes (count-of usage :cache-write-tokens)
         _ (when (and (pos? creation) (pos? writes) (not= creation writes))
-            (tel/log! {:level :warn :id ::usage-alias-conflict
-                       :data {:cache-creation-tokens creation :cache-write-tokens writes}}
-                      "Cache writes reported under two names with two counts: the larger counts"))
+            (log/warn ::usage-alias-conflict "Cache writes reported under two names with two counts: the larger counts" {:cache-creation-tokens creation :cache-write-tokens writes}))
         output (count-of usage :output-tokens)
         reasoning (count-of usage :reasoning-output-tokens)]
     (when (> reasoning output)
-      (tel/log! {:level :warn :id ::reasoning-above-output
-                 :data {:reasoning-output-tokens reasoning :output-tokens output}}
-                "Reasoning tokens above output tokens: reported clamped"))
+      (log/warn ::reasoning-above-output "Reasoning tokens above output tokens: reported clamped" {:reasoning-output-tokens reasoning :output-tokens output}))
     {:input-tokens (count-of usage :input-tokens)
      :output-tokens output
      :cache-read-tokens (count-of usage :cache-read-tokens)

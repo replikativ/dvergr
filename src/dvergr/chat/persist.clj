@@ -12,7 +12,7 @@
    surface LOUDLY at :error and dead-letter the payload. It never throws and
    never silently drops."
   (:require [datahike.api :as d]
-            [taoensso.telemere :as log]))
+            [replikativ.logging :as log]))
 
 (def ^:private dead-letter-cap
   "Bound the in-memory dead-letter buffer so a persistent failure can't grow it
@@ -37,9 +37,7 @@
      (try
        (attempt)
        (catch Throwable t1
-         (log/log! {:level :warn :id :persist/retry
-                    :data {:op op :room-id room-id :msg-id msg-id :error (.getMessage t1)}}
-                   "message persist failed — retrying once")
+         (log/warn :persist/retry "message persist failed — retrying once" {:op op :room-id room-id :msg-id msg-id :error (.getMessage t1)})
          (try
            (attempt)
            (catch Throwable t2
@@ -48,11 +46,9 @@
                                              (conj dl {:ctx ctx
                                                        :error (.getMessage t2)
                                                        :tx-data tx-data})))))
-             (log/log! {:level :error :id :persist/dead-letter
-                        :data {:op op :room-id room-id :msg-id msg-id
-                               :error (.getMessage t2)
-                               :dead-letter-count (count @dead-letters)}}
-                       "message persist failed twice — DEAD-LETTERED (message not durable)")
+             (log/error :persist/dead-letter "message persist failed twice — DEAD-LETTERED (message not durable)" {:op op :room-id room-id :msg-id msg-id
+                                                                                                                   :error (.getMessage t2)
+                                                                                                                   :dead-letter-count (count @dead-letters)})
              false)))))))
 
 (defn persist-tx!

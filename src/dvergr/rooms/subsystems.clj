@@ -15,7 +15,7 @@
             [dvergr.rooms.messages]     ; installs the ::eager-signal / ::drop-room hooks
             [dvergr.rooms.facts]        ; installs the ::facts hooks
             [dvergr.drive.integration :as drive-integration]
-            [taoensso.telemere :as tel]))
+            [replikativ.logging :as log]))
 
 (defn start-room-subsystems!
   "Bring up per-room subsystems once (idempotent). Room subsystems (scheduler,
@@ -24,4 +24,4 @@
    the host config (`:blob-store` optional)."
   [config]
   (drive-integration/install! config)
-  (tel/log! {:id ::room-subsystems-started} "Room subsystems started (drive)"))
+  (log/info ::room-subsystems-started "Room subsystems started (drive)"))

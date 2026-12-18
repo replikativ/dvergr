@@ -65,7 +65,7 @@
             [dvergr.principal :as principal]
             [dvergr.runtime.host-lifetime :as host-lifetime]
             [org.replikativ.spindel.core :as spindel]
-            [taoensso.telemere :as tel]
+            [replikativ.logging :as log]
             [dvergr.scheduler.core :as scheduler]
             [dvergr.substrate.load :as load]))
 
@@ -108,8 +108,7 @@
                 (when undo
                   (try (undo)
                        (catch Exception u
-                         (tel/log! {:level :error :id ::undo-failed
-                                    :data {:resource resource :error (ex-message u)}}))))
+                         (log/error ::undo-failed {:resource resource :error (ex-message u)}))))
                 (op-error! (str (if undo "Not created: " (str "Created " (pr-str resource) ", but "))
                                 "the host could not grant " (pr-str resource) " to its creator: " (ex-message e)
                                 (when-not undo "; the same call again grants it"))
@@ -1727,9 +1726,7 @@
                                   :settled (fn [_ _]
                                              (let [{:keys [ok? error]} (rooms/archive-room! r)]
                                                (when-not ok?
-                                                 (tel/log! {:level :warn :id ::fixture-room-not-archived
-                                                            :data {:room (id->str (:id r)) :error error}}
-                                                           "A benchmark's fixture room could not be archived")
+                                                 (log/warn ::fixture-room-not-archived "A benchmark's fixture room could not be archived" {:room (id->str (:id r)) :error error})
                                                  (throw (ex-info "Benchmark fixture retirement was not acknowledged"
                                                                  {:type ::fixture-retirement-unconfirmed
                                                                   :room (:id r) :error error}))))))

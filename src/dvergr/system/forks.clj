@@ -32,7 +32,7 @@
             [dvergr.system.db :as sdb]
             [kontor.resource.identity :as kontor]
             [org.replikativ.spindel.core :as spindel]
-            [taoensso.telemere :as tel]
+            [replikativ.logging :as log]
             [yggdrasil.protocols :as yp]
             [dvergr.substrate.load :as load]
             [dvergr.substrate.systems :as systems])
@@ -263,9 +263,7 @@
          (sdb/write-fork-row! fork-id {:status :cleaned})
          (conj cleaned fork-id)
          (catch Throwable t
-           (tel/log! {:level :warn :id ::fork-row-cleanup-failed
-                      :data {:fork/id fork-id :error (ex-message t)}}
-                     "A fork row's boot cleanup failed: it stays for the next boot")
+           (log/warn ::fork-row-cleanup-failed "A fork row's boot cleanup failed: it stays for the next boot" {:fork/id fork-id :error (ex-message t)})
            cleaned))))
    []
    (sdb/open-fork-rows)))

@@ -9,7 +9,7 @@
   (:require [dvergr.resource :as resource]
             [dvergr.resource.lifecycle :as lifecycle]
             [dvergr.room.store :as store]
-            [taoensso.telemere :as tel]))
+            [replikativ.logging :as log]))
 
 (defn ensure-ledger-recovered!
   "The admission of durable Room `room` on its ledger (`lifecycle/admit!`):
@@ -26,20 +26,14 @@
         (let [plan (atom nil)
               log-plan! (fn [summary]
                           (reset! plan summary)
-                          (tel/log! {:level :info :id ::recovery-plan
-                                     :data (assoc summary :room-id (:id room) :ledger ledger)}
-                                    "Ledger recovery: the plan, before anything is written"))
+                          (log/info ::recovery-plan "Ledger recovery: the plan, before anything is written" (assoc summary :room-id (:id room) :ledger ledger)))
               summary (try
                         (store/-recover-ledger! (:store room) {:default-root root :log-plan! log-plan!})
                         (catch Throwable t
                           (lifecycle/recovery-failed! ledger)
-                          (tel/log! {:level :error :id ::ledger-recovery-failed
-                                     :data {:room-id (:id room) :ledger ledger :plan @plan
-                                            :error (ex-message t)}}
-                                    "Ledger recovery failed: the Room is not admitted")
+                          (log/error ::ledger-recovery-failed "Ledger recovery failed: the Room is not admitted" {:room-id (:id room) :ledger ledger :plan @plan
+                                                                                                                  :error (ex-message t)})
                           (throw (ex-info "Ledger recovery failed" {:type ::recovery-failed
                                                                     :room-id (:id room)} t))))]
           (lifecycle/recovered! ledger)
-          (tel/log! {:level :info :id ::ledger-recovered
-                     :data (assoc summary :room-id (:id room) :ledger ledger)}
-                    "Ledger recovered"))))))
+          (log/info ::ledger-recovered "Ledger recovered" (assoc summary :room-id (:id room) :ledger ledger)))))))

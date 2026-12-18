@@ -14,7 +14,7 @@
 
    Provider clients (`dvergr.model.*`) call these and load no engine; the
    engine half (`dvergr.runtime.host`) runs the work that binds them."
-  (:require [taoensso.telemere :as tel]))
+  (:require [replikativ.logging :as log]))
 
 ;; ---------------------------------------------------------------------------
 ;; Cancel hooks
@@ -60,8 +60,7 @@
   [h]
   (try (h) nil
        (catch Throwable t
-         (tel/log! {:level :warn :id ::cancel-hook-failed :data {:error (ex-message t)}}
-                   "A cancel hook failed; the remaining hooks still run")
+         (log/warn ::cancel-hook-failed "A cancel hook failed; the remaining hooks still run" {:error (ex-message t)})
          t)))
 
 (defn cancel!

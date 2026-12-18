@@ -24,7 +24,7 @@
             [jsonista.core :as json]
             [clojure.java.shell :as shell]
             [clojure.string :as str]
-            [taoensso.telemere :as tel]
+            [replikativ.logging :as log]
             [dvergr.substrate.load :as load])
   (:import [java.nio.file Files Path]
            [java.nio.file.attribute FileAttribute PosixFilePermissions]))
@@ -114,7 +114,7 @@
                                   :status (or (:status (ex-data e)) :error)
                                   :message (provider-errors/sanitize-message (or (.getMessage e) (str (class e))))}}))]
         (if-let [failure (:failure result)]
-          (do (tel/log! {:level :warn :id ::backend-failed :data failure})
+          (do (log/warn ::backend-failed nil failure)
               (recur remaining (conj attempts failure) silence?))
           (let [text (:text result)]
             (if (str/blank? text)
@@ -160,8 +160,7 @@
     (try
       (delete-chunk-path! path)
       (catch Exception e
-        (tel/log! {:level :warn :id ::cleanup-failed
-                   :data {:path (str path) :message (provider-errors/sanitize-message (.getMessage e))}})))))
+        (log/warn ::cleanup-failed {:path (str path) :message (provider-errors/sanitize-message (.getMessage e))})))))
 
 (defn- transcribe-chunks [bytes _ext {:keys [max-bytes seconds]}]
   (when-not (and (integer? max-bytes) (<= 46 max-bytes Integer/MAX_VALUE)

@@ -38,7 +38,7 @@
             [geschichte.workspace :as gworkspace]
             [hasch.core :as hasch]
             [org.replikativ.spindel.yggdrasil :as ygg]
-            [taoensso.telemere :as tel]
+            [replikativ.logging :as log]
             [yggdrasil.adapters.git :as git-adapter]
             [yggdrasil.protocols :as yp]
             [dvergr.room.registry :as rreg]
@@ -428,15 +428,11 @@
           (map (fn [[sid base h]]
                  [sid (try (boolean (unpin! h base pin))
                            (catch Throwable t
-                             (tel/log! {:level :warn :id ::pin-not-deleted
-                                        :data {:pin pin :sid sid :error (ex-message t)}}
-                                       "A superseded checkpoint pin was not deleted; the sweep removes it")
+                             (log/warn ::pin-not-deleted "A superseded checkpoint pin was not deleted; the sweep removes it" {:pin pin :sid sid :error (ex-message t)})
                              false))]))
           (try (pin-targets durable (:checkpoint/bases record))
                (catch Throwable t
-                 (tel/log! {:level :warn :id ::pin-not-deleted
-                            :data {:pin pin :error (ex-message t)}}
-                           "Superseded checkpoint pins were not deleted; the sweep removes them")
+                 (log/warn ::pin-not-deleted "Superseded checkpoint pins were not deleted; the sweep removes them" {:pin pin :error (ex-message t)})
                  [])))))
 
 ;; ---------------------------------------------------------------------------
@@ -454,8 +450,7 @@
     (when (and st (satisfies? store/PRunCheckpointStore st))
       (try (store/-checkpoint-inventory st (store/conversation-id room))
            (catch Throwable t
-             (tel/log! {:level :warn :id ::inventory-failed :data {:room room-id :error (ex-message t)}}
-                       "A Room's checkpoint inventory could not be read; its pins are kept")
+             (log/warn ::inventory-failed "A Room's checkpoint inventory could not be read; its pins are kept" {:room room-id :error (ex-message t)})
              nil)))))
 
 (defn- durable-rooms
@@ -479,9 +474,7 @@
                     (try (store/-release-run-checkpoint! (:store room) (store/conversation-id room) run id)
                          id
                          (catch Throwable t
-                           (tel/log! {:level :info :id ::release-refused
-                                      :data {:room room-id :run/id run :checkpoint/id id :error (ex-message t)}}
-                                     "An expired checkpoint was not released (it moved or changed)")
+                           (log/info ::release-refused "An expired checkpoint was not released (it moved or changed)" {:room room-id :run/id run :checkpoint/id id :error (ex-message t)})
                            nil)))))
           (:held (room-inventory room-id)))))
 
@@ -498,9 +491,7 @@
                            :when (writable? sid)
                            pin (try (listed-pins h)
                                     (catch Throwable t
-                                      (tel/log! {:level :warn :id ::pins-not-listed
-                                                 :data {:sid sid :error (ex-message t)}}
-                                                "A store's pins could not be listed; it is skipped")
+                                      (log/warn ::pins-not-listed "A store's pins could not be listed; it is skipped" {:sid sid :error (ex-message t)})
                                       nil))
                            :let [parsed (parse-pin pin)]
                            :when parsed]
@@ -542,9 +533,7 @@
                                  (when-not (or (contains? held id) (contains? live producer))
                                    (try (when (delete-pin! handle pin) {:sid sid :pin pin})
                                         (catch Throwable t
-                                          (tel/log! {:level :warn :id ::pin-not-deleted
-                                                     :data {:pin pin :sid sid :error (ex-message t)}}
-                                                    "An unneeded checkpoint pin was not deleted; the next sweep tries again")
+                                          (log/warn ::pin-not-deleted "An unneeded checkpoint pin was not deleted; the next sweep tries again" {:pin pin :sid sid :error (ex-message t)})
                                           nil))))))
                        listed)]
      {:released released :listed (count listed) :live live

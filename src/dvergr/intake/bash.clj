@@ -55,7 +55,7 @@
             [muschel.host.jvm :as host.jvm]
             [muschel.session :as msession]
             [org.replikativ.spindel.core :as spindel]
-            [taoensso.telemere :as tel]
+            [replikativ.logging :as log]
             [dvergr.chat.context :as chat-ctx]
             [dvergr.intake.jail :as jail]
             [dvergr.substrate.config :as cfg]
@@ -426,8 +426,7 @@
   (when-let [f @mounts-fn]
     (try (f chat-ctx)
          (catch Throwable t
-           (tel/log! {:level :warn :id :bash/mounts-fn-failed
-                      :data {:error (.getMessage t)}})
+           (log/warn :bash/mounts-fn-failed {:error (.getMessage t)})
            nil))))
 
 ;; A muschel session on Spindel: its env and job table live in world state
@@ -543,7 +542,7 @@
 
 ;; ---------------------------------------------------------------------------
 ;; Interrupt + tracing helpers — bridge muschel's resource budgets and
-;; introspection hooks into dvergr's process/telemere surface.
+;; introspection hooks into dvergr's process/log surface.
 ;; ---------------------------------------------------------------------------
 
 (def ^:const default-timeout-ms
@@ -565,25 +564,22 @@
 
 (defn- trace-bridge
   "Build a muschel `:trace` map that mirrors every tool/fs/deny event
-   into telemere so the TUI + log surface can see what the agent
+   into the log so the TUI and the log file see what the agent
    actually did."
   []
   {:on-tool (fn [e]
-              (tel/log! {:level :debug :id ::tool
-                         :data {:cmd (:name e) :argv (:argv e)
-                                :exit (:exit e)
-                                :stdout-bytes (:stdout-bytes e)
-                                :stderr-bytes (:stderr-bytes e)
-                                :duration-ms (:duration-ms e)}}))
+              (log/debug ::tool {:cmd (:name e) :argv (:argv e)
+                                 :exit (:exit e)
+                                 :stdout-bytes (:stdout-bytes e)
+                                 :stderr-bytes (:stderr-bytes e)
+                                 :duration-ms (:duration-ms e)}))
    :on-fs   (fn [e]
-              (tel/log! {:level :trace :id ::fs
-                         :data {:op (:op e) :path (:path e)
-                                :result (:result e)}}))
+              (log/trace ::fs {:op (:op e) :path (:path e)
+                               :result (:result e)}))
    :on-deny (fn [e]
-              (tel/log! {:level :warn :id ::denied
-                         :data {:tool (:tool e) :argv (:argv e)
-                                :reason (:reason e)
-                                :rule-id (:rule-id e)}}))})
+              (log/warn ::denied {:tool (:tool e) :argv (:argv e)
+                                  :reason (:reason e)
+                                  :rule-id (:rule-id e)}))})
 
 (defn- trace-summary
   "Compress muschel's full trace snapshot into a small map the agent
@@ -708,9 +704,7 @@
                    (str (subs s 0 (min max-out (count s))) "\n[...truncated]")
                    s))]
       (if denied-reason
-        (do (tel/log! {:level :warn :id ::denied
-                       :data {:cmd cmd :reason denied-reason}}
-                      "Bash command denied")
+        (do (log/warn ::denied "Bash command denied" {:cmd cmd :reason denied-reason})
             (cond-> {:error  (str "permit denied: " denied-reason)
                      :exit   126
                      :permit permit}
@@ -728,11 +722,8 @@
           trace-full? (assoc :trace-full trace :permit permit))))
     (catch Exception e
       (let [budget? (mbudget/budget-exceeded? e)]
-        (tel/log! {:level (if budget? :warn :error)
-                   :id    (if budget? ::budget-exceeded ::error)
-                   :data  {:cmd cmd
-                           :reason (some-> e ex-data :muschel/budget)
-                           :error (.getMessage e)}}
-                  (if budget? "Bash budget exceeded" "Bash run error"))
+        (log/log (if budget? :warn :error) (if budget? ::budget-exceeded ::error) (if budget? "Bash budget exceeded" "Bash run error") {:cmd cmd
+                                                                                                                                        :reason (some-> e ex-data :muschel/budget)
+                                                                                                                                        :error (.getMessage e)})
         {:error (.getMessage e)
          :exit  (if budget? 124 1)}))))

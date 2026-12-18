@@ -21,7 +21,7 @@
             [dvergr.tools :as tools]
             [dvergr.sandbox.workspace :as workspace]
             [datahike.api :as dh]
-            [taoensso.telemere :as tel]))
+            [replikativ.logging :as log]))
 
 ;; ============================================================================
 ;; Convert ChatContext messages to API format
@@ -180,8 +180,7 @@
                            run-id (assoc :tool-call/run-id run-id))])
       call-id
       (catch Exception e
-        (tel/log! {:level :warn :id :agent/tool-call-persist-error :error e}
-                  "Failed to persist tool-call start")
+        (log/warn :agent/tool-call-persist-error "Failed to persist tool-call start" {:error e})
         nil))))
 
 (defn- record-tool-call-end!
@@ -209,8 +208,7 @@
                       resource-id (assoc :tool-call/authorization-resource-id (str resource-id))
                       grant-id (assoc :tool-call/authorization-grant-id (str grant-id)))]))
     (catch Exception e
-      (tel/log! {:level :warn :id :agent/tool-call-persist-error :error e}
-                "Failed to persist tool-call result"))))
+      (log/warn :agent/tool-call-persist-error "Failed to persist tool-call result" {:error e}))))
 
 (defn summarizer-model
   "The model a compaction of a chat summarizes with: its `compaction-model`,
@@ -389,10 +387,10 @@
             :budget-exhausted
             (admit-candidate! chat-ctx opts window schemas)))))
     (catch java.util.concurrent.CancellationException _
-      (tel/log! {:level :info :id :agent/turn-cancelled} "Agent turn cancelled")
+      (log/info :agent/turn-cancelled "Agent turn cancelled")
       :cancelled)
     (catch Exception e
-      (tel/log! {:level :error :id :agent/turn-error :error e} "Agent turn error")
+      (log/error :agent/turn-error "Agent turn error" {:error e})
       (record-failure! (failure-of-exception e))
       :error)))
 
@@ -402,12 +400,10 @@
   [chat-ctx {:keys [provider model tools tool-ctx actor on-text turn-number cancel?
                     on-reply run-id model-opts before-dispatch]}
    api-messages schemas]
-  (let [_ (tel/log! {:level :info :id :agent/llm-call
-                     :data {:provider provider :model model
-                            :messages (count api-messages)
-                            :tools (count tools)
-                            :turn turn-number}}
-                    "LLM call starting")
+  (let [_ (log/info :agent/llm-call "LLM call starting" {:provider provider :model model
+                                                         :messages (count api-messages)
+                                                         :tools (count tools)
+                                                         :turn turn-number})
 
           ;; Call LLM using new model abstraction. :cancel? is polled
           ;; per SSE event inside model-chat/chat so Esc closes the
@@ -423,12 +419,10 @@
         {:keys [content tool-calls usage stop-reason reasoning]} response
           ;; Charge and attribute the execution id returned by model.chat.
         model (or (:model response) model)
-        _ (tel/log! {:level :info :id :agent/llm-response
-                     :data {:stop-reason stop-reason
-                            :tool-calls (mapv :name tool-calls)
-                            :content-len (count content)
-                            :tokens usage}}
-                    "LLM response received")
+        _ (log/info :agent/llm-response "LLM response received" {:stop-reason stop-reason
+                                                                 :tool-calls (mapv :name tool-calls)
+                                                                 :content-len (count content)
+                                                                 :tokens usage})
 
           ;; Product reference hook: let the embedder rewrite outbound
           ;; references in the reply (e.g. bare [[Title]] → [[dh://…]]) so the
@@ -442,9 +436,7 @@
         reply-hook  (when (and on-reply (string? content) (seq content))
                       (try (on-reply content)
                            (catch Throwable t
-                             (tel/log! {:level :warn :id :agent/on-reply-failed
-                                        :data {:error (.getMessage t)}}
-                                       "on-reply hook threw; using raw reply")
+                             (log/warn :agent/on-reply-failed "on-reply hook threw; using raw reply" {:error (.getMessage t)})
                              nil)))
         content     (or (:content reply-hook) content)
         reply-notes (:notes reply-hook)
@@ -501,10 +493,8 @@
 
       ;; Handle tool calls
     (if (seq tool-calls)
-      (let [_ (tel/log! {:level :info :id :agent/tool-calls
-                         :data {:tools (mapv :name tool-calls)
-                                :turn turn-number}}
-                        "Executing tools")
+      (let [_ (log/info :agent/tool-calls "Executing tools" {:tools (mapv :name tool-calls)
+                                                             :turn turn-number})
               ;; Use passed tool-ctx or create default. Thread cancel?
               ;; through so individual tools (clojure_eval, future shell)
               ;; can short-circuit; we also check between tools.
@@ -550,14 +540,12 @@
                      []
                      tool-calls)
 
-            _ (tel/log! {:level :info :id :agent/tool-results
-                         :data {:tools (mapv (fn [r]
-                                               {:id (:id r)
-                                                :error? (= :error (get-in r [:result :type]))
-                                                :duration-ms (:duration-ms r)})
-                                             results)
-                                :turn turn-number}}
-                        "Tool results ready")]
+            _ (log/info :agent/tool-results "Tool results ready" {:tools (mapv (fn [r]
+                                                                                 {:id (:id r)
+                                                                                  :error? (= :error (get-in r [:result :type]))
+                                                                                  :duration-ms (:duration-ms r)})
+                                                                               results)
+                                                                  :turn turn-number})]
 
           ;; Add tool results to chat
         (doseq [{:keys [id result]} results]
@@ -576,9 +564,7 @@
           ;; finally wires detect-doom-loop, which was dead code.
         (if-let [looped (detect-doom-loop (chat-ctx/get-messages chat-ctx))]
           (do
-            (tel/log! {:level :warn :id :agent/doom-loop
-                       :data {:tool (:tool-use/name looped) :turn turn-number}}
-                      "Repeated identical tool call with no progress — ending turn cycle")
+            (log/warn :agent/doom-loop "Repeated identical tool call with no progress — ending turn cycle" {:tool (:tool-use/name looped) :turn turn-number})
             (chat-ctx/add-system-note! chat-ctx
                                        (str "You have called `" (:tool-use/name looped)
                                             "` with identical arguments "
@@ -609,15 +595,11 @@
                         "briefly, and write one file per tool call.")]
           (if-not (has-system-note? chat-ctx note)
             (do
-              (tel/log! {:level :warn :id :agent/output-truncated
-                         :data {:turn turn-number :run-id run-id}}
-                        "Model output cut off at the token limit — requesting smaller steps")
+              (log/warn :agent/output-truncated "Model output cut off at the token limit — requesting smaller steps" {:turn turn-number :run-id run-id})
               (chat-ctx/add-system-note! chat-ctx note :important? true)
               :continue)
             (do
-              (tel/log! {:level :error :id :agent/repeated-output-truncation
-                         :data {:turn turn-number :run-id run-id}}
-                        "Model output cut off at the token limit again")
+              (log/error :agent/repeated-output-truncation "Model output cut off at the token limit again" {:turn turn-number :run-id run-id})
               (record-failure! {:kind :model
                                 :cause "output cut off at the output-token limit"})
               :error)))
@@ -626,9 +608,7 @@
         (let [note (empty-response-note chat-ctx run-id)]
           (if-not (has-system-note? chat-ctx note)
             (do
-              (tel/log! {:level :warn :id :agent/empty-response
-                         :data {:turn turn-number :run-id run-id}}
-                        "Model returned no content or tools — requesting one bounded retry")
+              (log/warn :agent/empty-response "Model returned no content or tools — requesting one bounded retry" {:turn turn-number :run-id run-id})
               (chat-ctx/add-system-note! chat-ctx note :important? true)
               :continue)
             (if (some-> *run-activity* deref :acted?)
@@ -636,14 +616,10 @@
                 ;; (the Run answers "", not an earlier message)
               (do
                 (vswap! *run-activity* assoc :silent? true)
-                (tel/log! {:level :warn :id :agent/silent-finish
-                           :data {:turn turn-number :run-id run-id}}
-                          "Model ended silently after acting — turn complete without a reply")
+                (log/warn :agent/silent-finish "Model ended silently after acting — turn complete without a reply" {:turn turn-number :run-id run-id})
                 :complete)
               (do
-                (tel/log! {:level :error :id :agent/repeated-empty-response
-                           :data {:turn turn-number :run-id run-id}}
-                          "Model returned an empty response after corrective retry")
+                (log/error :agent/repeated-empty-response "Model returned an empty response after corrective retry" {:turn turn-number :run-id run-id})
                 (record-failure! {:kind :model
                                   :cause "empty response after a corrective retry"})
                 :error))))
@@ -651,10 +627,8 @@
         (and (quirks/code-fragment? content)
              (not (nudged-for-fragment? chat-ctx)))
         (do
-          (tel/log! {:level :warn :id :agent/code-in-prose-channel
-                     :data {:turn turn-number
-                            :preview (subs (str content) 0 (min 80 (count (str content))))}}
-                    "Model emitted code as content instead of a tool call — nudging")
+          (log/warn :agent/code-in-prose-channel "Model emitted code as content instead of a tool call — nudging" {:turn turn-number
+                                                                                                                   :preview (subs (str content) 0 (min 80 (count (str content))))})
           (chat-ctx/add-system-note! chat-ctx fragment-nudge :important? true)
           :continue)
 

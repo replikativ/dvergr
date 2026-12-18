@@ -26,7 +26,7 @@
             [dvergr.runtime.ctx :as rctx]
             [org.replikativ.spindel.core :as spindel]
             [dvergr.agent.run :as agent-run]
-            [taoensso.telemere :as tel]
+            [replikativ.logging :as log]
             [dvergr.resource.recovery :as recovery]))
 
 ;; create-room! / join-agent! both call into discourse-join!, defined
@@ -68,9 +68,7 @@
   (schema/close-orphaned-tool-calls! (:conn store))
   (let [orphans (agent-run/reconcile-orphaned-runs! {:id id :store store})]
     (when (seq orphans)
-      (tel/log! {:level :info :id :rooms/orphaned-runs
-                 :data {:slug slug :runs (count orphans)}}
-                "Failed Runs the previous process left running"))))
+      (log/info :rooms/orphaned-runs "Failed Runs the previous process left running" {:slug slug :runs (count orphans)}))))
 
 (defn- register-live-room!
   [{:keys [slug type agent-ids] :as spec} room-ctx store]
@@ -78,7 +76,7 @@
     (throw (ex-info (str "Room " slug " has no "
                          (if room-ctx "messages store" "execution context") " after provisioning")
                     {:slug slug :room-ctx? (some? room-ctx)})))
-  (tel/log! {:id :rooms/created :data {:slug slug}} "Room created")
+  (log/info :rooms/created "Room created" {:slug slug})
   ;; Creation and targeted registration supply explicit defaults and join
   ;; participants. Boot hydration only reconstructs what was stored.
   (let [spec (assoc spec :type (or type :internal) :agent-ids (or agent-ids #{}))
@@ -267,9 +265,7 @@
                            repo-source      (assoc :repo-source repo-source)
                            repo-branch      (assoc :repo-branch repo-branch)))
                         (catch Throwable t
-                          (tel/log! {:level :error :id :rooms/provisioning-failed
-                                     :data {:slug slug :error (ex-message t)}}
-                                    "Room provisioning failed")
+                          (log/error :rooms/provisioning-failed "Room provisioning failed" {:slug slug :error (ex-message t)})
                           (throw (ex-info (str "Room " slug " could not be provisioned: " (ex-message t))
                                           {:slug slug :repo-source repo-source} t))))
           room-ctx (:room-ctx prov)
@@ -351,8 +347,7 @@
                 {:recovered [] :failed []
                  :archived (into {} (map (fn [slug] [slug :recovers-on-re-admission])) (sdb/archived-room-slugs))}
                 (sdb/all-rooms))]
-    (tel/log! {:level (if (seq (:failed report)) :warn :info) :id :rooms/ledgers-recovered :data report}
-              "Boot: the hydrated Rooms' ledgers recovered before any admits work")
+    (log/log (if (seq (:failed report)) :warn :info) :rooms/ledgers-recovered "Boot: the hydrated Rooms' ledgers recovered before any admits work" report)
     report))
 
 (defn released-ledgers
@@ -388,9 +383,7 @@
         (reconcile-orphans! opts)
         (d/make-room opts))
       (catch Throwable t
-        (tel/log! {:level :error :id :rooms/not-loaded
-                   :data {:slug slug :error (ex-message t)}}
-                  "Room not loaded during hydration")))))
+        (log/error :rooms/not-loaded "Room not loaded during hydration" {:slug slug :error (ex-message t)})))))
 
 (defn hydrate-registry!
   "Register missing discourse Rooms after srooms/hydrate-rooms! restores
@@ -401,8 +394,7 @@
    (check-registration! options "Room hydration")
    (let [rooms (sdb/all-rooms)]
      (doseq [row rooms] (hydrate-one! row options))
-     (tel/log! {:id :rooms/registry-hydrated :data {:count (count rooms)}}
-               "Hydrated room registry"))))
+     (log/info :rooms/registry-hydrated "Hydrated room registry" {:count (count rooms)}))))
 
 (defn get-room-by-slug
   "Registry row for `slug` from system-db (RF5 S4), or nil."
@@ -466,13 +458,11 @@
           fac (some-> p :factory)]
       (cond
         (nil? p)
-        (do (tel/log! {:level :warn :id :rooms/join-agent-not-running
-                       :data  {:room-id (:id room) :agent-id agent-id}})
+        (do (log/warn :rooms/join-agent-not-running {:room-id (:id room) :agent-id agent-id})
             false)
 
         (nil? fac)
-        (do (tel/log! {:level :warn :id :rooms/join-agent-no-factory
-                       :data  {:room-id (:id room) :agent-id agent-id}})
+        (do (log/warn :rooms/join-agent-no-factory {:room-id (:id room) :agent-id agent-id})
             false)
 
         ;; Already present — don't double-join

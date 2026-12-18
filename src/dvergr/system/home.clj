@@ -13,7 +13,7 @@
             [clojure.java.io :as io]
             [dvergr.substrate.home-lock :as home-lock]
             [dvergr.substrate.paths :as paths]
-            [taoensso.telemere :as tel]))
+            [replikativ.logging :as log]))
 
 (defn- home-file ^java.io.File [dir] (io/file dir "home.edn"))
 
@@ -56,7 +56,7 @@
                       {:type ::copied-home :home here :original path}))
 
       :else
-      (do (tel/log! {:level :info :id :home/moved :data {:from path :to here}} "Home was moved; adopting it")
+      (do (log/info :home/moved "Home was moved; adopting it" {:from path :to here})
           (write-home! here (assoc m :home/path here))
           :moved))))
 

@@ -21,7 +21,7 @@
             [org.replikativ.spindel.core :as spindel]
             [dvergr.runtime.host :as host]
             [org.replikativ.spindel.incremental.interval :as iv]
-            [taoensso.telemere :as tel]
+            [replikativ.logging :as log]
             [dvergr.discourse :as discourse]))
 
 ;; room-id -> {:incarnation uuid :signal handle :store store :key listener-key
@@ -81,9 +81,7 @@
                                     (try
                                       (spindel/send-world! w #(swap! signal update :version inc))
                                       (catch Throwable t
-                                        (tel/log! {:level :warn :id ::bump-failed
-                                                   :data {:room id :error (ex-message t)}}
-                                                  "Room facts signal could not be bumped")))))
+                                        (log/warn ::bump-failed "Room facts signal could not be bumped" {:room id :error (ex-message t)})))))
                   signal))))))))
 
 (defn view
@@ -130,9 +128,7 @@
                       (try (host/blocking (f))
                            (catch Throwable t
                              (when (spindel/cancelled? t) (throw t))
-                             (tel/log! {:level :warn :id ::watcher-failed
-                                        :data {:room (:id room) :error (ex-message t)}}
-                                       "Room facts watcher failed")))
+                             (log/warn ::watcher-failed "Room facts watcher failed" {:room (:id room) :error (ex-message t)})))
                       (spindel/sleep min-interval-ms)
                       (recur version)))))]
       (swap! feeds #(if (= (:incarnation room) (get-in % [(:id room) :incarnation]))

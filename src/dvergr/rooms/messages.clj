@@ -22,7 +22,7 @@
             [dvergr.runtime.room-scope :as room-scope]
             [dvergr.room.store :as store]
             [org.replikativ.spindel.core :as spindel]
-            [taoensso.telemere :as tel]))
+            [replikativ.logging :as log]))
 
 ;; room-id → {:incarnation uuid :ready promise}: one record per Room
 ;; incarnation (a replacement gets its own). `:ready` is delivered
@@ -137,7 +137,7 @@
   (when-let [{:keys [fold]} (ready-value record)]
     (try (spindel/cancel-task! @fold)
          (catch Throwable t
-           (tel/log! {:level :debug :id ::fold-cancel-failed :data {:error (ex-message t)}})))))
+           (log/debug ::fold-cancel-failed {:error (ex-message t)})))))
 
 (defn- drop-record!
   "Remove the record `ready` names, if it is still the room's."

@@ -11,7 +11,7 @@
             [sci.ctx-store :as sci-ctx-store]
             [org.replikativ.spindel.sci :as spindel-sci]
             [org.replikativ.spindel.host :as spindel-host]
-            [taoensso.telemere :as tel]
+            [replikativ.logging :as log]
             [dvergr.sandbox.interpreters :as interpreters]
             [sci.impl.utils :refer [clojure-core-ns]]
             [clojure.string :as str]
@@ -381,9 +381,7 @@
 (defn- slice-abandoned!
   "spindel.sci `:on-abandon`: an activation was hard-aborted past its budget."
   [{:keys [run-id regions budget-ms]}]
-  (tel/log! {:level :warn :id ::slice-abandoned
-             :data {:run-id run-id :regions-abandoned regions :budget-ms budget-ms}}
-            "An agent task's SCI code ran past its slice budget and was aborted; finalizers of its open regions were skipped"))
+  (log/warn ::slice-abandoned "An agent task's SCI code ran past its slice budget and was aborted; finalizers of its open regions were skipped" {:run-id run-id :regions-abandoned regions :budget-ms budget-ms}))
 
 (defn create-interpreter
   "A fresh agent interpreter: a forkable SCI context (`:runtime-mode
@@ -599,8 +597,7 @@
                      lease {ref ref}
                      #(retire-document-ref! (:room lease) key %))]
         (when on-cleanup-held! (on-cleanup-held! (:join! cleanup)))
-        (tel/log! {:level :warn :id ::document-cleanup-held
-                   :data {:room (:id (:room lease)) :error (ex-message error)}})))))
+        (log/warn ::document-cleanup-held {:room (:id (:room lease)) :error (ex-message error)})))))
 
 (defn retire-document-session!
   "Retire the session of this exact Room and party only if `ref` is still

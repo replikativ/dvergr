@@ -60,7 +60,7 @@
             [clojure.string :as str]
             [dvergr.rooms :as rooms]
             [dvergr.tools :as tools]
-            [taoensso.telemere :as tel])
+            [replikativ.logging :as log])
   (:import [java.util.concurrent ArrayBlockingQueue TimeUnit]))
 
 ;; ============================================================================
@@ -1574,8 +1574,7 @@
                                                  (tree-c/set-expanded #{[:group :agents]})))))))))
                        (catch InterruptedException e (throw e))
                        (catch Exception e
-                         (tel/log! {:level :warn :id ::snapshot-failed :error e}
-                                   "TUI display data refresh failed")))))]
+                         (log/warn ::snapshot-failed "TUI display data refresh failed" {:error e})))))]
     (when-let [source-signal (rooms-tree/tree-signal)]
       (own! (spindel/observe! source-signal
                               (fn [value error?]
@@ -1613,8 +1612,7 @@
                                (try (spindel/offload job)
                                     (catch InterruptedException e (throw e))
                                     (catch Exception e
-                                      (tel/log! {:level :warn :id ::background-failed :error e}
-                                                "TUI background operation failed")))))))]
+                                      (log/warn ::background-failed "TUI background operation failed" {:error e})))))))]
     (own! #(spindel/with-world world
              (work/cancel! jobs)
              (when-not (spindel/await-joined (work/completion jobs) shutdown-timeout-ms false)

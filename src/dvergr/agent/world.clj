@@ -13,7 +13,7 @@
             [dvergr.substrate.systems :as systems]
             [kontor.resource :as kontor]
             [org.replikativ.spindel.core :as spindel]
-            [taoensso.telemere :as tel]))
+            [replikativ.logging :as log]))
 
 (def settlement-policies #{:automatic :review :discard :deferred})
 
@@ -131,9 +131,7 @@
       (let [r (try (d/close-room! work)
                    (catch Throwable t {:status :failed :error (ex-message t)}))]
         (when r
-          (tel/log! {:level :warn :id ::run-world-not-closed
-                     :data {:world (:id world) :close r}}
-                    "An unsettled Run world's runtime did not close"))
+          (log/warn ::run-world-not-closed "An unsettled Run world's runtime did not close" {:world (:id world) :close r}))
         r))))
 
 (defn- unsettled

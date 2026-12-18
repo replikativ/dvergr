@@ -22,7 +22,7 @@
             [dvergr.substrate.systems :as systems]
             [org.replikativ.spindel.core :as spindel]
             [org.replikativ.spindel.yggdrasil :as ygg]
-            [taoensso.telemere :as tel]
+            [replikativ.logging :as log]
             [yggdrasil.adapters.geschichte :as gy]
             [yggdrasil.protocols :as p]
             [dvergr.substrate.config :as cfg]))
@@ -94,9 +94,7 @@
                    :id (store-ids/store-id path legacy-store-id)})))
 
 (defn- fallback-workspace! [conn source error]
-  (tel/log! {:level :warn :id :workspace/seed-clone-failed
-             :data {:source source :error (ex-message error)}}
-            "Geschichte sandbox seed import failed — creating an empty workspace")
+  (log/warn :workspace/seed-clone-failed "Geschichte sandbox seed import failed — creating an empty workspace" {:source source :error (ex-message error)})
   (repo/write! conn "user.clj" (.getBytes "(ns user)\n" "UTF-8"))
   (repo/stage-all! conn)
   (repo/commit! conn {:message "workspace: empty (stdlib source unreachable)"

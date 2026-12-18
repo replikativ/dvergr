@@ -8,7 +8,7 @@
             [dvergr.model.api.claude-code :as claude-code]
             [dvergr.model.api.codex-subscription :as codex-subscription]
             [dvergr.model.fake :as fake]
-            [taoensso.telemere :as tel]))
+            [replikativ.logging :as log]))
 
 ;; ============================================================================
 ;; Provider Registry
@@ -97,53 +97,49 @@
    ;; Anthropic
    (when-let [provider (anthropic/create-if-available {})]
      (register! :anthropic provider)
-     (tel/log! {:id :providers/registered :data {:provider :anthropic}} "Registered provider"))
+     (log/info :providers/registered "Registered provider" {:provider :anthropic}))
 
    ;; OpenAI
    (when-let [provider (openai/create-if-available {} env-lookup)]
      (register! :openai provider)
-     (tel/log! {:id :providers/registered :data {:provider :openai}} "Registered provider"))
+     (log/info :providers/registered "Registered provider" {:provider :openai}))
 
    ;; Fireworks
    (when-let [provider (openai/create-fireworks-if-available {} env-lookup)]
      (register! :fireworks provider)
-     (tel/log! {:id :providers/registered :data {:provider :fireworks}} "Registered provider"))
+     (log/info :providers/registered "Registered provider" {:provider :fireworks}))
 
    ;; Claude Code CLI
    (when-let [provider (claude-code/create-if-available {})]
      (register! :claude-code provider)
-     (tel/log! {:id :providers/registered :data {:provider :claude-code}} "Registered provider"))
+     (log/info :providers/registered "Registered provider" {:provider :claude-code}))
 
    ;; Native OpenAI Codex Responses transport via a file-backed ChatGPT login.
    (when-let [provider (codex-subscription/create-if-available {})]
      (register! :codex-subscription provider)
-     (tel/log! {:id :providers/registered :data {:provider :codex-subscription}}
-               "Registered provider"))
+     (log/info :providers/registered "Registered provider" {:provider :codex-subscription}))
 
    ;; Compatibility path for keyring-only logins or upstream wire changes.
    (when-let [provider (codex-subscription/create-cli-if-available {})]
      (register! :codex-subscription-cli provider)
-     (tel/log! {:id :providers/registered :data {:provider :codex-subscription-cli}}
-               "Registered provider"))
+     (log/info :providers/registered "Registered provider" {:provider :codex-subscription-cli}))
 
    ;; Load extra models from resources/models.edn
    (try
      (when-let [n (registry/load-models-resource!)]
-       (tel/log! {:id :providers/models-loaded :data {:count n}} "Loaded models"))
+       (log/info :providers/models-loaded "Loaded models" {:count n}))
      (catch Exception e
-       (tel/log! {:level :warn :id :providers/models-load-failed :data {:error (.getMessage e)}}
-                 "Failed to load models.edn")))
+       (log/warn :providers/models-load-failed "Failed to load models.edn" {:error (.getMessage e)})))
 
    ;; Loud boot warning when NOTHING registered — the common fresh-machine failure
    ;; is a missing API key, which otherwise only surfaces later as every turn
    ;; failing with a confusing model/provider error.
    (when (empty? @providers)
-     (tel/log! {:level :warn :id :providers/none-registered :data {}}
-               (str "No LLM providers registered — set ANTHROPIC_API_KEY, "
-                    "OPENAI_API_KEY, or FIREWORKS_API_KEY, or sign in with "
-                    "the Claude Code or Codex CLI.")))
+     (log/warn :providers/none-registered (str "No LLM providers registered — set ANTHROPIC_API_KEY, "
+                                               "OPENAI_API_KEY, or FIREWORKS_API_KEY, or sign in with "
+                                               "the Claude Code or Codex CLI.") {}))
 
-   (tel/log! {:id :providers/init-complete :data {:count (count @providers)}} "Providers ready")))
+   (log/info :providers/init-complete "Providers ready" {:count (count @providers)})))
 
 (defonce ^:private init-lock (Object.))
 (defonce ^:private initialized? (atom false))

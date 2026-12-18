@@ -32,7 +32,7 @@
    lock): use `dvergr.discourse/post`, which runs it through `spindel/blocking`."
   (:require [org.replikativ.spindel.core :as spindel]
             [dvergr.runtime.host :as host]
-            [taoensso.telemere :as tel]))
+            [replikativ.logging :as log]))
 
 ;; ============================================================================
 ;; Routing
@@ -181,12 +181,11 @@
 (defn- relay-fault! [relay msg error]
   (let [fault {:message-id (:id msg) :tag (:tag @relay) :error (ex-message error)}]
     (swap! relay assoc :state :failed :fault fault)
-    (tel/log! {:level :warn :id ::relay-failed :data fault})
+    (log/warn ::relay-failed nil fault)
     (when-let [[_ callback] (:on-fault @relay)]
       (try (callback fault)
            (catch Exception e
-             (tel/log! {:level :warn :id ::relay-fault-callback-failed
-                        :data {:error (ex-message e)}}))))))
+             (log/warn ::relay-fault-callback-failed {:error (ex-message e)}))))))
 
 (defn- forward! [relay target tag msg next]
   (try
@@ -427,7 +426,7 @@
       (if (and retry? (not (spindel/released? world)) (not (spindel/sealed? world)))
         (recur false)
         (do (swap! journal dissoc :scheduled?)
-            (tel/log! {:level :warn :id ::wakeup-failed :error error}))))))
+            (log/warn ::wakeup-failed {:error error}))))))
 
 (defn- update-log! [{:keys [journal] :as bus} f]
   (let [[before _] (swap-vals! journal
@@ -517,8 +516,7 @@
                   (loop []
                     (try (commit-pending! bus)
                          (catch Throwable t
-                           (tel/log! {:level :error :id ::commit-failed
-                                      :data {:error (ex-message t)}})))
+                           (log/error ::commit-failed {:error (ex-message t)})))
                     (.set scheduled false)
                     ;; a post admitted after the commit found nothing pending,
                     ;; but before the flag was cleared, saw it set: take it
@@ -685,7 +683,7 @@
                 (and (vector? policy) (= :take-latest (first policy)) (pos-int? (second policy)))
                 (cursor bus start pred (second policy) false)
                 :else (throw (ex-info "Unknown reader policy" {:policy policy})))]
-     (tel/log! {:level :debug :id ::subscribe :data {:topic topic}})
+     (log/debug ::subscribe {:topic topic})
      (->Subscription bus topic view policy))))
 
 (defn position-with!

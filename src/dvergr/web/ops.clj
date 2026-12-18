@@ -14,7 +14,7 @@
             [dvergr.ops :as ops]
             [dvergr.agent.fields :as fields]
             [hiccup.util :as hu]
-            [taoensso.telemere :as tel]))
+            [replikativ.logging :as log]))
 
 (defn- redirect [loc] {:status 303 :headers {"Location" loc} :body ""})
 
@@ -92,8 +92,7 @@
                     ((:respond entry) (ops/invoke daemon principal (:op entry) args) slots)
                     ;; a failed op answers with its status (4xx for a bad request)
                     (catch clojure.lang.ExceptionInfo e
-                      (tel/log! {:level :warn :id :web.ops/failed
-                                 :data {:op (:op entry) :error (ex-message e)}})
+                      (log/warn :web.ops/failed {:op (:op entry) :error (ex-message e)})
                       {:status (ops/error-status e) :headers {"Content-Type" "text/html; charset=utf-8"}
                        :body (str "<p>" (hu/escape-html (ex-message e)) "</p>")}))))))
           routes)))

@@ -51,7 +51,7 @@
             [dvergr.substrate.paths :as paths]
             [dvergr.system.db :as sdb]
             [hasch.core :as hasch]
-            [taoensso.telemere :as tel]
+            [replikativ.logging :as log]
             [org.replikativ.spindel.core :as spindel]
             [dvergr.principal :as principal]
             [dvergr.rooms.scheduler :as room-scheduler]
@@ -150,10 +150,8 @@
                                  :window-points (when (seq metered) (or points 0.0))
                                  :resolution subscription/resolution})
         over (preflight/gate est budget)]
-    (tel/log! {:level (if over :warn :info) :id :experiment/preflight
-               :data {:experiment (:experiment/id experiment) :budget budget :over over
-                      :total (:total est) :window-points (:window-points est)}}
-              (if over "Preflight: the estimate exceeds the budget" "Preflight: within budget"))
+    (log/log (if over :warn :info) :experiment/preflight (if over "Preflight: the estimate exceeds the budget" "Preflight: within budget") {:experiment (:experiment/id experiment) :budget budget :over over
+                                                                                                                                            :total (:total est) :window-points (:window-points est)})
     ;; the pilot's Attempts ride along as metadata (not portable data): the
     ;; run records what they spent
     (with-meta (cond-> (assoc est :budget budget)
@@ -180,8 +178,7 @@
     (try (subscription/record-run! p {:tokens tokens :cells (count attempts)
                                       :points (or (subscription/moved p started-ms) 0.0)})
          (catch Exception e
-           (tel/log! {:level :warn :id ::calibration-not-recorded :error e}
-                     "Could not record the subscription calibration")))))
+           (log/warn ::calibration-not-recorded "Could not record the subscription calibration" {:error e})))))
 
 (def ^:private identity-libraries
   "The libraries an experiment's execution and grading run on: their versions
@@ -261,15 +258,13 @@
 (defn- log-cell [benchmark {:keys [attempt error] job :experiment/job}]
   (let [r (:attempt/receipt attempt)
         m (:attempt/metrics r)]
-    (tel/log! {:id :experiment/cell
-               :data (cond-> {:benchmark benchmark
-                              :candidate (:candidate/id job)
-                              :repetition (:repetition job)}
-                       attempt (assoc :status (:attempt/status r) :reward (:attempt/reward r)
-                                      :microdollars (get-in m [:spend :microdollars]))
-                       (:failure m) (assoc :failure (:failure m))
-                       error (assoc :error error))}
-              "Experiment cell finished")))
+    (log/info :experiment/cell "Experiment cell finished" (cond-> {:benchmark benchmark
+                                                                   :candidate (:candidate/id job)
+                                                                   :repetition (:repetition job)}
+                                                            attempt (assoc :status (:attempt/status r) :reward (:attempt/reward r)
+                                                                           :microdollars (get-in m [:spend :microdollars]))
+                                                            (:failure m) (assoc :failure (:failure m))
+                                                            error (assoc :error error)))))
 
 (defn- world-setups! [capabilities]
   (when (and (contains? capabilities :world-setup)
@@ -688,8 +683,7 @@
                                 (:scorecard/content-id (:scorecard result))
                                 (assoc :scorecard (str (:scorecard/content-id (:scorecard result))))))
                           (catch Throwable e
-                            (tel/log! {:level :warn :id :experiment/report-failed
-                                       :data {:room slug :error (ex-message e)}})
+                            (log/warn :experiment/report-failed {:room slug :error (ex-message e)})
                             nil)))
                     (str (let [n (get-in result [:scorecard :incomplete :unpredicted] 0)]
                            (when (pos? n)

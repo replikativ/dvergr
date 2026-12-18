@@ -17,7 +17,7 @@
      recovers it again."
   (:require [dvergr.room.store :as store]
             [kontor.resource.identity :as kontor]
-            [taoensso.telemere :as tel])
+            [replikativ.logging :as log])
   (:import [java.util.concurrent ArrayBlockingQueue TimeUnit]))
 
 ;; ---------------------------------------------------------------------------
@@ -483,10 +483,8 @@
                                             nil]))
                   (recur 1))
               (do (when (zero? (mod n 20))
-                    (tel/log! {:level :warn :id ::command-unresolved
-                               :data {:ledger ledger :wallet wallet :attempts n
-                                      :owes (some-> (:describe command) (apply []))}}
-                              "A ledger command's outcome is still unknown; it is replayed"))
+                    (log/warn ::command-unresolved "A ledger command's outcome is still unknown; it is replayed" {:ledger ledger :wallet wallet :attempts n
+                                                                                                                  :owes (some-> (:describe command) (apply []))}))
                   (try (Thread/sleep (long (backoff-ms n))) (catch InterruptedException _ nil))
                   (recur (inc n))))))))))
 
@@ -553,9 +551,7 @@
       (if (instance? Throwable outcome)
         (let [n (inc (:n attempt 0))]
           (when (zero? (mod n 20))
-            (tel/log! {:level :warn :id ::seal-retrying
-                       :data {:wallet wallet :attempts n :error (ex-message outcome)}}
-                      "A wallet's seal keeps failing; it is retried"))
+            (log/warn ::seal-retrying "A wallet's seal keeps failing; it is retried" {:wallet wallet :attempts n :error (ex-message outcome)}))
           (update-ledger! ledger
                           (fn [l]
                             [(if (identical? gen (get-in l [:entries wallet :gen]))
@@ -592,7 +588,7 @@
             (do (doseq [w due :while (not (get-in @ledgers [ledger :halt?]))]
                   (try (attempt-seal! ledger w)
                        (catch Throwable t
-                         (tel/log! {:level :error :id ::close-worker-failed :data {:wallet w :error (ex-message t)}}))))
+                         (log/error ::close-worker-failed {:wallet w :error (ex-message t)}))))
                 (recur))
             (when-not (exit-worker? ledger me)
               (try (.poll ^ArrayBlockingQueue (:wake me) 25 TimeUnit/MILLISECONDS)
@@ -704,14 +700,12 @@
           (let [l (transact! (fn [m] [(dissoc m ledger) (get m ledger)]))]
             (doseq [[_ e] (:entries l) p (:waiters e)] (deliver p {:state :pending}))
             (when (or (seq (:entries l)) (seq (:resolvers l)))
-              (tel/log! {:level :warn :id ::obligations-left-to-boot
-                         :data {:ledger ledger
-                                :wallets (into {} (map (fn [[w e]] [w {:state (:state e)
-                                                                       :leases (frequencies (map :kind (vals (:leases e))))}]))
-                                               (:entries l))
-                                :unresolved (into {} (map (fn [[w r]] [w (mapv #(some-> (:describe %) (apply [])) (:commands r))]))
-                                                  (:resolvers l))}}
-                        "Obligations not closed at shutdown: the next start's recovery closes them"))
+              (log/warn ::obligations-left-to-boot "Obligations not closed at shutdown: the next start's recovery closes them" {:ledger ledger
+                                                                                                                                :wallets (into {} (map (fn [[w e]] [w {:state (:state e)
+                                                                                                                                                                       :leases (frequencies (map :kind (vals (:leases e))))}]))
+                                                                                                                                               (:entries l))
+                                                                                                                                :unresolved (into {} (map (fn [[w r]] [w (mapv #(some-> (:describe %) (apply [])) (:commands r))]))
+                                                                                                                                                  (:resolvers l))}))
             nil))))))
 
 (defn drain!

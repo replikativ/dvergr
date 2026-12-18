@@ -29,7 +29,7 @@
             [datahike.api :as dh]
             [dvergr.room.registry :as rreg]
             [dvergr.system.db :as sdb]
-            [taoensso.telemere :as tel]))
+            [replikativ.logging :as log]))
 
 ;; ============================================================================
 ;; EDN field helpers
@@ -181,9 +181,8 @@
   (let [actor (assoc opts :kind :agent)
         tx    (actor->tx actor)]
     (dh/transact conn [tx])
-    (tel/log! {:id :actors/spawned :data {:id (:id actor)
-                                          :skills (:skills actor)}}
-              "Actor spawned")
+    (log/info :actors/spawned "Actor spawned" {:id (:id actor)
+                                               :skills (:skills actor)})
     (lookup conn (:id actor))))
 
 (defn spawn-human!
@@ -207,10 +206,8 @@
     (let [actor (assoc opts :kind :human)
           tx    (actor->tx actor)]
       (dh/transact conn [tx])
-      (tel/log! {:id :actors/human-spawned
-                 :data {:id (:id actor)
-                        :refs (set (keys refs))}}
-                "Human spawned")
+      (log/info :actors/human-spawned "Human spawned" {:id (:id actor)
+                                                       :refs (set (keys refs))})
       (lookup conn (:id actor)))))
 
 (defn lookup-by-external-ref
@@ -253,7 +250,7 @@
   (when (lookup conn id)
     (dh/transact conn [{:actor/id     id
                         :actor/status :retired}])
-    (tel/log! {:id :actors/dismissed :data {:id id}} "Actor dismissed")
+    (log/info :actors/dismissed "Actor dismissed" {:id id})
     :dismissed))
 
 (defn update-actor!

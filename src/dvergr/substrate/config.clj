@@ -17,7 +17,7 @@
             [clojure.java.io :as io]
             [clojure.string :as str]
             [dvergr.substrate.paths :as paths]
-            [taoensso.telemere :as tel]))
+            [replikativ.logging :as log]))
 
 (def ^:private config-atom (atom nil))
 
@@ -41,11 +41,10 @@
    (if-let [path (config-path dir)]
      (let [cfg (edn/read-string (slurp path))]
        (reset! config-atom cfg)
-       (tel/log! {:level :info :id ::loaded :data {:path (str path)}} "Config loaded")
+       (log/info ::loaded "Config loaded" {:path (str path)})
        cfg)
      (do
-       (tel/log! {:level :warn :id ::missing}
-                 "No config (DVERGR_CONFIG or ./config.local.edn) — using empty config")
+       (log/warn ::missing "No config (DVERGR_CONFIG or ./config.local.edn) — using empty config")
        (reset! config-atom {})
        {}))))
 

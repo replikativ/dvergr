@@ -20,7 +20,7 @@
   (:require [clojure.edn :as edn]
             [clojure.java.io :as io]
             [clojure.string :as str]
-            [taoensso.telemere :as tel]))
+            [replikativ.logging :as log]))
 
 (defonce ^:private readings (atom {}))
 
@@ -213,6 +213,5 @@
           (swap! base #(if (contains? % p) % (assoc % p r)))))
       (when-let [r (refusal allowance @base providers)]
         (when (compare-and-set! logged false true)
-          (tel/log! {:level :warn :id :subscription/allowance :data r}
-                    "No new cells: the subscription allowance is reached"))
+          (log/warn :subscription/allowance "No new cells: the subscription allowance is reached" r))
         r))))

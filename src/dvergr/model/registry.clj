@@ -4,7 +4,7 @@
    Separates model metadata from provider implementation logic.
    Models can be loaded from EDN for runtime configuration."
   (:require [clojure.edn :as edn]
-            [taoensso.telemere :as tel]
+            [replikativ.logging :as log]
             [clojure.java.io :as io]
             [jsonista.core :as json]))
 
@@ -777,8 +777,7 @@
           s         (slurp models-dev-url)]
       (json-read s mapper))
     (catch Throwable t
-      (tel/log! {:level :warn :id ::models-dev-fetch-failed :data {:error (.getMessage t)}}
-                "models.dev fetch failed")
+      (log/warn ::models-dev-fetch-failed "models.dev fetch failed" {:error (.getMessage t)})
       nil)))
 
 (defn- coerce-models-dev-model
@@ -903,9 +902,7 @@
                          (throw (ex-info "Retired model has no successor" {:model-id id})))
                        id)))]
     (when (not= id resolved)
-      (tel/log! {:level :warn :id ::retired-model
-                 :data {:model id :successor resolved}}
-                (str "Retired model " id " resolves to " resolved)))
+      (log/warn ::retired-model (str "Retired model " id " resolves to " resolved) {:model id :successor resolved}))
     resolved))
 
 (defn resolve-alias

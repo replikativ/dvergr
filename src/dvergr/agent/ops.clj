@@ -24,7 +24,7 @@
             [dvergr.actors :as actors]
             [dvergr.agent.persona :as persona]
             [dvergr.system.db :as sdb]
-            [taoensso.telemere :as tel]))
+            [replikativ.logging :as log]))
 
 ;; RF5 S3: actor identity lives in the global system-db, not the per-room
 ;; chat-db. system-db is a plain (un-forked) datahike with its own conn-atom,
@@ -109,7 +109,7 @@
                                         :config      config
                                         :status      :online}
                                  (not (str/blank? prompt)) (assoc :system-prompt prompt)))
-          (tel/log! {:id :agent-ops/created :data {:id id}} "Agent created")
+          (log/info :agent-ops/created "Agent created" {:id id})
           (get-agent id))))))
 
 (defn update-agent!
@@ -135,8 +135,7 @@
                               (contains? patch :tags) (assoc :skills (set (:tags patch))))]
             (when (seq actor-patch)
               (actors/update-actor! conn id actor-patch)))
-          (tel/log! {:id :agent-ops/updated :data {:id id :fields (keys patch)}}
-                    "Agent updated")
+          (log/info :agent-ops/updated "Agent updated" {:id id :fields (keys patch)})
           (get-agent id))))))
 
 (defn delete-agent!
@@ -149,5 +148,5 @@
     (let [id (->id id)]
       (when (actors/lookup conn id)
         (dh/transact conn [[:db/retractEntity [:actor/id id]]])
-        (tel/log! {:id :agent-ops/deleted :data {:id id}} "Agent deleted")
+        (log/info :agent-ops/deleted "Agent deleted" {:id id})
         :deleted))))

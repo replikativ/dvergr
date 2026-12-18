@@ -31,7 +31,7 @@
             [dvergr.runtime.preparation :as preparation]
             [dvergr.runtime.room-scope :as room-scope]
             [org.replikativ.spindel.core :as spindel]
-            [taoensso.telemere :as tel]))
+            [replikativ.logging :as log]))
 
 (def kinds
   "The Run kinds a job has."
@@ -150,9 +150,7 @@
               ;; Job owner. Every failed attempt gets a distinct recovery token.
               (swap! state assoc :phase :held :error failure :token (random-uuid))
               (changed! owner)
-              (tel/log! {:level :warn :id ::cleanup-held
-                         :data {:job id :stage stage :error (error-message failure)}}
-                        "Job cleanup requires explicit HOST recovery")
+              (log/warn ::cleanup-held "Job cleanup requires explicit HOST recovery" {:job id :stage stage :error (error-message failure)})
               {:id id :settled? false :cleanup-required? true :cleanup-stage stage})
             (do (swap! state assoc :stage (get next-stage stage)) (recur))))))))
 

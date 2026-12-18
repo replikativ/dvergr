@@ -57,7 +57,7 @@
         for the same principal and resource (a retry): make it idempotent."
   (:require [clojure.string :as str]
             [dvergr.security.allowlist :as allowlist]
-            [taoensso.telemere :as tel]
+            [replikativ.logging :as log]
             [dvergr.substrate.load :as load]
             [dvergr.substrate.paths :as paths]))
 
@@ -186,8 +186,7 @@
                   java.nio.file.attribute.PosixFilePermission/GROUP_WRITE
                   java.nio.file.attribute.PosixFilePermission/OTHERS_READ
                   java.nio.file.attribute.PosixFilePermission/OTHERS_WRITE]))
-      (do (tel/log! {:level :warn :id ::token-exposed :data {:file (str f)}}
-                    "A token file was readable by others; it is replaced with a new token")
+      (do (log/warn ::token-exposed "A token file was readable by others; it is replaced with a new token" {:file (str f)})
           (reset! rotation-notice
                   ;; generic: told to callers without a credential, so no path
                   "the local token was replaced because its file was readable by others; read it again")

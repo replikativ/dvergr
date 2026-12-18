@@ -47,7 +47,7 @@
             [dvergr.system.db :as sdb]
             [dvergr.system.forks :as forks]
             [dvergr.system.rooms :as srooms]
-            [taoensso.telemere :as tel]
+            [replikativ.logging :as log]
             [dvergr.resource.recovery :as recovery]
             [dvergr.substrate.load :as load]))
 
@@ -516,9 +516,7 @@
 (defn- run-callback! [p id f & args]
   (try (apply f args)
        (catch Throwable t
-         (tel/log! {:level :error :id id
-                    :data {:participant (:id p) :error (.getMessage t)}}
-                   "reply obligation callback failed"))))
+         (log/error id "reply obligation callback failed" {:participant (:id p) :error (.getMessage t)}))))
 
 (defn- drop-obligation! [p callbacks reason error]
   (when-let [on-dropped (:on-dropped callbacks)]
@@ -639,9 +637,7 @@
     (let [token (get reply-spec obligation-key)
           {:keys [accepted? callbacks]} (claim-obligation! p token)]
       (if (and token (:obligations p) (not accepted?))
-        (tel/log! {:level :debug :id ::reply-after-settled-obligation
-                   :data {:participant (:id p)}}
-                  "A reply whose obligation was already settled is not posted")
+        (log/debug ::reply-after-settled-obligation "A reply whose obligation was already settled is not posted" {:participant (:id p)})
         (let [emitted
               (try
                 (let [[emitted done]
@@ -720,7 +716,7 @@
   (when h
     (try (spindel/cancel-task! h)
          (catch Throwable t
-           (tel/log! {:level :warn :id ::cancel-failed :data {:error (ex-message t)}}))))
+           (log/warn ::cancel-failed {:error (ex-message t)}))))
   nil)
 
 (defn- participant-task
@@ -754,9 +750,7 @@
                    (try
                      {:reply (spindel/await handler)}
                      (catch Throwable t
-                       (tel/log! {:level (if (spin-cancellation? t) :debug :error) :id ::on-message-error
-                                  :data {:participant (:id p) :error (.getMessage t)}}
-                                 "participant on-message error — turn dropped, participant continues")
+                       (log/log (if (spin-cancellation? t) :debug :error) ::on-message-error "participant on-message error — turn dropped, participant continues" {:participant (:id p) :error (.getMessage t)})
                        {:error t})
                      (finally
                        (compare-and-set! (:active p) handler nil)))
@@ -770,9 +764,7 @@
              (when reply-spec
                (try (host/blocking (emit-reply! room p reply-spec parent-message))
                     (catch Throwable t
-                      (tel/log! {:level :error :id ::emit-reply-error
-                                 :data {:participant (:id p) :error (.getMessage t)}}
-                                "participant emit-reply error"))))
+                      (log/error ::emit-reply-error "participant emit-reply error" {:participant (:id p) :error (.getMessage t)}))))
              ;; Every way this handler ended settles what it still owes: a reply
              ;; that a wrapper dropped, or a handler that threw before handing
              ;; its reply over. The callbacks are host work (durable Run writes).
@@ -813,8 +805,7 @@
       (try
         (when (map? msg) (f msg))
         (catch Throwable t
-          (tel/log! {:level :error :id :room/listener-failed
-                     :data {:room (:id room) :error (.getMessage t)}}))
+          (log/error :room/listener-failed {:room (:id room) :error (.getMessage t)}))
         (finally
           (swap! lifecycle
                  (fn [state]
@@ -841,10 +832,8 @@
                            {:on-error
                             (fn [error]
                               (when-not (spin-cancellation? error)
-                                (tel/log! {:level :error :id ::room-listener-error
-                                           :data {:room (:id room)
-                                                  :error (ex-message error)}}
-                                          "Room listener process failed")))})
+                                (log/error ::room-listener-error "Room listener process failed" {:room (:id room)
+                                                                                                 :error (ex-message error)})))})
         owned (or (:dvergr/owned-listeners @(:meta room)) (atom #{}))
         entry {:subscription sub :task listener :lifecycle lifecycle :callback f}]
     (swap! owned conj entry)
@@ -1148,10 +1137,8 @@
                        {:on-error
                         (fn [error]
                           (when-not (spin-cancellation? error)
-                            (tel/log! {:level :error :id ::participant-process-error
-                                       :data {:participant (:id p')
-                                              :error (ex-message error)}}
-                                      "participant process failed")))})
+                            (log/error ::participant-process-error "participant process failed" {:participant (:id p')
+                                                                                                 :error (ex-message error)})))})
       (let [p'' (assoc p' :process proc)]
         (swap! (:participants room) assoc (:id p) p'')
         p''))))
@@ -1336,8 +1323,7 @@
   (doseq [run-id admitted-runs]
     (try (agent-run/cancel-room-run! (:id room) run-id)
          (catch Throwable t
-           (tel/log! {:level :warn :id ::run-cancel-failed
-                      :data {:room (:id room) :run run-id :error (ex-message t)}}))))
+           (log/warn ::run-cancel-failed {:room (:id room) :run run-id :error (ex-message t)}))))
   (leave-all! room)
   (preparation/cancel-room! room)
   nil)
@@ -1641,9 +1627,7 @@
                                   :state :stuck :open open
                                 ;; sticky: a resumed close admits no reply (Q11)
                                   :replies-refused? true)
-                           (tel/log! {:level :warn :id ::close-stuck
-                                      :data {:room (:id room) :open open}}
-                                     "Room close missed its deadline; the room stays reachable")
+                           (log/warn ::close-stuck "Room close missed its deadline; the room stays reachable" {:room (:id room) :open open})
                            {:status :stuck :room-id (:id room) :open open})
 
                      ;; F11/D3: a closed `:ctx` fork that is not settled
@@ -2029,9 +2013,7 @@
                   ;; of them at once
               (try (forks/return! (:id (fork-handle fork)))
                    (catch Throwable t
-                     (tel/log! {:level :warn :id ::fork-wallet-not-returned
-                                :data {:room (:id fork) :error (ex-message t)}}
-                               "A fork's wallet could not be closed at stop; boot recovery seals it")))
+                     (log/warn ::fork-wallet-not-returned "A fork's wallet could not be closed at stop; boot recovery seals it" {:room (:id fork) :error (ex-message t)})))
                   ;; its record left the process (boot cleanup owns it now):
                   ;; the closed fork room leaves the registry with its daemon
               (when (get abandoned (:id (root-of fork)))
@@ -2045,8 +2027,7 @@
   ;; A settlement callback can finish after its daemon's plane has stopped.
   (try (peer-bus/post! (bus/relay-target (:bus room)) event)
        (catch Throwable t
-         (tel/log! {:level :error :id ::fork-event-failed :error t
-                    :data {:type (:type event) :room (:dvergr/origin event)}}))))
+         (log/error ::fork-event-failed {:type (:type event) :room (:dvergr/origin event) :error t}))))
 
 (defn- fork-settled!
   "A `:ctx` fork's settlement completed: it leaves the registry and the fork
@@ -2054,7 +2035,7 @@
   [fork event]
   (try (rreg/untrack-fork! (:id fork) (:id (fork-handle fork)))
        (catch Throwable t
-         (tel/log! {:level :warn :id ::untrack-fork-failed :data {:room (:id fork) :error (ex-message t)}})))
+         (log/warn ::untrack-fork-failed {:room (:id fork) :error (ex-message t)})))
   (when (identical? fork (rreg/lookup (:id fork)))
     (rreg/unregister! (:id fork)))
   ;; settled: nothing reviews its closed state any more
@@ -2184,8 +2165,7 @@
       (doseq [run-id admitted]
         (try (agent-run/cancel-room-run! (:id fork) run-id)
              (catch Throwable t
-               (tel/log! {:level :warn :id ::run-cancel-failed
-                          :data {:room (:id fork) :run run-id :error (ex-message t)}}))))
+               (log/warn ::run-cancel-failed {:room (:id fork) :run run-id :error (ex-message t)}))))
       (leave-all! fork)
       (preparation/cancel-room! fork)
       (let [;; the bounded close's own result: a zero-timeout join snapshot
@@ -2237,9 +2217,7 @@
     (doseq [[k f] (get @runtime-restarts (:incarnation fork))]
       (try (f fork)
            (catch Throwable t
-             (tel/log! {:level :error :id ::runtime-part-not-restarted
-                        :data {:room (:id fork) :part k :error (ex-message t)}}
-                       "A part of a fork's runtime could not be started again"))))
+             (log/error ::runtime-part-not-restarted "A part of a fork's runtime could not be started again" {:room (:id fork) :part k :error (ex-message t)}))))
     nil))
 
 ;; fork id -> the `:ctx` fork whose settlement's close left work open: its
@@ -3043,9 +3021,7 @@
           (swap! pending-closes dissoc (:incarnation fork))
           (do
             (track-settlement-close! fork :discard (:record-room opts))
-            (tel/log! {:level :warn :id ::discard-teardown-incomplete
-                       :data {:fork (:id fork) :report (dissoc report :complete?)}}
-                      "A fork was discarded, but its teardown is not finished")))
+            (log/warn ::discard-teardown-incomplete "A fork was discarded, but its teardown is not finished" {:fork (:id fork) :report (dissoc report :complete?)})))
         {:outcome :discarded :settlement report})
       (catch clojure.lang.ExceptionInfo e
         (when (= :incomplete (fork-status fork))
@@ -3269,9 +3245,7 @@
           (track-settlement-close! fork :merge))
         (let [ex (merge-failure fork e)]
           (when-not (#{::already-settled ::run-world-busy} (:type (ex-data ex)))
-            (tel/log! {:level :error :id :dvergr/merge-failed
-                       :data {:fork (:id fork) :parent (:id parent) :error (ex-message ex)}}
-                      "merge-room: the fork's settlement failed")
+            (log/error :dvergr/merge-failed "merge-room: the fork's settlement failed" {:fork (:id fork) :parent (:id parent) :error (ex-message ex)})
             (post-event! fork
                          {:type :dvergr/merge-failed :dvergr/origin (:id fork)
                           :dvergr/parent (:id parent) :error (ex-message ex)}))

@@ -11,7 +11,7 @@
             [dvergr.model.registry :as registry]
             [dvergr.tools.llm-call :as llm]
             [jsonista.core :as json]
-            [taoensso.telemere :as tel])
+            [dvergr.substrate.log :as log])
   (:import [java.io ByteArrayInputStream]))
 
 (def successors
@@ -98,7 +98,7 @@
 (deftest resolution-warns-once-with-both-ids
   (let [old (fireworks "kimi-k2p6")
         successor (fireworks "kimi-k3")
-        {:keys [value error signals]} (tel/with-signals true (registry/resolve-alias old))]
+        {:keys [value error] signals :logs} (log/with-logs (registry/resolve-alias old))]
     (is (nil? error))
     (is (= successor value))
     (is (= 1 (count signals)))

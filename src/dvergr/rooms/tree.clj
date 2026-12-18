@@ -17,7 +17,7 @@
             [dvergr.actors :as actors]
             [dvergr.room.registry :as rreg]
             [org.replikativ.spindel.core :as spindel]
-            [taoensso.telemere :as tel]))
+            [replikativ.logging :as log]))
 
 ;; =============================================================================
 ;; The signal
@@ -120,12 +120,10 @@
                                (reset! queued? false)
                                (try (refresh-in! c)
                                     (catch Throwable t
-                                      (tel/log! {:level :warn :id :rooms-tree/refresh-failed
-                                                 :data {:error (ex-message t)}})))))
+                                      (log/warn :rooms-tree/refresh-failed {:error (ex-message t)})))))
         (catch Throwable t
           (reset! queued? false)
-          (tel/log! {:level :debug :id :rooms-tree/refresh-refused
-                     :data {:error (ex-message t)}})))))
+          (log/debug :rooms-tree/refresh-refused {:error (ex-message t)})))))
   nil)
 
 ;; =============================================================================

@@ -47,7 +47,7 @@
             [dvergr.system.forks :as forks]
             [org.replikativ.spindel.core :as spindel]
             [org.replikativ.spindel.yggdrasil :as ygg]
-            [taoensso.telemere :as tel]
+            [replikativ.logging :as log]
             [yggdrasil.gc :as ygg-gc]
             [yggdrasil.protocols :as ygg-protocols]
             [dvergr.substrate.load :as load]))
@@ -686,9 +686,7 @@
      (try
        (hydrate-room! room options)
        (catch Throwable error
-         (tel/log! {:level :error :id :rooms/hydrate-failed
-                    :data {:room id :error (ex-message error)}}
-                   "Room hydration failed — context was withheld"))))))
+         (log/error :rooms/hydrate-failed "Room hydration failed — context was withheld" {:room id :error (ex-message error)}))))))
 
 (defn provision-profiled-room!
   "HOST ONLY explicit creation, not a transport/authorization API. Options are
@@ -1169,9 +1167,7 @@
                              (gworkspace/remove! conn branch)
                              (inc removed)
                              (catch Throwable t
-                               (tel/log! {:level :warn :id :rooms/orphan-fork-removal-failed
-                                          :data {:room id :repo path :branch branch :error (ex-message t)}}
-                                         "Could not remove an orphan fork workspace")
+                               (log/warn :rooms/orphan-fork-removal-failed "Could not remove an orphan fork workspace" {:room id :repo path :branch branch :error (ex-message t)})
                                removed)))
                          m (remove checkpoint/pin-branch? (gworkspace/list conn))))
                m))
@@ -1286,8 +1282,7 @@
                  (nil? (:report r)) {:error "the GC returned nothing (it may have died)"}
                  :else (:report r))]
     (when (and (map? report) (contains? report :error))
-      (tel/log! {:level :warn :id :rooms/gc-failed :data {:room room-id :system sid :error (:error report)}}
-                "Room storage GC failed"))
+      (log/warn :rooms/gc-failed "Room storage GC failed" {:room room-id :system sid :error (:error report)}))
     report))
 
 (defn gc-stores!
@@ -1325,16 +1320,13 @@
          pins (when-not (:dry-run? opts)
                 (try (checkpoint/sweep-pins! (select-keys opts [:release-before]))
                      (catch Throwable e
-                       (tel/log! {:level :warn :id :rooms/checkpoint-pin-sweep-failed :data {:error (ex-message e)}}
-                                 "Run checkpoint pin sweep failed; the collection goes on")
+                       (log/warn :rooms/checkpoint-pin-sweep-failed "Run checkpoint pin sweep failed; the collection goes on" {:error (ex-message e)})
                        {:error (ex-message e)})))
          rb (or (:remove-before opts) (java.util.Date. 0))
          timeout-ms (or (:timeout-ms opts) 600000)
          room-opts (-> (select-keys opts [:dry-run? :grace-period-ms])
                        (assoc :remove-before (java.util.Date. 0)))
-         _ (tel/log! {:id :rooms/gc-sweep-start
-                      :data {:system-db-remove-before rb :room-stores :orphans-only}}
-                     "Storage GC sweep: room stores keep all history (orphan garbage only); retention applies to the system DB only")
+         _ (log/info :rooms/gc-sweep-start "Storage GC sweep: room stores keep all history (orphan garbage only); retention applies to the system DB only" {:system-db-remove-before rb :room-stores :orphans-only})
          ;; system-db is a plain root datahike (the registry itself), not in any
          ;; ctx workspace — GC it directly. BOUNDARY deref with timeout (the api
          ;; returns datahike's async throwable-promise), mirroring the ygg adapter.
@@ -1344,8 +1336,7 @@
                  (try (gc-report (deref (d/gc-storage (sdb/get-conn) rb) timeout-ms ::timeout))
                       (catch Throwable e {:error (.getMessage e)})))
          _ (when (:error sysdb)
-             (tel/log! {:level :warn :id :rooms/gc-failed :data {:system :system-db :error (:error sysdb)}}
-                       "System DB storage GC failed"))
+             (log/warn :rooms/gc-failed "System DB storage GC failed" {:system :system-db :error (:error sysdb)}))
          rooms (atom 0)
          systems
          (into {}
@@ -1366,8 +1357,7 @@
                                  (swap! rooms inc)
                                  reports)
                                (catch Throwable e
-                                 (tel/log! {:level :warn :id :rooms/gc-failed :data {:room id :error (ex-message e)}}
-                                           "Room storage GC failed")
+                                 (log/warn :rooms/gc-failed "Room storage GC failed" {:room id :error (ex-message e)})
                                  {:error (or (ex-message e) (str e))}))]))
                (sdb/all-rooms))]
      (cond-> {:rooms @rooms :system-db sysdb :systems systems}
@@ -1385,10 +1375,7 @@
                    (sdb/register-system! {:type (or type :data) :name name :scope scope :owner-id owner-id})
                    :owner)
       (catch Throwable e
-        (tel/log!
-         {:level :warn :id :rooms/fork-grant-commit-failed
-          :data {:room room-id :scope scope :error (.getMessage e)}}
-         "Failed to commit a fork's deferred data-DB grant on merge")))))
+        (log/warn :rooms/fork-grant-commit-failed "Failed to commit a fork's deferred data-DB grant on merge" {:room room-id :scope scope :error (.getMessage e)})))))
 
 (defn drop-fork-grant!
   "Delete one uncommitted fork store, acknowledging only confirmed removal.
@@ -1767,13 +1754,10 @@
   [sid cps]
   (cps (fn [report]
          (if (nil? report)
-           (tel/log! {:level :warn :id :rooms/gc-failed :data {:system sid :error "the GC returned nothing"}}
-                     "Room storage GC failed")
-           (tel/log! {:level :info :id :rooms/gc-done :data {:system sid :report (pr-str report)}}
-                     "Room storage GC finished")))
+           (log/warn :rooms/gc-failed "Room storage GC failed" {:system sid :error "the GC returned nothing"})
+           (log/info :rooms/gc-done "Room storage GC finished" {:system sid :report (pr-str report)})))
        (fn [error]
-         (tel/log! {:level :warn :id :rooms/gc-failed :data {:system sid :error (str error)}}
-                   "Room storage GC failed")))
+         (log/warn :rooms/gc-failed "Room storage GC failed" {:system sid :error (str error)})))
   :started)
 
 (defn gc-room!

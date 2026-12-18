@@ -14,7 +14,7 @@
             [dvergr.substrate.config :as config]
             [dvergr.substrate.datahike :as sdh]
             [dvergr.substrate.systems :as systems]
-            [taoensso.telemere :as tel]
+            [replikativ.logging :as log]
             [dvergr.substrate.load :as load]))
 
 (def mail-system-name "mail")
@@ -50,8 +50,7 @@
     (when-not (identical? (:conn acct) (:conn (systems/system w mail-system-name)))
       (sdh/provision! w {:conn (:conn acct) :schema? false
                          :system-name mail-system-name :system-type :mail}))
-    (tel/log! {:id :mail/attached :data {:account account-id}}
-              "Mailbox attached to room execution context")
+    (log/info :mail/attached "Mailbox attached to room execution context" {:account account-id})
     acct))
 
 (defn sync!
@@ -97,14 +96,11 @@
                  (try (host/uninterrupted (sync! account-id))
                       (catch Throwable e
                         (when (spindel/cancelled? e) (throw e))
-                        (tel/log! {:level :warn :id :mail/sync-failed
-                                   :data {:account account-id :error (ex-message e)}}
-                                  "Mail IMAP sync failed")))
+                        (log/warn :mail/sync-failed "Mail IMAP sync failed" {:account account-id :error (ex-message e)})))
                  (recur))))]
       (reset! sync-task h)
       h)
-    (do (tel/log! {:level :warn :id :mail/no-control-world :data {:account account-id}}
-                  "No daemon control plane: mail sync not started")
+    (do (log/warn :mail/no-control-world "No daemon control plane: mail sync not started" {:account account-id})
         nil)))
 
 (defn stop-sync!
@@ -119,8 +115,7 @@
      (do (cancel! h)
          (if (true? (spindel/await-joined h timeout-ms false))
            (do (compare-and-set! sync-task h nil) true)
-           (do (tel/log! {:level :warn :id :mail/sync-not-joined :data {:timeout-ms timeout-ms}}
-                         "The mail sync did not stop in time; it stays owned for the next stop")
+           (do (log/warn :mail/sync-not-joined "The mail sync did not stop in time; it stays owned for the next stop" {:timeout-ms timeout-ms})
                false)))
      true)))
 
@@ -133,7 +128,5 @@
   (when (and (available?) room-ctx (config/mail-account account-id))
     (when (attach! room-ctx account-id)
       (start-sync! account-id interval-ms)
-      (tel/log! {:id :mail/integration-started
-                 :data {:account account-id :interval-ms interval-ms}}
-                "Mail integration started (attach + scheduled pull)")
+      (log/info :mail/integration-started "Mail integration started (attach + scheduled pull)" {:account account-id :interval-ms interval-ms})
       true)))

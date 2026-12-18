@@ -11,7 +11,7 @@
             [dvergr.room.store :as store]
             [dvergr.runtime.host :as host]
             [dvergr.runtime.host-scope :as host-scope]
-            [taoensso.telemere :as tel]))
+            [replikativ.logging :as log]))
 
 (def ^:private finish-statuses #{:waiting :completed :failed :cancelled})
 (defonce ^:private active (atom {}))
@@ -136,9 +136,7 @@
     (try
       (f event)
       (catch Throwable t
-        (tel/log! {:level :warn :id ::subscriber-failed
-                   :data {:error (.getMessage t)}}
-                  "Run lifecycle subscriber failed")))))
+        (log/warn ::subscriber-failed "Run lifecycle subscriber failed" {:error (.getMessage t)})))))
 
 (defn watch-runs!
   "Subscribe `f` to Run lifecycle events. Registration first emits
@@ -150,9 +148,7 @@
     (try
       (f {:type :runs/snapshot :runs (active-runs)})
       (catch Throwable t
-        (tel/log! {:level :warn :id ::subscriber-failed
-                   :data {:error (.getMessage t)}}
-                  "Run lifecycle subscriber failed during initial snapshot"))))
+        (log/warn ::subscriber-failed "Run lifecycle subscriber failed during initial snapshot" {:error (.getMessage t)}))))
   key)
 
 (defn unwatch-runs! [key]
@@ -732,10 +728,8 @@
          (let [outcome (try (attempt!) :done (catch Throwable t t))]
            (when (instance? Throwable outcome)
              (when (zero? (mod attempt 20))
-               (tel/log! {:level :error :id ::durable-write-still-refused
-                          :data (assoc log-data :attempts attempt
-                                       :error (ex-message outcome))}
-                         "A durable Run write is still refused; retrying"))
+               (log/error ::durable-write-still-refused "A durable Run write is still refused; retrying" (assoc log-data :attempts attempt
+                                                                                                                :error (ex-message outcome))))
              (recur (min 5000 (* 2 delay-ms)) (inc attempt))))))))
   nil)
 
@@ -745,9 +739,7 @@
     (catch Throwable t
       (when (= ::invalid-finish-status (:type (ex-data t)))
         (throw t))
-      (tel/log! {:level :warn :id ::finish-retrying
-                 :data {:run/id run-id :run/status status :error (ex-message t)}}
-                "Run finish refused; retrying off the caller's thread")
+      (log/warn ::finish-retrying "Run finish refused; retrying off the caller's thread" {:run/id run-id :run/status status :error (ex-message t)})
       (retry-in-background! (str "dvergr-run-finish-" run-id)
                             #(contains? @active run-id)
                             #(do
@@ -1098,15 +1090,12 @@
       (when-let [h (:task entry)]
         (try (spindel/cancel-task! h)
              (catch Throwable t
-               (tel/log! {:level :debug :id ::cancel-task-refused
-                          :data {:run-id run-id :error (ex-message t)}}))))
+               (log/debug ::cancel-task-refused {:run-id run-id :error (ex-message t)}))))
       (doseq [hook (vals (:cancel-hooks entry))]
         (try
           (hook)
           (catch Throwable t
-            (tel/log! {:level :warn :id ::cancel-hook-failed
-                       :data {:run-id run-id :error (.getMessage t)}}
-                      "Run cancellation hook failed")))))
+            (log/warn ::cancel-hook-failed "Run cancellation hook failed" {:run-id run-id :error (.getMessage t)})))))
     (boolean entry)))
 
 ;; ---------------------------------------------------------------------------

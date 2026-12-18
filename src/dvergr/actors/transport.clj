@@ -41,7 +41,7 @@
    The result map mirrors `skills/dispatch!` so the two can be
    refactored into one entry point without breaking callers."
   (:require [dvergr.orchestration.tasks :as tasks]
-            [taoensso.telemere :as tel]
+            [replikativ.logging :as log]
             [dvergr.channels.telegram :as telegram]
             [dvergr.discourse :as discourse]
             [dvergr.room.registry :as rreg]
@@ -80,8 +80,7 @@
    call this once at startup."
   [kind transport]
   (swap! transports assoc kind transport)
-  (tel/log! {:id :transport/registered :data {:kind kind}}
-            "Actor transport registered")
+  (log/info :transport/registered "Actor transport registered" {:kind kind})
   transport)
 
 (defn get-transport
@@ -133,11 +132,9 @@
                                    :content body
                                    :metadata metadata})))
       (catch Throwable t
-        (tel/log! {:level :warn :id :transport/room-post-failed
-                   :data {:room-id room-id
-                          :actor-id (:id actor)
-                          :error (.getMessage t)}}
-                  "Room post failed; caller may retry")))))
+        (log/warn :transport/room-post-failed "Room post failed; caller may retry" {:room-id room-id
+                                                                                    :actor-id (:id actor)
+                                                                                    :error (.getMessage t)})))))
 
 (defn- maybe-channel-notify!
   "If the human has channel external-refs (telegram, etc.) AND the
@@ -161,12 +158,9 @@
                          (or (some-> (:skill task) name) "(no skill)")
                          (:content task)
                          (:id task)))
-        (tel/log! {:id :transport/telegram-sent
-                   :data {:task-id (:id task) :chat-id chat-id}}
-                  "Task notified via Telegram")))
+        (log/info :transport/telegram-sent "Task notified via Telegram" {:task-id (:id task) :chat-id chat-id})))
     (catch Throwable t
-      (tel/log! {:level :warn :id :transport/telegram-failed
-                 :data {:task-id (:id task) :error (.getMessage t)}}))))
+      (log/warn :transport/telegram-failed {:task-id (:id task) :error (.getMessage t)}))))
 
 (defrecord HumanTransport []
   PActorTransport
@@ -233,9 +227,8 @@
       (try
         (invoke transport conn actor opts)
         (catch Throwable t
-          (tel/log! {:level :error :id :transport/invoke-failed
-                     :data {:actor-id (:id actor) :kind (:kind actor)
-                            :error (.getMessage t)}})
+          (log/error :transport/invoke-failed {:actor-id (:id actor) :kind (:kind actor)
+                                               :error (.getMessage t)})
           {:status :error :actor actor :error (.getMessage t)}))
       {:status :unsupported
        :actor actor
