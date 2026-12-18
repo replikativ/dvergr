@@ -452,11 +452,6 @@
              docs
              schemas))
 
-(defn ^:no-doc await-deferred
-  "A task yielding what `d` is delivered, with the job `job-id` it reports on."
-  [d job-id]
-  (spindel/task (assoc (spindel/await d) :job job-id)))
-
 (defn- gated
   "`f`, performing the effect `(apply effect-of args)` through the boundary
    `effects` (`dvergr.effects`) around each call: the world's read-only mode,

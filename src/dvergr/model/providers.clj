@@ -74,16 +74,6 @@
         provider-key (:provider model-def)]
     (get-provider provider-key)))
 
-(defn provider-for-model!
-  "Get the provider instance for a model ID. Throws if not found."
-  [model-id]
-  (or (provider-for-model model-id)
-      (let [model-def (registry/get-model model-id)]
-        (throw (ex-info "Provider for model not registered"
-                        {:model-id model-id
-                         :provider (:provider model-def)
-                         :available (keys @providers)})))))
-
 ;; ============================================================================
 ;; Initialization
 ;; ============================================================================
@@ -211,35 +201,10 @@
 ;; Custom Provider Registration
 ;; ============================================================================
 
-(defn register-anthropic!
-  "Register an Anthropic provider with custom config."
-  [config]
-  (register! :anthropic (anthropic/create config)))
-
-(defn register-openai!
-  "Register an OpenAI provider with custom config."
-  [config]
-  (register! :openai (openai/create config)))
-
-(defn register-fireworks!
-  "Register a Fireworks provider with custom config."
-  [config]
-  (register! :fireworks (openai/create-fireworks config)))
-
 (defn register-claude-code!
   "Register a Claude Code CLI provider."
   [config]
   (register! :claude-code (claude-code/create config)))
-
-(defn register-codex-subscription!
-  "Register the native Codex Responses provider backed by a ChatGPT subscription."
-  [config]
-  (register! :codex-subscription (codex-subscription/create config)))
-
-(defn register-codex-subscription-cli!
-  "Register the isolated Codex CLI compatibility provider."
-  [config]
-  (register! :codex-subscription-cli (codex-subscription/create-cli config)))
 
 (defn register-openai-compatible!
   "Register a custom OpenAI-compatible provider.

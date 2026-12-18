@@ -162,14 +162,6 @@
          (keep #(a/subpart acset :def/qname %))
          set)))
 
-(defn implementors
-  "Qnames of the Defs (types/records/extends) that implement protocol `uri`
-   (the inverse image of the cardinality-many `:def/implements`)."
-  [acset uri]
-  (->> (a/incident acset :def/implements uri)
-       (keep #(a/subpart acset :def/qname %))
-       set))
-
 ;; ---------------------------------------------------------------------------
 ;; Public: name resolution + interface facts (the code_query tool backing)
 

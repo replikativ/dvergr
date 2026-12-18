@@ -26,18 +26,13 @@
    get a session: `initialize` mints an `Mcp-Session-Id`, later requests name
    it, DELETE ends it. There is no GET stream (405), which those revisions
    allow; their server-initiated notifications are not delivered over HTTP."
-  (:require [clojure.java.io :as io]
-            [clojure.string :as str]
-            [dvergr.mcp.json-rpc :as json-rpc]
+  (:require [dvergr.mcp.json-rpc :as json-rpc]
             [dvergr.mcp.server :as server]
             [dvergr.mcp.surface :as surface]
             [dvergr.principal :as principal]
             [jsonista.core :as json]
             [org.httpkit.server :as http])
-  (:import (java.nio.file Files LinkOption)
-           (java.nio.file.attribute PosixFilePermissions)
-           (java.security SecureRandom)
-           (java.util Base64 HexFormat)))
+  (:import (java.util Base64)))
 
 (def ^:private write-mapper
   (json/object-mapper {:encode-key-fn (fn [k] (if (keyword? k) (subs (str k) 1) (str k)))}))

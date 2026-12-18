@@ -63,12 +63,6 @@
   "Parse YAML+markdown frontmatter (alias for `definitions/parse-frontmatter`)."
   defs/parse-frontmatter)
 
-(defn skill-roots
-  "USER + PROJECT skill dirs (`~/.dvergr/skills`, `./.dvergr/skills`), in
-   precedence order — see `definitions/roots`."
-  []
-  (defs/roots "skills"))
-
 (defn load-all
   "Map of {skill-name → parsed-skill-map}, merged room > project > user >
    built-in. See `definitions/load-kind`. Optional `room-dir` (a room's
@@ -79,20 +73,6 @@
      frontmatter carries the line) :source :content :file :scope"
   ([] (defs/load-kind "skills"))
   ([room-dir] (defs/load-kind "skills" room-dir)))
-
-(defn list-skills
-  "Sequence of parsed skills, optionally filtered by :vetted, :provides,
-   :source."
-  [& {:keys [vetted provides source]}]
-  (->> (load-all)
-       vals
-       (filter (fn [s]
-                 (and (or (nil? vetted)
-                          (= vetted (boolean (:vetted s))))
-                      (or (nil? provides)
-                          (some #(= provides %) (:provides s)))
-                      (or (nil? source)
-                          (= source (:source s))))))))
 
 ;; ============================================================================
 ;; Eligibility (vetting + tools + env)

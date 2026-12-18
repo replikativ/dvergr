@@ -416,30 +416,6 @@
     type (filter #(= type (:room/type %)))))
 
 ;; ============================================================================
-;; Messages
-;; ============================================================================
-
-(defn post-to-slug!
-  "Post a message directly into room `slug`'s OWN messages store (RF5 S4) — the
-   per-room conn (in world `w`) + conversation chat-id are resolved here.
-   No-op (nil) if the room isn't provisioned.
-
-   New code should prefer `(dvergr.discourse/post! room …)` (bus-routed: it
-   appends durably AND agents react). This direct path writes only the room
-   log, and nothing in dvergr calls it.
-
-   Opts: :content :role(:user) :source-user :source-username :source-user-id."
-  [w slug {:keys [content role source-user source-username source-user-id]}]
-  (when-let [conn (srooms/msgs-conn-for-slug w slug)]
-    (let [cid (srooms/msgs-chat-id slug)
-          msg (cond-> (schema/create-message-entity
-                       {:chat-id cid :role (or role :user) :content content})
-                source-user     (assoc :message/source-user source-user)
-                source-username (assoc :message/source-username source-username)
-                source-user-id  (assoc :message/source-user-id (long source-user-id)))]
-      (dh/transact conn [msg {:db/id [:chat/id cid] :chat/updated-at (java.util.Date.)}]))))
-
-;; ============================================================================
 ;; Agent membership — Datahike metadata + actual discourse join
 ;; ============================================================================
 

@@ -5,8 +5,7 @@
   (:require [clojure.java.io :as io]
             [clojure.string :as str])
   (:import [java.io Reader]
-           [java.lang ProcessHandle]
-           [java.util.concurrent TimeUnit]))
+           [java.lang ProcessHandle]))
 
 (defn command [argv]
   (when-not (and (.isDirectory (io/file "/proc")) (.canExecute (io/file "/usr/bin/setsid")))

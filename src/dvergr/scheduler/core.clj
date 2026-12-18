@@ -16,7 +16,6 @@
      (list-schedules room)
      (cancel-schedule! room schedule-id)"
   (:require [datahike.api :as d]
-            [dvergr.runtime.ctx :as rctx]
             [dvergr.room.registry :as rreg]
             [dvergr.scheduler.cron :as cron]
             [dvergr.scheduler.schema :as schema]

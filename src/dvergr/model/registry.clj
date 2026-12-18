@@ -627,11 +627,6 @@
   [model-id quirk-key]
   (boolean (get-quirk model-id quirk-key)))
 
-(defn quirks-of
-  "Get all quirks for a model."
-  [model-id]
-  (or (:quirks (get-model model-id)) {}))
-
 ;; ============================================================================
 ;; Provider/API Type Resolution
 ;; ============================================================================
@@ -640,11 +635,6 @@
   "Get the provider for a model."
   [model-id]
   (:provider (get-model model-id)))
-
-(defn api-type-of
-  "Get the API type for a model."
-  [model-id]
-  (:api-type (get-model model-id)))
 
 ;; ============================================================================
 ;; Pricing
@@ -929,8 +919,3 @@
           (throw (ex-info "Conflicting model reasoning efforts"
                           {:model-id id :effort effort :fixed-effort (:effort model)})))
         (resolve-alias (str (or (:base-model model) id) "@" effort))))))
-
-(defn get-model-by-alias
-  "Get model definition, resolving aliases first."
-  [model-id-or-alias]
-  (get-model (resolve-alias model-id-or-alias)))

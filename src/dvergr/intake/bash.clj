@@ -50,7 +50,6 @@
             [muschel.env :as menv]
             [muschel.fs.disk :as fs.disk]
             [muschel.fs.mount :as fs.mount]
-            [muschel.host :as host]
             [muschel.host.builtin :as hb]
             [muschel.host.jvm :as host.jvm]
             [muschel.session :as msession]
@@ -319,37 +318,6 @@
 ;; Datahike branch gets its own host/session while the parent's remains cached.
 (defn- session-path [workspace] [:dvergr/bash-session workspace])
 (defn- host-path    [workspace] [:dvergr/bash-host workspace])
-
-(defn- git-guarded-host
-  "Wrap `inner` host so EVERY spawn of `git` — however it is reached (direct, or
-   smuggled through `sh -c`, `xargs`, `find -exec`, which bypass muschel's permit
-   ruleset and hit `-spawn` straight) — must name an allowed workspace-local
-   subcommand as its first argument, else it's denied. This is the spawn-boundary
-   backstop behind `git-sandbox-rules`; without it the permit ruleset is bypassable
-   (security audit C2: `sh -c 'git clone …'` escaped). Delegates everything else."
-  [inner]
-  (reify host/Host
-    (-write-string!   [_ sink s]       (host/-write-string! inner sink s))
-    (-read-all-string [_ source]       (host/-read-all-string inner source))
-    (-close!          [_ io]           (host/-close! inner io))
-    (-string-sink     [_]              (host/-string-sink inner))
-    (-sink->string    [_ sink]         (host/-sink->string inner sink))
-    (-string-source   [_ s]            (host/-string-source inner s))
-    (-open-file-sink  [_ path append?] (host/-open-file-sink inner path append?))
-    (-open-file-source [_ path]        (host/-open-file-source inner path))
-    (-file-info       [_ path]         (host/-file-info inner path))
-    (-read-file       [_ path]         (host/-read-file inner path))
-    (-make-pipe       [_]              (host/-make-pipe inner))
-    (-async           [_ thunk]        (host/-async inner thunk))
-    (-await           [_ handle]       (host/-await inner handle))
-    (-spawn [_ {:keys [cmd args] :as opts}]
-      (let [base (when cmd (last (str/split (str cmd) #"/")))]
-        (when (and (= "git" base)
-                   (not (contains? git-local-subcommands (first args))))
-          (throw (ex-info (str "git not permitted in sandbox: git "
-                               (str/join " " (take 2 args)))
-                          {:muschel/denied true :cmd cmd :args args})))
-        (host/-spawn inner opts)))))
 
 (defn- locked-git
   "Muschel's Git builtin for the repository of `conn`, under its

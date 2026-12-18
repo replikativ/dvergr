@@ -361,11 +361,6 @@
           ((:initial-world domain) task)
           (get-in task ["evaluation_criteria" "actions"])))
 
-(defn gold-db
-  "Retail compatibility: the gold world's database."
-  [domain task]
-  (let [w (gold-world domain task)] (if (map? w) (get w :db w) w)))
-
 (defn action-checks
   "tau2 `ActionEvaluator`: every gold action must match some tool call of
    either participant. Only the keys the *predicted* call used are compared

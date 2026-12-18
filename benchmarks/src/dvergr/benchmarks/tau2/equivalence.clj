@@ -278,44 +278,6 @@
                  "[Timing: masked]")
     content))
 
-(defn compare-world-corpus
-  "Like `compare-corpus` for world-valued domains with requestors and tasks:
-   `respond-fn` is `(fn [world requestor name args] -> {:world :content :error})`,
-   `initial-world-fn` receives the whole sequence map (its \"task\" id and
-   any fixture keys), `hash-fn` hashes a world."
-  [respond-fn initial-world-fn hash-fn corpus oracle-results]
-  (let [by-id (into {} (map (juxt #(get % "id") identity)) oracle-results)
-        diffs
-        (for [{:strs [id task calls] :as sequence} corpus
-              :let [theirs (get by-id id)
-                    [world outputs]
-                    (reduce (fn [[w outs] {:strs [name arguments requestor]}]
-                              (let [{w' :world :keys [content error]}
-                                    (respond-fn w (if (= "user" requestor) :user :assistant)
-                                                name arguments)]
-                                [w' (conj outs {"content" (mask-timing content) "error" error})]))
-                            [(initial-world-fn sequence) []]
-                            calls)
-                    call-diffs (keep-indexed
-                                (fn [i [o t]]
-                                  (let [t (update t "content" mask-timing)]
-                                    (when (not= o t)
-                                      {:call i :call/name (get-in calls [i "name"])
-                                       :call/args (get-in calls [i "arguments"])
-                                       :ours o :theirs t})))
-                                (map vector outputs (get theirs "outputs")))
-                    our-hash (hash-fn world)
-                    hash-diff (when (not= our-hash (get theirs "db_hash"))
-                                {:ours our-hash :theirs (get theirs "db_hash")})]
-              :when (or (nil? theirs) (seq call-diffs) hash-diff)]
-          {:id id :task task :missing-oracle? (nil? theirs)
-           :calls (vec (take 3 call-diffs)) :call-diff-count (count call-diffs)
-           :hash hash-diff})]
-    {:sequences (count corpus)
-     :calls (reduce + (map #(count (get % "calls")) corpus))
-     :mismatched-sequences (count diffs)
-     :diffs (vec diffs)}))
-
 (defn via-unlock
   "Rewrite direct calls of `discoverable` tools as unlock + call through
    `call_discoverable_agent_tool` (JSON-string args, parsed upstream with
@@ -347,14 +309,6 @@
                           {"name" name "arguments" arguments
                            "requestor" (or requestor "assistant")})
                         (get-in task ["evaluation_criteria" "actions"]))})))
-
-(defn world-oracle-digests
-  "`{id digest}` from oracle results, timing lines masked."
-  [oracle-results]
-  (into (sorted-map)
-        (map (fn [{:strs [id outputs db_hash]}]
-               [id (sequence-digest (mapv #(update % "content" mask-timing) outputs) db_hash)]))
-        oracle-results))
 
 (defn world-replay-digests [respond-fn initial-world-fn hash-fn corpus]
   (into (sorted-map)

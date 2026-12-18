@@ -115,9 +115,6 @@
            "users" (ordered-dict (get raw "users") user)
            "orders" (ordered-dict (get raw "orders") order)))
 
-(defn load-db [path]
-  (normalize-db (pj/parse-file path)))
-
 (defn db-hash
   "tau2 `get_db_hash`: sha256 over the sorted-key JSON of the database."
   [db]

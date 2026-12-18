@@ -7,7 +7,6 @@
             [dvergr.agent.authority :as authority]
             [dvergr.agent.invocations :as invocations]
             [dvergr.agent.experiment :as experiment]
-            [dvergr.agent.evaluation :as evaluation]
             [dvergr.agent.program :as program]
             [dvergr.agent.run :as run]
             [dvergr.discourse :as d]

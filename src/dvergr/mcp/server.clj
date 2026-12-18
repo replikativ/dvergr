@@ -63,10 +63,6 @@
 ;; coding tools (the `dvergr.tools` registry, sandboxed) are served beside them
 ;; and kept in step with the registry (`sync-registry-tools!`).
 
-;; Kept so the daemon can wire a db conn if it wants; ops resolves its own.
-(defonce server-db-conn (atom nil))
-(defn set-db-conn! [conn] (reset! server-db-conn conn))
-
 (defonce ^:private embedded-host (atom nil))
 
 (defn set-host!

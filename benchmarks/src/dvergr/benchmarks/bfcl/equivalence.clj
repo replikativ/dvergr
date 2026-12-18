@@ -196,26 +196,3 @@
   "A digest of verdicts `[[case valid? error-type]]`, the same whoever graded."
   [verdicts]
   (pj/sha256-hex (str/join "\n" (map (fn [[c v e]] (str c "\t" v "\t" e)) verdicts))))
-
-(defn oracle-verdicts
-  "Verdicts from the oracle's output file (one JSON object per line)."
-  [path]
-  (into []
-        (comp (remove str/blank?)
-              (map pj/parse)
-              (map (fn [{:strs [case valid error_type]}] [case (boolean valid) error_type])))
-        (str/split-lines (slurp path))))
-
-(defn compare-verdicts
-  "Disagreements between the transcription and the oracle:
-   `{:cases n :mismatches [{:case :ours :theirs}]}`."
-  [ours theirs]
-  (let [by-case (into {} (map (juxt first identity)) theirs)]
-    {:cases (count ours)
-     :oracle-cases (count theirs)
-     :mismatches (into []
-                       (keep (fn [[c :as verdict]]
-                               (let [oracle (get by-case c)]
-                                 (when (not= verdict oracle)
-                                   {:case c :ours (rest verdict) :theirs (rest oracle)}))))
-                       ours)}))

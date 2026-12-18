@@ -207,17 +207,6 @@
   [model]
   (when model (last (clojure.string/split (str model) #"/"))))
 
-(defn agent-context-summary
-  "One-line per-AGENT context summary — the agent name + its model + the
-   context bar + that ctx's cost, e.g.
-   \"var (minimax-m2p5)  [████░░░░░░] 41% · 82k/200k · $0.012\".
-   Shared so the TUI and web render the same tokens."
-  [{:keys [agent model cost-dollars] :as ctx}]
-  (str (name agent)
-       (when-let [m (short-model model)] (str " (" m ")"))
-       "  " (context-summary ctx)
-       (when cost-dollars (str " · " (fmt-cost cost-dollars)))))
-
 (defn- presence-dots [agents]
   (let [n-on (count (filter :online? agents))
         n    (count agents)]

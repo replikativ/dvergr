@@ -1142,22 +1142,6 @@
   (when-not (ygg/fork? w)
     (sdb/attach! room-id (sdb/register-system! grant) :owner)))
 
-(defn create-room-book!
-  "Create the room's kontor business book, register it into world `w` (the
-   room's) as a book that settles by replay (`dvergr.substrate.kontor-book`)
-   and record its system-db grant. Returns the fork-aware conn. Idempotent per
-   room."
-  [w room-id & {:keys [owner-id]}]
-  (or (room-book-conn w room-id)
-      (let [path (scope-path (str (random-uuid)))
-            grant {:type :book :name "book" :scope path :owner-id owner-id}
-            conn (sdh/provision! {:cfg (store-cfg path) :schema? false :register? false})]
-        (kontor-book/register-book! w conn (book-system-name path) {:grant (assoc grant :room-id room-id)}
-                                    ;; F8: discarding the fork deletes it
-                                    (when (ygg/fork? w) forks/child-only-cleanup))
-        (grant-system! w room-id grant)
-        (room-book-conn w room-id))))
-
 (defn create-room-db!
   "Create a room-OWNED datahike DB `db-name`, register it into world `w` (the
    room's: it forks/merges/discards with the room) + record its system-db

@@ -4,8 +4,7 @@
    bound to the room's Spindel context, so files, databases and Runs fork and
    merge with the room. Also holds the agent-facing text that teaches it: the
    system-prompt pointer and the `(sandbox/overview)`/`(sandbox/doc …)` guide."
-  (:require [dvergr.substrate.load :as load]
-            [clojure.walk :as walk]
+  (:require [clojure.walk :as walk]
             [dvergr.sandbox.ns.malli :as ns-malli]
             [sci.core :as sci]
             [sci.ctx-store :as sci-ctx-store]
@@ -15,7 +14,6 @@
             [dvergr.sandbox.interpreters :as interpreters]
             [sci.impl.utils :refer [clojure-core-ns]]
             [clojure.string :as str]
-            [datahike.api :as dh]
             [org.replikativ.spindel.core :as spindel]
             [dvergr.sci.clojure-test :as sci-test]
             [dvergr.sandbox.ns.intake :as ns-intake]
@@ -41,8 +39,7 @@
             [dvergr.room.registry :as rreg]
             [dvergr.substrate.config :as cfg]
             [dvergr.substrate.geschichte :as geschichte]
-            [dvergr.system.rooms :as sys-rooms])
-  (:import [java.lang.management ManagementFactory]))
+            [dvergr.system.rooms :as sys-rooms]))
 
 ;; ---------------------------------------------------------------------------
 ;; Consumer namespace-injector registry
@@ -785,12 +782,6 @@
                           pending?))
                 (.interrupt thread)))))))))
 
-(defn eval-forms
-  "Evaluate multiple forms sequentially in the same context.
-   Returns vector of results (one per form)."
-  [sci-ctx forms]
-  (mapv (partial eval-code sci-ctx) forms))
-
 ;; ---------------------------------------------------------------------------
 ;; Datahike Integration
 ;; ---------------------------------------------------------------------------
@@ -1481,15 +1472,6 @@
   [sci-ctx file-path]
   (let [source (slurp file-path)]
     (load-source! sci-ctx source)))
-
-(defn load-files!
-  "Load multiple Clojure source files into SCI context.
-
-   Files are loaded in order. Use for loading a set of namespaces
-   that may depend on each other."
-  [sci-ctx file-paths]
-  (doseq [path file-paths]
-    (load-file! sci-ctx path)))
 
 (defn ns-publics-in-sci
   "Get public vars of a namespace in the SCI context.

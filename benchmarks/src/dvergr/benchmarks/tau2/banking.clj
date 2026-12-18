@@ -173,8 +173,6 @@
          "Description: " (get info "description") "\n"
          "Parameters:\n" (if (seq lines) (str/join "\n" lines) "  (no parameters)"))))
 
-(declare user-toolkit)
-
 (defn- world-tool
   "A tool whose fn sees the whole world: `(fn [world args] -> {:world w :result r})`."
   [spec]

@@ -254,10 +254,6 @@
 ;; The checker, in SCI with no effects
 ;; ---------------------------------------------------------------------------
 
-(def JudgeRequests
-  "What a checker's `judge-requests` returns: questions for the judge model."
-  [:vector [:map [:id :string] [:prompt :string]]])
-
 (defn- with-checker-errors [f]
   (try (f)
        (catch clojure.lang.ExceptionInfo e

@@ -61,8 +61,8 @@ Start a REPL (drop `:local` if you don't have the siblings checked out):
 clj -M:local:dev:repl             # nREPL + CIDER middleware
 ```
 
-**Always use `:reload`, never `:reload-all`** — a transitive dep of
-`io.aviso.ansi` hangs indefinitely on `:reload-all`:
+**Always use `:reload`, never `:reload-all`** — `:reload-all` reloads every
+library a namespace pulls in, and that has hung the REPL indefinitely:
 
 ```clojure
 (require '[dvergr.core :as r] :reload)   ; good

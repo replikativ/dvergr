@@ -6,7 +6,6 @@
   (:require [dvergr.substrate.load :as load]
             [sci.core :as sci]
             [clojure.string :as str]
-            [datahike.api :as dh]
             [dvergr.effects :as effects]
             [dvergr.runtime.ctx :as runtime-ctx]
             [dvergr.runtime.host :as host]

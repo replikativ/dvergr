@@ -3,7 +3,7 @@
   (:require [clojure.java.io :as io]
             [clojure.string :as str]
             [dvergr.benchmarks.company-cash.kernel :refer [payment-day summarize simulate]]
-            [dvergr.benchmarks.company-cash.scoring :as scoring :refer [valid-plan? payment-skill]]))
+            [dvergr.benchmarks.company-cash.scoring :as scoring :refer [valid-plan?]]))
 
 (def today (java.time.LocalDate/parse "2026-11-02"))
 (defn date [day] (str (.plusDays today day)))

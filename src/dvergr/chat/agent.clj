@@ -276,9 +276,6 @@
   (let [{:keys [messages capacity]} (turn-history chat-ctx window opts (definitions (:tools opts)))]
     (when (<= (compaction/total-context-tokens messages) capacity) capacity)))
 
-(defn fits-turn? [chat-ctx window opts]
-  (some? (racing-capacity chat-ctx window opts)))
-
 (defn- protected-overflow? [messages capacity]
   ;; Only construct compaction groups on the overflow path. Even removing
   ;; every eligible group cannot help if the protected remainder is too big.
