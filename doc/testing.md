@@ -129,6 +129,88 @@ timeout and allow the normal completion path its full deadline.
   restoring a whole snapshot drops what namespaces loaded during the test
   registered, and a later test then fails depending on order.
 
+## Laws over generated programs
+
+Most tests check examples. `dvergr.laws.programs-test` checks laws of the
+programming model over programs that test.check generates. A program is
+plain data over the model's operations. `dvergr.laws.programs` generates such
+programs, runs each one against a real room, and checks the laws once the
+program has quiesced. When a law breaks, test.check shrinks the program to
+the smallest one that still breaks it. The failure prints that program, the
+violations and the seed.
+
+| Law | What it checks |
+|---|---|
+| L-terminal | A Run whose result arrived is terminal (`:completed`, `:failed` or `:cancelled`) and settled as its policy says: `:merged` or `:discarded`, never `:open`. Its children are settled too. A merge never moves a terminal Run back. |
+| L-answer (R1) | Every hire, await, cancel, ask, fan-out, race, quorum and resident step answers within 30 s. The answer is the value its program implies, or the error of the handler that threw. A request fails only when a handler it reached threw. |
+| L-alive | A participant whose handler threw still replies to the next message. A resident whose step failed still answers the next step. |
+| L-conserve | On a room with a ledger, every funded Run's wallet closes and the root wallet then holds what was minted. A daemon trial's fork returns its grant to the base room. A funded hire that the room can afford is admitted. |
+| L-isolation | A discarded `:ctx` fork leaves its parent's messages and Runs as they were. On a daemon room, a merged fork's message and Runs reach the parent. A Run that writes a workspace file changes the room's workspace only if it merged. When two sibling forks overlap and settle one after the other, the parent's writes made between them survive: an updated value is not reverted, a retracted entity is not resurrected, and each fork's own write lands only if it merged. |
+| L-successor (R2) | `replace!` and `fork!` keep a resident's preference, timeout and result check unless the opts name them. The resident's configuration and its answers both follow that model. |
+| C1 | A continuous resident answers every message: a reply, or a failure reply when its step threw. Checked after every step, since a continuous resident never quiesces. |
+| C2 | `replace!` (also while messages are in flight) and `fork!` hand over without loss or duplication. The committed state is exactly the messages handled, each once, in order. A fork continues from its parent's state. |
+| C3 | A stored resident that leaves and joins again continues from its journal and handles no message twice. |
+| L-scorecard | A child experiment completes with one Scorecard entry per cell. Each entry is a verdict. A crashing candidate's verdict has `{:kind :program}` and reward 0. |
+| L-quiet | After the program no Run of the room is active. Nothing was logged at `:error` except the failures the program provoked (their messages contain `law-boom`). The room's world completes once the room is closed. |
+
+There are six properties, one per kind of program:
+
+- **Run programs** run on three kinds of room, a fresh memory room, a fresh
+  room on an in-memory Datahike store with a funded ledger, or a `:ctx` fork
+  of a provisioned daemon room. A trial hires Runs from the host or through
+  `clojure_eval`, one to three in one evaluation. The kinds are `:echo`,
+  `:scripted`, a slow `:scripted`, a `:sci` program that returns a value,
+  one that throws, one that hires children and one that writes a workspace
+  file. Each Run settles `:automatic` or `:discard`, and some are funded.
+  The trial cancels Runs, awaits them in a generated order, and forks the
+  room to run steps in the fork before merging or discarding it.
+- **Ask programs** send asks, fan-outs, races and quorums, several at once.
+  Some participants throw in `on-message` or in its task.
+- **Sibling forks** are Run programs on a daemon room. Fork A, the parent
+  writes, fork B, and each fork writes. The forks settle in either order,
+  and the parent updates and retracts either before both settlements or
+  between them.
+- **Resident programs** step a resident (answering, throwing, failing its
+  result check, hanging past its timeout) and call `prefer!`, `replace!` and
+  `fork!` with and without overrides.
+- **Continuous residents** join a continuous resident to a room, in memory
+  or on a journal. A trial sends messages one at a time and in bursts, makes
+  a step throw, and calls `replace!` (also amid a burst) and `fork!`. A
+  stored resident also leaves and joins again. The laws are checked after
+  every step.
+- **Experiment programs** run a child experiment from the room's REPL. A
+  candidate that crashes is among them.
+
+The trial counts are small by default, so the namespace takes under a
+minute. `DVERGR_LAW_TRIALS` scales them: the ask property runs that many
+trials, and the others keep their proportion to it. `DVERGR_LAW_SEED`
+replays a reported seed. Focus on the test that reported it:
+
+```bash
+clojure -M:test --focus dvergr.laws.programs-test
+DVERGR_LAW_TRIALS=200 clojure -M:test --focus dvergr.laws.programs-test
+DVERGR_LAW_SEED=1797589352658 clojure -M:test --focus dvergr.laws.programs-test/runs-keep-the-laws
+```
+
+At the REPL, `(gen/sample (lp/gen-run-program [:memory]))` shows programs.
+`(lp/run-program! env program)` runs one and returns its observation (`env`
+is `{}` unless the program is a `:daemon` one).
+
+A law that dvergr does not keep yet is a known failure. Each one is listed
+in the test namespace with its reason and a predicate over the violations
+it explains. The property still runs every trial. A trial that breaks only
+known failures passes. The test then reports each known failure it met as
+pending, with the reason and an example program. A violation that no known
+failure explains fails the test. When a fix lands, remove its entry. The
+violations it explained then fail again if the fix is incomplete.
+
+To add an operation, extend a generator and its interpreter in
+`dvergr.laws.programs`. Record what the operation answered in the
+observation. Check it against a law once the program has quiesced. Waits
+follow the rules above: an answer gets 30 s, and a Run's record must be
+settled once its result arrived (the result is published only after the
+end is durable).
+
 ## The REPL meta-harness contract
 
 Before asking an LLM to invent an agentic workflow, dvergr verifies that the
