@@ -373,7 +373,10 @@ a unit:
   reuses the stable `ChatContext` identity while resolving an independent
   interpreter; `(def x …)` in one fork is invisible to its parent and
   siblings. Discard unregisters the child realization rather than merging
-  transient interpreter state.
+  transient interpreter state. Interpreters never merge: they move only by
+  fast-forward, when a completed Run in a workspace replaces the workspace's
+  session with its own by a compare-and-set on the interpreter registry
+  ([Runs in a workspace](runs.md#runs-in-a-workspace)).
 
 Resources are the exception: resource facts live in the control Room's store,
 and a work-world fork never copies or settles that authority. A child receives
@@ -622,6 +625,13 @@ machinery. Its child delta must not be wholesale merged into the parent:
 - timers, cancellation tokens, provider streams, and native handles are live
   capabilities;
 - copying cached graph nodes back can corrupt dependency identity.
+
+An SCI interpreter is not merged either. Its heap leaves a fork in one way:
+a completed Run in a workspace hands its session to the workspace, which has
+not moved since the Run forked it (one active Run per workspace), so the
+session replaces the workspace's as a whole, as the workspace's stores take the
+Run's by a fast-forward merge. Adopting a workspace into its Room merges its
+stores and ends its session; the Room's own interpreters keep their heaps.
 
 Pure workflow results therefore return explicitly. When a reactive value should
 contribute to its parent, the program supplies an explicit reducer/join, or the

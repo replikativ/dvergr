@@ -279,6 +279,15 @@
     (retire-soon!)
     new))
 
+(defn retire-unregistered!
+  "Retire `interpreter`, a heap no world registers (a snapshot that was not
+   installed): off-gate, like a released one."
+  [interpreter]
+  (when interpreter
+    (swap! registry enqueue-retirement {:interp interpreter})
+    (retire-soon!))
+  nil)
+
 (defn revoke-share!
   "Revoke the share of `w`'s entry of `key`: every pointer to it refuses
    from now on (terminal), also after a later re-registration (a fresh

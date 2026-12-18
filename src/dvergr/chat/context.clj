@@ -411,6 +411,9 @@
                   own store); without it a local DB is created
        :db-path - Path for that local DB (default in-memory)
        :with-sci? - Register a fresh SCI interpreter in the world (default true)
+       :sci-component - Instead, the registry key of an interpreter the world
+                        already holds (a Run in a workspace: the actor's
+                        session, copied at the Run world's birth)
 
    There is no shared chat DB to fall back to: without :db-conn the chat-ctx
    gets a database of its own.
@@ -423,7 +426,7 @@
    ChatContext retains its interpreter's registry key; callers resolve the
    interpreter of a world through `sci-context-in`."
   [{:keys [chat-id title budget-dollars budget db-path with-sci?
-           db-conn execution-context]
+           db-conn execution-context sci-component]
     :or {budget-dollars 1.0
          with-sci? true}}]
   (let [chat-id (or chat-id (random-uuid))
@@ -525,8 +528,13 @@
         ;; Allocate the process-local interpreter only after every fallible
         ;; durable/signal initialization step. Once registered, no operation
         ;; below can strand the component without returning its ChatContext.
-        sci-component (when with-sci?
-                        (sandbox/register-interpreter! spindel-ctx))]
+        sci-component (cond
+                        sci-component
+                        (if (sandbox/sci-context-in spindel-ctx sci-component)
+                          sci-component
+                          (throw (ex-info "The world holds no interpreter of this key"
+                                          {:type ::no-interpreter})))
+                        with-sci? (sandbox/register-interpreter! spindel-ctx))]
 
     (->ChatContext
      chat-id

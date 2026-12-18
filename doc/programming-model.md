@@ -214,6 +214,11 @@ admits that kind, or fund native model-using children from its existing conserve
 grant. The same delegated scope follows child experiments; no child funds itself
 or widens its tools, sandbox, provider or program-kind policy.
 
+A Run's world is a fork that its end settles, so on its own a Run keeps no
+REPL state for the next one. A **workspace** is a fork an agent holds across
+Runs: hire with `:workspace` and the Run continues the agent's session and stores
+there, as a transaction. See [Runs in a workspace](runs.md#runs-in-a-workspace).
+
 ## The Room + Bus
 
 A `Room` is a substrate where participants exchange messages. Under the
@@ -486,6 +491,7 @@ It uses the default fork, which shares the execution context.
 | Fork the room for a what-if probe | `(d/fork-room room)` (shared ctx, ToM-style) |
 | Fork with full workspace+DB isolation | `(d/fork-room room {:isolation :ctx})` |
 | Construct and compose delegated work | immutable `dvergr.agent` Rosters, `hire!` and `result` |
+| Keep an agent's REPL session and stores across its Runs | a workspace (`dvergr.agent.workspace/open!`) and `hire!` with `:workspace`: each Run forks it, a completed one moves it forward, a failed one changes nothing |
 | Delegate from a model tool call | `spawn_agent` or `propose_change`, thin adapters over `dvergr.agent/hire!` |
 | Substitute one model step | Supply `:run-turn-fn` to `llm-agent` and return a step outcome |
 | Observe cost / budget | `(dvergr.chat.context/get-budget chat-ctx)` |

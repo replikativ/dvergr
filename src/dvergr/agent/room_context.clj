@@ -56,11 +56,21 @@
    `sci/fork` in the copy item and passes opted-in shares; `:share-only`
    passes shares only (a conversational fork without participant cloning);
    `:empty` passes nothing (Run and attempt worlds: an SCI boundary with no
-   ancestor entries)."
+   ancestor entries); `{:copy #{key …}}` pins exactly those interpreters of
+   the parent world and passes nothing else (a Run in a workspace: the
+   actor's session, `dvergr.agent.workspace`), refusing a key the parent
+   has no heap of."
   [parent-room mode]
   (let [w (:ctx parent-room)]
-    (case mode
-      :empty {:pins [] :shares []}
+    (cond
+      (= :empty mode) {:pins [] :shares []}
+      (map? mode)
+      {:pins (vec (for [key (sort-by str (:copy mode))]
+                    [key (or (interpreters/entry-rev key w)
+                             (throw (ex-info "The world has no interpreter of this key to copy"
+                                             {:type ::no-interpreter-to-copy :room-id (:id parent-room)})))]))
+       :shares []}
+      :else
       {:pins (if (= :copy mode)
                (vec (for [[[room-id _] {:keys [chat-ctx]}] @room-agent-ctxs
                           :when (= room-id (:id parent-room))

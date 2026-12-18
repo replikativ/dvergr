@@ -1,0 +1,267 @@
+(ns dvergr.agent.workspace-test
+  "Workspaces: a Run is a transaction on a held fork (`dvergr.agent.workspace`).
+   W1 a failed or cancelled Run changes nothing in its workspace; W2 a
+   completed Run's workspace has its stores and session, and the next Run
+   continues from them; W3 one active Run per workspace, and workspaces of
+   one actor run concurrently and stay isolated; W4 a Run's authority never
+   exceeds its workspace owner's and its initiator's; W5 interpreters never
+   merge."
+  (:require [clojure.test :refer [deftest is testing]]
+            [dvergr.agent.program :as program]
+            [dvergr.agent.roster :as roster]
+            [dvergr.agent.workspace :as ws]
+            [dvergr.catalog.workspace :as files]
+            [dvergr.chat.agent :as chat-agent]
+            [dvergr.chat.context :as chat-context]
+            [dvergr.discourse :as d]
+            [dvergr.model.providers :as providers]
+            [dvergr.room.effect :as room-effect]
+            [dvergr.room.registry :as registry]
+            [dvergr.room.store.memory :as memory]
+            [dvergr.runtime.ctx :as rctx]
+            [dvergr.sandbox :as sandbox]
+            [org.replikativ.spindel.core :as spindel]))
+
+(defn- room []
+  (let [r (d/make-room {:id (keyword (str "workspace-" (random-uuid))) :ctx (rctx/world) :store (memory/make)})]
+    (spindel/with-world (:ctx r)
+      (registry/register! r)
+      (files/ensure-workspace! r)
+      (files/seed! r {"/out/value.edn" "trunk"}))
+    r))
+
+(defn- sci [body & [timeout-ms]]
+  {:kind :sci :source (str "(ns example.program)\n" body)
+   :entrypoint 'example.program/main :args [] :timeout-ms (or timeout-ms 60000)})
+
+(defn- team [program]
+  (roster/make-agent (roster/make-roster) {:id :worker :tools #{} :sandbox #{} :program program}))
+
+(defn- hire! [r program opts & [host-options]]
+  (spindel/with-world (:ctx r)
+    @(program/hire-in! r r (team program) :worker opts (or host-options {}))))
+
+(defn- file [r-or-ws]
+  (get (files/read-tree r-or-ws "/out") "/out/value.edn"))
+
+(defn- session-value
+  "Inspect a var of `interpreter`, nil when it has none."
+  [interpreter sym]
+  (when interpreter
+    (:value (sandbox/eval-code interpreter (str "(some-> (resolve '" sym ") deref)")))))
+
+(def ^:private define-and-write
+  (sci "(defn main [task] (intern 'user 'x task) (spit \"/out/value.edn\" (pr-str task)) task)"))
+
+(def ^:private read-back
+  (sci "(defn main [_] [(some-> (resolve 'user/x) deref) (slurp \"/out/value.edn\")])"))
+
+(deftest a-completed-run-fast-forwards-its-workspace
+  (let [r (room)]
+    (try
+      (let [w (ws/open! r :worker)
+            first-run (hire! r define-and-write {:task 41 :workspace (:workspace/id w)})]
+        (testing "W2: the workspace has the Run's stores and session"
+          (is (= :completed (:run/status first-run)))
+          (is (= :merged (:run/settlement-status first-run)))
+          (is (= "41" (file (ws/room-of w))))
+          (is (= 41 (session-value (ws/interpreter w) 'user/x))))
+        (testing "the next Run continues from them (REPL continuity across Runs)"
+          (let [second-run (hire! r read-back {:task :read :workspace (:workspace/id w)})]
+            (is (= [41 "41"] (:run/value second-run)))))
+        (testing "the Room is untouched until adoption"
+          (is (= "trunk" (file r)))))
+      (finally (d/close-room! r)))))
+
+(deftest a-failed-or-cancelled-run-leaves-its-workspace-unchanged
+  (let [r (room)]
+    (try
+      (let [w (ws/open! r :worker)
+            _ (hire! r define-and-write {:task 1 :workspace (:workspace/id w)})
+            session (ws/interpreter w)
+            failed (hire! r (sci (str "(defn main [task] (intern 'user 'x task) (intern 'user 'y task)"
+                                      " (spit \"/out/value.edn\" \"failed\") (throw (ex-info \"boom\" {})))"))
+                          {:task 2 :workspace (:workspace/id w)})
+            cancelled (hire! r (sci (str "(defn main [task] (intern 'user 'x task) (intern 'user 'y task)"
+                                         " (spit \"/out/value.edn\" \"cancelled\") (loop [] (recur)))")
+                                    500)
+                             {:task 3 :workspace (:workspace/id w)})]
+        (is (= [:failed :discarded] ((juxt :run/status :run/settlement-status) failed)))
+        (is (= [:cancelled :discarded] ((juxt :run/status :run/settlement-status) cancelled)))
+        (testing "W1: neither Run's def nor its write reached the workspace"
+          (is (identical? session (ws/interpreter w)) "the session did not move")
+          (is (= 1 (session-value (ws/interpreter w) 'user/x)))
+          (is (nil? (session-value (ws/interpreter w) 'user/y)))
+          (is (= "1" (file (ws/room-of w)))))
+        (testing "and the workspace is free for the next Run"
+          (is (= [1 "1"] (:run/value (hire! r read-back {:task :read :workspace (:workspace/id w)}))))))
+      (finally (d/close-room! r)))))
+
+(deftest one-active-run-per-workspace
+  (let [r (room)]
+    (try
+      (let [a (ws/open! r :worker)
+            b (ws/open! r :worker)
+            slow (team {:kind :scripted :delay-ms 3000 :reply :slow})
+            running (spindel/with-world (:ctx r)
+                      (program/hire! r slow :worker {:task :hold :workspace (:workspace/id a)}))]
+        (testing "W3: a second Run in the same workspace is refused"
+          (is (= ::ws/busy
+                 (try (hire! r define-and-write {:task 9 :workspace (:workspace/id a)})
+                      (catch clojure.lang.ExceptionInfo e (:type (ex-data e)))))))
+        (testing "another workspace of the same actor runs meanwhile, isolated"
+          (is (= :completed (:run/status (hire! r define-and-write {:task :b :workspace (:workspace/id b)}))))
+          (is (= ::pending (spindel/with-world (:ctx r) (deref running 0 ::pending))) "the first Run is still running")
+          (is (= ":b" (file (ws/room-of b))))
+          (is (= "trunk" (file (ws/room-of a))))
+          (is (nil? (session-value (ws/interpreter a) 'user/x))))
+        (is (= :completed (:run/status (spindel/with-world (:ctx r) @running))))
+        (testing "the ended Run released its workspace"
+          (is (= :completed (:run/status (hire! r define-and-write {:task :a :workspace (:workspace/id a)}))))
+          (is (= ":a" (file (ws/room-of a))))))
+      (finally (d/close-room! r)))))
+
+(deftest adoption-merges-stores-and-never-interpreters
+  (let [r (room)]
+    (try
+      (let [room-session (spindel/with-world (:ctx r)
+                           (sandbox/sci-context-in (:ctx r) (sandbox/register-interpreter! (:ctx r))))
+            _ (sandbox/eval-code room-session "(def x :room)")
+            a (ws/open! r :worker)
+            b (ws/open! r :worker)
+            _ (hire! r define-and-write {:task :a :workspace (:workspace/id a)})
+            _ (hire! r define-and-write {:task :b :workspace (:workspace/id b)})
+            b-session (ws/interpreter b)]
+        (testing "an active Run refuses adoption"
+          (let [h (spindel/with-world (:ctx r)
+                    (program/hire! r (team {:kind :scripted :delay-ms 1000 :reply :ok}) :worker
+                                   {:task :hold :workspace (:workspace/id a)}))]
+            (is (= ::ws/busy (try (ws/adopt! a) (catch clojure.lang.ExceptionInfo e (:type (ex-data e))))))
+            (spindel/with-world (:ctx r) @h)))
+        (is (:ok? (ws/adopt! a)))
+        (testing "the stores merged into the Room"
+          (is (= ":a" (file r))))
+        (testing "W5: the Room's and the other workspace's sessions are as they were"
+          (is (= :room (session-value room-session 'user/x)))
+          (is (identical? b-session (ws/interpreter b)))
+          (is (= :b (session-value b-session 'user/x)))
+          (is (= ":b" (file (ws/room-of b)))))
+        (testing "the adopted workspace ended"
+          (is (nil? (ws/lookup a)))
+          (is (= ::ws/not-found (try (hire! r read-back {:task :x :workspace (:workspace/id a)})
+                                     (catch clojure.lang.ExceptionInfo e (:type (ex-data e))))))))
+      (finally (d/close-room! r)))))
+
+(deftest a-workspace-runs-its-owner-and-settles-forward
+  (let [r (room)
+        other (d/make-room {:id (keyword (str "workspace-other-" (random-uuid))) :ctx (rctx/world) :store (memory/make)})]
+    (try
+      (spindel/with-world (:ctx other) (registry/register! other))
+      (let [w (ws/open! r :someone-else)
+            foreign (ws/open! other :worker)
+            refused (fn [opts] (try (hire! r read-back opts)
+                                    (catch clojure.lang.ExceptionInfo e (:type (ex-data e)))))]
+        (is (= ::ws/not-owner (refused {:task 1 :workspace (:workspace/id w)})))
+        (is (= ::program/workspace-of-another-room (refused {:task 1 :workspace (:workspace/id foreign)})))
+        (is (= ::program/invalid-workspace-settlement
+               (refused {:task 1 :workspace (:workspace/id w) :settlement :review})))
+        (is (= ::program/invalid-workspace (refused {:task 1 :workspace "w"})))
+        (testing "a discarded Run in a workspace leaves it as it was"
+          (let [own (ws/open! r :worker)]
+            (is (= [:completed :discarded]
+                   ((juxt :run/status :run/settlement-status)
+                    (hire! r define-and-write {:task 5 :workspace (:workspace/id own) :settlement :discard}))))
+            (is (= "trunk" (file (ws/room-of own))))))
+        (testing "`:workspace :default` opens the actor's default workspace once"
+          (hire! r define-and-write {:task :d :workspace :default})
+          (let [[default & more] (filter :workspace/default? (ws/workspaces r :worker))]
+            (is (some? default))
+            (is (empty? more))
+            (is (= [:d ":d"] (:run/value (hire! r read-back {:task :x :workspace :default}))))))
+        (testing "a discarded workspace is gone"
+          (ws/discard! w)
+          (is (nil? (ws/lookup w)))))
+      (finally (d/close-room! r) (d/close-room! other)))))
+
+(deftest a-runs-authority-never-exceeds-owner-and-initiator
+  (let [r (room)
+        owner-policy {:tools #{} :sandboxes #{#{}} :providers #{} :program-kinds #{:sci :scripted}
+                      :max-attempts 2 :max-parallelism 1}
+        derived (atom [])
+        w (ws/open! r :worker
+                    {:delegation-policy owner-policy
+                     :experiment-capabilities {:evaluators {} :world-setups {}}
+                     :operations (fn [{:keys [world initiator] :as m}]
+                                   (swap! derived conj (assoc (select-keys m [:actor]) :initiator initiator :world world))
+                                   {:room (:id r) :actor :worker
+                                    :operations {:a {:invoke (fn [_] :a)} :b {:invoke (fn [_] :b)}}})})
+        installed (fn [world] (some-> (get @@#'room-effect/installations (:ctx world)) :table keys set))]
+    (try
+      (testing "the owner's policy bounds a Run whatever the initiator offers"
+        (is (= :dvergr.agent.authority/exceeds-policy
+               (try (spindel/with-world (:ctx r)
+                      (program/hire-in! r r (team {:kind :echo}) :worker
+                                        {:task 1 :workspace (:workspace/id w)}
+                                        {:delegation-policy (assoc owner-policy :program-kinds #{:echo :sci :scripted})}))
+                    (catch clojure.lang.ExceptionInfo e (:type (ex-data e)))))))
+      (testing "an initiator's capability scope cannot widen the owner's"
+        (is (= ::program/capabilities-widened
+               (try (hire! r read-back {:task 1 :workspace (:workspace/id w)}
+                           {:experiment-capabilities {:evaluators {{:id :x :version 1} :scorer} :world-setups {}}})
+                    (catch clojure.lang.ExceptionInfo e (:type (ex-data e)))))))
+      (testing "the Run's table is derived for it, narrowed by its initiator, on its world only"
+        (let [h (spindel/with-world (:ctx r)
+                  (program/hire-in! r r (team {:kind :scripted :delay-ms 1000 :reply :ok}) :worker
+                                    {:task 1 :from :operator :workspace (:workspace/id w)}
+                                    {:operations #{:a}}))]
+          (is (loop [n 0] (or (seq @derived) (when (< n 200) (Thread/sleep 10) (recur (inc n))))))
+          (let [{:keys [world initiator actor]} (first @derived)]
+            (is (= [:operator :worker] [initiator actor]))
+            (is (= #{:a} (installed world)))
+            (is (nil? (installed (ws/room-of w))) "never on the workspace's world")
+            (is (= :completed (:run/status (spindel/with-world (:ctx r) @h))))
+            (is (nil? (installed world)) "revoked when the Run ended"))))
+      (finally (d/close-room! r)))))
+
+(deftest an-llm-run-keeps-its-session-across-runs
+  (let [r (room)
+        agent-team (roster/make-agent
+                    (roster/make-roster)
+                    {:id :worker :tools #{} :model-policy {:provider :test :model "stub"}
+                     :program {:kind :llm :max-model-steps 2 :auto-compact? false}})
+        seen (atom [])]
+    (try
+      (with-redefs [providers/ensure-initialized! (constantly nil)
+                    chat-agent/run-agent-turn!
+                    (fn [ctx _]
+                      (let [session (chat-context/sci-context-in ctx (:spindel-ctx ctx))
+                            before (:value (sandbox/eval-code session "(some-> (resolve 'user/y) deref)"))]
+                        (swap! seen conj before)
+                        (sandbox/eval-code session (str "(def y " (inc (or before 0)) ")")))
+                      (chat-context/add-message! ctx {:role :assistant :content "done"})
+                      :complete)]
+        (let [w (ws/open! r :worker)]
+          (dotimes [_ 2]
+            (is (= :completed (:run/status (spindel/with-world (:ctx r)
+                                             @(program/hire! r agent-team :worker
+                                                             {:task "count" :workspace (:workspace/id w)}))))))
+          (is (= [nil 1] @seen) "the second Run sees the first's def")
+          (is (= 2 (session-value (ws/interpreter w) 'user/y)))))
+      (finally (d/close-room! r)))))
+
+(deftest sandbox-code-hires-into-a-workspace
+  (let [r (room)
+        child-def {:id :child :tools #{} :sandbox #{}
+                   :program (sci "(defn main [task] (let [before (some-> (resolve 'user/n) deref)] (intern 'user 'n task) [before task]))")}
+        parent (sci (str "(require '[dvergr.agent :as agent])\n"
+                         "(defn main [_] (let [team (agent/make-agent (agent/roster) '" (pr-str child-def) ")"
+                         " run (fn [t] (:run/value @(agent/result-spin (agent/hire! team :child {:task t :workspace :default}))))]"
+                         " [(run 1) (run 2)]))"))]
+    (try
+      (let [result (hire! r parent {:task :go :settlement :discard}
+                          {:delegation-policy {:tools #{} :sandboxes #{#{}} :providers #{}
+                                               :program-kinds #{:sci} :max-attempts 4 :max-parallelism 1}})]
+        (is (= :completed (:run/status result)) (pr-str (select-keys result [:run/error])))
+        (is (= [[nil 1] [1 2]] (:run/value result)) "the second child continues the first's session")
+        (is (= 2 (session-value (ws/interpreter (first (ws/workspaces r :child))) 'user/n))))
+      (finally (d/close-room! r)))))

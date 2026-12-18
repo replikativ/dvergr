@@ -472,6 +472,50 @@ ceiling, so changing interface cannot mint provider authority. A trusted
 top-level Participant/tool context may delegate an LLM child; a paid AgentDef
 Run must first receive an eventual Kontor-backed provider allocation.
 
+### Runs in a workspace
+
+A Run's interpreter belongs to its world, so on its own a Run starts from an
+empty session and its definitions end with it. To keep an agent's session and
+stores across Runs, hire it into a workspace (`dvergr.agent.workspace`), a fork
+the agent holds. Each Run there is a transaction: its world forks the
+workspace with a copy of the agent's session; a completed Run moves the
+workspace forward to its stores and session; a failed or cancelled one leaves
+nothing; one Run at a time. [Runs in a workspace](runs.md#runs-in-a-workspace)
+states the rules and the laws.
+
+```clojure
+(require '[dvergr.agent.program :as program]
+         '[dvergr.agent.roster :as roster]
+         '[dvergr.agent.workspace :as workspace])
+
+(defn sci [body]
+  {:kind :sci :source (str "(ns example.step)\n" body)
+   :entrypoint 'example.step/main :args [] :timeout-ms 60000})
+
+(defn team [program]
+  (roster/make-agent (roster/make-roster) {:id :analyst :tools #{} :sandbox #{} :program program}))
+
+(def ws (workspace/open! room :analyst))
+
+;; the first Run defines a var and completes: the workspace moves forward
+@(program/hire! room (team (sci "(defn main [t] (intern 'user 'total t) t)"))
+                :analyst {:task 40 :workspace (:workspace/id ws)})
+
+;; a failing Run's definition is discarded with its world
+@(program/hire! room (team (sci "(defn main [t] (intern 'user 'total t) (throw (ex-info \"no\" {})))"))
+                :analyst {:task 0 :workspace (:workspace/id ws)})
+;; => {:run/status :failed :run/settlement-status :discarded …}
+
+;; the next Run sees the first Run's definition, not the failed one's
+(:run/value @(program/hire! room (team (sci "(defn main [t] (+ @(resolve 'user/total) t))"))
+                            :analyst {:task 2 :workspace (:workspace/id ws)}))
+;; => 42
+```
+
+Sandbox code hires the same way: `(agent/hire! team :analyst {:task t
+:workspace :default})` uses the agent's default workspace in the Room, opening
+it on the first hire.
+
 ## Scoped reflective observation
 
 The host REPL and a nested SCI harness use the same bounded projection over
@@ -951,8 +995,9 @@ Do not place semantic workflow state in a JVM atom, dynamic singleton, or
 process-global registry. SCI vars, atoms, bindings, and continuations now fork
 with the interpreter world, so top-level definitions are valid transient
 branch-local program state. They are deliberately discarded rather than merged;
-durable or reviewable meaning still belongs in Room substrates and Run/effect
-records.
+a Run in a workspace hands them on whole, as its workspace's next session
+([Runs in a workspace](#runs-in-a-workspace)). Durable or reviewable meaning
+still belongs in Room substrates and Run/effect records.
 
 A RunHandle is intentionally not durable state and should not be stored inside
 an AgentDef. Its awaitable result belongs to the Room's Spindel world;

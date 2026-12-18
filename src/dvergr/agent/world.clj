@@ -7,7 +7,8 @@
    axis from execution, decided after the Run's task joined: a completed
    program may be merged, retained for review, or discarded without
    rewriting its execution outcome."
-  (:require [dvergr.discourse :as d]
+  (:require [dvergr.agent.workspace :as workspace]
+            [dvergr.discourse :as d]
             [dvergr.resource :as resource]
             [dvergr.rooms.forks :as forks]
             [dvergr.substrate.systems :as systems]
@@ -23,10 +24,12 @@
   "Open an isolated work plane for `run-id`, a fork of `parent`. The returned
    world is visible in the Room registry while open, so an explicitly reviewed
    world remains inspectable after its executor has quiesced. `record-room`
-   (default `parent`) is the Room that keeps the Run."
+   (default `parent`) is the Room that keeps the Run. `:workspace` (a
+   reservation, `dvergr.agent.workspace/reserve!`): `parent` is the
+   workspace's fork and the Run world copies the actor's session from it."
   ([parent run-id policy] (open! parent run-id policy parent))
   ([parent run-id policy record-room] (open! parent run-id policy record-room nil))
-  ([parent run-id policy record-room {:keys [bases retain-construction! world-finish]}]
+  ([parent run-id policy record-room {:keys [bases retain-construction! world-finish] ws :workspace}]
    (when-not (contains? settlement-policies policy)
      (throw (ex-info "Unknown Run settlement policy"
                      {:type ::invalid-settlement-policy
@@ -41,9 +44,11 @@
          ;; (`{sid {:snapshot id}}`, `{sid {:checkpoint origin}}`), lazily:
          ;; a store branches at its base when the Run world first uses it.
          ;; An SCI boundary with no ancestor entries from birth (port step
-         ;; 6d slice 1, Q-6c-1): the Run gets an interpreter of its own
+         ;; 6d slice 1, Q-6c-1): the Run gets an interpreter of its own; in
+         ;; a workspace, a copy of the actor's session and nothing else
          work (fork! parent (cond-> {:isolation :ctx :clone-participants? false
-                                     :plan :empty :birth {:dvergr/run-id run-id}}
+                                     :plan (if (:expected ws) {:copy #{(:key ws)}} :empty)
+                                     :birth {:dvergr/run-id run-id}}
                               world-finish (assoc :dvergr/run-world-finish world-finish)
                               (seq bases) (assoc :fork-opts {:bases bases})))]
      ;; the world knows its Run: a resource authority spends from its wallet
@@ -64,7 +69,8 @@
            ;; parent, or the control room of a Run whose world forks another.
             :record-room-id (:id record-room)
             :settlement-policy policy)
-     (->RunWorld (:id work) parent work policy))))
+     (cond-> (->RunWorld (:id work) parent work policy)
+       ws (assoc :workspace ws)))))
 
 (defn- with-report
   "`result` with the settlement's report (`d/settlement-report`) when its
@@ -155,7 +161,13 @@
    reviewable. An automatic merge failure is retained for review only if
    authority is still open (a merge whose Datahike merge base is lost with
    reason `:dvergr.substrate.systems/merge-base-lost`). Partial mutation is retained as
-   `:recovery-required`, never advertised as ordinary review."
+   `:recovery-required`, never advertised as ordinary review.
+
+   A Run world in a workspace (`dvergr.agent.workspace`) fast-forwards it:
+   the merge's precheck refuses a workspace that moved since the Run forked
+   it (`:dvergr.agent.workspace/moved`, retained for review, nothing
+   written), and once the stores merged the Run's session replaces the
+   workspace's."
   [world execution-status]
   (cond
     (#{:failed :cancelled} execution-status)
@@ -184,16 +196,31 @@
 
     :else
     (try
-      (d/merge-room (:parent world) (:work world)
-                    (forks/workspace-merge-guard (:parent world) (:work world)))
-      (with-report {:status :merged} (:work world))
+      (let [ws (:workspace world)]
+        (d/merge-room (:parent world) (:work world)
+                      (cond-> (forks/workspace-merge-guard (:parent world) (:work world))
+                        ws (update :precheck (fn [precheck]
+                                               (fn []
+                                                 (workspace/assert-fast-forward! ws)
+                                                 (when precheck (precheck)))))))
+        ;; under W3 the session cannot have moved (the precheck saw it);
+        ;; were it refused, the stores stay merged and the report says so
+        (let [session-error (when ws
+                              (try (workspace/fast-forward-session! ws) nil
+                                   (catch Throwable e
+                                     (log/error ::session-not-fast-forwarded "A workspace's stores merged but its session did not move"
+                                                {:world (:id world) :error (ex-message e)})
+                                     (ex-message e))))]
+          (cond-> (with-report {:status :merged} (:work world))
+            session-error (assoc-in [:report :session] session-error))))
       (catch Throwable t
         (if (and (= :dvergr.discourse/already-settled (:type (ex-data t)))
                  (:in-progress? (ex-data t))
                  (not= :incomplete (d/fork-status (:work world))))
           {:status :review :reason :settlement-in-progress}
-          (let [failure (settlement-failure world (if (= ::systems/merge-base-lost (:type (ex-data t)))
-                                                    ::systems/merge-base-lost
+          (let [failure (settlement-failure world (case (:type (ex-data t))
+                                                    ::systems/merge-base-lost ::systems/merge-base-lost
+                                                    ::workspace/moved ::workspace/moved
                                                     :automatic-merge-failed)
                                             t)]
             (if (= :review (:status failure)) (unsettled world failure) failure)))))))

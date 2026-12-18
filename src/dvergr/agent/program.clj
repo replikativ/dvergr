@@ -33,6 +33,7 @@
             [dvergr.room.sci-speaker :as sci-speaker]
             [dvergr.agent.run :as run]
             [dvergr.agent.turn :as turn]
+            [dvergr.agent.workspace :as workspace]
             [dvergr.agent.world :as world]
             [dvergr.chat.agent :as chat-agent]
             [dvergr.chat.context :as chat-context]
@@ -45,6 +46,7 @@
             [dvergr.resource.dispatch :as dispatch]
             [dvergr.resource.lifecycle :as lifecycle]
             [dvergr.resource.seal :as seal]
+            [dvergr.room.effect :as room-effect]
             [dvergr.room.store :as room-store]
             [dvergr.runtime.host :as host]
             [dvergr.runtime.host-scope :as host-scope]
@@ -88,7 +90,11 @@
     (contains? host-options :experiment-capabilities)
     (assoc :experiment-capabilities (:experiment-capabilities host-options))
     (contains? host-options :delegation-policy)
-    (assoc :delegation-policy (:delegation-policy host-options))))
+    (assoc :delegation-policy (:delegation-policy host-options))
+    ;; a Run in a workspace: its reservation, and the operations its
+    ;; initiator allows
+    (::workspace host-options) (assoc ::workspace (::workspace host-options))
+    (contains? host-options :operations) (assoc ::operations (:operations host-options))))
 
 (defn- update-llm-metrics! [rc f & args]
   (apply swap! (:metrics rc) f args)
@@ -175,6 +181,53 @@
     (assoc :deadline-at (+ (System/currentTimeMillis)
                            (quot (- (long (:deadline-nanos rc)) (System/nanoTime)) 1000000)))))
 
+(defn- refs-within?
+  "Whether every ref of capability refs `given` is among `bound`'s."
+  [given bound]
+  (every? (fn [[kind refs]]
+            (and (contains? bound kind)
+                 (every? (set (get bound kind)) refs)))
+          (filter (fn [[_ refs]] (seq refs)) given)))
+
+(defn- workspace-authority
+  "The host options of a Run in a workspace: the owner's authority (recorded
+   when the workspace was opened) intersected with the initiator's (the
+   hire's `host-options`), never more than either (W4). A capability scope
+   the initiator supplies must offer no ref the owner's lacks
+   (`::capabilities-widened`); without one the owner's applies. Delegation
+   policies intersect (`dvergr.agent.authority/intersect-policies`). The
+   initiator's `:operations` (a set of operation keys) narrows the table the
+   owner's `:operations` derives for the Run."
+  [{:keys [authority workspace-id]} host-options]
+  (let [owner-scope? (contains? authority :experiment-capabilities)
+        given-scope? (contains? host-options :experiment-capabilities)]
+    (when (and owner-scope? given-scope?
+               (not (refs-within? (capability-refs (:experiment-capabilities host-options))
+                                  (capability-refs (:experiment-capabilities authority)))))
+      (throw (ex-info "A Run's host capability scope cannot exceed its workspace owner's"
+                      {:type ::capabilities-widened :workspace/id workspace-id})))
+    (let [policy (delegation/intersect-policies (:delegation-policy authority)
+                                                (:delegation-policy host-options))]
+      (cond-> (dissoc host-options :experiment-capabilities :delegation-policy)
+        given-scope? (assoc :experiment-capabilities (:experiment-capabilities host-options))
+        (and owner-scope? (not given-scope?)) (assoc :experiment-capabilities (:experiment-capabilities authority))
+        policy (assoc :delegation-policy policy)))))
+
+(defn- install-workspace-operations!
+  "Install the room-effect table the workspace owner's `:operations` derives
+   for this Run on the Run's world (exact world, never inherited), narrowed
+   to the initiator's `:operations` when given; revoked when the Run's
+   cleanups run."
+  [rc control-room work-room run-id actor initiator]
+  (when-let [derive (get-in rc [::workspace :authority :operations])]
+    (when-let [grant (derive {:run/id run-id :room control-room :world work-room
+                              :actor actor :initiator initiator})]
+      (let [grant (cond-> grant
+                    (contains? rc ::operations)
+                    (update :operations select-keys (::operations rc)))]
+        (room-effect/install! (:ctx work-room) grant)
+        (register-cleanup! rc #(room-effect/revoke! (:ctx work-room)))))))
+
 (defn- successor-authority
   "The capability scope and deadline of a successor of a Run whose
    checkpoint recorded `authority`, given the caller's `opts`: never more
@@ -189,12 +242,8 @@
     (when scope?
       (when-not given?
         (refuse! "The stopped Run had a host capability scope: supply one no wider" ::capabilities-required))
-      (let [given (capability-refs (:experiment-capabilities opts))]
-        (when-not (every? (fn [[kind refs]]
-                            (and (contains? recorded-refs kind)
-                                 (every? (set (get recorded-refs kind)) refs)))
-                          (filter (fn [[_ refs]] (seq refs)) given))
-          (refuse! "A successor's host capability scope cannot exceed its predecessor's" ::capabilities-widened))))
+      (when-not (refs-within? (capability-refs (:experiment-capabilities opts)) recorded-refs)
+        (refuse! "A successor's host capability scope cannot exceed its predecessor's" ::capabilities-widened)))
     (let [remaining-ms (when deadline-at (- (long deadline-at) (System/currentTimeMillis)))
           _ (when (and remaining-ms (<= remaining-ms 0))
               (refuse! "The stopped Run's deadline has passed" ::deadline-passed))
@@ -670,6 +719,7 @@
                     (when-not (get-in control-room [:store :conn])
                       (run-traces/ensure-connection! work-room)))
         trace-db (run-traces/ensure-connection! control-room)
+        ws (::workspace rc)
         chat-ctx (turn/new-working-ctx
                   {:execution-ctx (:ctx work-room)
                    :chat-id chat-id
@@ -685,8 +735,25 @@
                    :room-incarnation (:incarnation work-room)
                    ;; provider-free children, or children whose grant funds
                    ;; their provider calls (`child-program-authority`)
-                   :agent-program-ceiling (child-program-authority run-id rc)})]
+                   :agent-program-ceiling (child-program-authority run-id rc)
+                   ;; in a workspace: the actor's session, copied into the
+                   ;; Run's world at its birth, under the session's one
+                   ;; capability identity (functions it holds select this
+                   ;; Run's binding)
+                   :sci-component (when (:expected ws) (:key ws))
+                   :capability-id (:capability-id ws)})]
     chat-ctx))
+
+(defn- register-session-release!
+  "Release the Run's session from its world once the Run's work joined. In a
+   workspace the session is snapshot first: what a completed Run
+   fast-forwards the workspace to."
+  [rc chat-ctx work-room]
+  (register-cleanup!
+   rc (fn []
+        (when-let [ws (::workspace rc)]
+          (workspace/capture! ws (chat-context/sci-context-in chat-ctx (:ctx work-room))))
+        (chat-context/release-sci-in! chat-ctx (:ctx work-room)))))
 
 (defn- llm-tool-context [control-room room chat-ctx agent run-id rc]
   (let [system-id (room-context/room-system-id room)
@@ -767,7 +834,7 @@
                         :resources {resource/cli-run-admissions 1M}}))
   (let [chat-ctx
         (new-program-context control-room work-room run-id agent budget-dollars chat-id rc)
-        _ (register-cleanup! rc #(chat-context/release-sci-in! chat-ctx (:ctx work-room)))
+        _ (register-session-release! rc chat-ctx work-room)
         {:keys [tool-map tool-ctx]}
         (llm-tool-context control-room work-room chat-ctx agent run-id rc)
         ;; every model step calls the model the inputs id names: an alias
@@ -1217,9 +1284,7 @@
                   _ (host-scope/on-cancel! #(vreset! stopped? true))
                   chat-ctx
                   (new-program-context control-room work-room run-id agent 0.0 chat-id rc)]
-              (register-cleanup!
-               rc
-               #(chat-context/release-sci-in! chat-ctx (:ctx work-room)))
+              (register-session-release! rc chat-ctx work-room)
               (let [inputs (run-inputs agent nil rc)
                     _ (update-llm-metrics! rc merge {:inputs-id (inputs-id inputs)})
                     ;; the program's code acts in the Run's world: a `(task …)`
@@ -1263,7 +1328,7 @@
     (execute-agent-program control-room work-room run-id chat-id agent task trigger rc)))
 
 (def ^:private hire-option-keys
-  #{:task :from :parent-run :settlement :resources :limits :role})
+  #{:task :from :parent-run :settlement :resources :limits :role :workspace})
 
 (defn- validate-program!
   [{:keys [kind delay-ms max-model-steps budget-dollars auto-compact? compaction-model execution-mode single-use? provider-policy]
@@ -1334,7 +1399,7 @@
     program))
 
 (defn- validate-hire!
-  [roster agent-ref {:keys [task from parent-run resources limits role] :as opts}]
+  [roster agent-ref {:keys [task from parent-run resources limits role workspace] :as opts}]
   (when-let [unknown (seq (remove hire-option-keys (keys opts)))]
     (throw (ex-info "Unknown hire! options"
                     {:type ::unknown-hire-options
@@ -1352,6 +1417,14 @@
   (when (and (contains? opts :role) (not (keyword? role)))
     (throw (ex-info "hire! :role must be a keyword"
                     {:type ::invalid-role :role role})))
+  (when (contains? opts :workspace)
+    (when-not (or (uuid? workspace) (= :default workspace))
+      (throw (ex-info "hire! :workspace must be a workspace id or :default"
+                      {:type ::invalid-workspace :workspace workspace})))
+    ;; a completed Run fast-forwards its workspace, or is dropped
+    (when-not (#{:automatic :discard} (:settlement opts :automatic))
+      (throw (ex-info "A Run in a workspace settles :automatic (fast-forward) or :discard"
+                      {:type ::invalid-workspace-settlement :settlement (:settlement opts)}))))
   (when (and (some? resources)
              (not (and (map? resources)
                        (seq resources)
@@ -1519,6 +1592,15 @@
            rc allocation-state limits prepare-world! phase returned]}]
   (spindel/task
    (try
+     (when (::workspace rc)
+       (try
+         (host/blocking
+          (install-workspace-operations! rc control-room work-room id (:agent/id agent) (:from trigger)))
+         (catch Throwable t
+           (rethrow-cancelled t)
+           (throw (ex-info (str "Run world setup failed: " (ex-message t))
+                           {:type ::world-setup-failed :run/id id}
+                           t)))))
      (when prepare-world!
        (reset! phase :world-setup)
        (try
@@ -1745,6 +1827,9 @@
                                                              (:provider-entered? rc) cleanup-error))
               result (cond-> result metrics (assoc :run/metrics metrics))
               {:keys [result finish-opts]} (settlement-result run-world result)
+              ;; settled: a Run whose world stays open keeps its workspace,
+              ;; any other end releases it
+              _ (workspace/finished! (::workspace rc) result)
               closure (await-run-wallet! control-room id allocation-state)
               result (cond-> result closure (assoc :run/wallet-closure closure))]
           (publish-result-and-release! id completion ended result
@@ -1834,6 +1919,7 @@
         run-world (try
                     (world/open! world-parent id settlement control-room
                                  (cond-> {:world-finish world-finish
+                                          :workspace (::workspace host-options)
                                           :bases (or (:bases host-options)
                                                      (some-> (:checkpoints host-options)
                                                              (update-vals #(hash-map :checkpoint %))))}
@@ -1847,6 +1933,7 @@
                       (deliver world-finish true)
                       (throw (failed-world-construction error @construction-cleanup))))
         work-room (:work run-world)
+        _ (some-> (::workspace host-options) (workspace/attach-world! (:id run-world)))
         rc (run-context control-room id host-options)
         dispose-world! #((if (= :deferred settlement) d/discard-deferred d/discard) work-room)
         ;; The handle's completion lives in the hiring world and is made
@@ -1985,15 +2072,47 @@
         (host-scope/settle! #(finish-run! ctx)))
       (RunHandle. id (:id control-room) (some-> owner-world java.lang.ref.WeakReference.) completion started ended execution))))
 
+(defn- reserve-workspace!
+  "Reserve the workspace a hire names (`:workspace`, an id or `:default`)
+   for Run `id` of the hired agent: a workspace of `control-room` owned by
+   that agent (`dvergr.agent.workspace/reserve!`)."
+  [control-room roster agent-ref {:keys [workspace]} id]
+  (let [actor (or (:agent/id (roster/agent roster agent-ref))
+                  (throw (ex-info "Unknown AgentRef" {:type ::unknown-agent :agent-ref agent-ref})))
+        ws (if (= :default workspace)
+             (workspace/default! control-room actor)
+             (or (workspace/lookup workspace)
+                 (throw (ex-info "No open workspace with this id"
+                                 {:type ::workspace/not-found :workspace/id workspace}))))]
+    (when-not (= (:id control-room) (:workspace/room ws))
+      (throw (ex-info "The workspace belongs to another Room"
+                      {:type ::workspace-of-another-room :workspace/id (:workspace/id ws)
+                       :workspace/room (:workspace/room ws) :room-id (:id control-room)})))
+    (workspace/reserve! ws actor id)))
+
 (defn ^:no-doc hire-prepared-in!
-  "HOST preparation boundary: acquire parent custody before creating a world."
+  "HOST preparation boundary: acquire parent custody before creating a world.
+   A hire with `:workspace` reserves the workspace first (W3): its Run's world
+   forks the workspace, under the owner's authority intersected with the
+   caller's (`workspace-authority`); a hire that is not admitted releases it."
   [control-room world-parent roster agent-ref opts prepare-world! & [protocol host-options]]
-  (let [id (or (:id host-options) (random-uuid))]
-    (run/call-with-child-admission!
-     control-room (:parent-run opts) id
-     (fn [_]
-       (hire-prepared-unowned-in! control-room world-parent roster agent-ref opts prepare-world!
-                                  protocol (assoc host-options :id id))))))
+  (let [id (or (:id host-options) (random-uuid))
+        hire (fn [world-parent host-options]
+               (run/call-with-child-admission!
+                control-room (:parent-run opts) id
+                (fn [_]
+                  (hire-prepared-unowned-in! control-room world-parent roster agent-ref opts prepare-world!
+                                             protocol (assoc host-options :id id)))))]
+    (if-not (contains? opts :workspace)
+      (hire world-parent host-options)
+      (do
+        (validate-hire! roster agent-ref (assoc opts :from (:from opts :repl)))
+        (let [active (reserve-workspace! control-room roster agent-ref opts id)]
+          (try
+            (hire (:room active) (assoc (workspace-authority active host-options) ::workspace active))
+            (catch Throwable t
+              (workspace/finished! active {:run/status :failed})
+              (throw t))))))))
 
 (defn- chain-tail
   "The last Run of the resume chain of Run `run-id` of `room` (§3.2 step 1):
@@ -2086,6 +2205,10 @@
    successor's, and a deadline that passed refuses the resume
    (`::deadline-passed`).
 
+   `:workspace` continues in a workspace (`dvergr.agent.workspace`): the
+   successor forks it, with the session it holds (the stopped Run's session
+   was discarded with its world, W1).
+
    The step the predecessor stopped in is redone from the checkpoint; its
    `:once` effects are the caller's to reconcile."
   ([control-room world-parent run-id] (resume! control-room world-parent run-id {}))
@@ -2111,6 +2234,7 @@
                :settlement (:run/settlement-policy tail :automatic)}
         (:run/parent tail) (assoc :parent-run (:run/parent tail))
         (:run/role tail) (assoc :role (:run/role tail))
+        (contains? opts :workspace) (assoc :workspace (:workspace opts))
         ;; the limits the original hire set bind the whole chain
         (seq (:checkpoint/limits record)) (assoc :limits (:checkpoint/limits record))
         (seq resources) (assoc :resources resources))
@@ -2144,14 +2268,29 @@
    - `:resources`  positive conserved vector split from the parent Run/Room
    - `:limits`     restrictive LLM `:max-model-steps` / `:budget-dollars`, and
                    `:required-outputs` (files a turn must not end without)
+   - `:workspace`  a workspace id of `control-room`, or `:default` (the hired
+                   agent's default workspace, opened when it has none): the
+                   Run's world forks the workspace with a copy of the agent's
+                   session, and a completed Run fast-forwards the workspace
+                   (`dvergr.agent.workspace`); one active Run per workspace;
+                   settlement `:automatic` or `:discard`. The workspace's
+                   owner must be the hired agent; its authority bounds the
+                   host options (`:experiment-capabilities`,
+                   `:delegation-policy`, and `:operations`: a set of
+                   operation keys narrowing the table the owner derives).
    Built-in program kinds are deterministic `:scripted` / `:echo`, pinned
    `:sci` source entrypoints and the bounded `:llm` model/tool loop. (No simulation or replay
    interpreter exists; one would implement the same boundary.)"
   ([control-room world-parent roster agent-ref opts]
    (hire-in! control-room world-parent roster agent-ref opts {}))
   ([control-room world-parent roster agent-ref opts host-options]
-   (when-let [unknown (seq (remove (conj (set delegation/host-option-keys) :checkpoints :speaker-source) (keys host-options)))]
+   (when-let [unknown (seq (remove (conj (set delegation/host-option-keys) :checkpoints :speaker-source :operations) (keys host-options)))]
      (throw (ex-info "Unknown host hiring capabilities" {:unknown (set unknown)})))
+   (when (contains? host-options :operations)
+     (when-not (and (contains? opts :workspace) (set? (:operations host-options))
+                    (every? keyword? (:operations host-options)))
+       (throw (ex-info "Host :operations is a set of operation keys narrowing a workspace's table"
+                       {:type ::invalid-operations}))))
    (hire-prepared-in! control-room world-parent roster agent-ref opts nil nil host-options)))
 
 (defn hire!

@@ -18,6 +18,7 @@
             [dvergr.agent.room-context :as room-context]
             [dvergr.agent.roster :as roster]
             [dvergr.agent.run :as run]
+            [dvergr.agent.workspace :as workspace]
             [dvergr.chat.context :as chat-context]
             [dvergr.chat.schema :as chat-schema]
             [dvergr.discourse :as d]
@@ -251,7 +252,20 @@
                    "  (let [team (agent/make-agent (agent/roster {:id :laws-children}) {:id :child :tools #{} :sandbox #{} :program {:kind :echo}}) "
                    "        hs (mapv (fn [i s] (agent/hire! team :child {:task [(:marker task) i] :settlement s})) (range) (:children task))] "
                    "    (mapv #(:run/value @(agent/result-spin %)) hs)))"))}
-   :sci-write {:program (sci-program "(defn main [task] (spit (str (:marker task) \".txt\") (:marker task)) {:wrote (:marker task)})")}})
+   :sci-write {:program (sci-program "(defn main [task] (spit (str (:marker task) \".txt\") (:marker task)) {:wrote (:marker task)})")}
+   ;; a Run in a workspace (`workspace-step`): returns the session var and
+   ;; the file it found, then defines and writes its own marker, waits,
+   ;; fails when asked
+   :ws {:program (sci-program
+                  (str "(require '[org.replikativ.spindel.core :refer [task await]] '[spindel.comb :refer [timer]]) "
+                       "(defn main [t] "
+                       "  (let [seen [(some-> (resolve 'user/laws-ws) deref) "
+                       "              (when (:file? t) (try (slurp \"laws-ws.txt\") (catch Exception _ nil)))]] "
+                       "    (when (pos? (:delay-ms t)) @(task (await (timer (:delay-ms t))))) "
+                       "    (intern 'user 'laws-ws (:marker t)) "
+                       "    (when (:file? t) (spit \"laws-ws.txt\" (:marker t))) "
+                       "    (when (:fail? t) (throw (ex-info \"" marker ": the workspace Run failed\" {}))) "
+                       "    seen))"))}})
 
 (defn- agent-def [kind]
   (merge {:id kind :tools #{} :sandbox #{}} (agent-defs kind)))
@@ -304,6 +318,15 @@
                            :grant (if (= :ledger variant) (gen/elements [0 20]) (gen/return 0))
                            :steps (gen/vector (gen-step variant) 0 2))))
 
+(defn- gen-workspace [variant]
+  (gen/tuple (gen/return :workspace)
+             (gen/hash-map :via (gen/elements [:host :sci])
+                           :runs (gen/vector (gen/hash-map :fail? (gen/elements [false false true])
+                                                           :fund (if (= :ledger variant) (gen/elements [0 5]) (gen/return 0)))
+                                             1 3)
+                           :busy? gen/boolean
+                           :end (gen/elements [:adopt :discard]))))
+
 (def ^:private gen-siblings
   (gen/tuple (gen/return :siblings)
              (gen/hash-map :change (gen/elements [:before-settles :between-settles])
@@ -324,14 +347,16 @@
    count), `[:await seed]` (await every outstanding Run, in an order drawn
    from seed; 0 is hiring order) and `[:fork {:settle :merge|:discard
    :grant m :steps […]}]` (a `:ctx` fork of the room, the steps in it,
-   then its settlement); on `:daemon` rooms also `[:siblings {…}]`, two
-   overlapping sibling forks around a change of the parent
-   (`siblings-step`)."
+   then its settlement), `[:workspace {:via :runs [{:fail? :fund} …]
+   :busy? :end :adopt|:discard}]` (Runs in a workspace, `workspace-step`);
+   on `:daemon` rooms also `[:siblings {…}]`, two overlapping sibling forks
+   around a change of the parent (`siblings-step`)."
   [variants]
   (gen/bind (gen/elements variants)
             (fn [variant]
               (gen/hash-map :variant (gen/return variant)
-                            :steps (gen/vector (gen/frequency (cond-> [[8 (gen-step variant)] [2 (gen-fork variant)]]
+                            :steps (gen/vector (gen/frequency (cond-> [[8 (gen-step variant)] [2 (gen-fork variant)]
+                                                                       [2 (gen-workspace variant)]]
                                                                 (= :daemon variant) (conj [2 gen-siblings])))
                                                1 4)))))
 
@@ -380,6 +405,10 @@
 
       (:error result)
       (let [msg (messages-of (:error result))]
+        ;; the hires before the refused one started Runs this step does not
+        ;; record: they end before the program goes on (a fork's merge
+        ;; refuses while a Run world in it is open)
+        (wait-until answer-ms #(empty? (run/active-runs (:id room))))
         (if (some #(pos? (:fund %)) hires)
           (violation s {:law :L-conserve :what "a funded hire the room can afford was refused" :via via
                         :depth (:depth s) :fork? (or (pos? (:depth s)) (= :daemon (:variant env))) :error msg})
@@ -657,6 +686,129 @@
           (violation {:law :L-isolation :what "a fork's own write is not where its settlement put it" :step program
                       :present (into {} (map (fn [[k [_ settle id]]] [k [settle (some? (seen id))]]) forks))}))))))
 
+(defn- ws-file
+  "The workspace file `workspace-step` writes, as `room`'s evaluator sees it."
+  [eval]
+  (eval "(try (slurp \"laws-ws.txt\") (catch Exception _ nil))"))
+
+(defn- ws-hire
+  "Hire the `:ws` agent into its default workspace in `room` with `task`:
+   a function returning the Run's result (`:run/id :run/status :run/value
+   :run/settlement-status`)."
+  [{:keys [room eval]} via task fund]
+  (let [opts (cond-> {:task task :workspace :default}
+               (pos? fund) (assoc :resources {usd (bigdec fund)}))]
+    (if (= :host via)
+      (let [h (spindel/with-world (:ctx room) (program/hire! room team :ws opts))]
+        #(select-keys (spindel/with-world (:ctx room) @h)
+                      [:run/id :run/status :run/value :run/settlement-status :run/error]))
+      (let [v (str "laws-ws-" (subs (str (random-uuid)) 0 8))]
+        (eval (str sci-team-source " (def " v " (agent/hire! laws-team :ws '" (pr-str opts) ")) nil"))
+        #(eval (str "(select-keys @(agent/result " v ") "
+                    "[:run/id :run/status :run/value :run/settlement-status :run/error])"))))))
+
+(defn- workspace-step
+  "Runs of the `:ws` agent, one after another, in its default workspace of
+   the room (doc/runs.md, Runs in a workspace), then the workspace adopted
+   or discarded. Each Run returns the session var and the file it found,
+   then defines and writes its own marker; `:fail?` Runs throw after that.
+   W1: a failed Run leaves its workspace as it was. W2: a completed Run
+   finds the session and file the last completed Run left. W3 (`:busy?`):
+   a hire while a Run is active in the workspace is refused. Isolation and
+   W5: nothing of the workspace reaches the room before adoption; adoption
+   brings the file and never the session."
+  [{:keys [room env eval depth] :as s} {:keys [via runs busy? end] :as step}]
+  (let [s (barrier s)
+        file? (= :daemon (:variant env))
+        trunk (fn [] (when file? (:value (bounded answer-ms #(ws-file eval)))))
+        before (trunk)
+        task (fn [run delay-ms] {:marker (str marker "-w" (subs (str (random-uuid)) 0 8)) :fail? (boolean (:fail? run))
+                                 :file? file? :delay-ms delay-ms})
+        ;; funding at the top only: a hire in a fork's room is the known
+        ;; :funded-hire-in-fork failure
+        fund (fn [run] (if (pos? depth) 0 (:fund run 0)))
+        record (fn [s r run] (update s :runs conj {:id (:run/id r) :kind :ws :fund (fund run) :room room :via via
+                                                   :depth depth :settlement :automatic :checked? true}))
+        hire (fn [s run delay-ms]
+               (let [t (task run delay-ms)
+                     started (bounded answer-ms #(ws-hire s via t (fund run)))]
+                 (if-let [err (or (:error started) (when (:timeout started) :timeout))]
+                   [(violation s {:law :L-answer :what "hiring into a workspace failed" :via via
+                                  :error (if (keyword? err) err (messages-of err)) :step step})
+                    nil t]
+                   [s (:value started) t])))
+        finish (fn [[_ {:keys [seen failed]}] run [s' await-result t]]
+                 (let [r (when await-result (bounded answer-ms await-result))]
+                   (cond
+                     (nil? await-result) [s' {:seen seen :failed failed}]
+                     (:timeout r) [(violation s' {:law :L-answer :what "a workspace Run's result never arrived" :step step})
+                                   {:seen seen :failed failed}]
+                     (:error r) [(violation s' {:law :L-answer :what "awaiting a workspace Run threw"
+                                                :error (messages-of (:error r)) :step step})
+                                 {:seen seen :failed failed}]
+                     :else
+                     (let [r (:value r)
+                           s' (record s' r run)]
+                       (if (:fail? run)
+                         [(cond-> s'
+                            (not= [:failed :discarded] [(:run/status r) (:run/settlement-status r)])
+                            (violation {:law :W1 :what "a failing workspace Run did not fail and get discarded"
+                                        :record (dissoc r :run/value) :step step}))
+                          {:seen seen :failed (conj failed (:marker t))}]
+                         (let [got (:run/value r)]
+                           [(cond-> s'
+                              (not= [:completed :merged] [(:run/status r) (:run/settlement-status r)])
+                              (violation {:law :W2 :what "a workspace Run did not complete and fast-forward its workspace"
+                                          :record (dissoc r :run/value) :step step})
+                              (and (= :completed (:run/status r)) (not= seen got))
+                              (violation {:law (if (some (set failed) got) :W1 :W2)
+                                          :what (if (some (set failed) got)
+                                                  "a workspace Run found what a failed Run left"
+                                                  "a workspace Run did not find what the last completed Run left")
+                                          :expected seen :found got :step step}))
+                            {:seen (if (= [:completed :merged] [(:run/status r) (:run/settlement-status r)])
+                                     [(:marker t) (when file? (:marker t))]
+                                     seen)
+                             :failed failed}]))))))
+        ;; W3: a second hire while the first waits is refused
+        [s state] (if-not busy?
+                    [s {:seen [nil before] :failed []}]
+                    (let [slow {:fail? false :fund 0}
+                          [s handle :as started] (hire s slow 1500)
+                          second (bounded answer-ms #(ws-hire s via (task slow 0) 0))
+                          s (cond
+                              (nil? handle) s
+                              (:value second)
+                              (violation s {:law :W3 :what "a second Run was admitted while the workspace's Run was active"
+                                            :step step})
+                              (not (str/includes? (str (some-> (:error second) messages-of)) "one at a time"))
+                              (violation s {:law :W3 :what "a hire into a busy workspace failed otherwise than refused"
+                                            :error (some-> (:error second) messages-of) :step step})
+                              :else s)]
+                      (finish [s {:seen [nil before] :failed []}] slow started)))
+        [s {:keys [seen]}] (reduce (fn [acc run] (finish acc run (hire (first acc) run 0))) [s state] runs)
+        w (first (filter :workspace/default? (workspace/workspaces room)))
+        s (cond-> s
+            (and file? (not= before (trunk)))
+            (violation {:law :L-isolation :what "a workspace's file reached its room before adoption" :step step}))]
+    (if-not w
+      s
+      (let [ended (bounded answer-ms #(if (= :adopt end) (workspace/adopt! w) (workspace/discard! w)))
+            ok? (cond (or (:error ended) (:timeout ended)) false
+                      (= :adopt end) (:ok? (:value ended))
+                      :else true)]
+        (cond-> s
+          (not ok?)
+          (violation {:law :L-answer :what "ending a workspace failed" :end end :step step
+                      :error (or (some-> (:error ended) messages-of) (:timeout ended) (:value ended))})
+          (and ok? file? (= :adopt end) (not= (or (second seen) before) (trunk)))
+          (violation {:law :L-isolation :what "an adopted workspace's file is not in its room" :step step
+                      :expected (or (second seen) before) :found (trunk)})
+          (and ok? file? (= :discard end) (not= before (trunk)))
+          (violation {:law :L-isolation :what "a discarded workspace's file reached its room" :step step})
+          (and ok? (some? (:value (bounded answer-ms #(eval "(some-> (resolve 'user/laws-ws) deref)")))))
+          (violation {:law :W5 :what "a workspace's session reached its room's" :step step}))))))
+
 (defn run-steps [s steps]
   (reduce (fn [s [op arg]]
             (case op
@@ -664,7 +816,8 @@
               :cancel (cancel-step s arg)
               :await (await-step s arg)
               :fork (fork-step s arg)
-              :siblings (siblings-step s arg)))
+              :siblings (siblings-step s arg)
+              :workspace (workspace-step s arg)))
           s steps))
 
 (defn- check-conserved

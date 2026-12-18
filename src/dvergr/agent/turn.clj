@@ -104,7 +104,8 @@
    writer). Returns the ChatContext."
   [{:keys [execution-ctx chat-id title budget-dollars db-conn trace-conn kb-conn room-id
            room-runtime-id room-incarnation capability-id agent-program-ceiling
-           durable? allowed-domains agent-id effects sandbox-extensions own-cleanup!]}]
+           durable? allowed-domains agent-id effects sandbox-extensions own-cleanup!
+           sci-component]}]
   (let [extension-plan (extensions/snapshot sandbox-extensions)
         capability-id (or capability-id (random-uuid))
         cctx (assoc (cond-> (chat-ctx/create-chat-context
@@ -113,7 +114,8 @@
                                       :db-conn        (or trace-conn db-conn)
                                       :with-sci?      true
                                       :title          (or title "agent")}
-                               chat-id (assoc :chat-id chat-id)))
+                               chat-id (assoc :chat-id chat-id)
+                               sci-component (assoc :sci-component sci-component)))
                       (some? durable?) (assoc :durable? durable?)
                ;; the ctx knows its room: embedder hooks (e.g. the bash
                ;; mount provider) resolve room-scoped resources from it
