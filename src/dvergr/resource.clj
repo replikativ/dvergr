@@ -156,7 +156,11 @@
 ;; root (one per agent assignment, say), funds from the root and returns to
 ;; it, and that Runs draw from on demand (`allocate-run!` `:draw-from`). Host
 ;; API only, never exposed to SCI. Every command carries the host's stable
-;; uuid, so a replay moves nothing new.
+;; uuid, so a replay moves nothing new. A pool is durable: it ends only when
+;; its host closes it. Cold-start recovery keeps it open with its balance
+;; (returning the draws of the dead Runs that drew from it) and restores its
+;; custody (`dvergr.resource.recovery`), so the next process draws from it,
+;; funds it and closes it as before.
 
 (defn- funding-store
   "`room`'s store when its ledger supports pools and funding chains
@@ -169,11 +173,19 @@
     st))
 
 (defn- pool-mark [pool-id] (stable-id [:dvergr/pool pool-id]))
+(defn- pool-close-mark [pool-id] (stable-id [:dvergr/pool-close pool-id]))
 
 (defn pool?
   "Was wallet uuid `wallet` opened as a pool of `room`'s ledger (`open-pool!`)?"
   [room wallet]
   (store/-marked? (resource-store! room) (pool-mark wallet)))
+
+(defn pool-close-requested?
+  "Was pool `pool-id`'s close requested (`close-pool!`)? Durable: a pool
+   whose close a crash interrupted is sealed after the next start's
+   recovery, and never opened again."
+  [room pool-id]
+  (store/-marked? (resource-store! room) (pool-close-mark pool-id)))
 
 (defn- require-pool! [room pool-id]
   (when-not (and (uuid? pool-id) (pool? room pool-id))
@@ -185,27 +197,39 @@
    chooses and keeps) as a child of `room`'s root wallet, empty. It refunds
    to the root when it closes (`close-pool!`). A replay of an open pool is
    answered with its account ref; a closing or closed one is not opened again
-   (`::pool-closed`), nor is an id another wallet has (`::pool-conflict`).
-   Like a Run's wallet a pool does not outlive its process: boot recovery
-   seals it and returns its balance to the root, and the host opens a new
-   pool. Returns the pool's account ref."
+   (`::pool-closed`, also once its close was requested), nor is an id
+   another wallet has (`::pool-conflict`). A pool is durable: it outlives
+   its process with its balance, and after a restart (once the ledger's
+   recovery restored its custody) opening it again is such a replay. Returns
+   the pool's account ref."
   [room pool-id]
   (when-not (uuid? pool-id)
     (throw (ex-info "A pool id is a uuid" {:type ::not-a-pool :pool pool-id})))
   (let [st (funding-store room)
         root (room-wallet-id (:id room))
         spec {:id pool-id :purpose :pool :name (str "Pool " pool-id) :refund-to root}
-        replay! #(do (require-pool! room pool-id) (store/-open-resource-wallet! st spec))]
+        replay! #(do (require-pool! room pool-id) (store/-open-resource-wallet! st spec))
+        closed (ex-info "The pool is closing or closed" {:type ::pool-closed :pool pool-id})]
     (cond
+      (or (pool-close-requested? room pool-id)
+          (not (contains? #{nil :open} (lifecycle/closure-state pool-id)))
+          (lifecycle/wallet-seal room pool-id))
+      (throw closed)
+
       (= :open (lifecycle/closure-state pool-id)) (replay!)
-      (or (lifecycle/closure-state pool-id) (lifecycle/wallet-seal room pool-id))
-      (throw (ex-info "The pool is closing or closed" {:type ::pool-closed :pool pool-id}))
+
       (account-balance room pool-id)
-      (throw (ex-info "A wallet with this id exists and is not an open pool"
-                      {:type ::pool-conflict :pool pool-id}))
+      (if (pool? room pool-id)
+        ;; an open pool of an earlier process: the ledger's recovery barrier
+        ;; restores its custody (`resume-wallet!` waits for it)
+        (do (lifecycle/resume-wallet! room pool-id)
+            (if (= :open (lifecycle/closure-state pool-id)) (replay!) (throw closed)))
+        (throw (ex-info "A wallet with this id exists and is not an open pool"
+                        {:type ::pool-conflict :pool pool-id})))
+
       :else
       (do (store/-mark! st (pool-mark pool-id))
-          (if-let [{:keys [funding]} (try (lifecycle/open-wallet! room pool-id root)
+          (if-let [{:keys [funding]} (try (lifecycle/open-wallet! room pool-id root {:durable? true})
                                           (catch clojure.lang.ExceptionInfo e
                                             ;; a concurrent open of the same pool
                                             (when-not (= ::lifecycle/wallet-open (:type (ex-data e))) (throw e))))]
@@ -255,11 +279,16 @@
   "Trusted host operation: close pool `pool-id`. From now it takes no draw
    and no host command; the ledger seals it, returning what it holds to the
    root, once its last writer is done and every wallet that drew from it is
-   sealed (a Run's wallet returns its draws first). Never waits; with
-   `timeout-ms` it waits for the seal (`lifecycle/await-closed!`: `{:state
+   sealed (a Run's wallet returns its draws first). The request is durable
+   (`pool-close-requested?`, recorded before the close begins): a crash
+   before the seal leaves the pool closing, and the next start's recovery
+   has it sealed; it is never opened again. Never waits; with `timeout-ms`
+   it waits for the seal (`lifecycle/await-closed!`: `{:state
    :sealed|:absent|:pending}`). Idempotent."
   ([room pool-id]
-   (lifecycle/close-wallet! room (require-pool! room pool-id)))
+   (require-pool! room pool-id)
+   (store/-mark! (resource-store! room) (pool-close-mark pool-id))
+   (lifecycle/close-wallet! room pool-id))
   ([room pool-id timeout-ms]
    (close-pool! room pool-id)
    (lifecycle/await-closed! room pool-id timeout-ms)))
