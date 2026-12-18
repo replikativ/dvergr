@@ -25,12 +25,17 @@
    installed or defined it: a function that reaches another session (a
    closure kept in a shared place) carries no authority of its own, and one
    called outside an evaluation (a Spin's later step, another thread) is
-   refused. An agent's own sandbox in a room gets none of this."
+   refused. An agent's own sandbox in a room gets none of this.
+
+   The session has the sandbox every room session has (`user` holds `doc`,
+   `dir`, `apropos`, `find-doc`, `source`, `pst` and `help`), plus the sandbox
+   extensions the daemon's MCP config names (`session-sandbox`)."
   (:refer-clojure :exclude [ns-map])
   (:require [clojure.string :as str]
             [dvergr.mcp.surface :as surface]
             [dvergr.ops :as ops]
             [dvergr.principal :as principal]
+            [dvergr.sandbox.extensions :as extensions]
             [dvergr.sandbox.ns.doc :as doc]
             [malli.core :as m]
             [malli.error :as me]
@@ -54,6 +59,14 @@
 
        :else
        (keyword "mcp" (str "sel-" (Integer/toHexString (hash (authority selection)))))))))
+
+(defn session-sandbox
+  "The sandbox extensions (`dvergr.sandbox.extensions`) every MCP REPL session
+   of `daemon` gets: its config's `:mcp {:sandbox #{:foerster/inference}}`,
+   checked against the registry; nil when it names none, so a session keeps
+   the plain room sandbox."
+  [daemon]
+  (some-> (get-in daemon [:config :mcp :sandbox]) seq extensions/checked-ids))
 
 (def ^:dynamic *caller*
   "`{:principal :selection}` of the MCP evaluation now running (bound by

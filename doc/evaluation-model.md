@@ -46,7 +46,9 @@ Definitions are portable, content-addressed values an agent can
 author in its sandbox: `EnvironmentDef`, `DatasetDef`, `ExperimentDef`
 (`dvergr.agent/environment`, `dataset`, `experiment` in SCI). An
 EnvironmentDef *names* its verifier (`{:verifier/id :version :basis}`) and
-never contains it.
+never contains it. What it may contain is a check written as data (`:expect`),
+which the trusted `:checks/expect` verifier interprets (`dvergr.agent.checks`):
+the data has no power of its own, and the candidate is given only `:task`.
 
 Forgery is prevented in three layers, all in place: value-level
 cross-checks (`dvergr.agent.attempt`), an `Evaluator` that is a process-local
