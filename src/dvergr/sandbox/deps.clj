@@ -583,13 +583,6 @@
              (and (matches-any? (policy-state NS-ALLOWLIST-KEY default-namespace-allowlist) s)
                   (launch-classpath-namespace? (symbol s)))))))
 
-(defn namespace-denied?
-  "Inverse of `namespace-mirrorable?`. Kept because the mirror path reads as a
-   denial; note the policy is now deny-by-default, so an unknown namespace is
-   denied rather than allowed."
-  [ns-sym]
-  (not (namespace-mirrorable? ns-sym)))
-
 ;; ============================================================================
 ;; Mirror host namespace into SCI
 ;; ============================================================================

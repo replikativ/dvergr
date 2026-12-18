@@ -132,18 +132,3 @@
     (catch Exception e
       {:success false
        :error (str "Error editing form: " (.getMessage e))})))
-
-;; ---------------------------------------------------------------------------
-;; Validation
-;; ---------------------------------------------------------------------------
-
-(defn validate-clojure-syntax
-  "Check if source code has valid Clojure syntax.
-   Returns {:valid true} or {:valid false :error message}"
-  [source]
-  (try
-    (z/of-string source)
-    {:valid true}
-    (catch Exception e
-      {:valid false
-       :error (.getMessage e)})))

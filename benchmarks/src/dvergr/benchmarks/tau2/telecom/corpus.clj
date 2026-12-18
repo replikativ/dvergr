@@ -72,29 +72,6 @@
 (defn oracle-digests [results]
   (into (sorted-map) (map (fn [r] [(get r "id") (digest r)])) results))
 
-(defn compare-results
-  "Clojure replay vs oracle results: mismatching sequences with the first
-   differing fields."
-  [dom corpus oracle-results]
-  (let [by-id (into {} (map (juxt #(get % "id") identity)) oracle-results)
-        diffs (for [s corpus
-                    :let [ours (replay-sequence dom s)
-                          theirs (get by-id (get s "id"))]
-                    :when (not= (digest ours) (some-> theirs digest))]
-                {:id (get s "id")
-                 :missing-oracle? (nil? theirs)
-                 :fields (vec (for [k ["init_error" "agent_db_hash" "user_db_hash" "env_outputs" "assertions"]
-                                    :when (not= (get ours k) (get theirs k))]
-                                [k (get ours k) (get theirs k)]))
-                 :calls (vec (take 3 (keep-indexed (fn [i [o t]] (when (not= o t) {:call i :seq-call (get-in s ["calls" i]) :ours o :theirs t}))
-                                                   (map vector (get ours "outputs") (get theirs "outputs")))))})]
-    {:sequences (count corpus)
-     :calls (reduce + (map #(count (get % "calls")) corpus))
-     :env-calls (reduce + (map #(count (get % "env_calls")) corpus))
-     :assertions (reduce + (map #(count (get % "assertions")) corpus))
-     :mismatched (count diffs)
-     :diffs (vec (take 8 diffs))}))
-
 ;; ---------------------------------------------------------------------------
 ;; Gold corpus: every task's gold actions (both requestors) + its assertions
 
@@ -436,5 +413,3 @@
                          (map-indexed vector calls))]
     {:messages (conj msgs {:role :assistant :content "###STOP###"})
      :termination :agent-stop :world w}))
-
-(defn write-json! [path x] (spit path (pj/dumps x)))

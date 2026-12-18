@@ -378,14 +378,6 @@
   [chat-ctx]
   (<= (budget-remaining chat-ctx) 0))
 
-(defn budget-pct-used
-  "Get percentage of budget used (0.0 to 1.0)."
-  [chat-ctx]
-  (let [{:keys [total used]} (get-budget chat-ctx)]
-    (if (pos? total)
-      (/ (double used) total)
-      0.0)))
-
 (defn format-budget-status
   "Format budget status for display."
   [chat-ctx]
@@ -549,22 +541,6 @@
 ;; ============================================================================
 ;; Chat Lifecycle
 ;; ============================================================================
-
-(defn pause-chat!
-  "Pause a chat (cooperative - agents check status)."
-  [chat-ctx]
-  (set-status! chat-ctx :paused))
-
-(defn resume-chat!
-  "Resume a paused chat."
-  [chat-ctx]
-  (when (= :paused (get-status chat-ctx))
-    (set-status! chat-ctx :active)))
-
-(defn cancel-chat!
-  "Cancel a chat. Owned child computations are cancelled through their Runs."
-  [chat-ctx]
-  (set-status! chat-ctx :cancelled))
 
 (defn release-sci-in!
   "Release `chat-ctx`'s SCI realization from one execution world.

@@ -21,7 +21,6 @@
             [org.replikativ.spindel.core :as spindel]
             [dvergr.actors :as actors]
             [sci.core :as sci]
-            [dvergr.sandbox :as sandbox]
             [dvergr.discourse :as d]
             [dvergr.agent.run :as run]
             [dvergr.agent.turn :as turn]

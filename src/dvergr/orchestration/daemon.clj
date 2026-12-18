@@ -42,9 +42,7 @@
             [dvergr.model.registry :as registry]
             [dvergr.model.api.claude-code :as cc]
             [dvergr.model.providers :as providers]
-            [dvergr.discourse.commands :as commands]
             [dvergr.channels.telegram-send :as tg-send]
-            [dvergr.chat.context :as chat-ctx]
             [dvergr.tools :as tools]
             [dvergr.system.forks :as forks]
             [dvergr.agent.checkpoint :as checkpoint]
@@ -75,7 +73,6 @@
             ;; loaded via the workspace :load-fn — no native intake requires here.
             ;; dvergr.intake.mail (optional) is guard-required in start! below.
             [dvergr.tools.llm-call]
-            [datahike.api :as dh]
             [clojure.string :as str]
             [clojure.set]
             [clojure.java.io :as io]

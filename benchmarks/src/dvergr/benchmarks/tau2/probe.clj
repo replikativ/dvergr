@@ -15,7 +15,6 @@
    tool calls for :tools, one `(tau2/<tool> args)` evaluation per call for
    :repl. Probes are diagnostics, never certified results."
   (:require [dvergr.runtime.ctx :as rctx]
-            [clojure.string :as str]
             [dvergr.benchmarks.pyjson :as pj]
             [dvergr.benchmarks.tau2.core :as t2]
             [dvergr.benchmarks.tau2.episode :as ep]

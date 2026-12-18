@@ -60,9 +60,6 @@
       (apply array-map (mapcat (fn [[k' v']] [k' (if (= k' k) v v')]) m)))
     (apply array-map (concat (mapcat identity m) [k v]))))
 
-(defn- dissoc-ordered [m k]
-  (apply array-map (mapcat identity (remove #(= k (key %)) m))))
-
 (defn normalize-db
   "pydantic `TransactionalDB.model_validate` + `model_dump` of raw data."
   [raw]
@@ -119,9 +116,6 @@
   "Python `table.data[id][field] = value`."
   [db name id field value]
   (put-record db name id (assoc-ordered (record db name id) field value)))
-
-(defn remove-record [db name id]
-  (update-in db [name "data"] dissoc-ordered id))
 
 ;; ---------------------------------------------------------------------------
 ;; Query (db_query.py)
@@ -256,11 +250,6 @@
 (defn credit-limit-increase-request-id [account-id user-id amount]
   (str "cli_" (deterministic-id (str "cli_request:" (py/py-str account-id) ":" (py/py-str user-id)
                                      ":" (py/format-fixed amount 2)) 12)))
-
-(defn bank-account-transaction-id [account-id date description amount transaction-type]
-  (str "btxn_" (deterministic-id (str "bank_txn:" (py/py-str account-id) ":" (py/py-str date) ":"
-                                      (py/py-str description) ":" (py/format-fixed amount 2) ":"
-                                      (py/py-str transaction-type)) 12)))
 
 (defn debit-card-order-id [account-id user-id delivery-option]
   (str "dcord_" (deterministic-id (str "debit_card_order:" (py/py-str account-id) ":"
@@ -430,17 +419,3 @@
    before raising, so the partially updated `db` is what the episode keeps."
   [db type message]
   (throw (ex-info message {::py/exception type ::py/message message ::db db})))
-
-(defn respond-direct
-  "Environment `get_response` for a direct call to `tool-def`: never throws
-   for Python exceptions. Returns `{:db :content :error}`."
-  [tool-def db args]
-  (try
-    (let [{db' :db result :result} (run-tool tool-def db args)]
-      {:db db' :content result :error false})
-    (catch clojure.lang.ExceptionInfo e
-      (if (py/py-exception? e)
-        {:db (get (ex-data e) ::db db)
-         :content (str "Error: " (py/exception-message e))
-         :error true}
-        (throw e)))))

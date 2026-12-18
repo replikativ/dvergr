@@ -134,43 +134,6 @@
        Thinking content string or nil"))
 
 ;; ============================================================================
-;; Optional: Vision Support
-;; ============================================================================
-
-(defprotocol VisionSupport
-  "Protocol for providers that support image inputs.
-
-   Optional - only implement if the provider supports vision."
-
-  (format-image-content [this image-data mime-type]
-    "Format image data for inclusion in a message.
-
-     Args:
-       image-data - Base64 encoded image data or URL
-       mime-type  - MIME type string (e.g. \"image/png\")
-
-     Returns:
-       Provider-specific image content block"))
-
-;; ============================================================================
-;; Optional: Cache Control Support
-;; ============================================================================
-
-(defprotocol CacheControlSupport
-  "Protocol for providers that support prompt caching.
-
-   Optional - only implement if the provider supports caching."
-
-  (apply-cache-control [this messages]
-    "Apply cache control markers to messages.
-
-     Args:
-       messages - Vector of messages
-
-     Returns:
-       Messages with cache control applied"))
-
-;; ============================================================================
 ;; Optional: Message Formatting (tool call conventions)
 ;; ============================================================================
 
@@ -264,16 +227,6 @@
   "Check if a provider implements ThinkingSupport."
   [provider]
   (satisfies? ThinkingSupport provider))
-
-(defn implements-vision?
-  "Check if a provider implements VisionSupport."
-  [provider]
-  (satisfies? VisionSupport provider))
-
-(defn implements-cache-control?
-  "Check if a provider implements CacheControlSupport."
-  [provider]
-  (satisfies? CacheControlSupport provider))
 
 (defn implements-message-formatter?
   "Check if a provider implements MessageFormatter."

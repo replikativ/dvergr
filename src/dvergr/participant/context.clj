@@ -129,12 +129,6 @@
 ;; Generic accessors
 ;; ===========================================================================
 
-(defn get-memory
-  "Read the current memory vector. Role-uniform: LLM messages, human
-   notes, hybrid mix."
-  [pctx]
-  @(:memory-signal pctx))
-
 (defn append-memory!
   "Append `entry` to the participant's memory. For :llm role with a
    wrapped ChatContext this also routes through dvergr.chat.context/
@@ -162,17 +156,6 @@
   [pctx new-status]
   (reset! (:status-signal pctx) new-status))
 
-(defn get-role-data
-  "Pull a key out of the role-specific extension map."
-  ([pctx]     (:role-data pctx))
-  ([pctx k]   (get (:role-data pctx) k))
-  ([pctx k v] (get (:role-data pctx) k v)))
-
-(defn assoc-role-data
-  "Return a new ParticipantContext with k → v merged into :role-data."
-  [pctx k v]
-  (update pctx :role-data assoc k v))
-
 ;; ===========================================================================
 ;; Past-arc state accessors
 ;;
@@ -182,34 +165,11 @@
 ;; per-generation and raced against the generation-handle.
 ;; ===========================================================================
 
-(defn budget-fraction-used
-  "Return (used / total) as a double, or 0.0 if no budget set / total 0."
-  [pctx]
-  (when-let [b (:budget-signal pctx)]
-    (let [{:keys [total used]} @b]
-      (if (and (number? total) (pos? total))
-        (/ (double (or used 0)) total)
-        0.0))))
-
 (defn crossed-thresholds
   "Return the set of budget threshold fractions already crossed."
   [pctx]
   (when-let [b (:budget-signal pctx)]
     (or (:crossed-thresholds @b) #{})))
-
-(defn memory-size
-  "Number of entries in the participant's memory signal."
-  [pctx]
-  (when-let [m (:memory-signal pctx)]
-    (count @m)))
-
-(defn budget-update!
-  "Mutate the budget-signal via `f`. `f` receives the current
-   `{:total :used :by-type :crossed-thresholds}` and returns the new one.
-   No-op when the participant has no budget."
-  [pctx f]
-  (when-let [b (:budget-signal pctx)]
-    (swap! b f)))
 
 ;; ===========================================================================
 ;; Bridge: existing ChatContext interop

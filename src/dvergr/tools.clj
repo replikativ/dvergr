@@ -34,8 +34,7 @@
             [dvergr.substrate.geschichte :as geschichte]
             [dvergr.substrate.git :as git]
             [dvergr.intake :as intake]
-            [dvergr.substrate.load :as load])
-  (:import [java.util.concurrent TimeUnit]))
+            [dvergr.substrate.load :as load]))
 
 ;; ---------------------------------------------------------------------------
 ;; Tool Registry

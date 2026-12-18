@@ -9,7 +9,6 @@
             [dvergr.agent.run.family :as family]
             [org.replikativ.spindel.core :as spindel]
             [dvergr.room.store :as store]
-            [dvergr.runtime.host :as host]
             [dvergr.runtime.host-scope :as host-scope]
             [replikativ.logging :as log]))
 

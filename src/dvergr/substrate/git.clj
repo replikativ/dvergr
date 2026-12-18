@@ -437,25 +437,6 @@
       (catch Exception e
         {:error (.getMessage e)}))))
 
-(defn list-session-commits
-  "List commits in a session's branch.
-
-   Options:
-   - :git-system - GitSystem instance
-   - :session-id - Session ID
-   - :limit - Max number of commits (default: 10)
-
-   Returns vector of commit info maps"
-  [{:keys [git-system session-id limit]
-    :or {limit 10}}]
-  (let [branch (session-branch-name session-id)]
-    (try
-      (p/checkout git-system branch)
-      (let [commits (p/history git-system {:limit limit})]
-        (mapv #(p/snapshot-meta git-system %) commits))
-      (catch Exception e
-        {:error (.getMessage e)}))))
-
 (comment
   ;; Example usage
 

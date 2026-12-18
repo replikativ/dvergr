@@ -2,7 +2,7 @@
   "Checked ZIP extraction. A private temporary archive and all streams have lexical lifetimes; no host handle is exposed to SCI."
   (:require [clojure.string :as str]
             [dvergr.io.binary :as binary])
-  (:import [java.nio.file Files Path OpenOption]
+  (:import [java.nio.file Files OpenOption]
            [java.nio.file.attribute FileAttribute]
            [java.util.zip ZipFile CRC32]))
 

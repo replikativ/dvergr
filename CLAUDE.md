@@ -14,7 +14,8 @@ an experiment uses one. `dvergr.doc-claims-test` checks that the docs' links, ba
 
 ## Never use :reload-all
 
-A transitive dependency of `io.aviso.ansi` hangs forever on `:reload-all`. Use `:reload`:
+`:reload-all` reloads every library a namespace pulls in, and that has hung the REPL for good
+(first seen with `io.aviso.ansi`). Use `:reload`:
 
 ```clojure
 (require '[dvergr.core :as d] :reload)               ; good

@@ -25,7 +25,6 @@
    `src/tau2/environment/environment.py`, `src/tau2/evaluator/evaluator_env.py`,
    checked by `benchmarks/dev/tau2/telecom/oracle_telecom.py`."
   (:require [clojure.java.io :as io]
-            [clojure.string :as str]
             [dvergr.benchmarks.tau2.banking.db :as bdb]
             [dvergr.benchmarks.pyjson :as pj]
             [dvergr.benchmarks.python :as py]

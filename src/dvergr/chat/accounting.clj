@@ -239,17 +239,6 @@
                  :search search-cost
                  :thinking thinking-cost}}))
 
-(defn can-afford?
-  "Check if a context can afford an estimated cost.
-
-   Args:
-     remaining-microdollars - Available budget
-     estimated-cost         - Estimated cost in microdollars
-
-   Returns: boolean"
-  [remaining-microdollars estimated-cost]
-  (>= remaining-microdollars estimated-cost))
-
 ;; ============================================================================
 ;; Ledger Operations
 ;; ============================================================================
@@ -303,25 +292,6 @@
     {:ledger-id ledger-id
      :cost-microdollars cost}))
 
-(defn get-usage-breakdown
-  "Get usage breakdown by resource type.
-
-   Args:
-     conn    - Datahike connection
-     chat-id - UUID of the chat/context
-
-   Returns: Map of resource-type -> total-microdollars"
-  [conn chat-id]
-  (let [results (d/q '[:find ?resource (sum ?cost)
-                       :in $ ?cid
-                       :where
-                       [?l :ledger/context ?c]
-                       [?c :chat/id ?cid]
-                       [?l :ledger/resource ?resource]
-                       [?l :ledger/cost-microdollars ?cost]]
-                     @conn chat-id)]
-    (into {} results)))
-
 (defn get-total-cost
   "Get total cost for a chat/context.
 
@@ -339,69 +309,6 @@
              [?l :ledger/cost-microdollars ?cost]]
            @conn chat-id)
       0))
-
-;; ============================================================================
-;; Budget Tool Response Builder
-;; ============================================================================
-
-(defn build-budget-response
-  "Build a budget tool response with all relevant information.
-
-   Args:
-     budget-signal - Current budget signal value {:total :used :by-type}
-     context-info  - Optional {:current-tokens :token-limit :compaction-threshold}
-
-   Returns: Formatted response map"
-  [{:keys [total used by-type]} context-info]
-  (let [status (budget-status total used)
-        ;; Calculate which constraints are tight
-        tight-constraints (cond-> []
-                            (> (:pct-used status) 0.75) (conj :budget)
-                            (and context-info
-                                 (> (/ (:current-tokens context-info 0)
-                                       (:token-limit context-info 1))
-                                    0.70))
-                            (conj :context))
-
-        fmt-dollars (fn [micros]
-                      (format "$%.4f" (/ micros (double MICRODOLLARS-PER-DOLLAR))))
-
-        resource-breakdown (->> by-type
-                                (map (fn [[k v]]
-                                       (let [cost (calculate-cost k v {})]
-                                         [k {:amount v :cost cost}])))
-                                (into {}))]
-
-    {:budget {:microdollars {:total total
-                             :used used
-                             :remaining (:remaining status)}
-              :by-type resource-breakdown
-              :pct-used (:pct-used status)}
-
-     :context (when context-info
-                {:tokens {:current (:current-tokens context-info)
-                          :limit (:token-limit context-info)
-                          :until-compaction (- (* (:token-limit context-info)
-                                                  (:compaction-threshold context-info 0.7))
-                                               (:current-tokens context-info))}})
-
-     :constraints {:tight tight-constraints}
-
-     :formatted (str "Budget Status:\n"
-                     "  Monetary: " (fmt-dollars (:remaining status))
-                     " / " (fmt-dollars total)
-                     " remaining (" (int (* 100 (:pct-remaining status))) "%)\n"
-                     "  Tokens:   " (get-in by-type [:input-tokens] 0) " input, "
-                     (get-in by-type [:output-tokens] 0) " output\n"
-                     (when context-info
-                       (str "\nContext:\n"
-                            "  Current:   " (:current-tokens context-info) "/"
-                            (:token-limit context-info) " tokens\n"))
-                     (when (seq tight-constraints)
-                       (str "\nConstraints:\n"
-                            (str/join "\n"
-                                      (map #(str "  ⚠ " (name %) " approaching limit")
-                                           tight-constraints)))))}))
 
 (comment
   ;; Example usage

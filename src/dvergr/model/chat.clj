@@ -580,13 +580,3 @@
   [prompt model]
   (:content (chat [{:role "user" :content prompt}]
                   {:model model})))
-
-(defn chat-with-tools
-  "Chat with tool definitions and automatic capability check.
-
-   Args:
-     messages - Message history
-     tools    - Tool definitions
-     opts     - Additional options (must include :model)"
-  [messages tools opts]
-  (chat messages (assoc opts :tools tools)))

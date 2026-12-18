@@ -712,47 +712,6 @@ Summary:")
       (filterv #(not (contains? covered (:message/id %))) messages)
       (when (seq unknown) {:compaction/coverage-unavailable-ids unknown}))))
 
-;; ============================================================================
-;; Manual Compaction Tool (for agents)
-;; ============================================================================
-
-(defn make-compact-tool
-  "Create a tool that allows agents to manually trigger compaction.
-
-   Useful when agent knows context is getting large or wants to
-   checkpoint important information.
-
-   Args:
-     chat-ctx - The ChatContext to compact (not an atom - the tool
-                gets the current context from the tool execution ctx)
-
-   NOTE: For dynamic context access, pass the chat-ctx from the tool's
-   execution context (:chat-ctx in ctx) rather than wrapping in an atom.
-   This avoids fork-safety issues with different state management strategies."
-  [chat-ctx]
-  {:name "compact_context"
-   :description "Manually compact conversation context to free up memory.
-
-   Use this when:
-   - You notice the conversation is getting long
-   - You want to checkpoint important information
-   - Before starting a new major task
-
-   The compaction will summarize older messages while preserving
-   important information and recent context."
-   :parameters {:type "object"
-                :properties {:reason {:type "string"
-                                      :description "Why you're compacting (for logging)"}}}
-   :execute (fn [{:keys [reason]} ctx]
-              ;; Use chat-ctx from tool execution context if provided, else use the one passed at creation
-              (let [active-ctx (or (:chat-ctx ctx) chat-ctx)
-                    result (compact! active-ctx)]
-                {:type :success
-                 :content (str "Compaction complete. "
-                               "Compacted " (:compacted-count result) " messages, "
-                               "saved ~" (:tokens-saved result) " tokens.\n\n"
-                               "Summary:\n" (:summary result))}))})
-
 (comment
   ;; Example usage:
 

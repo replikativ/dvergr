@@ -420,13 +420,6 @@
   [slug agent-id]
   (transact! (get-conn) [{:room/slug slug :room/agent-ids agent-id}]))
 
-(defn remove-room-agent!
-  "Remove `agent-id` from the legacy `:room/agent-ids` compatibility projection.
-   New code should call `unassign-room-actor!`, which retracts both models."
-  [slug agent-id]
-  (when-let [eid (d/q '[:find ?e . :in $ ?s :where [?e :room/slug ?s]] @(get-conn) slug)]
-    (transact! (get-conn) [[:db/retract eid :room/agent-ids agent-id]])))
-
 ;; ---------------------------------------------------------------------------
 ;; Room assignments
 ;; ---------------------------------------------------------------------------
