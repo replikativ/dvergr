@@ -99,8 +99,8 @@ Claude Code experiment waits while a window is at least `:usage-pause-threshold`
   (`clojure -M -m dvergr.catalog.room-run <bundle-dir> --models … --cases N --home DIR`). Both
   keep the experiment in a room of a dvergr **home** (`:dir` / `--home`): the system DB, the
   rooms' stores and `home.edn` (room-run adds its log, `dvergr.log`). `run!` is
-  `runner/open-home!` (a headless daemon on that home, the process's for the call: no Telegram,
-  web or MCP listener, no agents, schedules suspended, no storage GC) + `runner/run-in` +
+  `runner/open-home!` (a headless daemon on that home, the process's for the call: no Telegram
+  or MCP listener, no agents, schedules suspended, no storage GC) + `runner/run-in` +
   `runner/close-home!`: run it in its own JVM; in a process with a daemon pass `:daemon` (and
   `:experiment-id`) and it uses that daemon's home. A moved home is adopted, a copied one
   refused (`system.home/claim!`), and an old-layout dir (`artifacts/`) is refused (`doc/homes.md`).

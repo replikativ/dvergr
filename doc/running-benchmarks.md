@@ -9,7 +9,7 @@ and what an experiment guarantees. `doc/benchmarks.md` lists the benchmarks,
 Every benchmark has an `experiment/run!` in `benchmarks/` (on the classpath
 with `-M:benchmarks`, included in `:dev` and `:test`). Its `:dir` is a dvergr
 **home** ([homes.md](homes.md)): `run!` opens it with a headless daemon (no
-Telegram, web or MCP listener, no agents, schedules suspended, no storage GC;
+Telegram or MCP listener, no agents, schedules suspended, no storage GC;
 `runner/open-home!`), keeps the experiment in a room of it, runs it
 (`runner/run-in`) and closes the home again, whatever happens. The home is the
 process's for the call, so run it in its own JVM; in a process that runs a

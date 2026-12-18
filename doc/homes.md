@@ -32,7 +32,7 @@ interactive daemon does. The Claude Code setup token is per user too
     <uuid>/   <uuid>.id         a room's messages store, its KB, its Geschichte repo, agent :data stores
     <uuid>-ft/                  the fulltext index of a messages store (dvergr.search.secondary)
   blobs/                      /drive blobs, unless :blob-store names another backend
-  local-token                 the owner's credential (mode 0600): MCP over TCP and HTTP, the web
+  local-token                 the owner's credential (mode 0600): MCP over TCP and HTTP
   mcp.sock                    the MCP server's Unix domain socket (bin/dvergr-mcp connects here)
                               (a home from before keeps its mcp/http-token's value here)
   mcp/tools-*.edn             the stdio relay's tool cache (bin/dvergr-mcp)
@@ -82,7 +82,7 @@ is three steps:
 
 - `(dvergr.agent.experiment.runner/open-home! dir)` makes `dir` the process's home and starts a
   **headless daemon** on it (`dvergr.orchestration.daemon/start!` with
-  `{:agents {} :headless? true :gc false}`): no Telegram, web or MCP listener, no agents
+  `{:agents {} :headless? true :gc false}`): no Telegram or MCP listener, no agents
   (neither configured, autostart nor room members), the home's schedules suspended
   (`dvergr.rooms.scheduler/suspend!`), no storage GC. A Claude Code candidate that works in a
   room reaches it over MCP on the home's Unix domain socket

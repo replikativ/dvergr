@@ -1,8 +1,13 @@
-# ⚒️ dvergr
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="doc/logo/dvergr-wordmark-dark.svg">
+  <img src="doc/logo/dvergr-wordmark-light.svg" alt="dvergr" width="360">
+</picture>
 
 [![Clojars Project](https://img.shields.io/clojars/v/org.replikativ/dvergr.svg)](https://clojars.org/org.replikativ/dvergr)
 [![CircleCI](https://circleci.com/gh/replikativ/dvergr.svg?style=shield)](https://circleci.com/gh/replikativ/dvergr)
 [![Slack](https://img.shields.io/badge/slack-join_chat-brightgreen.svg)](https://clojurians.slack.com/archives/C09622F337D)
+
+> *In Norse mythology the [dvergar](https://en.wikipedia.org/wiki/Dwarf_%28folklore%29#Norse_mythology) live inside the stone, in a realm beside ours. They forged Gleipnir, the ribbon made of impossible things that held the wolf no chain could hold.*
 
 **Program agents in Clojure.** Give a function a message and have it
 reply. Give a running program a stream of messages and it can coordinate a
