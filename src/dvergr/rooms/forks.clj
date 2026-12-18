@@ -1,5 +1,5 @@
 (ns dvergr.rooms.forks
-  "Shared fork-management operations the TUI and web both call — describe a
+  "Shared fork-management operations every surface calls — describe a
    fork vs its parent, merge a fork back, or discard it. Thin wrappers over
    `dvergr.discourse` + `dvergr.substrate.geschichte` so the two surfaces behave
    identically.
@@ -178,7 +178,7 @@
 (defn fork!
   "Fork `room` into an isolated `:ctx` branch — its own Geschichte workspace
    branch + Datahike branches — so the fork can later be merged (`reconcile-merge!`) or discarded
-   (`discard!`). The canonical fork op both the TUI (`f`) and web (`/fork`) call.
+   (`discard!`). The canonical fork op.
    Returns the new fork Room."
   [room]
   (d/fork-room room {:isolation :ctx}))
@@ -194,7 +194,7 @@
           gdiff  (when (ctx-fork? fork)
                    (try (git/diff-since-fork (:ctx fork)) (catch Throwable _ nil)))
           ;; Datahike side of the diff — what the KB / messages-&-schedules stores
-          ;; gained, alongside the git diff. Shared so the TUI + web render BOTH the
+          ;; gained, alongside the git diff. Shared so a review shows BOTH the
           ;; git AND the database changes a `merge!` would collapse into the parent.
           db-changes (when (ctx-fork? fork)
                        (try (->> (fork-diff fork)
@@ -228,7 +228,7 @@
 
 ;; ---------------------------------------------------------------------------
 ;; Unified diff + tier classification — the substrate the agent merge-reviewer
-;; and the TUI/web review flow both read: the layer's per-system diff (from the
+;; and a review UI both read: the layer's per-system diff (from the
 ;; base recorded at the fork) and conflicts (against the parent's head), over
 ;; the systems the fork branched. Host data: also on a closed fork.
 ;; ---------------------------------------------------------------------------

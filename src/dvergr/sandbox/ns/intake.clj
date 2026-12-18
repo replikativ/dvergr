@@ -93,7 +93,7 @@
    source. `effects` is the sandbox's boundary."
   [sci-ctx & [effects]]
   ;; intake.mail — OPTIONAL: its clojure-mail/postal/briefkasten deps live in the
-  ;; :cli/:tui/:dev aliases, not core. Mounted only when present.
+  ;; :cli/:dev/:test aliases, not core. Mounted only when present.
   (when-let [bindings (load-mail-bindings)]
     (sci/add-namespace! sci-ctx 'intake.mail (gate-mail-bindings bindings effects)))
   sci-ctx)

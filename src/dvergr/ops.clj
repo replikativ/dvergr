@@ -4,17 +4,15 @@
    catalog, experiments and Scorecards, jobs, models), from which the bindings
    are DERIVED rather than hand-rolled. Modeled on `datahike.api.specification`:
    the spec is data, and projections render it onto a binding: the MCP tools
-   (`dvergr.mcp.surface`), the JSON API (`dvergr.web.api`) and the web action
-   routes (`dvergr.web.ops`), the Telegram commands
+   (`dvergr.mcp.surface`), the Telegram commands
    (`dvergr.channels.telegram-commands`) and the MCP REPL's `dvergr.ops`
-   namespace (`dvergr.mcp.repl`); the TUI calls ops too.
+   namespace (`dvergr.mcp.repl`).
 
    Each entry is `{:doc :kind :schema :impl}`:
      :kind   — :read (a resource — what a UI renders) or :write (a mutation/tool)
      :schema — MALLI schema for the args (a `[:map …]`). The single source: MCP
                projects it to a JSON-Schema inputSchema via `malli.json-schema`
-               (`input-schema`), and the HTTP/JSON API (`dvergr.web.api`) uses it
-               directly for request coercion + the OpenAPI doc.
+               (`input-schema`).
      :impl   — `(fn [daemon args] -> data)`. It binds the daemon execution
                context, resolves handles (room id/slug → Room), calls the
                ALREADY-shared op (`dvergr.agent.ops` / `dvergr.rooms` /
@@ -2158,8 +2156,8 @@
    the op's data result, or throws. The single call-path every binding uses.
 
    There is no default principal. A surface passes the one it authenticated
-   (`dvergr.principal`); in-process code that holds the daemon (the REPL, the
-   TUI, room-run, the experiment runner) passes `principal/local-principal`.
+   (`dvergr.principal`); in-process code that holds the daemon (the REPL,
+   room-run, the experiment runner) passes `principal/local-principal`.
    `daemon` is the running daemon or any host map; the seams read its
    `:config` `:auth`: a host without a dvergr daemon passes `{}` (or its
    config) and configures the seams with `principal/configure!`."

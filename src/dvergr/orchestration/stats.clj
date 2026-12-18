@@ -101,9 +101,8 @@
 
 (defn- query-cost-db
   "Spend (dollars) of chat `chat-id` in one room DB, or nil when the query
-   FAILS — unknown is not zero (a fabricated 0.0 reads as \"free\" on the
-   dashboard; nil renders as an em-dash via fmt-cost, same contract as
-   rooms/stats)."
+   FAILS — unknown is not zero (a fabricated 0.0 reads as \"free\"); same
+   contract as rooms/stats."
   [db chat-id]
   (try
     (let [res (dh/q '[:find (sum ?cost) :with ?e :in $ ?cid

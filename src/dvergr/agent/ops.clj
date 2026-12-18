@@ -1,6 +1,6 @@
 (ns dvergr.agent.ops
-  "Shared agent-management operations — the deduplicated layer behind the web
-   and TUI agent-config UIs (mirrors `dvergr.rooms` / `dvergr.rooms.forks`).
+  "Shared agent-management operations — the deduplicated layer behind the
+   agent ops and any agent-config UI (mirrors `dvergr.rooms` / `dvergr.rooms.forks`).
 
    An agent is two coupled things:
      1. a durable **actor row** (`dvergr.actors`, datahike-authoritative) that

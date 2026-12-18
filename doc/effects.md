@@ -163,8 +163,8 @@ receipt (recorded, not charged).
 The allocation backstop is separate from these receipts and from financial
 resource authority. `eval-code` and owned evaluation workers establish a fresh
 HOST observation on the actual evaluator thread, including requested result
-realization. Portable program execution, checker workers, bootstrap loads and
-TUI evaluations use the same scope. Nested scopes restore their caller in
+realization. Portable program execution, checker workers and bootstrap loads use
+the same scope. Nested scopes restore their caller in
 `finally`; the outer allocation baseline includes nested work.
 
 Observations use a plain, non-inheritable ThreadLocal, not interpreter/world

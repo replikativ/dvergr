@@ -1,7 +1,7 @@
 version: 2.1
 
 # CI for dvergr — runs the test suite and builds the standalone harness uberjar
-# (daemon + nREPL + TUI + web + Telegram). On `main` it cuts a GitHub release with
+# (daemon + nREPL + MCP + Telegram). On `main` it cuts a GitHub release with
 # the uberjar attached, and (optionally) deploys the library jar to Clojars.
 #
 # Ported from ../stratum. The base deps.edn uses published Maven versions
@@ -117,15 +117,6 @@ jobs:
               https://github.com/babashka/babashka/releases/download/v1.12.200/babashka-1.12.200-linux-amd64-static.tar.gz
             sudo tar -xzf /tmp/bb.tar.gz -C /usr/local/bin bb
             bb --version
-      - run:
-          # the dashboard's service worker (dvergr-sw.js) is tested under
-          # node: without it that test makes no assertion and fails
-          name: Install node 22.12.0
-          command: |
-            curl -sSL -o /tmp/node.tar.xz \
-              https://nodejs.org/dist/v22.12.0/node-v22.12.0-linux-x64.tar.xz
-            sudo tar -xJf /tmp/node.tar.xz -C /usr/local --strip-components=1 node-v22.12.0-linux-x64/bin/node
-            node --version
       - restore_cache:
           keys:
             - v1-sandbox-{{ checksum ".circleci/fetch-sandbox.sh" }}
@@ -283,7 +274,7 @@ jobs:
               else
                 gh release create "v${VERSION}" "$UBER_FILE" \
                   --title "dvergr v${VERSION}" \
-                  --notes "Standalone harness uberjar — daemon + nREPL + TUI + web + Telegram. Run: java -jar $(basename "$UBER_FILE")"
+                  --notes "Standalone harness uberjar — daemon + nREPL + MCP + Telegram. Run: java -jar $(basename "$UBER_FILE")"
               fi
             else
               echo "Skipping GitHub release (not main, or no GITHUB_TOKEN)."

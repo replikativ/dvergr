@@ -282,7 +282,7 @@
    when there is exactly one, else `nil` (broadcast — a multi-agent room, or
    none).
 
-   This is the ONE addressing rule every frontend (TUI, web, REPL, medium
+   This is the ONE addressing rule every frontend (REPL, MCP, medium
    adapters) routes through, so a room behaves identically regardless of how it
    was entered. A DM — or a fork of one — has a single agent and addresses it
    (`[:to <agent>]`); a group room broadcasts (`[:to nil]`). Deriving the target
@@ -3336,7 +3336,7 @@
 
 (defn pending-proposals
   "Scan a room's log for `:dvergr/proposal`-tagged messages that
-   haven't been followed by a merge or discard. Useful for the TUI
+   haven't been followed by a merge or discard. Useful for a
    pending-review badge and for agents that want to enumerate open
    review threads.
 

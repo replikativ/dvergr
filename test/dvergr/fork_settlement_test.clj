@@ -8,7 +8,6 @@
   (:require [clojure.test :refer [deftest is testing]]
             [dvergr.agent.world :as world]
             [dvergr.agent.run :as agent-run]
-            [dvergr.clients.client :as client]
             [dvergr.discourse :as d]
             [dvergr.ops :as ops]
             [dvergr.room.registry :as rreg]
@@ -269,24 +268,6 @@
           (is (= parent (deref merging 30000 ::timeout)))))
       (is (= {:op :merged :parent (:id parent)} (d/settlement fork)))
       (is (d/room-closed? fork))
-      (finally
-        (deliver go true)
-        (d/close-room! parent)))))
-
-(deftest the-client-refuses-a-discard-that-lost
-  (let [parent (room :settle-client)
-        fork (d/fork-room parent {:isolation :ctx})
-        entered (promise)
-        go (promise)]
-    (try
-      (with-redefs-fn {#'sandbox-work/close-room-work! (paused-close entered go)
-                       #'client/current-daemon! (constantly {:execution-ctx (:ctx parent)})}
-        (fn []
-          (let [merging (future (d/merge-room parent fork))]
-            (is (true? (deref entered 30000 ::timeout)))
-            (is (thrown-with-msg? clojure.lang.ExceptionInfo #"is being merged" (client/discard! fork)))
-            (deliver go true)
-            (is (= parent (deref merging 30000 ::timeout))))))
       (finally
         (deliver go true)
         (d/close-room! parent)))))

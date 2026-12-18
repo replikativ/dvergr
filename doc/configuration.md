@@ -14,8 +14,8 @@ that both depend on dvergr stay fully isolated.
 | **Runtime state** | `./.dvergr/`, the home ([homes.md](homes.md)): the system DB (actors, **agent prompts**, the room registry) and each room's stores (messages, KB, Geschichte workspace) | **authoritative once seeded** | the running system / UIs |
 
 Rule of thumb: the **file** is a *seed*; once the system boots, the **Datahike
-store under `.dvergr/`** is the source of truth. Editing an agent in the TUI/web
-writes runtime state, not your `config.local.edn`.
+store under `.dvergr/`** is the source of truth. Editing an agent through the ops
+(`agent_update`, Simmis) writes runtime state, not your `config.local.edn`.
 
 ## Where things resolve from
 
@@ -70,9 +70,6 @@ and storage GC. The `.nrepl-port` of a REPL is written at the project root, not 
  :sandbox-repo  "https://github.com/replikativ/dvergr-sandbox"
 
  ;; Daemon services.
- :http          {:port 17880 :ip "127.0.0.1"}   ; web dashboard + JSON API (needs the web deps); starts only when set (or `--web`);
-                                                ; behind a proxy (or TLS terminator) add :allowed-hosts ["dvergr.lan"]
-                                                ; and :allowed-origins ["https://dvergr.lan"]
  :mcp           {:profile "offload"               ; MCP on the home's Unix domain socket (bin/dvergr-mcp)
                  :tcp true :port 17888 :bind "127.0.0.1" ; also TCP (default off)
                  :http {:port 17889}}           ; and Streamable HTTP; doc/mcp.md
@@ -100,9 +97,7 @@ and storage GC. The `.nrepl-port` of a REPL is written at the project root, not 
 `GROQ_API_KEY` (ASR) · `DVERGR_VISION_MODEL` (vision override; default Fireworks Kimi K3). See
 [provider-setup.md](provider-setup.md).
 
-**Media / voice** (see [media.md](media.md)) — `DVERGR_RECORD_CMD` (mic-capture
-command, `%s` = output WAV) · `DVERGR_AUDIO_DEVICE` (pin the Java capture
-device) · `DVERGR_ASR_MODEL_DIR` / `DVERGR_WHISPER_MODEL` / `DVERGR_WHISPER_SCRIPT`
+**Media / voice** (see [media.md](media.md)) — `DVERGR_ASR_MODEL_DIR` / `DVERGR_WHISPER_MODEL` / `DVERGR_WHISPER_SCRIPT`
 (local/native STT backends).
 
 ## Agents — how config resolves at runtime

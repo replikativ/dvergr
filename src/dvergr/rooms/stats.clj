@@ -1,6 +1,6 @@
 (ns dvergr.rooms.stats
-  "Shared room + system statistics — ONE source the TUI and web both render, so
-   the two perspectives always agree.
+  "Shared room + system statistics — ONE source the `room_stats` and
+   `system_stats` ops read.
 
    - cost: summed straight from the `:ledger/*` entries in the chat DB (each
      ledger entry links to its `:chat/id`; the per-[room,agent] chat-ctx title
@@ -10,8 +10,8 @@
    - message counts: from the room store (`dvergr.discourse/messages`).
    - presence: from the actor registry (`dvergr.actors/online?`).
 
-   Call with the daemon execution context bound (the renderers do)."
-  (:require [clojure.string :as str]
+   Call with the daemon execution context bound."
+  (:require [clojure.string]
             [dvergr.room.registry :as rreg]
             [dvergr.discourse :as d]
             [dvergr.actors :as actors]
@@ -116,21 +116,6 @@
        (sort-by :pct >)
        first))
 
-(defn room-agent-contexts
-  "The FULL per-agent context list for a room (not collapsed) — one entry per
-   agent that has a live ctx, each `{:agent :model :pct :tokens :limit
-   :should-compact? :compact-pct :cost-dollars}`, sorted fullest-first. Drives
-   the expandable per-agent context view; `room-context-info` is the one-line
-   summary (the fullest of these)."
-  [room]
-  (let [conn (room-conn room)
-        rid  (:id room)]
-    (->> (agent-list room)
-         (map :id)
-         (keep #(agent-context conn rid %))
-         (sort-by :pct >)
-         vec)))
-
 (defn room-stats
   "Stats map for one Room. Call with the daemon ctx bound."
   [room]
@@ -155,76 +140,6 @@
      :fork-count      (count (rreg/list-rooms
                               :where #(and (= rid (:parent-id %))
                                            (some-> % :meta deref :forked-from))))}))
-
-;; ---------------------------------------------------------------------------
-;; Shared formatting — the TUI and web render these SAME tokens, so the two
-;; perspectives are textually identical (the web just wraps each in a span).
-;; ---------------------------------------------------------------------------
-
-(defn fmt-cost
-  "Dollar amount, precision scaled so tiny dev-costs stay legible.
-   nil (= the cost query FAILED) renders as an em-dash — unknown is not $0."
-  [c]
-  (if (nil? c)
-    "—"
-    (let [c (double c)]
-      (cond
-        (zero? c)  "$0.000"
-        (< c 0.01) (format "$%.4f" c)
-        (< c 1)    (format "$%.3f" c)
-        :else      (format "$%.2f" c)))))
-
-(defn fmt-tokens
-  "Compact token count: 82345 → \"82k\", 1048576 → \"1.0M\"."
-  [n]
-  (let [n (long (or n 0))]
-    (cond
-      (>= n 1000000) (format "%.1fM" (/ n 1e6))
-      (>= n 1000)    (str (Math/round (/ n 1000.0)) "k")
-      :else          (str n))))
-
-(defn context-bar
-  "ASCII fill bar for `pct` (0.0–1.0+), `width` cells wide. Shared so the TUI
-   renders it verbatim; the web shows the same numbers with a CSS bar."
-  [pct width]
-  (let [w      (max 1 width)
-        filled (min w (max 0 (int (Math/round (* (double (or pct 0)) w)))))]
-    (str "[" (apply str (repeat filled "█"))
-         (apply str (repeat (- w filled) "░")) "]")))
-
-(defn context-summary
-  "One-line context-fullness summary, e.g. \"[████░░░░░░] 41% · 82k/200k\"
-   (a trailing ⚠ once past the auto-compaction line)."
-  [{:keys [pct tokens limit should-compact?]}]
-  (str (context-bar pct 10) " "
-       (Math/round (* 100.0 (double (or pct 0)))) "%"
-       "  " (fmt-tokens tokens) "/" (fmt-tokens limit)
-       (when should-compact? "  ⚠ compaction")))
-
-(defn short-model
-  "Drop the provider path from a model id for display: \"accounts/fireworks/
-   models/minimax-m2p5\" → \"minimax-m2p5\". nil → nil."
-  [model]
-  (when model (last (clojure.string/split (str model) #"/"))))
-
-(defn- presence-dots [agents]
-  (let [n-on (count (filter :online? agents))
-        n    (count agents)]
-    (str (apply str (repeat n-on "●")) (apply str (repeat (- n n-on) "○")))))
-
-(defn strip-parts
-  "A room's stats as an ordered seq of short strings — the exact tokens both
-   the TUI (joined by \" · \") and web (one `.stat` span each) display.
-   e.g. (\"8 msgs\" \"1 agent ●\" \"$0.000\" \"11m ago\" \"1 fork\")."
-  [{:keys [message-count agents cost-dollars last-active-str fork-count]}]
-  (let [n (count agents)]
-    (cond-> [(str message-count " msg" (when (not= 1 message-count) "s"))
-             (str n " agent" (when (not= 1 n) "s")
-                  (when (pos? n) (str " " (presence-dots agents))))
-             (fmt-cost cost-dollars)]
-      last-active-str                     (conj last-active-str)
-      (and fork-count (pos? fork-count))  (conj (str fork-count " fork"
-                                                     (when (not= 1 fork-count) "s"))))))
 
 (defn system-stats
   "Whole-system rollup. Call with the daemon ctx bound."

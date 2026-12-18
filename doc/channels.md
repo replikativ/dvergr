@@ -65,7 +65,7 @@ address others or run commands inline:
 - **Ops commands** (`/stats`, `/fork`, `/system`, `/invite`, …) — run against
   *this* chat's room and reply directly (never posted or routed to an agent)
 - The unified slash-command registry (`/plan`, `/build`, `/model`, `/skill`, …)
-  — the same surface the TUI and web dispatch through
+  — the same surface every frontend dispatches through
 
 Executing **tool commands** from Telegram (e.g. `/clojure_eval <agent> …`) is
 off by default — Telegram is a remote surface even with the allowlist. Opt in

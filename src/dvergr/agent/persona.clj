@@ -3,7 +3,7 @@
 
    DB-FIRST, with a built-in fallback:
      1. the actor row's `:actor/system-prompt` (Datahike, AUTHORITATIVE) — managed
-        only through the API (`dvergr.agent.ops`, the web/TUI config, the REPL),
+        only through the API (`dvergr.agent.ops`, the ops, the REPL),
         so it is value-semantic (forks with the row) and versioned.
      2. the `agents/<id>` definition's body (`dvergr.discourse.definitions`): the
         built-in `resources/agents/<id>.md` unless a user or project scope

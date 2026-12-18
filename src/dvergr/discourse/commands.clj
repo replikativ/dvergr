@@ -1,5 +1,5 @@
 (ns dvergr.discourse.commands
-  "Unified slash-command registry — ONE surface every frontend (TUI, web)
+  "Unified slash-command registry — ONE surface every frontend
    dispatches through.
 
    A command is DATA + a run fn, so the same registry serves four sources:
@@ -19,7 +19,7 @@
 
    ## Host contract (the `ctx` passed to `execute!` / a command's `:run`)
 
-   The frontend supplies capabilities so this namespace stays free of TUI/daemon
+   The frontend supplies capabilities so this namespace stays free of frontend/daemon
    deps:
 
      :argv         parsed argument vector (after the command name)
@@ -71,7 +71,7 @@
 
 (defn match-builtins
   "Built-in command names whose name starts with the prefix the user is typing —
-   for the TUI's `/`-hint. Cheap (built-ins only, no skill scan); returns nil
+   for a frontend's `/`-hint. Cheap (built-ins only, no skill scan); returns nil
    once an argument is started (a space after the name)."
   [text]
   (let [t (str/triml (str text))]

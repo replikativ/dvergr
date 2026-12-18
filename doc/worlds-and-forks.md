@@ -418,11 +418,8 @@ The built-in `resources/agents/<id>.md` files remain read-only seeds and
 defaults on the classpath. `dvergr.agent.persona/resolve-prompt` reads the
 actor row first, falling back to the built-in definition's body.
 
-Editing surfaces: the web config textarea and `ops/update-agent!`/the REPL
-write the row directly; the TUI's agent-config view offers `p` to edit the
-prompt in `$EDITOR` (dumped to a throwaway tmpfile, saved back to the DB) via
-spindel-tui's `:with-suspended`. The tmpfile is transient editing scratch,
-never state.
+Editing surfaces: `ops/update-agent!` (the `agent_update` op, Simmis) and the
+REPL write the row directly.
 
 ## As a library
 
@@ -437,8 +434,7 @@ No client/server boilerplate; the host owns its state root and config:
   the actor rows are authoritative.
 - **Boot**: `(config/load-config)` → `(daemon/start! (config/daemon-config))`.
 - **APIs**: `dvergr.core` (room/participant/ask/fork facade) and
-  `dvergr.clients.client`, the REPL surface over a running (or booted-lite)
-  daemon (`c/start!`; `c/room`/`c/spawn` for a Room handle; `c/fork`/`c/merge!`).
+  `dvergr.ops/invoke` (every operation of the MCP surface, by name, for a principal).
 
 The host owns the home directory, `config.local.edn`, and any agent overrides;
 the library owns the rest, and all durable meaning is in forkable stores and

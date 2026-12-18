@@ -192,25 +192,18 @@ dvergr pulls in spindel, datahike, yggdrasil, SCI, and a small set of
 provider libraries automatically.
 
 See [provider setup](provider-setup.md) for API keys and subscription
-logins. To use the bundled chat interface, run the CLI from a checkout.
+logins. To run the daemon, use the CLI from a checkout.
 
-## Try the CLI
+## Run the daemon
 
 ```bash
 clojure -M:cli
 ```
 
-You'll see the tree of rooms, agents and forks. Select a room and press
-**Enter** to open it, type a message and press **Enter** to send it. The
-room's header shows the budget used, the last turn's elapsed time + token
-counts, and the current generation status.
-
-Try:
-
-- **n** (in the tree) — create a room (it asks for a slug)
-- **Esc** — cancel a running turn, or go back to the tree
-- **Tab** — switch between the tree and the process list
-- **Ctrl-C** — quit
+This starts the daemon and an nREPL server on port 7888 (`--mcp` also serves
+MCP). dvergr has no user interface of its own: connect an editor or
+`clj-nrepl-eval -p 7888` and use `dvergr.core` and the ops there, an MCP client,
+Telegram, or [Simmis](https://github.com/replikativ/simmis). **Ctrl-C** stops it.
 
 Rooms, their history, and knowledge **persist automatically** in Datahike under
 the state root (`$DVERGR_HOME`, default `./.dvergr/`; what is in it: [homes.md](homes.md)). There is no save/resume flag — restart `clojure -M:cli` and your
@@ -230,14 +223,6 @@ See [cli.md](cli.md) for the full reference.
 is on the classpath. From a checkout: `clojure -M:cli` (uses the
 `:cli` alias) or `clojure -M:dev:repl`. The `:repl` alias only sets the nREPL
 main; nREPL and cider-nrepl come from `:dev` or `:cli`.
-
-**No web dashboard / "running headless"** — the web layer's deps are
-opt-in. `:cli` and `:dev` bundle them; a bare `:local` boot is headless.
-Add the `:web` alias for the dashboard there, e.g. `clojure -M:local:web`.
-The dashboard then serves on
-`http://127.0.0.1:17880` (when `:http` is set in config); open it with the
-login URL the CLI prints (`/?token=…`, the token of `$DVERGR_HOME/local-token`),
-see [web.md](web.md).
 
 **Agent doesn't reply** — make sure the provider is configured.
 `(providers/ensure-initialized!)` must run before the first

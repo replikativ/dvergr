@@ -1,8 +1,8 @@
 # Media — voice, vision & files
 
 dvergr agents work with more than text: speech in, images in, documents in.
-The primitives are shared across every frontend so behaviour is uniform — the
-web mic, Telegram voice notes, the REPL, and the TUI all transcribe through the
+The primitives are shared across every frontend so behaviour is uniform —
+Telegram voice notes, Simmis uploads and the REPL all transcribe through the
 same speech-to-text path, and images/PDFs go through the same vision + document
 extractors whether an agent reaches them in its sandbox or a channel feeds them
 in.
@@ -63,42 +63,12 @@ return shape for existing callers.
 
 | Frontend | How | Result |
 |---|---|---|
-| **Web** | mic button → `POST /rooms/<slug>/voice` (raw audio body) | 🎤-prefixed message in the room |
 | **Telegram** | send a voice note | transcript posted to the chat's room (see [channels.md](channels.md)) |
-| **REPL** | `(dvergr.clients.client/voice! room)` — records until you press Enter | posts the 🎤 transcript |
-| **TUI** | `^R` to start, `^R` to stop | transcribes off the UI thread, posts like typed input |
+| **REPL** | `(dvergr.audio.stt/transcribe {:bytes … :mime …})` on recorded audio | the transcript, to post yourself |
 
-All four produce the same `🎤 <transcript>` message flowing through the room's
-normal posting path — an agent sees it exactly like typed input.
-
-### Recording (REPL + TUI)
-
-Getting audio off the mic is handled by `dvergr.audio.record`, with two
-backends:
-
-1. **`DVERGR_RECORD_CMD`** — a shell command template; `%s` is replaced with the
-   output WAV path. The escape hatch for any platform or an awkward audio setup
-   (pick a device, use ffmpeg/sox):
-
-   ```bash
-   # Linux / PipeWire — pin a specific source
-   export DVERGR_RECORD_CMD="pw-record --target 'alsa_input.…' %s"
-   # Linux — via ffmpeg + PulseAudio
-   export DVERGR_RECORD_CMD="ffmpeg -hide_banner -loglevel error -y -f pulse -i <source> -ar 16000 -ac 1 %s"
-   # macOS
-   export DVERGR_RECORD_CMD="ffmpeg -y -f avfoundation -i ':0' %s"
-   ```
-
-2. **`javax.sound.sampled`** (default) — pure Java, cross-platform
-   (macOS/Windows/well-configured Linux), no external process. Pin the input
-   with `DVERGR_AUDIO_DEVICE` (a substring of a device name) when the system
-   default is wrong; `(dvergr.audio.record/devices)` lists the capture devices.
-   The sample rate is auto-negotiated — whisper resamples, so any rate works.
-
-> **Linux note:** Java Sound's capture integration is unreliable on
-> PulseAudio/PipeWire. If `^R` reports *"no audio captured"*, set
-> `DVERGR_RECORD_CMD` (option 1) — it's the robust path. You can also configure
-> it at runtime without a restart: `(dvergr.audio.record/set-record-cmd! "…%s")`.
+Simmis transcribes its uploads through the same `dvergr.audio.stt/transcribe`. A
+transcript posted to a room flows through the room's normal posting path — an agent
+sees it exactly like typed input. dvergr records no audio itself.
 
 ## Vision — images to text and data
 

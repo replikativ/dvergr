@@ -27,7 +27,7 @@ whatever holds a TCP port first (another user may bind 17888 before the daemon).
   connection without a credential, its socket included, and the relay says so when it is
   refused;
 
-- when no daemon listens, it starts one (`clojure -M:cli --no-tui --mcp …`, log in
+- when no daemon listens, it starts one (`clojure -M:cli --mcp …`, log in
   `$DVERGR_HOME/logs/mcp-daemon.log`, nREPL port in `$DVERGR_HOME/mcp-daemon.nrepl-port`) and
   answers `initialize` itself meanwhile, from the last tool list it saw for the same selection
   (`$DVERGR_HOME/mcp/`), so clients with short startup timeouts connect. The first boot takes
@@ -64,7 +64,7 @@ Options (flags or environment): `--profile` / `DVERGR_MCP_PROFILE`, `--toolsets 
 (the checkout the daemon starts in), `DVERGR_HOME` (state root), `DVERGR_MCP_START` (the start
 command), `--no-start`, `--wait-s` (default 120).
 
-To run the daemon yourself: `clojure -M:cli --no-tui --mcp`, or `:mcp {:profile "offload"}`
+To run the daemon yourself: `clojure -M:cli --mcp`, or `:mcp {:profile "offload"}`
 in the config file: MCP on the home's socket. TCP is opt-in, `--mcp-tcp [--mcp-port 17888]`
 or `:mcp {:tcp true :port 17888}`, for clients that cannot use the socket (the relay then
 needs `--tcp`). The daemon inherits its
@@ -137,7 +137,7 @@ naming one), or, for a host that runs dvergr's rooms without a daemon, process-w
 `principal/configure!`:
 
 - **`:authenticate`** `(fn [request] -> principal | nil)`. `request` carries `:transport`
-  (`:mcp-stdio`, `:mcp-tcp`, `:mcp-http`, `:web`, `:telegram`), `:bearer` (the credential: a
+  (`:mcp-stdio`, `:mcp-tcp`, `:mcp-http`, `:telegram`), `:bearer` (the credential: a
   TCP connection's first line, `Authorization: Bearer`; never a cookie),
   `:remote-addr` and `:headers` (for information only), `:local-token` when a listener was
   given its own, for Telegram `:telegram/user`, `:telegram/chat-id` and `:telegram/owner?`.
@@ -232,7 +232,7 @@ only, and refused for anyone else. Slash commands (`dvergr.discourse.commands`) 
 `/help` reads, a prompt or skill writes (it posts a turn), a handler and every other
 built-in (`/model`, `/sandbox`, `/build`, `/fork`, `/invite`) is `:admin`; a command without
 a principal is refused. `dvergr.ops/invoke` takes the principal explicitly; there is
-no default. In-process code that holds the daemon (the REPL, the TUI, `room-run`, the
+no default. In-process code that holds the daemon (the REPL, `room-run`, the
 experiment runner) passes `principal/local-principal`. A Telegram message is authenticated
 once; its ops commands, tool commands and posts all run for that principal.
 

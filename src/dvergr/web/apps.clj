@@ -11,8 +11,8 @@
    Static-first by design: apps are plain files (the Simmis_law-v2 architecture —
    CDN React/Mermaid + a data .js the agent regenerates), no server-side eval.
    GET-only, path-canonicalized to the app root (symlink escape included), no
-   dotfiles. The daemon web binds loopback by default; publishing to third
-   parties is a separate, explicit step (auth boundary TBD)."
+   dotfiles. dvergr runs no HTTP server for it: `handle` is a ring handler a
+   host mounts (Simmis serves it under `/apps/`), with its own authorization."
   (:require [clojure.string :as str]
             [dvergr.substrate.geschichte :as geschichte]
             [dvergr.system.db :as sdb]
@@ -93,7 +93,7 @@
    current worktree `app/` dir. Returns a ring response, or nil when the
    uri isn't ours. `authorize!`, when given, is called with the room row
    resolved here before anything is served, so the room authorized is the
-   room served (`dvergr.web.server`)."
+   room served."
   ([req daemon] (handle req daemon nil))
   ([req _daemon authorize!]
    (let [uri (:uri req)]

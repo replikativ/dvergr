@@ -132,8 +132,7 @@ the code.
                       :end   (calendar/from-now {:hours 2 :minutes 30})})
 
 ;; Rooms — persistent chat channels (Datahike-backed) AND in-memory
-;; forks of any room. ONE unified surface for both. The user sees
-;; them as the tree-of-rooms in the TUI and at /dashboard on the web.
+;; forks of any room. ONE unified surface for both.
 (require '[room])
 (dvergr.room/list)                                ; every room (as data): persistent + forks
 (dvergr.room/get "boardroom")                     ; lookup by slug — {:id :slug :title :parent-id :fork?}

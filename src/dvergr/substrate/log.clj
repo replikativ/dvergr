@@ -222,8 +222,6 @@
    - Sends the log records there too (`to-file!`)"
   ([] (init! (default-log-file)))
   ([path]
-   ;; JLine (spindel-tui) uses the raw TTY fd directly, NOT System.out, so
-   ;; redirecting System.out here does NOT break the TUI terminal rendering.
    (some-> (io/file (str path)) .getAbsoluteFile .getParentFile .mkdirs)
    (let [fos (java.io.FileOutputStream. (io/file (str path)) true)
          ps  (java.io.PrintStream. fos true "UTF-8")

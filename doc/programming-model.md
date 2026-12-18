@@ -99,7 +99,7 @@ with `discourse/room-target`:
 > addresses that agent — it's a **DM**. A room with **zero or several** agents
 > returns `nil` — input **broadcasts**.
 
-Every frontend (TUI, web, REPL, medium adapters) routes through this single rule,
+Every frontend (REPL, MCP, medium adapters) routes through this single rule,
 so a room behaves identically no matter how it was entered. Deriving the target
 from the room — not from UI state — is also what prevents echo loops, where
 broadcast input would feed an agent that is itself subscribed to `[:to nil]`.

@@ -165,8 +165,7 @@ dvergr state root. It refuses to run if a daemon is already active in the JVM.
 No model provider is resolved or invoked.
 
 To exercise an already running development daemon deliberately, use a unique
-child slug. This retains the child for inspection through the REPL, TUI, or web
-UI:
+child slug. This retains the child for inspection through the REPL or MCP:
 
 ```clojure
 (require '[dvergr.repl-meta-harness-test :as contract])

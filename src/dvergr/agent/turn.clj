@@ -6,7 +6,7 @@
    shared map (Esc-cancel sees every agent's turn).
 
    Holds:
-   - the room-turn registry — the handle a frontend (TUI/web) uses to cancel an
+   - the room-turn registry — the handle a frontend uses to cancel an
      in-flight agent turn (`[room-id agent-id]` → live chat-ctx)
    - `post-turn-activity!` — the 🔧 tool-activity play-by-play (→ room `:_activity`)
    - `cancel?-fn` — the SSE-abort predicate threaded into `run-agent-turn!`"
@@ -161,14 +161,13 @@
 
 ;; Reserved `:to` id for agent tool-activity messages posted into a room.
 ;; Nothing subscribes to it, so no participant (agent or egress) receives these
-;; — they land only in the room log + store, where rich frontends (TUI, web,
-;; simmis) render the play-by-play. Keeps activity out of agents' inboxes and
+;; — they land only in the room log + store, where rich frontends (simmis) render the play-by-play. Keeps activity out of agents' inboxes and
 ;; off thin channels (Telegram), while making the room the complete transcript.
 (def activity-id :_activity)
 
 ;; ----------------------------------------------------------------------------
 ;; Compatibility projection over the Run registry. New callers use
-;; dvergr.agent.run directly; TUI/web room-wide turn controls keep their existing
+;; dvergr.agent.run directly; room-wide turn controls keep their existing
 ;; API while gaining targeted Run cancellation underneath.
 ;; ----------------------------------------------------------------------------
 (defonce ^:private room-turn-watch-keys (atom {}))
@@ -221,7 +220,7 @@
 (defn cancel-room-turn!
   "Cancel every in-flight agent turn in `room-id` through its private Run token
    (cooperative bail + SSE abort). Returns the number of turns signalled. The
-   2-arity `_daemon` arg is kept for the existing daemon/TUI call signature."
+   2-arity `_daemon` arg is kept for the existing daemon call signature."
   ([room-id] (cancel-room-turn! nil room-id))
   ([_daemon room-id]
    (run/cancel-room-runs! room-id)))
