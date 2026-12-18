@@ -688,6 +688,21 @@
       (is (true? (:message/plain? (dh/pull @conn [:message/plain?] [:message/id message-id]))))
       (is (true? (:plain? (:metadata (first (store/-list-messages st room-id {})))))))))
 
+(deftest failure-metadata-round-trip
+  (testing "a handler failure reply keeps its failure data"
+    (let [[_ st] (mem-store)
+          room-id :failure-message
+          input (random-uuid)
+          failure {:kind :handler :participant :worker :input input
+                   :message "Operation denied" :class "clojure.lang.ExceptionInfo"
+                   :data {:op [:room/send :first]}}]
+      (store/-store-room! st room-id {:slug (name room-id) :title "T"})
+      (store/-store-message!
+       st room-id
+       {:id (random-uuid) :from :worker :to :host :content "Handling message failed"
+        :metadata {:role :assistant :failure failure}})
+      (is (= failure (:failure (:metadata (first (store/-list-messages st room-id {})))))))))
+
 (deftest tool-uses-round-trip
   (testing "the room store persists and returns structured :tool-uses"
     (let [[_conn st] (mem-store)

@@ -291,17 +291,26 @@
      :environment (environment/environment-ref (:environment job))
      :repetition (:repetition job)}))
 
+(def candidate-failure-kinds
+  "The `:failure :kind`s that originate in the candidate: `:model` (no answer
+   after a corrective retry, a budget or step bound, a timeout where the
+   environment counts one) and `:program` (its program's code threw, an
+   operation it requested was denied, its result was malformed, its own
+   handler failed)."
+  #{:model :program})
+
 (defn verdict?
   "Whether `attempt` says something about its candidate: it completed, or it
-   ended through the candidate's own failure (`:failure {:kind :model}`: no
-   answer after a corrective retry, budget or step bound, a timeout where the
-   environment counts one), which is scored like any other. A failure of the
-   path to the model (transport, provider limits) is a fault to re-run."
+   ended through the candidate's own failure (`candidate-failure-kinds`),
+   which is scored like any other. A failure of the host, a store, world
+   setup, the path to the model (transport, provider limits) or the
+   environment's deadline is a fault to re-run. An Attempt keeps the
+   classification it was certified with."
   [attempt]
   (let [r (:attempt/receipt attempt)]
     (or (= :completed (:attempt/status r))
         (and (#{:failed :cancelled} (:attempt/status r))
-             (= :model (get-in r [:attempt/metrics :failure :kind]))))))
+             (contains? candidate-failure-kinds (get-in r [:attempt/metrics :failure :kind]))))))
 
 (defn inputs-id
   "The inputs id an Attempt recorded (`dvergr.agent.program/run-inputs`):

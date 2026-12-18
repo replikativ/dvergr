@@ -379,10 +379,18 @@ facts for an explicit recovery policy.
 `remember` stays durable awareness
 without entering model input, while `ignore` excludes the fact from that input.
 Thus live execution and restart/replay apply the same memory decision without
-contaminating thread or message projections. At first upgrade, a deterministic
-applied baseline preserves the existing provider context before new decisions
-take over projection. The former `:steer`, `:queue`, and
+contaminating thread or message projections. The former `:steer`, `:queue`, and
 `:observe` policy results remain accepted through normalization.
+
+An agent's working context never contains a message addressed to another
+participant, such as another agent's direct message or another Run's `:_runs`
+trigger, unless an attention decision included it. A message is addressed to
+the agent when it is from or to the agent, a broadcast (`:to nil`), or a
+multicast whose recipients name it. A room whose store records no attention
+rebuilds the context from the messages addressed to the agent. An agent that
+has Runs in a room from before attention support, and no attention fact there,
+gets a one-time deterministic applied baseline: an include admission for each
+recent message addressed to it. A new agent gets no baseline.
 
 A separate choice governs how accepted work overlaps. In the room SCI
 REPL, `spindel.work` offers `latest`, `serial`, `busy` and bounded

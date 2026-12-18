@@ -367,6 +367,23 @@
              (:metadata decision) (assoc :attention/metadata (:metadata decision)))]
        (rstore/-store-attention! (:store room) room-id fact)))))
 
+(defn- observe-failure!
+  "Admit failure reply `msg` (`d/handler-failure?`) into agent `id`'s
+   context without starting a turn. It answers a message the agent sent; the
+   agent reads it on its next turn. A turn on it could answer the failing
+   handler, fail again and loop."
+  [room id chat-ctx msg]
+  (if room
+    (let [plan {:decision (attention/decision {:memory :include :activation :none
+                                               :reason :handler-failure})
+                :status :ready}
+          store? (satisfies? rstore/PAttentionStore (:store room))
+          decision-id (when store? (record-attention! room id msg plan nil))]
+      (room-context/append-inbound! room id (:id msg) :user (:content msg)
+                                    (room-context/display-name room (:from msg)) (:ts msg))
+      (when store? (record-attention-applied! room id msg plan nil decision-id)))
+    (cc/add-message! chat-ctx {:role :user :content (:content msg)})))
+
 (defn- classify-attention!
   "Host side of the arbiter for one conversational message `incoming` read
    ahead while a provider call runs: the attention decision, its durable
@@ -954,26 +971,28 @@
                          (when stage (room-context/publish-staged! stage))
                          runtime)))
                      chat-ctx (:chat-ctx runtime)]
-                 (if-let [control (take-control! nil room id chat-ctx spec-atom msg)]
-                   (when-let [apply! (:host control)] (host/blocking (apply!)))
-                   (let [run-id (when room (:run/id (host/blocking (run/start! room id msg chat-ctx))))
-                         session (turn-session open-turn! room id msg run-id chat-ctx)
-                         emitted-outcome (atom [:completed])
-                         obligation (when run-id (turn-obligation! p run-id emitted-outcome))
-                         work (turn-task {:p p :room room :id id :msg msg :run-id run-id
-                                          :obligation obligation :emitted-outcome emitted-outcome
-                                          :chat-ctx chat-ctx
-                                          :runtime runtime :turn-ctx turn-ctx :spec-atom spec-atom
-                                          :compaction-opts compaction :race-compaction? race-compaction?
-                                          :session session
-                                          :run-turn-fn (or (:exchange! session)
-                                                           (fn [ctx opts]
-                                                             (native-result ((or run-turn-fn default-run-turn) ctx opts))))
-                                          :on-reply on-reply
-                                          :attention-policy attention-policy})]
+                 (if (d/handler-failure? msg)
+                   (do (host/blocking (observe-failure! room id chat-ctx msg)) nil)
+                   (if-let [control (take-control! nil room id chat-ctx spec-atom msg)]
+                     (when-let [apply! (:host control)] (host/blocking (apply!)))
+                     (let [run-id (when room (:run/id (host/blocking (run/start! room id msg chat-ctx))))
+                           session (turn-session open-turn! room id msg run-id chat-ctx)
+                           emitted-outcome (atom [:completed])
+                           obligation (when run-id (turn-obligation! p run-id emitted-outcome))
+                           work (turn-task {:p p :room room :id id :msg msg :run-id run-id
+                                            :obligation obligation :emitted-outcome emitted-outcome
+                                            :chat-ctx chat-ctx
+                                            :runtime runtime :turn-ctx turn-ctx :spec-atom spec-atom
+                                            :compaction-opts compaction :race-compaction? race-compaction?
+                                            :session session
+                                            :run-turn-fn (or (:exchange! session)
+                                                             (fn [ctx opts]
+                                                               (native-result ((or run-turn-fn default-run-turn) ctx opts))))
+                                            :on-reply on-reply
+                                            :attention-policy attention-policy})]
                      ;; before `work` runs: it starts after this slice
-                     (when run-id (run/own! run-id work {:before-finish (:close! session)}))
-                     (spindel/await work))))))
+                       (when run-id (run/own! run-id work {:before-finish (:close! session)}))
+                       (spindel/await work)))))))
 
             :factory
             (fn [new-ctx]

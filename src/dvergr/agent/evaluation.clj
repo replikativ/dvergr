@@ -687,16 +687,16 @@
                              deadline (assoc :deadline deadline)
                              ;; A limit stop is a fault (no model failure: the
                              ;; cell re-runs) or a verdict (a model failure),
-                             ;; as `limit-disposition` rules. A model failure
-                             ;; the deadline's cancellation caused is the
-                             ;; timeout's, not the candidate's.
-                             (and timeout? (= :model (get-in metrics [:failure :kind])))
+                             ;; as `limit-disposition` rules. A candidate
+                             ;; failure (model or program) the deadline's
+                             ;; cancellation caused is the timeout's.
+                             (and timeout? (#{:model :program} (get-in metrics [:failure :kind])))
                              (dissoc :failure)
                              (and (#{:model-steps :budget} stopped) (= :fault disposition))
                              (dissoc :failure)
                              (and timeout?
                                   (= :verdict disposition)
-                                  (contains? #{nil :model} (get-in metrics [:failure :kind])))
+                                  (contains? #{nil :model :program} (get-in metrics [:failure :kind])))
                              (assoc :failure {:kind :model
                                               :cause (str "timed out after " (:timeout-ms deadline) " ms"
                                                           (when (= :program (:timer deadline))
@@ -725,7 +725,7 @@
   [result durable execution]
   (let [{:keys [phase cleanup candidate-returned? overdue-ms provider-entered?]} execution
         status (:run/status result)
-        model-failure? (= :model (get-in result [:run/metrics :failure :kind]))
+        model-failure? (contains? #{:model :program} (get-in result [:run/metrics :failure :kind]))
         deadline? (= :deadline (:run/reason durable))]
     (cond
       (not= :candidate phase) :candidate-not-entered

@@ -1719,3 +1719,32 @@
         (finally
           (run/unwatch-runs! (:id trigger))
           (d/close-room! r))))))
+
+(deftest a-failure-reply-is-admitted-without-a-turn
+  (testing "a handler failure answering the agent enters its context and starts no turn"
+    (let [r (test-room-opts {:id :failure-reply :store (memory/make)})
+          turns (atom 0)]
+      (try
+        (spindel/with-world (:ctx r)
+          (d/join r (llm/llm-agent
+                     {:id :writer
+                      :spec {:provider :mock :model "mock" :system-prompt "You write."}
+                      :run-turn-fn (fn [chat-ctx _]
+                                     (swap! turns inc)
+                                     (cc/add-message! chat-ctx {:role :assistant :content "done"})
+                                     :complete)})))
+        (let [sent (d/message :writer :program "please check" nil {:role :assistant})
+              failure (merge (d/reply :program :writer "" sent)
+                             (select-keys (d/handler-failure :program sent (ex-info "Operation denied" {:op :x}))
+                                          [:content :metadata]))]
+          (d/post! r sent)
+          (d/post! r failure)
+          (is (await-condition
+               #(some (fn [m] (= :handler-failure (:attention/reason m)))
+                      (store/-list-attention (:store r) (d/conversation-id r) {:participant :writer}))
+               wait-ms)
+              "the failure is admitted as an included fact")
+          (Thread/sleep quiet-ms)
+          (is (zero? @turns) "no turn answers the failure")
+          (is (= 2 (count (d/messages r))) "and nothing was posted"))
+        (finally (d/close-room! r))))))

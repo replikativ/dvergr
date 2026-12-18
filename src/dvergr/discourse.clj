@@ -719,6 +719,61 @@
            (log/warn ::cancel-failed {:error (ex-message t)}))))
   nil)
 
+(defn- plain-data?
+  "True for EDN a message or store can carry: no functions, handles or
+   records."
+  [x]
+  (cond
+    (or (nil? x) (string? x) (keyword? x) (symbol? x) (number? x)
+        (boolean? x) (uuid? x) (inst? x)) true
+    (record? x) false
+    (map? x) (every? (fn [[k v]] (and (plain-data? k) (plain-data? v))) x)
+    (coll? x) (every? plain-data? x)
+    :else false))
+
+(defn failure-data
+  "The data of a handler failure `t` of participant `participant-id` on
+   input `msg`: its message, exception class and the plain entries of its
+   ex-data."
+  [participant-id msg t]
+  (cond-> {:kind :handler
+           :participant participant-id
+           :input (:id msg)
+           :message (or (ex-message t) (.getName (class t)))
+           :class (.getName (class t))}
+    (ex-data t) (assoc :data (into {} (filter (fn [[k v]] (and (plain-data? k) (plain-data? v))))
+                                   (ex-data t)))))
+
+(defn handler-failure
+  "The reply spec that answers Message `msg` when participant
+   `participant-id`'s handler failed on it with `t`: addressed to the
+   sender, in reply to `msg`, with `:metadata {:failure data}`
+   (`failure-data`)."
+  [participant-id msg t]
+  (let [data (failure-data participant-id msg t)]
+    {:to (:from msg)
+     :content (str "Handling message " (:id msg) " failed: " (:message data))
+     :metadata {:failure data}}))
+
+(defn handler-failure?
+  "True when message `msg` reports a handler failure (`handler-failure`)."
+  [msg]
+  (= :handler (get-in msg [:metadata :failure :kind])))
+
+(defn- handler-failure-exception
+  "The error an ask fails with when its reply reports a handler failure."
+  [reply]
+  (let [failure (get-in reply [:metadata :failure])]
+    (ex-info (str "Participant " (:participant failure) " failed: " (:message failure))
+             (assoc failure :type ::handler-failed :reply (:id reply)))))
+
+(defn- fail-asker!
+  "Fail the ask (if any) waiting for `p`'s answer to `env` with `error`."
+  [room p env error]
+  (let [asker (get @(:participants room) (:from env))]
+    (when (and (:failure asker) (= (:request-id asker) (:id env)) (= (:id p) (:to env)))
+      (spindel/deliver! (:failure asker) error))))
+
 (defn- participant-task
   "The participant's task in the room's world: read the inbox, run on-message,
    emit the reply.
@@ -728,8 +783,10 @@
    in log order. A handler that read ahead (`consume!`, `defer!`) leaves
    marks that apply here.
 
-   Exceptions inside on-message are caught and logged so a single bad
-   turn doesn't kill the participant."
+   A handler that fails, also by throwing from on-message itself before it
+   returns its task, is logged with the message, its sender and the error,
+   fails the ask waiting for it, and the participant handles its next
+   message."
   [p room]
   (spindel/task
    (loop [pos (:inbox p)]
@@ -740,31 +797,38 @@
            (let [env (if (map? mark) (merge env mark) env)
                  parent-message (when (instance? Message env) env)
                  _ (reset! (:cursor p) nx)
-                 handler ((:on-message p) p env)
+                 started (try {:handler ((:on-message p) p env)}
+                              (catch Throwable t {:error t}))
+                 handler (:handler started)
                  ;; `leave` swaps this atom to ::participant-closed before
                  ;; teardown. CAS prevents a concurrently entering handler from
                  ;; escaping the participant's lifecycle boundary.
                  handler-owned? (and handler (compare-and-set! (:active p) nil handler))
                  outcome
-                 (if handler-owned?
+                 (cond
+                   (:error started) started
+                   handler-owned?
                    (try
                      {:reply (spindel/await handler)}
                      (catch Throwable t
-                       (log/log (if (spin-cancellation? t) :debug :error) ::on-message-error "participant on-message error — turn dropped, participant continues" {:participant (:id p) :error (.getMessage t)})
                        {:error t})
                      (finally
                        (compare-and-set! (:active p) handler nil)))
-                   {})
+                   :else {})
                  reply-spec (:reply outcome)
                  error (:error outcome)]
-             (when (= ::preparation/cleanup-failed (:type (ex-data error)))
-               (let [asker (get @(:participants room) (:from env))]
-                 (when (and (:failure asker) (= (:request-id asker) (:id env)) (= (:id p) (:to env)))
-                   (spindel/deliver! (:failure asker) error))))
+             (when error
+               (log/log (if (spin-cancellation? error) :debug :error) ::on-message-error
+                        "Participant handler failed; the participant continues"
+                        {:participant (:id p) :message-id (:id env) :from (:from env)
+                         :data (ex-data error) :error error})
+               (when-not (spin-cancellation? error)
+                 (fail-asker! room p env error)))
              (when reply-spec
                (try (host/blocking (emit-reply! room p reply-spec parent-message))
                     (catch Throwable t
-                      (log/error ::emit-reply-error "participant emit-reply error" {:participant (:id p) :error (.getMessage t)}))))
+                      (log/error ::emit-reply-error "participant emit-reply error"
+                                 {:participant (:id p) :message-id (:id env) :data (ex-data t) :error t}))))
              ;; Every way this handler ended settles what it still owes: a reply
              ;; that a wrapper dropped, or a handler that threw before handing
              ;; its reply over. The callbacks are host work (durable Run writes).
@@ -1137,8 +1201,8 @@
                        {:on-error
                         (fn [error]
                           (when-not (spin-cancellation? error)
-                            (log/error ::participant-process-error "participant process failed" {:participant (:id p')
-                                                                                                 :error (ex-message error)})))})
+                            (log/error ::participant-process-error "participant process failed"
+                                       {:participant (:id p') :data (ex-data error) :error error})))})
       (let [p'' (assoc p' :process proc)]
         (swap! (:participants room) assoc (:id p) p'')
         p''))))
@@ -1736,8 +1800,11 @@
   "Send a message to target-id and await their reply. Returns a computation
    (`spindel/spin`) of the reply Message. The asker reads a position on
    [:to asker-id] taken before the message is posted, so the reply cannot be
-   missed. A native preparation cleanup failure in the target fails the ask
-   with :dvergr.runtime.preparation/cleanup-failed before model execution.
+   missed. When the target's handler fails on the request the ask fails with
+   the handler's error (for instance :dvergr.runtime.preparation/cleanup-failed
+   before model execution); a reply reporting a handler failure
+   (`handler-failure?`) fails it with ex-data `:type ::handler-failed` and the
+   failure's data.
 
    `msg-spec` is `{:content str & opts}` where `:metadata` (optional) is
    attached to the dispatched Message — used by agent handlers that pull
@@ -1754,7 +1821,10 @@
      (try
        (post room request)
        (let [result (spindel/await-any [(:position asker-sub) failure])]
-         (if (instance? Throwable result) (throw result) (first result)))
+         (cond
+           (instance? Throwable result) (throw result)
+           (handler-failure? (first result)) (throw (handler-failure-exception (first result)))
+           :else (first result)))
        (finally
          (swap! (:participants room) dissoc asker-id))))))
 

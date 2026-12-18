@@ -771,11 +771,12 @@
     :object
     :tool-uses :activities :reasoning :kind :from :source :schedule-id :plain?
     :notification/type :notification/agent :notification/task
-    :notification/elapsed :run-id})
+    :notification/elapsed :run-id :failure})
 
 (def ^:private attachment-metadata-keys #{:blob-id :node-id :mime :name :size})
 (def ^:private provenance-metadata-keys #{:mode :source})
 (def ^:private object-metadata-keys #{:kind :id})
+(def ^:private failure-metadata-keys #{:kind :participant :input :message :class :data})
 (def ^:private activity-metadata-keys
   #{:activity/id :activity/run-id :activity/kind :activity/verb
     :activity/status :activity/tool-name :activity/tool-use-id
@@ -865,6 +866,23 @@
       (throw (ex-info "Run-correlated activity requires an enclosing message Run"
                       {:type :room-store/invalid-message-metadata
                        :activities (:activities metadata)})))
+    (when (contains? metadata :failure)
+      (let [failure (:failure metadata)]
+        (when-not (map? failure)
+          (throw (ex-info "Message failure metadata must be a map"
+                          {:type :room-store/invalid-message-metadata :failure failure})))
+        (reject-unknown-metadata! :failure failure-metadata-keys failure)
+        (when-not (and (keyword? (:kind failure))
+                       (or (nil? (:participant failure)) (keyword? (:participant failure)))
+                       (or (nil? (:input failure)) (uuid? (:input failure)))
+                       (or (nil? (:message failure)) (string? (:message failure)))
+                       (or (nil? (:class failure)) (string? (:class failure)))
+                       (or (nil? (:data failure))
+                           (and (map? (:data failure))
+                                (try (= (:data failure) (edn/read-string (pr-str (:data failure))))
+                                     (catch Exception _ false)))))
+          (throw (ex-info "Message failure metadata: a :kind keyword, a keyword :participant, a UUID :input, string :message and :class, EDN :data"
+                          {:type :room-store/invalid-message-metadata :failure failure})))))
     (when (contains? metadata :object)
       (let [object (:object metadata)]
         (when-not (map? object)

@@ -168,3 +168,41 @@
         (is (= 4 (count @seen) (count (set @seen))))
         (is (every? uuid? @seen)))
       (finally (r/close! r)))))
+
+(deftest resident-replace-keeps-preference-and-timeout
+  (let [r (r/open! (assoc opts :timeout-ms 1000))
+        successor (-> opts (dissoc :preference :timeout-ms) (assoc :revision :two))]
+    (try
+      (r/prefer! r 3)
+      (r/replace! r :one (assoc successor :source (str counter "\n;; v2")))
+      (is (= [6 0] (r/step! r (event))) "the successor reads the preferred value")
+      (is (= {:preference 3 :timeout-ms 1000} (select-keys @(:config r) [:preference :timeout-ms])))
+      (r/replace! r :two (assoc successor :revision :three
+                                :source (str imports "(sp/task (sp/await inbox) (sp/await (sp/deferred)))")))
+      (let [outcome (future (try (r/step! r (event)) :returned (catch Exception _ :failed)))]
+        (is (= :failed (deref outcome 10000 :hung)) "the inherited bound still limits the wait"))
+      (r/replace! r :three (assoc successor :revision :four :preference nil :source counter))
+      (is (nil? (:preference @(:config r))) "an explicit nil resets")
+      (finally (r/close! r)))))
+
+(deftest resident-fork-inherits-preference-unless-given
+  (let [r (r/open! opts)]
+    (try
+      (r/prefer! r 3)
+      (is (= [6 0] (r/step! r (event))))
+      (let [inherited (r/fork! r {:grant (assoc (:grant opts) :room :trial)})
+            given (r/fork! r {:grant (assoc (:grant opts) :room :trial) :preference 5})]
+        (try
+          (is (= [12 0] (r/step! inherited (event))))
+          (is (= [16 0] (r/step! given (event))))
+          (is (= 10000 (:timeout-ms @(:config inherited))))
+          (finally (r/close! inherited) (r/close! given))))
+      (finally (r/close! r)))))
+
+(deftest resident-reopen-requires-explicit-preference
+  (database
+   (fn [storage]
+     (is (thrown? Exception (r/open! (-> opts (dissoc :preference) (assoc :storage storage))))
+         "the journal does not keep the preference: the opener names it")
+     (let [r (r/open! (-> opts (assoc :preference nil :storage storage)))]
+       (r/close! r)))))

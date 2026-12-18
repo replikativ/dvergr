@@ -152,6 +152,13 @@ does not change a continuing obligation's identity.
 | Result already committed | Rebuild the projection. Never deliver the same action from projection replay. |
 | Newer input or installation | Preserve late evidence and its cost. Reject stale publication or approval. The current owner decides whether the evidence remains applicable. |
 
+A handler failure answers its request. When a joined program's step
+fails, the sender receives a failure reply naming the input
+(`dvergr.discourse/handler-failure`), and an ask waiting on any failing
+handler fails with the handler's error. A stored resident's failed input
+stays pending and parks the inbox until it is reconciled. A failure reply
+is never answered with another failure.
+
 Freeze a lost ledger command and retry that command under R10. A missing
 provider response is a different failure. There is no atomic transaction
 between a provider and the local ledger. If the resource owner has a separate

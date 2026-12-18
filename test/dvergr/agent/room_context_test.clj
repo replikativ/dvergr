@@ -45,7 +45,9 @@
   (let [c (rctx/world)]
     (spindel/with-world c
       (let [room (d/make-room {:id :rc-seed :ctx c :store (mem/make)})]
-        (d/post! room (d/message :alice :var "earlier message" nil {:role :user}))
+        ;; the agent's own earlier output: a new agent's context holds its
+        ;; own messages, Run triggers and included ones, not a baseline
+        (d/post! room (d/message :var :alice "earlier message" nil {:role :assistant}))
         (Thread/sleep 150)
         (let [cc1 (rc/ensure-ctx! room :var {:budget-dollars 1.0})
               cc2 (rc/ensure-ctx! room :var {:budget-dollars 1.0})]
@@ -426,3 +428,63 @@
               (is (empty? (rstore/-list-attention
                            (:store room) room-id {:id retroactive-applied-id}))))
             (finally (rc/drop-ctx! room-id :var) (d/close-room! room))))))))
+
+(deftest hydration-excludes-messages-addressed-to-others
+  (testing "an agent's first context holds its own, direct and broadcast
+            messages, not another participant's or another Run's"
+    (doseq [store [(mem/make) nil]]
+      (let [c (rctx/world)]
+        (spindel/with-world c
+          (let [room (d/make-room (cond-> {:id :rc-addressee :ctx c} store (assoc :store store)))]
+            (try
+              (d/post! room (d/message :coordinator :first "Draft A for first" nil {:role :user}))
+              (d/post! room (d/message :host :_runs "private trigger of another Run" nil {:role :user}))
+              (d/post! room (d/message :coordinator :second "Draft B for second" nil {:role :user}))
+              (d/post! room (d/message :coordinator nil "To everyone" nil {:role :user}))
+              (d/post! room (d/message :coordinator nil "To first and second" nil
+                                       {:role :user :dvergr/recipients #{:first :second}}))
+              (d/post! room (d/message :coordinator nil "To first only" nil
+                                       {:role :user :dvergr/recipients #{:first}}))
+              (d/post! room (d/message :second :coordinator "Second's own answer" nil {:role :user}))
+              (let [contents (str/join "\n" (non-system-contents
+                                             (rc/ensure-ctx! room :second {:budget-dollars 1.0})))]
+                (is (str/includes? contents "Second's own answer"))
+                (if store
+                  (is (not-any? #(str/includes? contents %) ["Draft B" "To everyone" "To first and second"])
+                      "with attention, another's message enters through a Run or an include decision")
+                  (is (every? #(str/includes? contents %) ["Draft B for second" "To everyone" "To first and second"])
+                      "without attention, the messages addressed to the agent"))
+                (is (not (str/includes? contents "Draft A")))
+                (is (not (str/includes? contents "To first only")))
+                (is (not (str/includes? contents "private trigger"))))
+              (finally (rc/drop-ctx! :rc-addressee :second) (d/close-room! room)))))))))
+
+(deftest baseline-only-for-pre-attention-rooms
+  (testing "a new agent in a room with attention support gets no baseline"
+    (let [c (rctx/world)]
+      (spindel/with-world c
+        (let [room (d/make-room {:id :rc-no-baseline :ctx c :store (mem/make)})]
+          (try
+            (d/post! room (d/message :alice :var "earlier, for var" nil {:role :user}))
+            (d/post! room (d/message :alice :other "earlier, for other" nil {:role :user}))
+            (let [contents (non-system-contents (rc/ensure-ctx! room :var {:budget-dollars 1.0}))]
+              (is (empty? contents))
+              (is (empty? (rstore/-list-attention (:store room) (:id room) {:participant :var}))))
+            (finally (rc/drop-ctx! :rc-no-baseline :var) (d/close-room! room)))))))
+  (testing "an agent with Runs from before attention support gets the
+            messages addressed to it, once"
+    (let [c (rctx/world)]
+      (spindel/with-world c
+        (let [room (d/make-room {:id :rc-upgrade-baseline :ctx c :store (mem/make)})
+              trigger (d/message :alice :var "old trigger" nil {:role :user})
+              run-ctx (turn/new-working-ctx {:execution-ctx c :title "legacy run" :budget-dollars 1.0})]
+          (try
+            (d/post! room trigger)
+            (d/post! room (d/message :bob :var "old context for var" nil {:role :user}))
+            (d/post! room (d/message :bob :other "old context for other" nil {:role :user}))
+            (run/finish! (:run/id (run/start! room :var trigger run-ctx)) :completed)
+            (let [contents (str/join "\n" (non-system-contents
+                                           (rc/ensure-ctx! room :var {:budget-dollars 1.0})))]
+              (is (str/includes? contents "old context for var"))
+              (is (not (str/includes? contents "old context for other"))))
+            (finally (rc/drop-ctx! :rc-upgrade-baseline :var) (d/close-room! room))))))))

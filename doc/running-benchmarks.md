@@ -81,10 +81,14 @@ then discarded. What lives in the fork differs:
   name>` as the experiment `<bundle name>`, and `catalog_benchmark` in its
   `room` under its `name`; a changed bundle or model list there is
   a new ExperimentDef in the same room, and its cells start afresh.
-- A cell that faults (the path to the model failed: transport, provider
-  limits, a sidecar) has no verdict and runs again, once more within the same
-  run by default (`:fault-retries`, default 1), and on every resume. A model
-  that answers wrongly, or not at all, gets a verdict: that is a result.
+- A cell that faults (the host failed: the path to the model, transport,
+  provider limits, a sidecar, a store, world setup, the environment's
+  deadline) has no verdict and runs again, once more within the same run by
+  default (`:fault-retries`, default 1), and on every resume. A model that
+  answers wrongly, or not at all, and a candidate program that throws, is
+  refused an operation or returns a malformed result, get a verdict: that is
+  a result, a failed case in the report (`doc/evaluation-model.md`, "What is
+  certified").
 - An ExperimentDef's identity covers its environments, candidates, the
   providers' prompt and grader versions, and the versions of the libraries
   it runs on (spindel, datahike, pg-datahike, rechentafel, kontor). Changing

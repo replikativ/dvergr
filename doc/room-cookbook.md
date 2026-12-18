@@ -118,6 +118,12 @@ starts a new thread in the destination. A return message requires its own
 route and authority, for example membership in the parent. No grant is
 cloned into a fork. See the [round-trip tests](../test/dvergr/room/communication_test.clj).
 
+A step that fails answers its sender with a failure reply naming the
+input, `:metadata {:failure {:kind :handler :input id ...}}`, and an ask
+on the program fails with that cause; the program handles its next
+message. A finite handler's result wait is bounded by `:timeout-ms`
+(default `program/execute!`'s).
+
 `:receive-from` filters the sender field of an already admitted message.
 The host remains responsible for authenticating external inputs. A send
 can cause work in another participant under that participant's own
@@ -174,9 +180,9 @@ restart from committed state or explicit domain evidence. A
 |---|---|
 | `(resident/open! opts)`, `(resident/step! r event)` | For direct hosting, supply source and an explicit `:grant` containing room, actor and operations. Opening is passive. The first input starts a dedicated SCI world. Direct hosting owns `resident/close!` in `finally`. A joined participant owns its own delivery and cleanup. |
 | `(resident/observe r)`, `(resident/watch! r stream)` | Read a snapshot or follow views in a caller-owned Spindel stream. The return value of `watch!` removes the subscription. Treat views as projections. Reading one cannot admit work. |
-| `(resident/prefer! r value)` | Serialize a signal update between steps. The supervisor supplies the current value on reopen. |
-| `(resident/replace! r :v1 opts)` | Require the expected revision, a new revision, source and fresh grant for the same identity. Optionally supply a pure `:migrate` function. Join the previous task before installing the successor. Reissue any allowed routes explicitly. |
-| `(resident/fork! r {:workflow uuid :grant grant :preference pref})` | Start an independently owned resident at a committed state with its own authority. The caller owns its close. Use Dvergr room forks for branching room stores and Spindel savepoints for live inference. |
+| `(resident/prefer! r value)` | Serialize a signal update between steps. The journal keeps committed state, not configuration: opening with `:storage` requires an explicit `:preference` (nil allowed), the value last set here, and takes `:timeout-ms` from the opener. |
+| `(resident/replace! r :v1 opts)` | Require the expected revision, a new revision, source and fresh grant for the same identity. Optionally supply a pure `:migrate` function. Join the previous task before installing the successor. Reissue any allowed routes explicitly. The successor keeps the current `:preference`, `:timeout-ms` and `:validate-result!`; a key in opts, nil included, replaces it. |
+| `(resident/fork! r {:workflow uuid :grant grant :preference pref})` | Start an independently owned resident at a committed state with its own authority. It keeps the parent's source, revision, current `:preference`, `:timeout-ms` and `:validate-result!`; `:preference` or `:timeout-ms` in opts, nil included, replaces them. The caller owns its close. Use Dvergr room forks for branching room stores and Spindel savepoints for live inference. |
 
 To expose a funded child or a read tool, install the table produced by
 [capabilities/operations](../src/dvergr/room/capabilities.clj) as

@@ -101,12 +101,21 @@ world is discarded, and the terminal Run stays in the store for diagnosis.
 | native LLM reached its deadline before handing a candidate request to its provider (`:provider-not-entered`) | no |
 | stopped at the deadline although its candidate had returned in time: the Run's own output missed it (`:late-publication`) | no |
 | completed by the deadline | yes, a verdict |
-| failed through the candidate itself (`:failure {:kind :model}`: no answer after a corrective retry, a step or budget bound or a SCI program's own timer without `:on-limit :fault`) | yes, a verdict |
+| failed through the candidate's model (`:failure {:kind :model}`: no answer after a corrective retry, a step or budget bound or a SCI program's own timer without `:on-limit :fault`) | yes, a verdict |
+| failed through the candidate's program (`:failure {:kind :program}`: its SCI code threw, an operation it requested was denied, its result was not portable data, or a protocol attributed the failure of the candidate's own handler to it); the receipt records the cause, its class and its portable ex-data | yes, a verdict (reward 0 unless the evaluator scores the evidence) |
 | stopped at the environment's deadline while its candidate ran, with `:on-limit :verdict` | yes, a verdict (a model failure) |
 | stopped at the environment's deadline while its candidate ran, with `:on-limit :fault` or none (the default) | yes, a fault |
 | stopped at its step or budget bound or its program's own timer, with `:on-limit :fault` | yes, a fault |
-| failed on the path to the model (`:failure {:kind :infrastructure}`), or another program error | yes, a fault |
+| failed on the path to the model (`:failure {:kind :infrastructure}`) | yes, a fault |
+| failed through the host while its candidate ran: I/O of a store or transport, an interrupt, a JVM error other than a stack overflow, an error marked `:dvergr/fault true`, or a protocol's own failure (a participant's handler failure included) that it does not attribute to the candidate | yes, a fault |
 | cancelled by someone else while its candidate ran | yes, a fault |
+
+Where a failure originates decides it: a candidate that crashes is scored
+like one that answers wrongly, so a search over programs gains nothing by
+failing on hard cases, while a failure of the host re-runs. An Attempt keeps
+the classification it was certified with. A resumed experiment runs its
+faulted cells again, and a candidate program's failure among them then
+becomes a verdict.
 
 An EnvironmentDef's `:on-limit` (`:fault` or `:verdict`) says what an Attempt
 stopped by a limit is, whichever limit stopped it: the environment's deadline,
