@@ -66,8 +66,13 @@
                                   temperature (assoc :temperature temperature)
                                   max-tokens (assoc :max-tokens max-tokens)
                                   effort (assoc :effort effort)))]
-        ;; paid from the bound spend wallet: the Run's, or the judge's payer
-        (resource/charge-usage! model-id (:usage response))
+        ;; paid from the bound spend wallet: the Run's, or the judge's payer;
+        ;; an answer its call settled (`:usage-settled`, a governed or
+        ;; microdollar-scoped call) is recorded, not charged again
+        (resource/charge-usage! model-id (:usage response)
+                                {:settled? (:usage-settled response)
+                                 :priced (:priced response)
+                                 :usage-incomplete? (:usage-incomplete? response)})
         {:content (:content response)
          :tool-calls (mapv (fn [{:keys [id name input]}]
                              {:id (or id (str "call_" (swap! counter inc)))

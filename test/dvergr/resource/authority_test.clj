@@ -3,19 +3,34 @@
    owns a wallet keyed by its world, funded from its parent's in one ledger
    transfer and returned at its settlement; a fork that only inherited a
    wallet cannot spend or return it; spend in a funded world is taken from
-   its share; charges are debited once per charge scope."
+   its share; charges are debited once per charge scope. A Run's world pays
+   from the Run's own wallet, also when it forks a funded world, and so do
+   the forks granted from it; a Run funded only in microdollars keeps
+   after-the-call accounting unless it opted into money governance, then it
+   reserves before each dispatch and spends no admissions."
   (:require [clojure.test :refer [deftest is testing]]
             [datahike.api :as dh]
+            [dvergr.agent.program :as program]
+            [dvergr.agent.roster :as roster]
+            [dvergr.agent.run :as run]
+            [dvergr.agent.world :as run-world]
+            [dvergr.chat.accounting :as accounting]
+            [dvergr.chat.agent :as chat-agent]
+            [dvergr.chat.context :as chat-context]
             [dvergr.chat.schema :as chat-schema]
             [dvergr.discourse :as d]
+            [dvergr.model.gateway :as gateway]
+            [dvergr.model.providers :as providers]
             [dvergr.model.registry :as registry]
             [dvergr.resource :as resource]
+            [dvergr.resource.dispatch :as dispatch]
+            [dvergr.resource.lifecycle :as lifecycle]
+            [dvergr.room.registry :as rreg]
             [dvergr.room.store :as room-store]
             [dvergr.room.store.datahike :as datahike-store]
             [dvergr.runtime.ctx :as rctx]
             [dvergr.system.forks :as forks]
             [dvergr.resource.lifecycle-support :as support]
-            [dvergr.test-support :as test-support]
             [kontor.governance :as kontor-governance]
             [kontor.resource :as kontor]
             [org.replikativ.spindel.core :as spindel]))
@@ -45,9 +60,6 @@
    the fork's world completed (design v4 §5)."
   [fork]
   (is (= :sealed (:state (support/await-fork-closed! (:id (d/fork-handle fork)) 10000)))))
-
-(defn- pending [what why]
-  (test-support/skip! (str what ": " why)))
 
 (deftest repeated-host-installation-keeps-both-writer-governors
   (let [[room conn] (ledger-room)
@@ -218,20 +230,254 @@
         (is (= 5M (usd room room-wallet)) "conserved: 5M spent, the empty share returned nothing"))
       (finally (close! room conn)))))
 
+(defn- start-run!
+  "A durable Run `run-id` in `room`, allocated `resources` from the Room's
+   root wallet with allocation `opts` (`resource/allocate-run!`)."
+  ([room run-id resources] (start-run! room run-id resources nil))
+  ([room run-id resources opts]
+   (let [trigger (d/message :test :_runs "authority" nil {:role :user})]
+     (d/post! room trigger)
+     (run/start! room :test trigger nil {:id run-id}))
+   (resource/allocate-run! room run-id nil resources opts)))
+
+(defn- finish-runs!
+  "Finish those of `run-ids` that are still live (a test that failed before
+   it ended them)."
+  [run-ids]
+  (doseq [id run-ids
+          :when (some #(= id (:run/id %)) (run/active-runs))]
+    (run/finish! id :completed)))
+
+(defn- end-run!
+  "Close `run-id`'s wallet (it returns what is left to its source), wait for
+   its seal, and finish the Run."
+  [room run-id]
+  (try
+    (lifecycle/close-wallet! room run-id)
+    (is (= :sealed (:state (lifecycle/await-closed! room run-id 10000))))
+    (finally (finish-runs! [run-id]))))
+
 (deftest a-run-inside-a-funded-world-selects-its-own-payer
-  (pending "a-run-inside-a-funded-world-selects-its-own-payer" "missing Spindel v2 regression for nested Run payer selection"))
+  ;; a Run world forked from a granted world inherits that world's wallet by
+  ;; value; it spends and admits from the Run's own wallet, never the funded
+  ;; ancestor's
+  (let [[room conn] (ledger-room)
+        run-id (random-uuid)
+        dispatches resource/model-dispatches
+        usd' resource/microdollars]
+    (try
+      (resource/install-unit! room {:symbol dispatches :name "admission" :precision 0})
+      (resource/mint! room {:id (random-uuid) :resources {usd' 20M dispatches 10M}})
+      (let [parent (d/fork-room room {:isolation :ctx :clone-participants? false
+                                      :fork-opts {:grant {usd' 5M dispatches 2M}}})
+            parent-account (forks/world-wallet room (:ctx parent))]
+        (start-run! room run-id {usd' 8M dispatches 3M})
+        (let [world (run-world/open! parent run-id :discard room)]
+          (try
+            (spindel/with-world (:ctx (:work world))
+              (binding [resource/*spend-wallet* (resource/spending (resource/spend-wallet room run-id) [:nested run-id])
+                        resource/*model-scope* (resource/model-scope room run-id)]
+                (is (true? (resource/admission-governed? resource/*model-scope*)))
+                (is (= 2M (:charged (resource/charge-spend! 2M))))
+                (dispatch/admit-model-dispatch!)))
+            (is (= {usd' 6M dispatches 2M} (resource/run-balance room run-id))
+                "the Run's wallet paid the charge and the admission")
+            (is (= {usd' 5M dispatches 2M} (resource/balance room parent-account))
+                "the funded world the Run's world forked paid nothing")
+            (finally (run-world/settle! world :cancelled))))
+        (end-run! room run-id)
+        (d/discard parent)
+        (sealed! parent)
+        (is (= {usd' 18M dispatches 9M} (resource/balance room))
+            "conserved: 2M and one admission spent, the rest home"))
+      (finally (finish-runs! [run-id]) (close! room conn)))))
 
 (deftest admission-only-run-does-not-fall-back-to-a-foreign-model-scope
-  (pending "admission-only-run-does-not-fall-back-to-a-foreign-model-scope" "missing Spindel v2 regression for admission without an inherited model scope"))
+  (let [[room conn] (ledger-room)
+        parent (random-uuid)
+        child (random-uuid)
+        dispatches resource/model-dispatches]
+    (try
+      (resource/install-unit! room {:symbol dispatches :name "admission" :precision 0})
+      (resource/mint! room {:id (random-uuid) :resources {dispatches 3M}})
+      (start-run! room parent {dispatches 2M})
+      (start-run! room child {dispatches 1M})
+      (let [world (run-world/open! room child :discard)]
+        (try
+          (testing "the world's own Run pays its admission, not the bound scope's Run"
+            (spindel/with-world (:ctx (:work world))
+              (binding [resource/*model-scope* (resource/model-scope room parent)]
+                (dispatch/admit-model-dispatch!)
+                (is (nil? (resource/charge-spend! 1M)) "no monetary coordinate still means recording-only")))
+            (is (= {dispatches 2M} (resource/run-balance room parent)))
+            (is (= {} (resource/run-balance room child))))
+          (testing "an admitting Run's world without a model-call scope is refused"
+            (spindel/with-world (:ctx (:work world))
+              (binding [resource/*model-scope* nil]
+                (is (thrown-with-msg? clojure.lang.ExceptionInfo #"host model-call scope"
+                                      (dispatch/admit-model-dispatch!)))
+                (is (thrown-with-msg? clojure.lang.ExceptionInfo #"host model-call scope"
+                                      (dispatch/reserve-dispatch!)))
+                (is (thrown-with-msg? clojure.lang.ExceptionInfo #"host model-call scope"
+                                      (gateway/request! {})))))
+            (is (= {} (resource/run-balance room child)) "nothing more was admitted"))
+          (finally (run-world/settle! world :cancelled))))
+      (end-run! room child)
+      (end-run! room parent)
+      (is (= {dispatches 2M} (resource/balance room)) "conserved: one admission spent")
+      (finally (finish-runs! [child parent]) (close! room conn)))))
 
 (deftest legacy-money-only-runs-retain-native-gateway-accounting
-  (pending "legacy-money-only-runs-retain-native-gateway-accounting" "missing Spindel v2 regression for money-only gateway accounting"))
+  ;; a Run allocated only microdollars that did not opt into money
+  ;; governance has no model-call scope: its dispatches leave unreserved and
+  ;; its spend is charged to its wallet after the call
+  (let [[room conn] (ledger-room)
+        id (random-uuid)
+        called (atom 0)]
+    (try
+      (resource/mint! room {:id (random-uuid) :resources {resource/microdollars 10M}})
+      (start-run! room id {resource/microdollars 10M})
+      (let [world (run-world/open! room id :discard)]
+        (try
+          (spindel/with-world (:ctx (:work world))
+            (binding [resource/*model-scope* (resource/model-scope room id)
+                      resource/*spend-wallet* (resource/spending (resource/spend-wallet room id) [:legacy id])
+                      gateway/*request-fn* (fn [_] (swap! called inc) {:status 200})]
+              (is (nil? resource/*model-scope*))
+              (is (= 200 (:status (gateway/request!
+                                   {:url "https://model.test/responses" :method :post
+                                    :credentials (gateway/static-credentials :test {} #{"https://model.test"})}))))
+              (is (= 1M (:charged (resource/charge-spend! 1M))))))
+          (is (= 1 @called))
+          (is (= {resource/microdollars 9M} (resource/run-balance room id)))
+          (finally (run-world/settle! world :cancelled))))
+      (end-run! room id)
+      (is (= {resource/microdollars 9M} (resource/balance room)))
+      (finally (finish-runs! [id]) (close! room conn)))))
+
+(deftest a-money-governed-run-s-world-reserves-and-spends-no-admissions
+  ;; a Run allocated only microdollars that opted into money governance has,
+  ;; in its own world, a model-call scope that admits nothing: a dispatch
+  ;; must reserve a bound of its cost before it leaves, and spend is still
+  ;; charged to its wallet
+  (let [[room conn] (ledger-room)
+        id (random-uuid)
+        called (atom 0)]
+    (try
+      (resource/mint! room {:id (random-uuid) :resources {resource/microdollars 10M}})
+      (start-run! room id {resource/microdollars 10M} {:money-governed? true})
+      (let [world (run-world/open! room id :discard)]
+        (try
+          (spindel/with-world (:ctx (:work world))
+            (binding [resource/*model-scope* (resource/model-scope room id)
+                      resource/*spend-wallet* (resource/spending (resource/spend-wallet room id) [:money-only id])
+                      gateway/*request-fn* (fn [_] (swap! called inc) {:status 200})]
+              (is (= {:room room :run-id id :admission? false :money-governed? true :list-price? false}
+                     resource/*model-scope*)
+                  "a scope that reserves but admits nothing")
+              (is (false? (resource/admission-governed? resource/*model-scope*)))
+              (is (nil? dispatch/*dispatch-bound*))
+              (is (thrown-with-msg? clojure.lang.ExceptionInfo #"needs a bound"
+                                    (gateway/request!
+                                     {:url "https://model.test/responses" :method :post
+                                      :credentials (gateway/static-credentials :test {} #{"https://model.test"})}))
+                  "a dispatch with no bound on its cost does not leave")
+              (is (nil? (dispatch/admit-model-dispatch!)) "the scope spends no admission")
+              (is (= 1M (:charged (resource/charge-spend! 1M))))))
+          (is (zero? @called) "nothing reached the provider")
+          (is (= {resource/microdollars 9M} (resource/run-balance room id))
+              "only the charge was taken: nothing reserved, no admission")
+          (finally (run-world/settle! world :cancelled))))
+      (end-run! room id)
+      (is (= {resource/microdollars 9M} (resource/balance room)))
+      (finally (finish-runs! [id]) (close! room conn)))))
+
+(def ^:private test-model
+  {:provider :test :model "authority-test"})
+
+(defn- in-room [room f] (spindel/with-world (:ctx room) (f)))
 
 (deftest a-run-world-s-forks-spend-the-run-s-budget
-  (pending "a-run-world-s-forks-spend-the-run-s-budget" "missing Spindel v2 regression for fork grant and return during an active Run"))
+  ;; inside a Run, a granted fork of the Run's world is funded from the Run's
+  ;; wallet, spends its share, and returns what it left there
+  (let [[room conn] (ledger-room)
+        team (roster/make-agent (roster/make-roster {:id :authority-team})
+                                {:id :worker :tools #{} :model-policy test-model
+                                 :program {:kind :llm :max-model-steps 2 :auto-compact? false}})
+        seen (promise)]
+    (try
+      (resource/mint! room {:id (random-uuid) :resources {resource/microdollars 10M}})
+      (with-redefs [providers/ensure-initialized! (constantly nil)
+                    chat-agent/run-agent-turn!
+                    (fn [chat-ctx opts]
+                      (try
+                        (let [run-id (:run-id opts)
+                              run-wallet (kontor/account-ref (resource/run-wallet-id run-id))
+                              work (rreg/lookup (:run/world (run/run room run-id)))
+                              before (usd room run-wallet)
+                              child (d/fork-room work {:isolation :ctx :clone-participants? false
+                                                       :fork-opts {:grant {resource/microdollars 2M}}})
+                              child-wallet (forks/world-wallet room (:ctx child))
+                              during (usd room run-wallet)
+                              granted (usd room child-wallet)
+                              charged (spindel/with-world (:ctx child)
+                                        (:charged (resource/charge-spend! 1M)))]
+                          (d/discard child)
+                          (deliver seen {:work? (some? work) :before before :during during
+                                         :granted granted :charged charged
+                                         :sealed (:state (support/await-fork-closed! (:id (d/fork-handle child)) 10000))
+                                         :child (usd room child-wallet)
+                                         :after (usd room run-wallet)}))
+                        (catch Throwable t (deliver seen {:error t})))
+                      (chat-context/add-message! chat-ctx {:role :assistant :content "done"})
+                      :complete)]
+        (let [handle (in-room room #(program/hire! room team :worker {:task "work" :settlement :discard
+                                                                      :resources {resource/microdollars 4M}}))
+              result (in-room room #(deref handle 60000 ::timeout))
+              {:keys [error work? before during granted charged sealed child after]} (deref seen 10000 {})]
+          (is (nil? error) (some-> error str))
+          (is (= :completed (:run/status result)))
+          (is work? "the turn found its Run's world")
+          (is (= 4M before))
+          (is (= 2M during) "the fork's grant came out of the Run's wallet")
+          (is (= 2M granted))
+          (is (= 1M charged) "the fork's spend was taken from its share")
+          (is (= :sealed sealed))
+          (is (= 0M child) "what it left went back when it was discarded")
+          (is (= 3M after) "to the Run's wallet")
+          (is (= :sealed (:state (lifecycle/await-closed! room (program/run-id handle) 10000))))
+          (is (= {resource/microdollars 9M} (resource/balance room))
+              "everything home once the Run ended, less the fork's spend")))
+      (finally (close! room conn)))))
 
 (deftest model-spend-is-paid-from-the-run-s-wallet
-  (pending "model-spend-is-paid-from-the-run-s-wallet" "missing Spindel v2 regression for model overrun and the waiting Run balance"))
+  (let [[room conn] (ledger-room)
+        team (roster/make-agent (roster/make-roster {:id :spend-team})
+                                {:id :worker :tools #{} :model-policy test-model
+                                 :program {:kind :llm :max-model-steps 4 :auto-compact? false :budget-dollars 5.0}})
+        costs (atom [400000 700000])
+        wallets (atom [])]
+    (try
+      (resource/mint! room {:id (random-uuid) :resources {resource/microdollars 10000000M}})
+      (with-redefs [providers/ensure-initialized! (constantly nil)
+                    ;; a model call costs what it is accounted as, here in microdollars
+                    accounting/calculate-cost (fn [_type amount & _] amount)
+                    chat-agent/run-agent-turn!
+                    (fn [chat-ctx opts]
+                      (chat-context/account-usage! chat-ctx :output-tokens (first @costs))
+                      (swap! costs rest)
+                      (swap! wallets conj (resource/wallet-microdollars room (:run-id opts)))
+                      (chat-context/add-message! chat-ctx {:role :assistant :content "working"})
+                      :continue)]
+        (let [handle (in-room room #(program/hire! room team :worker {:task "work"
+                                                                      :resources {resource/microdollars 1000000M}}))
+              result (in-room room #(deref handle 60000 ::timeout))]
+          (is (= [600000M 0M] @wallets) "each model call is paid from the wallet; the overrun takes the rest")
+          (is (= :waiting (:run/status result)) "an empty wallet is an exhausted budget")
+          (is (= 1100000 (get-in result [:run/metrics :usage :used]))
+              "the budget records what the calls cost, not the budget it ended")
+          (is (= {resource/microdollars 9000000M} (resource/balance room)) "$1 spent on models, nothing created or lost")))
+      (finally (close! room conn)))))
 
 (deftest a-charge-scope-debits-each-charge-once
   (let [[room conn] (ledger-room)
