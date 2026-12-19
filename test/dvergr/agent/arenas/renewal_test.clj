@@ -1,5 +1,6 @@
 (ns dvergr.agent.arenas.renewal-test
-  (:require [clojure.edn :as edn]
+  (:require [dvergr.agent.experiment.funding :as funding]
+            [clojure.edn :as edn]
             [clojure.java.io :as io]
             [clojure.string :as str]
             [clojure.test :refer [deftest is testing]]
@@ -304,6 +305,8 @@
                                     room team definition
                                     {renewal/verifier-ref (renewal/evaluator)}
                                     {:parallelism 1
+                                     ;; the LLM candidate runs on a grant
+                                     :funding (funding/plan team definition {})
                                      :world-setups {renewal/setup-ref (renewal/world-setup)}}))
                     attempt (first attempts)
                     checks (get-in attempt [:attempt/receipt :attempt/checks])
@@ -337,8 +340,13 @@
                 (is (every? #(nil? (registry/lookup (:run/world %))) durable-runs))
                 (is (nil? (dh/q '[:find ?id . :where [?e :arena/id ?id]]
                                 @parent-conn)))
-                (is (= {} (resource/balance room))
-                    "the review unit is consumed even though speculative state is discarded"))))
+                ;; the root also holds the grant its host authorized for
+                ;; the LLM candidate (it was `{}` before candidates ran on
+                ;; grants): the model here is unpriced, so it returned whole
+                (is (= {} (dissoc (resource/balance room) resource/microdollars))
+                    "the review unit is consumed even though speculative state is discarded")
+                (is (= 2000000M (get (resource/balance room) resource/microdollars))
+                    "the candidate's grant returned to the Room"))))
           (finally
             (if previous-tool
               (tools/register! previous-tool)

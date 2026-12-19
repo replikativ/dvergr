@@ -1,5 +1,6 @@
 (ns dvergr.benchmarks.discovery-test
-  (:require [clojure.test :refer [deftest is]]
+  (:require [dvergr.test-support :as ts]
+            [clojure.test :refer [deftest is]]
             [clojure.string :as str]
             [datahike.api :as dh]
             [dvergr.agent.evaluation :as evaluation]
@@ -58,6 +59,8 @@
         _ (dh/create-database cfg)
         conn (dh/connect cfg)
         _ (schema/ensure-full-schema! conn)
+        ;; with a ledger: the researcher runs on a grant
+        _ (ts/install-ledger! conn :discovery-workflow)
         room (d/make-room {:ctx (ctx/world) :id :discovery-workflow :store (store/make conn)
                            :meta {:http-capture discovery/capture-policy}})
         team (roster/make-agent (roster/make-roster)
@@ -83,7 +86,8 @@
         (spindel/with-world (:ctx room)
           (let [computation (evaluation/evaluate room team :researcher
                                                  (discovery/definition) (discovery/evaluator)
-                                                 {:world-setup (discovery/world-setup)})
+                                                 (ts/granted room team :researcher (discovery/definition)
+                                                             {:world-setup (discovery/world-setup)}))
                 result (spindel/value computation)]
             (let [receipt (:attempt-receipt result)
                   rows (acquisition/list-for-run conn (:id room) (:run/id result) 10)]

@@ -196,7 +196,9 @@
 
         ;; Make HTTP request; a funded dispatch reserves a bound of its cost
         ;; (`dispatch/reserve-dispatch!`)
-        response (binding [dispatch/*dispatch-bound*
+        response (binding [dispatch/*dispatch-facts* (when resource/*model-scope*
+                                                       (dispatch/dispatch-facts model-def))
+                           dispatch/*dispatch-bound*
                            (when resource/*model-scope*
                              (dispatch/dispatch-bound
                               ;; under a list-price scope a subscription's
@@ -325,7 +327,8 @@
                  (pricing/priced-usage (dispatch/charged-model model-id) usage))
         response (cond-> response priced (assoc :priced priced))
         cost (when (:priced? priced) (:microdollars priced))]
-    (dispatch/settle-dispatches! cost)
+    (binding [dispatch/*settled-usage* (when cost (:usage response))]
+      (dispatch/settle-dispatches! cost))
     ;; A later answer settles only its own dispatch. A previous lost attempt
     ;; still makes the aggregate usage incomplete.
     (cond-> response
@@ -343,17 +346,25 @@
    `dispatch/charged-model`'s prices) is reserved and its admission spent
    before the transport starts, which marks the dispatch entered; a call
    refused before that releases the reservation, one that returned settles
-   its reported usage, any other outcome forfeits it."
+   its reported usage, any other outcome forfeits it. A call without a bound
+   of its own (the CLI's agent mode, `:whole-grant?`) reserves all its Run's
+   wallet holds, so what it reports at the end is paid up to the grant and
+   nothing else of the Run runs beside it."
   [provider model-def model-id messages opts]
   (dispatch/with-dispatch-accounting
     (let [response
           (try
-            (let [{:keys [body body-bytes max-output] call-opts :opts}
+            (let [{:keys [body body-bytes max-output whole-grant?] call-opts :opts}
                   (p/dispatch-extent provider messages opts)
-                  bound (dispatch/dispatch-bound (dispatch/charged-model-def model-def)
-                                                 body body-bytes max-output
-                                                 {:provider (p/provider-id provider)})
-                  record (binding [dispatch/*dispatch-bound* bound]
+                  bound (if whole-grant?
+                          ;; a call of many model turns (the CLI's agent
+                          ;; mode): all its Run's wallet holds
+                          (dispatch/whole-wallet-bound)
+                          (dispatch/dispatch-bound (dispatch/charged-model-def model-def)
+                                                   body body-bytes max-output
+                                                   {:provider (p/provider-id provider)}))
+                  record (binding [dispatch/*dispatch-bound* bound
+                                   dispatch/*dispatch-facts* (dispatch/dispatch-facts model-def)]
                            (dispatch/reserve-dispatch!))]
               (binding [dispatch/*dispatch-id* (:id record)]
                 (try (dispatch/admit-model-dispatch!)

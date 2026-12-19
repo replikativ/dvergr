@@ -15,7 +15,8 @@
             [dvergr.model.registry :as registry]
             [dvergr.chat.context :as chat-ctx]
             [dvergr.tools :as tools]
-            [dvergr.model.provider :as provider]))
+            [dvergr.model.provider :as provider]
+            [dvergr.resource.dispatch :as dispatch]))
 
 (def ^:private default-model
   "Default cheap model for llm_call. Override with LLM_CALL_MODEL env var."
@@ -25,7 +26,10 @@
 (defn cheap-llm-call
   "Make a cheap one-shot LLM call synchronously.
    Returns {:text :usage :model} on success (with `:usage-settled` when its
-   settlement already paid it on the ledger), {:error} on failure.
+   settlement already paid it on the ledger), {:error} on failure (with
+   `:budget-refused? true` when the call was refused before it started
+   because the Run's wallet did not cover it,
+   `dvergr.resource.dispatch/insufficient-funds?`).
 
    opts:
    - :model      — model ID override (default: minimax-m3)
@@ -65,7 +69,9 @@
           (:priced result) (assoc :priced (:priced result))
           (:usage-settled result) (assoc :usage-settled true)))
       (catch Exception e
-        (cond-> {:error (.getMessage e)} @uncertain? (assoc :usage-incomplete? true))))))
+        (cond-> {:error (.getMessage e)}
+          @uncertain? (assoc :usage-incomplete? true)
+          (dispatch/insufficient-funds? e) (assoc :budget-refused? true))))))
 
 (defn account-response!
   "Record tool usage through the same accounting path as a chat exchange.

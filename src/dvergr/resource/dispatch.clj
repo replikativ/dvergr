@@ -83,6 +83,20 @@
       (when (and (:list-price? resource/*model-scope*) (:list-price-of model-def))
         (:max-output model-def))))
 
+(def ^:dynamic *dispatch-facts*
+  "What a dispatch made now calls, for its note (`dispatch-facts`), or nil."
+  nil)
+
+(defn dispatch-facts
+  "What a dispatch of `model-def` (the executing model's registry entry)
+   made now says in its note: the model, the model whose prices it reserves
+   and settles at, and whether those are its own (`:billed`) or the list
+   price of a subscription's model (`:list`)."
+  [model-def]
+  (let [charged (charged-model (:id model-def))]
+    {:model (:id model-def) :charged-model charged
+     :basis (if (= charged (:id model-def)) :billed :list)}))
+
 (def ^:dynamic *dispatch-bound*
   "The microdollars a dispatch made now may cost at most, computed from the
    request (`dispatch-bound`), or nil."
@@ -235,6 +249,25 @@
              (.setScale (bigdec (if (priority-tier? body) (* 2 cost) cost))
                         0 java.math.RoundingMode/CEILING))))))))
 
+(defn whole-wallet-bound
+  "The bound of a call that has none of its own (a Claude Code CLI agent
+   call of many model turns): all the microdollars the scope Run's wallet
+   holds, so the call's cost, settled when it reports its usage, cannot
+   exceed the grant. Only a money-governed Run may make such a call
+   (`::unbounded-dispatch`); an empty wallet refuses it
+   (`::insufficient-funds`)."
+  []
+  (let [{:keys [room run-id money-governed?]} resource/*model-scope*]
+    (when-not (and money-governed? room run-id)
+      (throw (ex-info "A model call without a cost bound of its own needs a money-governed Run: it reserves the Run's whole grant"
+                      {:type ::unbounded-dispatch})))
+    (let [left (resource/wallet-microdollars room run-id)]
+      (when-not (pos? left)
+        (throw (ex-info "The Run's wallet is empty: nothing covers a call that reserves the whole grant"
+                        {:type ::insufficient-funds :bound nil :wallet (resource/run-wallet-id run-id)
+                         :run/id run-id :left left})))
+      left)))
+
 (def ^:dynamic *dispatch-id* nil)
 
 (defn- current-dispatch []
@@ -362,6 +395,7 @@
   (let [id (UUID/randomUUID)
         reservation (stable-id [:dvergr/reservation id])
         record {:id id :wallet reservation :amount amount :payer payer
+                :facts *dispatch-facts* :reserved-at (java.util.Date.)
                 :reserve-command {:id (stable-id [:dvergr/reserve id]) :kind :grant
                                   :source (kontor/account-ref wallet)
                                   :destination (kontor/account-ref reservation)
@@ -372,8 +406,28 @@
                             :refund-to wallet})
     (if-let [chain (funding-chain payer)]
       (reserve-drawing! id payer amount chain)
-      (submit-dispatch-command! id :reserve-command payer))
+      ;; a grant is a hard ceiling: the ledger refuses, atomically, the
+      ;; reservation the wallet does not cover, so of calls made together
+      ;; only those the grant covers start
+      (try (submit-dispatch-command! id :reserve-command payer)
+           (catch clojure.lang.ExceptionInfo e
+             (if (= :refused (:reserve-command-state (dispatch-record id)))
+               (throw (ex-info "The Run's wallet does not cover the dispatch's bound"
+                               {:type ::insufficient-funds :bound amount :wallet wallet
+                                :run/id (:run-id payer)
+                                :left (resource/wallet-microdollars room wallet)}
+                               e))
+               (throw e)))))
     (dispatch-record id)))
+
+(defn insufficient-funds?
+  "Was `t` caused by a dispatch refused before egress because no wallet
+   covered its bound (`::insufficient-funds`): the Run's budget is spent, a
+   verdict on how its candidate used it, not a failure of the path to the
+   model?"
+  [^Throwable t]
+  (boolean (some #(= ::insufficient-funds (:type (ex-data %)))
+                 (take-while some? (iterate ex-cause t)))))
 
 (defn- dispatch-payer
   "Who pays a dispatch made now: the monetary payer (`resource/monetary-payer`),
@@ -391,9 +445,10 @@
   "Begin one governed dispatch before any ledger submission or HTTP entry.
    Zero-price and admission-only calls retain their admission identity too.
    A money-governed scope (`:money-governed?`) always has a payer, so its
-   dispatch needs a bound (`::unbounded-dispatch`). With a funding chain
-   (`:draw-from`) what the Run's wallet lacks for the bound is drawn first
-   (`resource/top-up!`), or the dispatch is refused (`::insufficient-funds`)."
+   dispatch needs a bound (`::unbounded-dispatch`). A wallet that does not
+   cover the bound refuses the dispatch (`::insufficient-funds`); with a
+   funding chain (`:draw-from`) what it lacks is drawn first
+   (`resource/top-up!`)."
   []
   (resource/require-model-scope!)
   (when resource/*model-scope*
@@ -432,7 +487,7 @@
    (consume what it cost from the reservation, return the rest; a cost
    beyond the bound is `:excess`, debited from the wallet), `:release` a
    refused one whole, `:forfeit` anything else whole."
-  [{:keys [id wallet amount payer status egress-entered?]} cost final?]
+  [{:keys [id wallet amount payer status egress-entered?]} cost final? usage]
   (let [kind (cond (or (not egress-entered?) (refused? status)) :release
                    (and final? (some? cost)) :settle
                    :else :forfeit)
@@ -444,6 +499,7 @@
                      :source (kontor/account-ref wallet) :destination destination
                      :effective-date (java.util.Date.) :resources {resource/microdollars n}}))]
     {:kind kind :consumed consumed :reported-cost (when final? cost)
+     :usage (when (= kind :settle) usage)
      :excess (if priced (- priced consumed) 0M)
      :settle-command (when (pos? consumed)
                        (command :dvergr/settle :consume kontor/sink-account consumed))
@@ -451,6 +507,30 @@
                         (command :dvergr/release :return (kontor/account-ref (:wallet payer)) (- amount consumed)))
      :forfeit-command (when (= :forfeit kind)
                         (command :dvergr/forfeit :consume kontor/sink-account amount))}))
+
+(defn- note-dispatch!
+  "Record what the ledger's transfers do not say about settled record `r`
+   that reserved: the model it called, the usage it settled and how it ended
+   (`store/PDispatchNotes`, read by `dvergr.resource.statement`). Part of
+   its settlement: a note the store did not acknowledge leaves the record
+   unsettled, to be settled again."
+  [{:keys [id wallet amount payer facts reserved-at settlement reserve-command reserve-command-state] :as r}]
+  (when (and reserve-command (= :acknowledged reserve-command-state)
+             (not= :acknowledged (:note-state r)))
+    (let [st (resource/resource-store! (:room payer))]
+      (when (satisfies? store/PDispatchNotes st)
+        (try
+          (store/-note-dispatch!
+           st (cond-> (merge {:dispatch id :payer (:wallet payer) :run (:run-id payer)
+                              :reservation wallet :reserved amount :at reserved-at
+                              :outcome (:kind settlement)}
+                             facts)
+                (:usage settlement) (assoc :usage (:usage settlement))
+                (pos? (or (:excess settlement) 0M)) (assoc :excess (:excess settlement))))
+          (update-dispatch! id assoc :note-state :acknowledged)
+          (catch Throwable error
+            (throw (ex-info "Model dispatch accounting requires reconciliation"
+                            {:type ::dispatch-accounting-failed :dispatch id :phase :note} error))))))))
 
 (defn- settle-record! [id]
   (let [{:keys [payer admission-payer reserve-command reserve-command-state] :as r} (dispatch-record id)]
@@ -479,6 +559,7 @@
               (catch Throwable error
                 (throw (ex-info "Model dispatch accounting requires reconciliation"
                                 {:type ::dispatch-accounting-failed :dispatch id :phase :excess} error)))))))
+      (note-dispatch! (dispatch-record id))
       (update-dispatch! id assoc :settled? true)
       ;; settled: its wallets may close
       (run! lifecycle/release-lease! (:leases r)))))
@@ -497,9 +578,14 @@
         (update-dispatch! id #(cond-> (assoc % :status status)
                                 (number? status) (assoc :egress-entered? true)))
         (when (refused? status)
-          (let [plan (settlement-plan (dispatch-record id) nil false)]
+          (let [plan (settlement-plan (dispatch-record id) nil false nil)]
             (update-dispatch! id #(if (:settlement %) % (merge % plan {:settlement plan}))))
           (settle-record! id))))))
+
+(def ^:dynamic *settled-usage*
+  "What the answer a `settle-dispatches!` made now settles reported, for its
+   note (`note-dispatch!`), or nil."
+  nil)
 
 (defn settle-dispatches!
   "Freeze every unresolved plan before its first ledger submission. Retry
@@ -508,6 +594,7 @@
   [cost]
   (when-let [ds *dispatches*]
     (let [records @ds
+          usage *settled-usage*
           final (when (some? cost)
                   (:id (last (filter #(answered? (:status %)) records))))]
       (doseq [r records
@@ -517,7 +604,7 @@
       (swap! ds (fn [rs]
                   (mapv (fn [r]
                           (if (or (:settled? r) (:settlement r)) r
-                              (let [plan (settlement-plan r cost (= final (:id r)))]
+                              (let [plan (settlement-plan r cost (= final (:id r)) usage)]
                                 (merge r plan {:settlement plan})))) rs)))
       (doseq [r @ds :when (not (:settled? r))] (settle-record! (:id r))))))
 

@@ -245,8 +245,8 @@ decide. A `:sci` program may declare the models it calls:
 ```
 
 `:models` is a non-empty set of model ids or aliases (at most 16),
-`:budget-dollars` a positive number (default 0.50,
-`dvergr.agent.sci-program/default-budget-dollars`) and `:max-model-calls` a
+`:budget-dollars` a positive number (without one the Run's grant is its budget;
+`dvergr.agent.sci-program/default-budget-dollars` only for a Run without a wallet) and `:max-model-calls` a
 positive integer (default 50, `dvergr.agent.sci-program/default-max-model-calls`).
 All three are program data, so the same source with another model, budget or
 call bound is another candidate. A program without `:models` calls no model
@@ -278,10 +278,15 @@ hires inherits none: a child's ceiling is built from the child's own program.
   function an earlier Run of a workspace session kept.
 - **The budget** is the least of the program's `:budget-dollars`, the
   environment's `:budget-dollars` limit and the Run's wallet, as for an LLM
-  program. A call that would start with the budget exhausted is refused and
+  program; a program that names none has its grant (and what is left of its
+  overdraft). A call that would start with the budget exhausted is refused and
   stops the Run, whatever the program does with the refusal: the Run fails
   with `{:kind :model :cause "budget exhausted" :limit :budget-dollars}`,
-  which an evaluation scores as `:stopped-by :budget`.
+  which an evaluation scores as `:stopped-by :budget`. So does a call whose
+  worst case the Run's wallet does not cover: every call reserves its bound
+  before it starts, and the wallet's refusal
+  (`:dvergr.resource.dispatch/insufficient-funds`) is the same budget stop, not
+  a fault (doc/evaluation-model.md, "Funding").
 - **The call bound.** A budget in dollars bounds nothing for a model priced at
   zero (a subscription's). The call that would exceed `:max-model-calls`
   stops the Run in the same way: `{:kind :model :cause "model-call bound
@@ -291,7 +296,7 @@ hires inherits none: a child's ceiling is built from the child's own program.
 - **A failed path to the model is a fault.** `llm/call` returns a failed call
   as data (`{:error …}`), and `vision/extract` goes on without a failed
   read. When the failure is on the way to the model (transport, a provider's
-  limits or errors, a refused dispatch, a subscription window), the Run ends
+  limits or errors, a refused admission, a subscription window), the Run ends
   as a fault whatever the program does with it: `:failure {:kind
   :infrastructure}`, as an LLM program's failed model step, so the cell runs
   again on resume and an outage writes no zeros into a Scorecard. A refusal
@@ -309,9 +314,9 @@ hires inherits none: a child's ceiling is built from the child's own program.
 - **Claude Code models.** A granted call to a Claude Code model runs the CLI
   in explicit text mode (`:execution-mode :text`), held to the execution
   policy the Run's inputs record. Under a dispatch-governed Run it is one
-  bounded dispatch, admitted against the Run's grant before the CLI starts;
-  a call the grant does not cover starts no CLI and, as a failed path to the
-  model, ends the Run as a fault.
+  bounded dispatch, reserved from the Run's wallet before the CLI starts, at
+  the list price of the model its tokens are worth; a call the wallet does
+  not cover starts no CLI and is the Run's budget stop.
 - **Inputs.** `dvergr.agent.program/run-inputs` adds `:models`: each granted
   model's resolved id, provider, registry entry and rates, in id order, and
   the Claude Code execution policy when one of them is a Claude Code model.
@@ -333,9 +338,11 @@ hires inherits none: a child's ceiling is built from the child's own program.
 - **Documents.** `doc/extract-text` calls no model: over budget it is
   refused, and stops nothing.
 
-A granted program run from a trusted host caller without `:resources` has no
-wallet: its calls are bounded by its budget alone, as a top-level LLM
-candidate's are.
+A granted program that an evaluation runs has a wallet: `evaluate` refuses a
+candidate that calls models that cost without a grant (its cell's `:grant`, or
+microdollars in its environment's `:resources`), and an LLM candidate alike
+(doc/evaluation-model.md, "Funding"). Only a program hired directly by a trusted
+host caller without `:resources` runs without one, bounded by its budget alone.
 
 ## Native model and tool programs
 

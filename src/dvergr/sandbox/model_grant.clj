@@ -185,6 +185,16 @@
   (swap! (:account grant) update :fault #(or % (str cause)))
   nil)
 
+(defn budget-refused!
+  "The call in flight was refused before it started because the Run's
+   wallet did not cover it (`dvergr.resource.dispatch/insufficient-funds?`):
+   it reached no provider, so it is no model call of the Run
+   (`provider-call!` counted it), and the Run stops (`stop`:
+   `:budget-dollars`), whatever its program does with the refusal."
+  [grant]
+  (swap! (:account grant) #(-> % (update :calls dec) (update :stop (fn [s] (or s :budget-dollars)))))
+  nil)
+
 (defn fault
   "Why a call of the grant failed on the way to the model, or nil."
   [grant]

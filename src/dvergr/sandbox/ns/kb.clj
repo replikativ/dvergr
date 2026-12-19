@@ -70,7 +70,11 @@
                             (when chat-ctx
                               ((load/resolve! 'dvergr.tools.llm-call/account-response!) chat-ctx result))
                             (when (and grant (:error result) (not ((:cancel? grant))))
-                              (model-grant/fault! grant (:error result)))
+                              ;; refused before it started, the wallet not
+                              ;; covering it: the budget is spent
+                              (if (:budget-refused? result)
+                                (model-grant/budget-refused! grant)
+                                (model-grant/fault! grant (:error result))))
                             result))))
         call-fn      (fn [& args]
                        (when (and (nil? grant) (false? (:provider-effects? agent-program-ceiling)))

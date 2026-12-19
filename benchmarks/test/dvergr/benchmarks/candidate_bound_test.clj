@@ -6,7 +6,9 @@
    `:on-limit :fault` is a fault a resume runs again; the protocol's own
    `:max-turns` stays an ordinary ending. No dataset, checkout or provider:
    the data each protocol reads and the AutomationBench service are fakes."
-  (:require [clojure.java.io :as io]
+  (:require [dvergr.agent.experiment.funding :as funding]
+            [dvergr.test-support :as ts]
+            [clojure.java.io :as io]
             [clojure.test :refer [deftest is testing]]
             [dvergr.agent.evaluation :as evaluation]
             [dvergr.agent.experiment :as experiment]
@@ -34,8 +36,9 @@
   (let [prev (paths/home)
         _ (paths/set-home! (str (System/getProperty "java.io.tmpdir") "/dvergr-candidate-bound-" (random-uuid)))
         _ (sdb/reset-conn!)
-        room (d/make-room {:id (keyword "candidate-bound" (str "room-" (random-uuid))) :ctx (rctx/world)
-                           :store (memory/make)})
+        ;; a store with a ledger: the candidates run on grants
+        room-id (keyword "candidate-bound" (str "room-" (random-uuid)))
+        room (d/make-room {:id room-id :ctx (rctx/world) :store (ts/ledger-store room-id)})
         exp (experiment/make-experiment
              {:id :candidate-bound/experiment
               :dataset (experiment/make-dataset {:id :candidate-bound/one :environments [env]})
@@ -44,6 +47,7 @@
         run! #(spindel/with-world (:ctx room)
                 @(experiment/run room team exp {(evaluation/evaluator-ref evaluator) evaluator}
                                  (cond-> {:protocols {(evaluation/protocol-ref protocol) protocol}
+                                          :funding (funding/plan team exp {})
                                           :resume? true}
                                    world-setup (assoc :world-setups {(evaluation/world-setup-ref world-setup)
                                                                      world-setup}))))]

@@ -58,13 +58,20 @@ are two experiments, never pooled. The default is not in the AgentDef; a changed
 with a new interpreter version (`dvergr.agent.program/interpreter-version`), which is part of
 every LLM Attempt's inputs id, so a resume runs the cells made under the old default again.
 
-`:budget-dollars` (a positive number of USD) is each candidate's budget in one Attempt; without
-it $0.50. A bundle whose task needs more declares it. A caller's value overrides the bundle's,
-as for `:max-model-steps`: `catalog_benchmark`'s and `catalog_start`'s `budget-dollars`
-argument, `room-run --budget-dollars USD`. The budget is the candidate's AgentDef's
-`:budget-dollars`, so a different budget is a different ExperimentDef, never pooled. It
-counts what the candidate's calls are billed, so it does not bound a subscription candidate,
-whose calls bill nothing.
+`:budget-dollars` (a positive number of USD) is each candidate's budget in one Attempt: its
+grant, which it cannot exceed. Without it the grant is sized to the work: the candidate's bound
+on model calls times one worst-case call of its model, at least $2
+(`dvergr.agent.experiment.funding/cell-grant`; doc/evaluation-model.md, "Funding"). A caller's
+value overrides the bundle's, as for `:max-model-steps`: `catalog_benchmark`'s and
+`catalog_start`'s `budget-dollars` argument, `room-run --budget-dollars USD`. A named budget is
+the candidate's AgentDef's `:budget-dollars`, so a different budget is a different
+ExperimentDef, never pooled; a derived grant is not part of it. A subscription candidate's calls
+count at the list price of the model their tokens are worth. `catalog_benchmark` computes what
+the experiment may cost at most before it starts (the cells' grants, their overdraft limits, the
+judge's line) and returns it as the job's `funding`; `max-total-dollars` (`room-run
+--max-total-dollars USD`) refuses to start above it, and `overdraft-dollars` (`room-run
+--overdraft-dollars USD`) lets each attempt draw that much beyond its grant from the
+experiment's wallet. `run_spend {room, run: <job id>}` is the experiment's statement.
 
 `:outputs` names the files the answer must be in. An LLM candidate that ends its turn while
 one is missing is told so once and continues, instead of finishing with nothing to score (a
@@ -110,7 +117,7 @@ program's own timer (at most, and by default, ten minutes), beside the Attempt's
 each call, makes one call at a time, and its calls are metered and bounded as an LLM
 candidate's are. Its budget is
 the caller's `budget-dollars`, else the candidate's `:budget-dollars`, else the bundle's, else
-$0.50. `:max-model-calls` (a positive integer, default 50) is how many model calls one Attempt
+its derived grant. `:max-model-calls` (a positive integer, default 50) is how many model calls one Attempt
 may make: the bound that holds for a subscription model, which is priced at zero; reaching
 it stops the Attempt as `:stopped-by :model-steps`. A candidate without `:models` calls no
 model and has neither. The source, the models, the budget and the call bound are in the
@@ -339,7 +346,7 @@ list price of the API model a subscription model corresponds to (its registry en
 (`dvergr.agent.spend`); the report uses it.
 
 **In a daemon**, `catalog_benchmark` runs the experiment in a room (`runner/run-in`) as a
-job (budget per attempt: $0.50 unless given; `cases` takes the first N cases, as above).
+job (budget per attempt: its grant, sized to the work unless given; `cases` takes the first N cases, as above).
 With `name` (`experiment` is its deprecated alias) the experiment keeps its identity: benchmarking again with the
 same name, workflow and models into the same `room` resumes it (cells with a verdict made with
 the current inputs are kept). Without `room` the results stay in the new fixture room, and

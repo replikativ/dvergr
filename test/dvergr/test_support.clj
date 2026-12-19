@@ -2,6 +2,12 @@
   "Shared by tests."
   (:require [clojure.test :as t]
             [datahike.api :as dh]
+            [dvergr.agent.experiment.funding :as funding]
+            [dvergr.agent.roster :as roster]
+            [dvergr.chat.schema :as chat-schema]
+            [dvergr.resource :as resource]
+            [dvergr.room.store :as room-store]
+            [dvergr.room.store.datahike :as datahike-store]
             [dvergr.runtime.ctx :as rctx]
             [dvergr.substrate.systems :as systems]
             [geschichte.repo :as repo]
@@ -106,6 +112,41 @@
                            :db/cardinality :db.cardinality/one}])
        (systems/register! w (dh-adapter/create conn {:system-name id}) type)
        conn))))
+
+(defn install-ledger!
+  "Give the room store on Datahike connection `conn` (full chat schema) the
+   resource ledger of Room `id`. Returns `conn`."
+  [conn id]
+  (let [chat-id (random-uuid)]
+    (dh/transact conn [(merge (chat-schema/create-chat-entity {:id chat-id :title (name id)})
+                              {:room/slug (room-store/room-id->slug id) :room/type :internal})])
+    (resource/install-connection! conn id chat-id)
+    conn))
+
+(defn ledger-store
+  "A Datahike (memory) room store with a resource ledger, for the Room `id`:
+   a candidate that calls models that cost runs on a grant
+   (`dvergr.agent.evaluation/evaluate`), and a grant needs a ledger."
+  [id]
+  (let [cfg {:store {:backend :memory :id (random-uuid)} :keep-history? true :schema-flexibility :write}]
+    (dh/create-database cfg)
+    (let [conn (dh/connect cfg)]
+      (chat-schema/ensure-full-schema! conn)
+      (datahike-store/make (install-ledger! conn id)))))
+
+(defn granted
+  "Evaluation options `opts` for `agent-ref` of `team` in `environment`,
+   with the grant an experiment's funding gives such a cell
+   (`funding/cell-grant`) when the candidate needs one, authorized in
+   `room`'s root. A test that runs a paid candidate through a redefined
+   model call funds it this way."
+  ([room team agent-ref environment] (granted room team agent-ref environment {}))
+  ([room team agent-ref environment opts]
+   (if-let [grant (when-not (get-in environment [:environment/world :resources resource/microdollars])
+                    (some-> (roster/agent team agent-ref) (funding/cell-grant environment) :microdollars))]
+     (do (funding/provision! room grant)
+         (assoc opts :grant {resource/microdollars grant}))
+     opts)))
 
 (defn texts
   "The `:datum/text` values of a Datahike connection, sorted."

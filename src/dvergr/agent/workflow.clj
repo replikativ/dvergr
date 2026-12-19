@@ -21,11 +21,13 @@
             [dvergr.agent.evaluators :as evaluators]
             [dvergr.discourse :as d]
             [dvergr.agent.experiment :as experiment]
+            [dvergr.agent.experiment.funding :as funding]
             [dvergr.agent.roster :as roster]
             [dvergr.agent.program :as program]
             [dvergr.model.fake :as fake]
             [dvergr.model.providers :as providers]
             [dvergr.principal :as principal]
+            [dvergr.runtime.host :as host]
             [dvergr.resource :as resource]
             [dvergr.agent.run :as run]
             [dvergr.model.registry :as registry]
@@ -88,7 +90,9 @@
 (defn candidates
   "AgentDefs, one per model: `{:team roster :ids [agent-id ...]}`. Without
    `:max-model-steps` the program's default bound applies and the AgentDef
-   has no such key, so existing AgentDefs keep their identity."
+   has no such key, so existing AgentDefs keep their identity. Without
+   `:budget-dollars` the AgentDef names no budget either: its Run's grant
+   is its budget."
   [{:keys [models budget-dollars max-model-steps profile prompt] :as opts}]
   (let [policies (if (seq models)
                    (mapv #(admit-model! opts %) models)
@@ -108,8 +112,11 @@
                                            :prompt (or prompt default-prompt)
                                            :tools tool-set
                                            :model-policy policy
-                                           :program (cond-> {:kind :llm
-                                                             :budget-dollars (or budget-dollars 0.50)}
+                                           ;; without a budget the cell's
+                                           ;; grant is sized to the work
+                                           ;; (`experiment.funding/cell-grant`)
+                                           :program (cond-> {:kind :llm}
+                                                      budget-dollars (assoc :budget-dollars budget-dollars)
                                                       max-model-steps (assoc :max-model-steps max-model-steps))}))
                      (roster/make-roster {:id :workflow/candidates})
                      (map vector ids policies))]
@@ -360,7 +367,10 @@
    there.
 
    At most `:parallelism` attempts (default 4) run at once. With `:parent-run`
-   every attempt's Run is that Run's child (a job, `dvergr.jobs`).
+   every attempt's Run is that Run's child (a job, `dvergr.jobs`), and that
+   Run's wallet holds the attempts' grants (`dvergr.agent.experiment.funding`;
+   whoever started it closes it, `funding/close!`); `:funding` is what they
+   may cost at most.
    `:review` is a review spec; `:daemon` and `:principal` configure its model
    reviewer (or supply `:reviewer`). `:on-settlement` is a host callback of
    `{:room :world :run-id :result}`, called on a worker after commitment of a
@@ -378,14 +388,32 @@
         {:keys [team ids]} (candidates (assoc opts :room (:id room)))
         evaluator (or (:evaluator opts) completion-evaluator)
         env (environment-def task opts)
-        order (vec (for [id ids _ (range n)] id))]
-    {:task (d/owned-task
+        order (vec (for [id ids _ (range n)] id))
+        ;; every attempt runs on a grant of its own, a hard ceiling
+        ;; (`experiment.funding/cell-grant`: the caller's budget, else sized
+        ;; to the work), split from the job Run's wallet (`:parent-run`),
+        ;; which holds them all, or from the Room's root
+        grants (into {} (keep (fn [id] (when-let [g (funding/cell-grant (roster/agent team id) env)]
+                                         [id (:microdollars g)])))
+                     ids)
+        total (reduce + 0M (keep grants order))
+        parent (:parent-run opts)]
+    {:funding {:total-dollars (funding/dollars total)
+               :attempts (count order)}
+     :task (d/owned-task
             room
-            #(experiment/run-batches
-              (mapv (fn [id] (fn [] (evaluation/evaluate room team id env evaluator
-                                                         (select-keys opts [:parent-run :hold?]))))
-                    order)
-              (max 1 (or (:parallelism opts) 4))))
+            #(spindel/task
+              (when (pos? total)
+                (host/blocking
+                 (if parent (funding/open! room parent total) (funding/provision! room total))))
+              (spindel/await
+               (experiment/run-batches
+                (mapv (fn [id] (fn [] (evaluation/evaluate room team id env evaluator
+                                                           (cond-> (select-keys opts [:parent-run :hold?])
+                                                             (grants id)
+                                                             (assoc :grant {resource/microdollars (grants id)})))))
+                      order)
+                (max 1 (or (:parallelism opts) 4))))))
      :finish (fn [results]
                (do
                  ;; All completed attempts must survive a crash in the first review.

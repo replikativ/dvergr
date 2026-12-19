@@ -1,0 +1,675 @@
+(ns dvergr.laws.one-money-path-test
+  "Laws of the one money path (funded program candidates, D1, D2, D6): every
+   model call a candidate makes is paid from a grant, a grant is a hard
+   ceiling, and nothing exceeds it without an overdraft its host gave it.
+
+   The model calls here go through the real model path (`dvergr.model.chat`,
+   the OpenAI provider, `dvergr.model.gateway`) with the transport stubbed
+   (`gateway/*request-fn*`): the reservations, refusals and settlements are
+   the ledger's, not a test double's. No provider is called."
+  (:require [clojure.test :refer [deftest is testing use-fixtures]]
+            [datahike.api :as dh]
+            [dvergr.agent.environment :as environment]
+            [dvergr.agent.evaluation :as evaluation]
+            [dvergr.agent.experiment :as experiment]
+            [dvergr.agent.experiment.funding :as funding]
+            [dvergr.agent.experiment.runner :as runner]
+            [dvergr.agent.roster :as roster]
+            [dvergr.agent.run :as run]
+            [dvergr.agent.spend :as spend]
+            [dvergr.chat.schema :as chat-schema]
+            [dvergr.discourse :as d]
+            [dvergr.model.api.openai :as openai]
+            [dvergr.model.chat :as model-chat]
+            [dvergr.model.gateway :as gateway]
+            [dvergr.model.providers :as providers]
+            [dvergr.model.registry :as registry]
+            [dvergr.resource :as resource]
+            [dvergr.resource.dispatch :as dispatch]
+            [dvergr.resource.lifecycle :as lifecycle]
+            [dvergr.resource.statement :as statement]
+            [dvergr.room.registry :as rreg]
+            [dvergr.room.store :as room-store]
+            [dvergr.room.store.datahike :as datahike-store]
+            [dvergr.runtime.ctx :as rctx]
+            [dvergr.tools.llm-call :as llm-call]
+            [kontor.governance :as kontor-governance]
+            [org.replikativ.spindel.core :as spindel])
+  (:import [java.io ByteArrayInputStream]
+           [java.util.concurrent CountDownLatch TimeUnit]))
+
+;; ---------------------------------------------------------------------------
+;; A priced model behind a stubbed transport
+
+(def ^:private model "A priced model: $1 per 1M input tokens, $2 per 1M output." "law-omp-model")
+(def ^:private provider-key :law-omp)
+
+(def ^:private call-cost
+  "What one answered call costs: 100 input and 50 output tokens."
+  200M)
+
+(def ^:private answer
+  "An OpenAI chat stream: one answer with its usage."
+  (str "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"}}]}\n\n"
+       "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n"
+       "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":50}}\n\n"
+       "data: [DONE]\n\n"))
+
+(defn- answered [] {:status 200 :body (ByteArrayInputStream. (.getBytes ^String answer "UTF-8"))})
+
+(def ^:private transport
+  "What the stubbed transport does with a request: a fn of the request."
+  (atom nil))
+
+(def ^:private entered
+  "The reservation bound (`dispatch/*dispatch-bound*`) of every request that
+   reached the transport, in order."
+  (atom []))
+
+(use-fixtures :each
+  (fn [f]
+    (registry/ensure-models-loaded!)
+    (reset! entered [])
+    (reset! transport (fn [_] (answered)))
+    (with-redefs-fn {#'registry/registry (atom @registry/registry)
+                     #'providers/ensure-initialized! (constantly nil)
+                     #'providers/get-provider! (constantly (openai/create {:api-key "test" :base-url "https://model.test"}))
+                     #'gateway/*request-fn* (fn [request]
+                                              (swap! entered conj dispatch/*dispatch-bound*)
+                                              (@transport request))}
+      (fn []
+        (registry/register-model! {:id model :provider provider-key :pricing {:input 1.0 :output 2.0}})
+        (f)))))
+
+;; ---------------------------------------------------------------------------
+;; Rooms with a ledger, Runs with a wallet
+
+(defn- with-ledger-room [id f]
+  (let [cfg {:store {:backend :memory :id (random-uuid)} :keep-history? true :schema-flexibility :write}
+        chat-id (random-uuid)]
+    (dh/create-database cfg)
+    (let [conn (dh/connect cfg)]
+      (chat-schema/ensure-full-schema! conn)
+      (dh/transact conn [(merge (chat-schema/create-chat-entity {:id chat-id :title (name id)})
+                                {:room/slug (room-store/room-id->slug id) :room/type :internal})])
+      (resource/install-connection! conn id chat-id)
+      (let [room (d/make-room {:id id :ctx (rctx/world) :store (datahike-store/make conn)})]
+        (try (spindel/with-world (:ctx room)
+               (rreg/register! room)
+               (f room))
+             (finally
+               (kontor-governance/ungovern! conn)
+               (d/close-room! room)))))))
+
+(defn- usd [room] (get (resource/balance room) resource/microdollars 0M))
+(defn- left [room run-id] (resource/wallet-microdollars room run-id))
+
+(defn- start-run!
+  "A durable Run of `room`, allocated `microdollars` from `parent` (a Run id,
+   or nil: the Room's root) with allocation `opts`."
+  [room parent microdollars opts]
+  (let [id (random-uuid) trigger (d/message :test :_runs "run" nil {:role :user})]
+    (d/post! room trigger)
+    ;; `::child?`: also its parent's child Run (`:run/parent`)
+    (run/start! room :test trigger nil (cond-> {:id id} (::child? opts) (assoc :parent parent)))
+    (try (resource/allocate-run! room id parent
+                                 (if (pos? microdollars) {resource/microdollars microdollars} {})
+                                 (not-empty (dissoc opts ::child?)))
+         ;; a refused allocation leaves no Run running
+         (catch Throwable e (run/finish! id :failed) (throw e)))
+    id))
+
+(defn- end-run! [room run-id]
+  (lifecycle/close-wallet! room run-id)
+  (lifecycle/await-closed! room run-id 10000)
+  (run/finish! run-id :completed))
+
+(def ^:private governed {:money-governed? true :list-price? true})
+
+(defn- call!
+  "One model call of Run `run-id` through the real model path: `:answered`,
+   or the `:type` of what it threw."
+  [room run-id]
+  (binding [resource/*model-scope* (resource/model-scope room run-id)]
+    (try (model-chat/chat [{:role "user" :content "hello"}] {:model model :max-tokens 100})
+         :answered
+         (catch Throwable e (or (:type (ex-data e)) (class e))))))
+
+(defn- call-bound
+  "What one `call!` reserves: measured on a Run of its own."
+  [room]
+  (resource/mint! room {:id (random-uuid) :resources {resource/microdollars 1000000M}})
+  (let [run-id (start-run! room nil 1000000M governed)]
+    (reset! entered [])
+    (is (= :answered (call! room run-id)))
+    (let [bound (first @entered)]
+      (is (= (- 1000000M call-cost) (left room run-id)) "an answered call costs its usage")
+      (end-run! room run-id)
+      (reset! entered [])
+      bound)))
+
+;; ---------------------------------------------------------------------------
+;; Candidates and evaluations
+
+(def ^:private scorer
+  (evaluation/make-evaluator
+   {:id :law-omp/completion :version 1
+    :observe (fn [{:keys [default stopped-by]}] (assoc default :stopped-by stopped-by))
+    :verify (fn [_ evidence]
+              (let [done? (= :completed (get-in evidence [:trace :runs 0 :run/status]))]
+                {:checks {:completed? done?} :reward (if done? 1.0 0.0)}))}))
+
+(defn- env [id]
+  (environment/make-environment
+   {:id id :task {:q 1}
+    :verifier {:id :law-omp/completion :version 1}
+    :limits {:timeout-ms 60000 :cancel-timeout-ms 5000}
+    :world {:isolation :ctx :settlement :discard}}))
+
+(defn- looping
+  "A SCI program that calls `model` `n` times, swallowing every refusal, and
+   returns what each call gave."
+  [n more]
+  (merge {:kind :sci
+          :source (str "(ns law.omp)\n(require '[llm])\n"
+                       "(defn main [_]"
+                       " (mapv (fn [i] (try (let [r (llm/call \"extract\" (str i) {:model " (pr-str model) " :max-tokens 100})]"
+                       "                      (if (:error r) :error (:text r)))"
+                       "                    (catch Throwable _ :caught)))"
+                       "       (range " n ")))")
+          :entrypoint 'law.omp/main :args [] :timeout-ms 60000
+          :models #{model}}
+         more))
+
+(defn- team [program]
+  (roster/make-agent (roster/make-roster {:id :law-omp})
+                     {:id :candidate :tools #{} :sandbox #{} :program program}))
+
+(defn- evaluate! [room team environment opts]
+  (spindel/with-world (:ctx room)
+    (spindel/value (evaluation/evaluate room team :candidate environment scorer opts))))
+
+(defn- refusal [f]
+  (try (f) nil (catch clojure.lang.ExceptionInfo e (:type (ex-data e)))))
+
+;; ---------------------------------------------------------------------------
+;; M1: every paid call is funded
+
+(deftest m1-a-candidate-that-calls-models-runs-on-a-grant-or-not-at-all
+  (with-ledger-room :law-omp-m1
+    (fn [room]
+      (let [paid (team (looping 1 nil))
+            llm (roster/make-agent (roster/make-roster {:id :law-omp-llm})
+                                   {:id :candidate :tools #{} :sandbox #{}
+                                    :model-policy {:provider provider-key :model model}
+                                    :program {:kind :llm :max-model-steps 2}})
+            unnamed (roster/make-agent (roster/make-roster {:id :law-omp-unnamed})
+                                       {:id :candidate :tools #{} :sandbox #{}
+                                        :program {:kind :llm :max-model-steps 2}})]
+        (testing "a SCI program that declares a model, an LLM program, one that names no model"
+          (doseq [candidates [paid llm unnamed]]
+            (is (= ::evaluation/unfunded-candidate
+                   (refusal #(evaluation/validate-evaluation room candidates :candidate (env :law-omp/m1) scorer)))))
+          (is (= ::evaluation/unfunded-candidate
+                 (refusal #(evaluate! room paid (env :law-omp/m1) {}))))
+          (is (empty? @entered) "nothing reached the transport"))
+        (testing "an experiment without funding refuses it before any cell starts"
+          (let [definition (experiment/make-experiment
+                            {:id :law-omp/m1-experiment
+                             :dataset (experiment/make-dataset {:id :law-omp/m1-data :environments [(env :law-omp/m1)]})
+                             :candidates [(roster/agent paid :candidate)]})]
+            (is (= ::evaluation/unfunded-candidate
+                   (refusal #(experiment/run room paid definition
+                                             {(evaluation/evaluator-ref scorer) scorer}
+                                             {:complete-only? true}))))))
+        (testing "a program that calls no model needs none"
+          (let [unpaid (team {:kind :sci :source "(ns law.omp)\n(defn main [_] :done)"
+                              :entrypoint 'law.omp/main :args [] :timeout-ms 60000})]
+            (is (false? (funding/needs-grant? (roster/agent unpaid :candidate))))
+            (is (nil? (evaluation/validate-evaluation room unpaid :candidate (env :law-omp/m1) scorer)))))
+        (testing "a grant without microdollars is none"
+          (is (= ::evaluation/invalid-grant
+                 (refusal #(evaluation/validate-evaluation room paid :candidate (env :law-omp/m1) scorer
+                                                           {:grant {resource/model-dispatches 3M}})))))))))
+
+;; ---------------------------------------------------------------------------
+;; M2 / D1: a grant is a hard ceiling
+
+(deftest d1-calls-made-together-start-only-while-the-grant-covers-their-reservations
+  (with-ledger-room :law-omp-parallel
+    (fn [room]
+      (let [bound (call-bound room)
+            k 2 n 6
+            ;; covers k reservations and half of another
+            grant (+ (* k bound) (quot bound 2))
+            run-id (start-run! room nil grant governed)
+            release (CountDownLatch. 1)
+            lowest (atom grant)]
+        ;; a call that reached the transport holds its reservation until
+        ;; every call has been admitted or refused
+        (reset! transport (fn [_]
+                            (swap! lowest min (left room run-id))
+                            (.await release 20 TimeUnit/SECONDS)
+                            (answered)))
+        (let [calls (mapv (fn [_] (future (call! room run-id))) (range n))
+              refused #(count (filter (fn [c] (and (realized? c) (not= :answered @c))) calls))
+              deadline (+ (System/currentTimeMillis) 20000)]
+          (while (and (< (+ (count @entered) (refused)) n) (< (System/currentTimeMillis) deadline))
+            (Thread/sleep 10))
+          (is (= k (count @entered)) "only the calls the grant covers reached the transport")
+          (is (= (- n k) (refused)))
+          (.countDown release)
+          (let [outcomes (frequencies (map deref calls))]
+            (is (= {:answered k ::dispatch/insufficient-funds (- n k)} outcomes)))
+          (is (every? #(= bound %) @entered) "each reserved its bound before it started")
+          (is (not (neg? @lowest)) "the wallet never went below zero")
+          (is (= (- grant (* k bound)) @lowest) "while they ran it held the grant less their reservations")
+          (is (= (- grant (* k call-cost)) (left room run-id))
+              "each answered call settled at its usage; a refused one cost nothing")
+          (testing "once the reservations settled the grant covers further calls again"
+            (is (= :answered (call! room run-id))))
+          (end-run! room run-id))))))
+
+(deftest d1-a-refused-reservation-is-the-cells-budget-verdict
+  (with-ledger-room :law-omp-verdict
+    (fn [room]
+      (let [candidates (team (looping 5 nil))
+            ;; one cell with a large grant, to measure a call's reservation
+            _ (funding/provision! room 1000000M)
+            pilot (evaluate! room (team (looping 1 nil)) (env :law-omp/pilot)
+                             {:grant {resource/microdollars 1000000M}})
+            bound (first @entered)
+            _ (reset! entered [])
+            before (usd room)
+            ;; the first call fits; after it settled the second still does;
+            ;; the third does not
+            grant (+ bound 300M)
+            _ (funding/provision! room grant)
+            result (evaluate! room candidates (env :law-omp/verdict) {:grant {resource/microdollars grant}})
+            receipt (:attempt-receipt result)
+            metrics (:attempt/metrics receipt)]
+        (is (= 1.0 (get-in pilot [:attempt-receipt :attempt/reward])))
+        (is (= 2 (count @entered)) "the third call was refused before it started; none followed it")
+        (is (= :failed (:attempt/status receipt)))
+        (is (= :budget (:stopped-by metrics)))
+        (is (= {:kind :model :limit :budget-dollars} (select-keys (:failure metrics) [:kind :limit])))
+        (is (true? (experiment/verdict? (:attempt result))) "a verdict, not a fault")
+        (is (= 2 (:model-calls metrics)) "a refused call is no model call")
+        (is (= (* 2 call-cost) (bigdec (get-in metrics [:spend :microdollars]))))
+        (is (= (- (+ before grant) (* 2 call-cost)) (usd room))
+            "the Run's wallet paid two calls and returned the rest")))))
+
+(deftest d1-a-call-whose-outcome-is-unknown-forfeits-its-reservation
+  (with-ledger-room :law-omp-forfeit
+    (fn [room]
+      (let [bound (call-bound room)
+            grant (* 3 bound)
+            run-id (start-run! room nil grant governed)]
+        (testing "the transport failed after the request left: what it cost is not known"
+          (reset! transport (fn [_] (throw (IllegalStateException. "the connection broke"))))
+          (is (not= :answered (call! room run-id)))
+          (is (= 1 (count @entered)))
+          (is (= (- grant bound) (left room run-id)) "the whole reservation is consumed"))
+        (testing "a provider that refuses the request (4xx) costs nothing"
+          (reset! transport (fn [_] {:status 400 :body (ByteArrayInputStream. (.getBytes "{\"error\":{\"message\":\"bad request\"}}" "UTF-8"))}))
+          (is (not= :answered (call! room run-id)))
+          (is (= (- grant bound) (left room run-id)) "its reservation was released"))
+        (end-run! room run-id)))))
+
+;; ---------------------------------------------------------------------------
+;; D6: the judge's calls reserve from the experiment's wallet
+
+(deftest d6-a-judges-calls-reserve-from-the-experiments-wallet
+  (with-ledger-room :law-omp-judge
+    (fn [room]
+      (let [judged (evaluation/make-evaluator
+                    {:id :law-omp/judged :version 1
+                     :observe (fn [{:keys [default]}]
+                                (let [{:keys [error usage] :as r}
+                                      (llm-call/cheap-llm-call "judge" "the answer" {:model model :max-tokens 50})]
+                                  (when-not error
+                                    (resource/charge-usage! model usage {:settled? (:usage-settled r) :priced (:priced r)}))
+                                  (assoc default :judgement (if error :refused :judged))))
+                     :verify (fn [_ evidence]
+                               {:checks {:judged? (= :judged (:judgement evidence))}
+                                :reward (if (= :judged (:judgement evidence)) 1.0 0.0)})})
+            environment (environment/make-environment
+                         {:id :law-omp/judge :task {:q 1}
+                          :verifier {:id :law-omp/judged :version 1}
+                          :limits {:timeout-ms 60000 :cancel-timeout-ms 5000}
+                          :world {:isolation :ctx :settlement :discard}})
+            unpaid (team {:kind :sci :source "(ns law.omp)\n(defn main [_] :done)"
+                          :entrypoint 'law.omp/main :args [] :timeout-ms 60000})
+            judge! (fn [job]
+                     (spindel/with-world (:ctx room)
+                       (spindel/value (evaluation/evaluate room unpaid :candidate environment judged
+                                                           {:parent-run job}))))]
+        (resource/mint! room {:id (random-uuid) :resources {resource/microdollars 1000000M}})
+        (testing "an experiment's wallet pays the judge, each call reserved before it starts"
+          (let [job (start-run! room nil 100000M governed)
+                result (judge! job)]
+            (is (= 1.0 (get-in result [:attempt-receipt :attempt/reward])))
+            (is (= 1 (count @entered)))
+            (is (pos? (first @entered)) "the judge's call reserved a bound")
+            (is (= (- 100000M call-cost) (left room job)))
+            (is (= call-cost (bigdec (get-in result [:attempt-receipt :attempt/metrics :judge-spend :microdollars]))))
+            (end-run! room job)))
+        (testing "a wallet that does not cover the judge's call refuses it before it starts"
+          (reset! entered [])
+          (let [job (start-run! room nil 100M governed)
+                result (judge! job)]
+            (is (empty? @entered))
+            (is (= :refused (get-in result [:evidence :judgement])))
+            (is (= 100M (left room job)))
+            (end-run! room job)))))))
+
+;; ---------------------------------------------------------------------------
+;; M1: an experiment's job Run is its wallet
+
+(deftest m1-an-experiments-cells-are-granted-from-its-job-runs-wallet
+  (with-ledger-room :law-omp-experiment
+    (fn [room]
+      (let [candidates (team (looping 2 {:budget-dollars 0.05}))
+            definition (experiment/make-experiment
+                        {:id :law-omp/experiment
+                         :dataset (experiment/make-dataset
+                                   {:id :law-omp/data
+                                    :environments [(env :law-omp/cell-a) (env :law-omp/cell-b)]})
+                         :candidates [(roster/agent candidates :candidate)]})
+            plan (runner/funding-plan candidates definition {})]
+        (testing "what it may cost at most is known before it starts"
+          (is (= 100000M (:total plan)) "two cells, each granted the candidate's budget")
+          (is (= {:total-dollars 0.1 :grants-dollars 0.1 :overdraft-dollars 0.0 :judge-dollars 0.0 :cells 2
+                  :cell-grants [{:dollars 0.05 :basis :explicit :cells 2}]}
+                 (funding/summary plan)))
+          (is (= ::funding/over-total
+                 (refusal #(runner/funding-plan candidates definition {:max-total-dollars 0.09})))))
+        (let [result (runner/run-funded room {:capabilities {:evaluator scorer} :team candidates
+                                              :experiment definition :benchmark :law-omp
+                                              :funding plan})
+              attempts (:attempts result)]
+          (is (= 2 (count attempts)))
+          (is (every? #(= :completed (get-in % [:attempt/receipt :attempt/status])) attempts))
+          (is (= 4 (count @entered)) "every call went through the gateway, reserved")
+          (is (every? pos? @entered))
+          (testing "the Room's root was authorized the total and got back what was not spent"
+            (is (= (- 100000M (* 4 call-cost)) (usd room))))
+          (testing "each cell's Run was the job Run's child with a wallet of its own"
+            (doseq [a attempts
+                    :let [run-id (get-in a [:attempt/receipt :attempt/run-id])
+                          r (run/run room run-id)]]
+              (is (uuid? (:run/parent r)))
+              (is (= {:money-governed? true :list-price? true}
+                     (select-keys (resource/run-dispatch-policy room run-id) [:money-governed? :list-price?]))))))))))
+
+;; ---------------------------------------------------------------------------
+;; D2: an overdraft is a permission with a limit
+
+(deftest d2-nothing-exceeds-a-grant-without-an-overdraft-and-an-overdraft-has-a-limit
+  (with-ledger-room :law-omp-overdraft
+    (fn [room]
+      (let [bound (call-bound room)
+            _ (resource/mint! room {:id (random-uuid) :resources {resource/microdollars 1000000M}})
+            job (start-run! room nil 500000M governed)
+            ;; the first call fits the grant; the second lacks 100, the third 300
+            grant (+ bound 100M)
+            child! (fn [opts] (start-run! room job grant opts))]
+        (testing "without an overdraft the second call is refused: the grant is the ceiling"
+          (let [cell (child! nil)]
+            (is (= {:money-governed? true :list-price? true}
+                   (select-keys (resource/run-dispatch-policy room cell) [:money-governed? :list-price?]))
+                "a child granted money is governed as its parent is")
+            (is (= :answered (call! room cell)))
+            (is (= ::dispatch/insufficient-funds (call! room cell)))
+            (is (= (- grant call-cost) (left room cell)))
+            (is (= (- 500000M grant) (left room job)) "nothing was drawn from the experiment's wallet")
+            (end-run! room cell)
+            (is (= (- 500000M call-cost) (left room job)) "what the cell did not spend returned")))
+        (testing "with an overdraft a call the grant does not cover draws what it lacks, up to the limit"
+          (let [before (left room job)
+                limit 250M
+                cell (start-run! room job grant {:draw-from [(resource/run-wallet-id job)] :overdraft limit})]
+            (is (= {:limit limit :drawn 0M} (resource/wallet-draw-limit room cell)))
+            (is (= :answered (call! room cell)))
+            (is (= 0M (:drawn (resource/wallet-draw-limit room cell))) "a call the grant covers draws nothing")
+            (is (= :answered (call! room cell)))
+            (is (= 100M (:drawn (resource/wallet-draw-limit room cell))) "the second drew the 100 it lacked")
+            (is (= (- before grant 100M) (left room job)) "from the granting wallet")
+            (is (= ::dispatch/insufficient-funds (call! room cell))
+                "the third lacks 300: with the 100 drawn that is past the limit")
+            (is (= 100M (:drawn (resource/wallet-draw-limit room cell))) "nothing more was drawn")
+            (is (= 3 (count (filter some? @entered))) "the refused call did not start")
+            (end-run! room cell)
+            (is (= (- before (* 2 call-cost)) (left room job))
+                "the draws and the rest of the grant returned to the wallet that gave them")))
+        (testing "an overdraft needs a chain to draw from, and a limit is a positive amount"
+          (doseq [opts [{:overdraft 100M} {:draw-from [(resource/run-wallet-id job)] :overdraft 0M}]]
+            (is (= ::resource/invalid-dispatch-policy (refusal #(child! opts))))))
+        (end-run! room job)))))
+
+(deftest d2-an-evaluations-overdraft-draws-from-its-parent-runs-wallet
+  (with-ledger-room :law-omp-cell-overdraft
+    (fn [room]
+      (let [_ (funding/provision! room 1000000M)
+            pilot (evaluate! room (team (looping 1 nil)) (env :law-omp/pilot) {:grant {resource/microdollars 1000000M}})
+            bound (first @entered)
+            _ (reset! entered [])
+            _ (resource/mint! room {:id (random-uuid) :resources {resource/microdollars 500000M}})
+            job (start-run! room nil 500000M governed)
+            grant (+ bound 300M)]
+        (is (= 1.0 (get-in pilot [:attempt-receipt :attempt/reward])))
+        (testing "an overdraft is given beside a grant and a parent Run"
+          (is (= ::evaluation/invalid-overdraft
+                 (refusal #(evaluation/validate-evaluation room (team (looping 5 nil)) :candidate (env :law-omp/od) scorer
+                                                           {:grant {resource/microdollars grant} :overdraft 100M})))))
+        (testing "five calls: the grant covers two, the overdraft the rest"
+          (let [result (evaluate! room (team (looping 5 nil)) (env :law-omp/od)
+                                  {:parent-run job :grant {resource/microdollars grant} :overdraft 100000M})]
+            (is (= :completed (get-in result [:attempt-receipt :attempt/status])))
+            (is (= 5 (count @entered)))
+            (is (= (- 500000M (* 5 call-cost)) (left room job))
+                "the experiment's wallet is down by what the five calls cost: draws and grant returned")))
+        (end-run! room job)))))
+
+;; ---------------------------------------------------------------------------
+;; D4: a cell's grant is sized to its work
+
+(deftest d4-a-cells-grant-is-derived-from-its-work-unless-a-budget-is-named
+  (let [llm (fn [program policy]
+              (roster/agent (roster/make-agent (roster/make-roster {:id :law-omp-d4})
+                                               {:id :candidate :tools #{} :sandbox #{}
+                                                :model-policy policy :program program})
+                            :candidate))
+        cheap {:provider provider-key :model model}
+        opus {:provider :anthropic :model "claude-opus-5-5"}
+        e (env :law-omp/d4)]
+    (testing "no budget named: its bound on model calls times one worst-case call"
+      (let [call (funding/worst-case-call "claude-opus-5-5" nil)
+            g (funding/cell-grant (llm {:kind :llm :max-model-steps 40} opus) e)]
+        (is (= {:basis :derived :calls 40 :call-microdollars call :microdollars (* 40 call)} g))
+        (is (> (:microdollars g) funding/floor-microdollars))
+        (is (= (* 128 call) (:microdollars (funding/cell-grant (llm {:kind :llm} opus) e)))
+            "an LLM program that names no step bound has the default, 128")
+        (is (< (funding/worst-case-call "claude-opus-5-5" 1000) call)
+            "a lower output limit is a lower worst case")
+        (is (= (* 40 (funding/worst-case-call "claude-opus-5-5" 1000))
+               (:microdollars (funding/cell-grant (llm {:kind :llm :max-model-steps 40 :max-output-tokens 1000} opus) e))))))
+    (testing "at least the floor, $2"
+      (let [g (funding/cell-grant (llm {:kind :llm :max-model-steps 3} cheap) e)]
+        (is (= :derived (:basis g)))
+        (is (< (* (:calls g) (:call-microdollars g)) funding/floor-microdollars))
+        (is (= 2000000M funding/floor-microdollars (:microdollars g)))))
+    (testing "a named budget is the grant: the program's, the environment's, the least of both"
+      (is (= {:microdollars 50000M :basis :explicit}
+             (funding/cell-grant (llm {:kind :llm :max-model-steps 40 :budget-dollars 0.05} opus) e)))
+      (let [limited (environment/make-environment
+                     {:id :law-omp/d4-limited :task {:q 1} :verifier {:id :law-omp/completion :version 1}
+                      :limits {:timeout-ms 60000 :cancel-timeout-ms 5000 :budget-dollars 0.02}
+                      :world {:isolation :ctx :settlement :discard}})]
+        (is (= {:microdollars 20000M :basis :explicit}
+               (funding/cell-grant (llm {:kind :llm :budget-dollars 0.05} opus) limited)))
+        (is (= {:microdollars 20000M :basis :explicit}
+               (funding/cell-grant (llm {:kind :llm} opus) limited)))))
+    (testing "a candidate that calls no model that costs is granted nothing"
+      (is (nil? (funding/cell-grant (llm {:kind :echo} nil) e))))
+    (testing "the total is known before anything starts"
+      (let [candidates (roster/make-agent (roster/make-roster {:id :law-omp-d4-team})
+                                          {:id :candidate :tools #{} :sandbox #{}
+                                           :model-policy cheap :program {:kind :llm :max-model-steps 3}})
+            definition (experiment/make-experiment
+                        {:id :law-omp/d4-experiment
+                         :dataset (experiment/make-dataset {:id :law-omp/d4-data
+                                                            :environments [(env :law-omp/d4-a) (env :law-omp/d4-b)]})
+                         :candidates [(roster/agent candidates :candidate)] :repetitions 3})
+            plan (runner/funding-plan candidates definition {:overdraft-dollars 0.5})]
+        (is (= {:total-dollars 15.0 :grants-dollars 12.0 :overdraft-dollars 3.0 :judge-dollars 0.0 :cells 6
+                :cell-grants [{:dollars 2.0 :basis :derived :overdraft-dollars 0.5 :cells 6}]}
+               (funding/summary plan)))
+        (is (= ::funding/over-total
+               (refusal #(runner/funding-plan candidates definition {:overdraft-dollars 0.5 :max-total-dollars 14.99}))))))))
+
+;; ---------------------------------------------------------------------------
+;; D7: a Run's statement is read from the ledger, and so is an Attempt's spend
+
+(defn- broken [_] (throw (IllegalStateException. "the connection broke")))
+(defn- refused-400 [_]
+  {:status 400 :body (ByteArrayInputStream. (.getBytes "{\"error\":{\"message\":\"bad request\"}}" "UTF-8"))})
+
+(deftest d7-a-runs-statement-lists-each-call-with-what-it-reserved-settled-released-and-forfeited
+  (with-ledger-room :law-omp-statement
+    (fn [room]
+      (let [bound (call-bound room)
+            grant (* 3 bound)
+            run-id (start-run! room nil grant governed)]
+        (is (= :answered (call! room run-id)))
+        (reset! transport broken)
+        (is (not= :answered (call! room run-id)))
+        (reset! transport refused-400)
+        (is (not= :answered (call! room run-id)))
+        (let [s (statement/statement room run-id)
+              calls (:calls s)]
+          (is (= grant (:granted s)))
+          (is (nil? (:overdraft s)))
+          (is (= [1 2 3] (map :ordinal calls)))
+          (is (= [:settle :forfeit :release] (map :outcome calls)))
+          (is (= [model model model] (map :model calls)))
+          (is (= [:billed :billed :billed] (map :basis calls)))
+          (is (= [{:input 100 :output 50} nil nil] (map :tokens calls)))
+          (is (= [[bound call-cost (- bound call-cost) 0M]
+                  [bound 0M 0M bound]
+                  [bound 0M bound 0M]]
+                 (map (juxt :reserved :settled :released :forfeited) calls)))
+          (is (every? #(= (:reserved %) (+ (:settled %) (:released %) (:forfeited %))) calls)
+              "every reservation is accounted for")
+          (is (= {:calls 3 :reserved (* 3 bound) :settled call-cost :released (- (* 2 bound) call-cost)
+                  :forfeited bound :outstanding 0M :direct 0M :charged (+ call-cost bound)
+                  :tokens {:input 100 :output 50}}
+                 (:totals s)))
+          (is (= (- grant call-cost bound) (:left s) (left room run-id))))
+        (end-run! room run-id)
+        (let [s (statement/statement room run-id)]
+          (is (= (- grant call-cost bound) (:returned s)) "what was left returned where the grant came from")
+          (is (= 0M (:left s))))
+        (testing "a Run without a wallet has no statement"
+          (is (nil? (statement/statement room (random-uuid)))))))))
+
+(deftest d7-a-statement-shows-an-overdrafts-limit-and-draws-and-the-runs-under-a-run
+  (with-ledger-room :law-omp-statement-tree
+    (fn [room]
+      (let [bound (call-bound room)
+            job (start-run! room nil 500000M governed)
+            grant (+ bound 100M)
+            cell (start-run! room job grant {:draw-from [(resource/run-wallet-id job)] :overdraft 250M
+                                             ::child? true})]
+        (is (= :answered (call! room cell)))
+        (is (= :answered (call! room cell)))
+        (let [s (statement/statement room cell)]
+          (is (= grant (:granted s)) "a draw is not the grant")
+          (is (= {:limit 250M :drawn 100M :draws [{:from (resource/run-wallet-id job) :microdollars 100M}]}
+                 (:overdraft s))
+              "each draw names where it came from and how much"))
+        (end-run! room cell)
+        (let [tree (statement/subtree room job)]
+          (is (= 500000M (:granted tree)))
+          (is (= 0 (get-in tree [:totals :calls])) "the job made no call itself")
+          (is (= [{:run cell :calls 2 :charged (* 2 call-cost)}]
+                 (map (fn [c] {:run (:run c) :calls (get-in c [:totals :calls]) :charged (:charged c)})
+                      (:children tree))))
+          (is (= (* 2 call-cost) (:subtree-charged tree))))
+        (end-run! room job)))))
+
+(defn- attempts-of [room]
+  (room-store/-list-attempts (:store room) (room-store/conversation-id room) {}))
+
+(defn- caused-by [^Throwable t type]
+  (boolean (some #(= type (:type (ex-data %))) (take-while some? (iterate ex-cause t)))))
+
+(deftest d7-an-attempts-spend-is-what-the-ledger-charged
+  (with-ledger-room :law-omp-spend
+    (fn [room]
+      (funding/provision! room 200000M)
+      (testing "the receipt's spend is the Run's statement"
+        (let [r (evaluate! room (team (looping 2 nil)) (env :law-omp/spend) {:grant {resource/microdollars 100000M}})
+              receipt (:attempt-receipt r)
+              spent (get-in receipt [:attempt/metrics :spend])
+              s (statement/statement room (:attempt/run-id receipt))]
+          (is (= 2 (count @entered)))
+          (is (= (* 2 call-cost) (get-in s [:totals :charged])))
+          (is (== (get-in s [:totals :charged]) (:microdollars spent)))
+          (is (= (statement/plain (select-keys (:totals s) [:calls :reserved :settled :released :forfeited :direct]))
+                 (:ledger spent)))
+          (is (= {:input 200 :output 100} (get-in s [:totals :tokens])
+                 (select-keys (:tokens spent) [:input :output]))
+              "the tokens the Run reported are the tokens the ledger's calls settled")))
+      (testing "a forfeited reservation is part of the cost though no usage reports it"
+        (reset! entered [])
+        (reset! transport broken)
+        (let [r (evaluate! room (team (looping 1 nil)) (env :law-omp/spend-forfeit) {:grant {resource/microdollars 100000M}})
+              spent (get-in r [:attempt-receipt :attempt/metrics :spend])]
+          (is (= 1 (count @entered)))
+          (is (== (first @entered) (:microdollars spent)) "the whole reservation")
+          (is (== (first @entered) (get-in spent [:ledger :forfeited])))))
+      (testing "usage a Run reports that cost more than its wallet was charged is a fault: no Attempt"
+        (reset! transport (fn [_] (answered)))
+        (let [before (count (attempts-of room))
+              ;; an observer that reports provider usage no ledger entry paid
+              unpaid (evaluation/make-evaluator
+                      {:id :law-omp/completion :version 1
+                       :observe (fn [{:keys [default]}]
+                                  (assoc default :spend (spend/of-usage model {:input-tokens 100000 :output-tokens 0})))
+                       :verify (fn [_ _] {:checks {:completed? true} :reward 1.0})})
+              error (try (spindel/with-world (:ctx room)
+                           (spindel/value (evaluation/evaluate room (team (looping 1 nil)) :candidate
+                                                               (env :law-omp/spend-mismatch) unpaid
+                                                               {:grant {resource/microdollars 100000M}})))
+                         nil
+                         (catch Throwable t t))]
+          (is (some? error))
+          (is (caused-by error ::evaluation/spend-mismatch))
+          (is (= before (count (attempts-of room))) "nothing was certified"))))))
+
+(deftest d7-a-resumed-experiment-does-not-charge-a-settled-cell-again
+  (with-ledger-room :law-omp-resume
+    (fn [room]
+      (let [candidates (team (looping 2 {:budget-dollars 0.05}))
+            definition (experiment/make-experiment
+                        {:id :law-omp/resume
+                         :dataset (experiment/make-dataset
+                                   {:id :law-omp/resume-data
+                                    :environments [(env :law-omp/resume-a) (env :law-omp/resume-b)]})
+                         :candidates [(roster/agent candidates :candidate)]})
+            run! #(runner/run-funded room {:capabilities {:evaluator scorer} :team candidates
+                                           :experiment definition :benchmark :law-omp :resume? true
+                                           :funding (runner/funding-plan candidates definition {})})
+            spends (fn [result] (set (map #(get-in % [:attempt/receipt :attempt/metrics :spend]) (:attempts result))))
+            first-run (run!)
+            balance (usd room)
+            again (run!)]
+        (is (= 4 (count @entered)))
+        (is (= (- 100000M (* 4 call-cost)) balance))
+        (testing "the second run keeps both cells: no call, no charge, the same spend"
+          (is (every? :resumed? (:results again)))
+          (is (= 4 (count @entered)) "nothing reached the transport again")
+          (is (= balance (usd room)) "nothing was authorized or consumed again")
+          (is (= (spends first-run) (spends again)))
+          (is (= #{(* 2 (long call-cost))} (set (map :microdollars (spends again))))))))))

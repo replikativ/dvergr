@@ -250,6 +250,7 @@
                             (throw (IOException. "Draw committed; acknowledgement lost")))
                           r))
                       (-funding-chain [_ w] (store/-funding-chain st w))
+                      (-funding-limit [_ w unit] (store/-funding-limit st w unit))
                       store/PWalletSeal
                       (-seal-wallet! [_ spec] (store/-seal-wallet! st spec))
                       (-wallet-seal [_ w] (store/-wallet-seal st w))
@@ -486,9 +487,12 @@
         (is (not (contains? (resource/model-scope room run-id) :draw-from)))
         (in-run room run-id
                 (fn []
-                  (is (= ::dispatch/dispatch-accounting-failed
+                  ;; it was `::dispatch/dispatch-accounting-failed`: a grant
+                  ;; is a hard ceiling with or without a chain, and the
+                  ;; refusal now says so (a budget verdict, not a fault)
+                  (is (= ::dispatch/insufficient-funds
                          (:type (refusal #(dispatch! 4000M 1M (fn [_] {:status 200})))))
-                      "a reservation the wallet cannot cover is refused as before")
+                      "a reservation the wallet cannot cover is refused before egress")
                   (dispatch! 2000M 500M (fn [_] {:status 200}))))
         (is (= 10000M (md room pool)) "nothing was drawn")
         (is (= 2500M (md room run-id)))))))

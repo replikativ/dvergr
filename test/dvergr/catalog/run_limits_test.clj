@@ -4,7 +4,9 @@
    model-step bound and the interpreter version that names it, and how an
    Attempt stopped by a limit is scored and certified (doc/room-workflows.md,
    doc/evaluation-model.md)."
-  (:require [dvergr.agent.experiment.runner :as runner]
+  (:require [dvergr.agent.experiment.funding :as funding]
+            [dvergr.test-support :as ts]
+            [dvergr.agent.experiment.runner :as runner]
             [dvergr.agent.environment :as environment]
             [dvergr.agent.evaluation :as evaluation]
             [dvergr.agent.experiment :as experiment]
@@ -201,14 +203,16 @@
     (paths/set-home! (home-dir))
     (sdb/reset-conn!)
     (let [id (keyword "run-limits" (str "eval-" (random-uuid)))
-          room (d/make-room {:id id :ctx (rctx/world) :store (if store (store id) (memory/make))})]
+          ;; a store with a ledger: a candidate that calls models runs on a grant
+          room (d/make-room {:id id :ctx (rctx/world) :store (if store (store id) (ts/ledger-store id))})]
       (try
         (when setup (setup room))
         (with-redefs [providers/ensure-initialized! (constantly nil)
                       chat-agent/messages->api-format (fn [messages _ _] messages)
                       model-chat/chat model]
           (spindel/with-world (:ctx room)
-            (spindel/value (evaluation/evaluate room team :candidate env evaluator (or opts {})))))
+            (spindel/value (evaluation/evaluate room team :candidate env evaluator
+                                                (ts/granted room team :candidate env (or opts {}))))))
         (finally
           (d/close-room! room)
           (sdb/reset-conn!)
@@ -364,11 +368,13 @@
               :repetitions 1})
         prev (paths/home)
         room (do (paths/set-home! (home-dir)) (sdb/reset-conn!)
-                 (d/make-room {:id :run-limits/protocol-versions :ctx (rctx/world) :store (memory/make)}))
+                 (d/make-room {:id :run-limits/protocol-versions :ctx (rctx/world)
+                               :store (ts/ledger-store :run-limits/protocol-versions)}))
         run-exp #(with-redefs [providers/ensure-initialized! (constantly nil)]
                    (spindel/with-world (:ctx room)
                      @(experiment/run room team exp {(evaluation/evaluator-ref evaluator) evaluator}
-                                      {:protocols {(evaluation/protocol-ref p) p} :resume? true})))]
+                                      {:protocols {(evaluation/protocol-ref p) p} :resume? true
+                                       :funding (funding/plan team exp {})})))]
     (try
       (let [v12 (with-redefs [program/interpreter-version 12] (run-exp))
             v14 (run-exp)
@@ -401,7 +407,8 @@
     (with-redefs [providers/ensure-initialized! (constantly nil)]
       (spindel/with-world (:ctx room)
         @(experiment/run room team exp {(evaluation/evaluator-ref protocol-evaluator) protocol-evaluator}
-                         {:protocols {(evaluation/protocol-ref p) p} :resume? true})))))
+                         {:protocols {(evaluation/protocol-ref p) p} :resume? true
+                          :funding (funding/plan team exp {})})))))
 
 (deftest a-protocol-s-candidate-stops-at-its-step-bound
   (let [seen (atom nil)
@@ -426,7 +433,8 @@
     (testing "under :on-limit :fault it is a fault, and a resume runs its cell again"
       (let [prev (paths/home)
             room (do (paths/set-home! (home-dir)) (sdb/reset-conn!)
-                     (d/make-room {:id :run-limits/protocol-stop :ctx (rctx/world) :store (memory/make)}))]
+                     (d/make-room {:id :run-limits/protocol-stop :ctx (rctx/world)
+                                   :store (ts/ledger-store :run-limits/protocol-stop)}))]
         (try
           (let [first-run (protocol-experiment! room team p {:timeout-ms 60000 :on-limit :fault})
                 again (protocol-experiment! room team p {:timeout-ms 60000 :on-limit :fault})]
@@ -568,7 +576,14 @@
         m (:attempt/metrics r)]
     (is (= :budget (:stopped-by m)) (pr-str (:failure m)))
     (is (= 1 @candidate-calls) "the summary spent what was left: the candidate was not called again")
-    (is (= (+ 4250 7000) (get-in m [:spend :microdollars])) "the candidate's call and the summary, billed once")
+    ;; It was `(= (+ 4250 7000) (:microdollars spend))`: an Attempt's spend
+    ;; is now what the ledger charged its wallet, here the whole $0.01 grant
+    ;; (this test's model is a double that reserves nothing: the summary is
+    ;; charged after it returned, capped at what the wallet held); what the
+    ;; usage cost beyond it stays unpaid.
+    (is (= 10000 (get-in m [:spend :microdollars])) "what its wallet was charged: its whole grant")
+    (is (= (+ 4250 7000) (+ (get-in m [:spend :microdollars]) (get-in m [:spend :unpaid-microdollars])))
+        "the candidate's call and the summary, billed once")
     (is (= {"claude-haiku-4-5" 4250 (:id summarizer) 7000}
            (update-vals (get-in m [:spend :by-model]) :microdollars))
         "each under its own model")

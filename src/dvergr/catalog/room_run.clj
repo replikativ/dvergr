@@ -49,7 +49,11 @@
    [nil "--candidates NAMES" "Comma-separated program candidates of the bundle (workflow.edn :candidates)"
     :parse-fn #(str/split % #",")]
    [nil "--repetitions N" "Attempts per model" :default 1 :parse-fn #(Integer/parseInt %)]
-   [nil "--budget-dollars USD" "Budget per attempt (over workflow.edn's :budget-dollars, default 0.50)"
+   [nil "--budget-dollars USD" "Budget per attempt, its grant (over workflow.edn's :budget-dollars; default: sized to the work, at least 2.00)"
+    :parse-fn #(Double/parseDouble %) :validate [#(and (pos? %) (Double/isFinite %)) "Must be positive"]]
+   [nil "--overdraft-dollars USD" "What each attempt may draw beyond its grant from the experiment's wallet (default: nothing)"
+    :parse-fn #(Double/parseDouble %) :validate [#(and (pos? %) (Double/isFinite %)) "Must be positive"]]
+   [nil "--max-total-dollars USD" "Do not start when the experiment may cost more than this (its grants, overdrafts and judge)"
     :parse-fn #(Double/parseDouble %) :validate [#(and (pos? %) (Double/isFinite %)) "Must be positive"]]
    [nil "--timeout-ms MS" "Per attempt" :parse-fn #(Integer/parseInt %)]
    [nil "--max-model-steps N" "Model steps per attempt (1-256; over workflow.edn's :max-model-steps, default 128)"
@@ -155,8 +159,10 @@
    once more when cells faulted (`:fault-retries`, default 1), and the report
    from `experiment_report`. `:candidates` names the bundle's program
    candidates to run beside `:models` (alone when there are no models).
-   `:parallelism`, `:params` and `:prompt` go to
-   `catalog_benchmark`; `:judge-fn` and `:tier` cannot cross an op and are
+   `:parallelism`, `:params`, `:prompt`, `:overdraft-dollars` and
+   `:max-total-dollars` go to `catalog_benchmark`; `:on-funding`, a fn, gets
+   what the experiment may cost at most (the job's `:funding`) before its
+   cells start; `:judge-fn` and `:tier` cannot cross an op and are
    refused. With `:check?`, only `catalog_calibrate`. `:on-progress`, a fn,
    gets the job's progress whenever it changes. `:fake-models? true` enables
    the fake models on the home once it holds it
@@ -165,7 +171,8 @@
    :report (Markdown)}`. The failed-cell count is nil if the job ended without
    a cell result or its in-process summary expired. With `:check?`, returns `{:home :room :calibration}`."
   [{:keys [name files] :as b} {:keys [home models candidates repetitions budget-dollars timeout-ms max-model-steps cases check?
-                                      fault-retries parallelism params prompt on-progress fake-models?]
+                                      fault-retries parallelism params prompt on-progress fake-models?
+                                      overdraft-dollars max-total-dollars on-funding]
                                :or {fault-retries 1} :as opts}]
   (when-not (re-matches #"[a-z0-9][a-z0-9-]*" (str name))
     (throw (ex-info (str "A bundle's name (its directory's) is lowercase letters, digits and dashes: " name)
@@ -195,6 +202,8 @@
                             :repetitions (or repetitions 1)}
                      (seq candidates) (assoc :candidates (vec candidates))
                      budget-dollars (assoc :budget-dollars (double budget-dollars))
+                     overdraft-dollars (assoc :overdraft-dollars (double overdraft-dollars))
+                     max-total-dollars (assoc :max-total-dollars (double max-total-dollars))
                      timeout-ms (assoc :timeout-ms timeout-ms)
                      max-model-steps (assoc :max-model-steps max-model-steps)
                      (number? cases) (assoc :cases cases)
@@ -210,6 +219,8 @@
               [done exp-id report]
               (loop [n 0]
                 (let [{exp-id :experiment :as job} (ops/invoke daemon principal/local-principal :catalog/benchmark args)
+                      ;; what it may cost at most, known before any cell starts
+                      _ (when (and on-funding (zero? n)) (on-funding (:funding job)))
                       _ (try (verify! b (:bundle job))
                              (catch Throwable t
                                (ops/invoke daemon principal/local-principal :job/cancel {:job (:id job)})
@@ -278,7 +289,15 @@
                                                                 " cells done"
                                                                 (when (pos? (or faults 0)) (str ", " faults " faulted"))
                                                                 " (" phase ")")))}
+                            true (assoc :on-funding
+                                        (fn [{:keys [total-dollars grants-dollars overdraft-dollars judge-dollars cells]}]
+                                          (println (format "Funding: at most $%.2f (%d cells: grants $%.2f, overdraft $%.2f, judge $%.2f)"
+                                                           (double (or total-dollars 0)) (long (or cells 0))
+                                                           (double (or grants-dollars 0)) (double (or overdraft-dollars 0))
+                                                           (double (or judge-dollars 0))))))
                             (:budget-dollars options) (assoc :budget-dollars (:budget-dollars options))
+                            (:overdraft-dollars options) (assoc :overdraft-dollars (:overdraft-dollars options))
+                            (:max-total-dollars options) (assoc :max-total-dollars (:max-total-dollars options))
                             (:timeout-ms options) (assoc :timeout-ms (:timeout-ms options))
                             (:max-model-steps options) (assoc :max-model-steps (:max-model-steps options))
                             (:cases options) (assoc :cases (:cases options))))]

@@ -1,5 +1,6 @@
 (ns dvergr.agent.checkpoint-prediction-test
-  (:require [clojure.string :as str]
+  (:require [dvergr.agent.experiment.funding :as funding]
+            [clojure.string :as str]
             [clojure.test :refer [deftest is]]
             [datahike.api :as db]
             [dvergr.agent.checkpoint-admission-test :as fixture]
@@ -59,6 +60,8 @@
                      :candidates [(roster/agent team :candidate)] :repetitions 1})]
     {:team team :definition definition
      :options {:world-setups {(evaluation/world-setup-ref capability) capability}
+               ;; the LLM candidate runs on a grant
+               :funding (funding/plan team definition {})
                :resume? true :complete-only? true}}))
 
 (deftest explicit-host-workspace-override-refuses-before-checkpoint-allocation

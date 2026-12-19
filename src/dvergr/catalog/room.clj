@@ -735,6 +735,10 @@
                      [(environment b setup ev opts)])
      :team team
      :models (into (mapv #(:agent/model-policy (roster/agent team %)) ids) granted)
+     ;; the model calls the evaluator makes for one cell, for the
+     ;; experiment's funding (`dvergr.agent.experiment.funding/plan`)
+     :judge (when-let [{:keys [model max-requests]} (get-in b [:definition :judge])]
+              {:model model :requests (or max-requests 20) :max-output-tokens 200})
      :dataset {:id (keyword "room-workflow" (:name b))
                :metadata (cond-> {:bundle (str (:id b))}
                            (seq (:cases b)) (assoc :cases case-ids))}}))

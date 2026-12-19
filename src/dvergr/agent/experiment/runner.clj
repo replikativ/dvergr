@@ -42,7 +42,9 @@
             [dvergr.agent.evaluation :as evaluation]
             [dvergr.agent.environment :as environment]
             [dvergr.agent.experiment :as experiment]
+            [dvergr.agent.experiment.funding :as funding]
             [dvergr.agent.experiment.preflight :as preflight]
+            [dvergr.jobs :as jobs]
             [dvergr.agent.roster :as roster]
             [dvergr.model.api.claude-code :as cc]
             [dvergr.model.registry :as registry]
@@ -301,12 +303,18 @@
                         {:type ::world-setup-reference-mismatch}))))
     setups))
 
+(declare funding-plan)
+
 (defn run-in
   "The experiment `experiment` (an ExperimentDef) of `team` in `room`, as a
    task: every cell an evaluation in a fork of `room`, certified into its
    store, resumable; `:parent-run` makes every cell's Run its child. With
    `:world-parent`, the cells fork that room instead while `room` keeps the
    records (a benchmark set's fixture room, reported in the caller's room).
+   The cells run on grants (`:funding`, a `funding-plan`; without the key
+   the plan derived from the candidates, `:funding nil` for none): from
+   `:parent-run`'s wallet, which this makes the experiment's (`run-funded`
+   starts such a job), else split from the Room's root.
    Called on the host it is a root task of the world of the room the cells
    fork (`:world-parent`, else `room`), whose Runs' results it awaits; called
    in a body it is the body's child. `capabilities` is
@@ -320,7 +328,7 @@
    certified from the store (`report`, `progress`), not from the task's
    outcome; running again resumes from it."
   [room {:keys [capabilities team experiment parallelism benchmark parent-run
-                world-parent admit resume?]
+                world-parent admit resume? funding]
          :or {parallelism 1 resume? true} :as options}]
   (let [{:keys [protocol evaluator]} capabilities
         world-setups (world-setups! capabilities)
@@ -342,7 +350,37 @@
                :parent-run parent-run
                :world-parent world-parent
                :admit admit}
+              ;; the cells' grants: the caller's plan, else the derived one
+              (when-let [funding (if (contains? options :funding)
+                                   funding
+                                   (funding-plan team experiment options))]
+                {:funding funding})
               (select-keys options authority/host-option-keys))))))
+
+(defn funding-plan
+  "What `experiment` over `team` may cost at most and what each cell is
+   granted (`dvergr.agent.experiment.funding/plan`), from a caller's options:
+   `:overdraft-dollars` (per cell), `:max-total-dollars`, `:judge`."
+  [team experiment options]
+  (funding/plan team experiment (select-keys options [:overdraft-dollars :max-total-dollars :judge])))
+
+(defn run-funded
+  "HOST: `run-in` as a job Run of `room` that is the experiment's wallet
+   (`:funding`, a `funding-plan`): every cell its child, granted from it; the
+   wallet closes when the job ends. Blocks until the job settled; the
+   experiment's result, or throws what failed it."
+  [room options]
+  (let [settled (promise)
+        job (jobs/start! room {:kind :experiment}
+                         (fn [id] (run-in room (assoc options :parent-run id)))
+                         :before-finish (fn [id _ _] (funding/close! room id))
+                         :settled (fn [status value] (deliver settled [status value])))
+        [status value] @settled]
+    (cond
+      (= :completed status) value
+      (instance? Throwable value) (throw value)
+      :else (throw (ex-info "The experiment's job did not complete"
+                            {:type ::job-not-completed :status status :job (:id job)})))))
 
 ;; ---------------------------------------------------------------------------
 ;; A home of its own: an experiment's directory is a dvergr home
@@ -632,18 +670,27 @@
         ;; the cells made with other inputs when this call started (its
         ;; first run, the pilot's when there is one): they run again
         stale-cells (atom nil)
+        ;; what the experiment may cost at most, known before anything
+        ;; starts; above `:max-total-dollars` nothing does
+        funding (funding-plan team experiment-def opts)
+        _ (log/info :experiment/funding "What the experiment may cost at most" (assoc (funding/summary funding) :room slug))
+        _ (when-let [f (:on-funding opts)] (f (funding/summary funding)))
         run-once (fn run-once
                    ([] (run-once admit))
                    ([admit]
                    ;; Wait outside the Runs: inside one, the wait would count
                    ;; against the evaluation's own timeout.
                     (when uses-cc? (cc/await-usage-window! {:threshold usage-pause-threshold}))
-                    (let [spin (run-in room {:capabilities capabilities :team team :admit admit
-                                             :experiment experiment-def :parallelism parallelism
-                                             :benchmark benchmark})]
-                      (let [r (spindel/value spin)]
-                        (compare-and-set! stale-cells nil (:stale-cells r 0))
-                        r))))]
+                    (let [options {:capabilities capabilities :team team :admit admit
+                                   :experiment experiment-def :parallelism parallelism
+                                   :benchmark benchmark}
+                          ;; cells that are granted money run under a job
+                          ;; Run, the experiment's wallet
+                          r (if (pos? (:total funding))
+                              (run-funded room (assoc options :funding funding))
+                              (spindel/value (run-in room options)))]
+                      (compare-and-set! stale-cells nil (:stale-cells r 0))
+                      r)))]
     (let [estimate (when-let [pf (:preflight opts)]
                      (run-preflight! {:preflight pf :experiment experiment-def :team team :metered metered
                                       :parallelism parallelism :admit admit :run-once run-once}))]
@@ -653,6 +700,7 @@
         (do (record-calibration! metered started-ms (:attempts (meta estimate)))
             {:dir dir :room slug :experiment-room room-id :experiment experiment-def
              :stale-cells (or @stale-cells 0)
+             :funding (funding/summary funding)
              :preflight estimate :stopped :over-budget})
         (let [result (loop [n 0]
                        (let [r (run-once)]
@@ -682,6 +730,9 @@
            :receipts (mapv (fn [a] (assoc (:attempt/receipt a) :attempt/id (:attempt/id a)))
                            (keep :attempt (:results result)))
            :refused (:refused result)
+           ;; what it could cost at most: the cells' grants, overdrafts and
+           ;; the judge's line
+           :funding (funding/summary funding)
            :preflight estimate
            ;; a fresh process has no reading before its first call: then
            ;; the first one taken during the run

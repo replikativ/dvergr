@@ -1293,10 +1293,14 @@
                                                #'vision/*call*
                                                {:opts (model-grant/call-opts grant model)
                                                 :before #(model-grant/provider-call! grant)
-                                                :failed (fn [e]
-                                                          (model-grant/usage-unknown! grant)
-                                                          (when-not ((:cancel? grant))
-                                                            (model-grant/fault! grant (ex-message e))))}}
+                                                :failed (fn [e budget-refused?]
+                                                          (cond
+                                                            ;; refused before it started: nothing was used
+                                                            budget-refused? (model-grant/budget-refused! grant)
+                                                            :else
+                                                            (do (model-grant/usage-unknown! grant)
+                                                                (when-not ((:cancel? grant))
+                                                                  (model-grant/fault! grant (ex-message e))))))}}
                                  (f opts))))))))
         extract (fn [path]
                   (charged #(media-doc/extract-text

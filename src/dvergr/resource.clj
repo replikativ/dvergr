@@ -320,6 +320,15 @@
     (when (satisfies? store/PFundingChain st)
       (store/-funding-chain st wallet))))
 
+(defn wallet-draw-limit
+  "The limit on what wallet uuid `wallet` may draw from its funding chain in
+   all (`allocate-run!` `:overdraft`) and what it drew so far, in
+   microdollars: `{:limit n :drawn n}`, or nil when it has none."
+  [room wallet]
+  (let [st (evidence/store-of room)]
+    (when (satisfies? store/PFundingChain st)
+      (store/-funding-limit st wallet microdollars))))
+
 (defn- policy-mark
   "The durable marker that Run `run-id`'s allocation opted into dispatch
    policy `k` (`:money-governed?`, `:list-price?`)."
@@ -336,9 +345,11 @@
    from a balance."
   [room run-id]
   (let [st (resource-store! room)
-        chain (wallet-funding-chain room (run-wallet-id run-id))]
+        chain (wallet-funding-chain room (run-wallet-id run-id))
+        limit (when chain (:limit (wallet-draw-limit room (run-wallet-id run-id))))]
     (cond-> (into {} (map (fn [k] [k (store/-marked? st (policy-mark run-id k))])) dispatch-policy-keys)
-      chain (assoc :draw-from chain))))
+      chain (assoc :draw-from chain)
+      limit (assoc :overdraft limit))))
 
 (defn- effective-dispatch-policy
   "The policy a new allocation records: what `opts` ask for, and what its
@@ -346,9 +357,13 @@
    (a governed parent's money stays governed in its child; a child granted
    none, a single-use CLI Run, spends no money). Throws on a policy that
    cannot hold."
-  [room parent-run resources {:keys [money-governed? list-price? draw-from] :as opts}]
-  (when-let [unknown (seq (remove (conj (set dispatch-policy-keys) :draw-from) (keys opts)))]
+  [room parent-run resources {:keys [money-governed? list-price? draw-from overdraft] :as opts}]
+  (when-let [unknown (seq (remove (conj (set dispatch-policy-keys) :draw-from :overdraft) (keys opts)))]
     (throw (ex-info "Unknown Run allocation option" {:type ::invalid-dispatch-policy :options unknown})))
+  (when (and (some? overdraft)
+             (not (and (some? draw-from) (number? overdraft) (pos? overdraft))))
+    (throw (ex-info "An overdraft is a positive microdollar limit on a funding chain"
+                    {:type ::invalid-dispatch-policy :overdraft overdraft :draw-from draw-from})))
   (let [inherited (when (and parent-run (or (contains? resources microdollars) (some? draw-from)))
                     (run-dispatch-policy room parent-run))
         policy {:money-governed? (boolean (or money-governed? (:money-governed? inherited)))
@@ -433,6 +448,13 @@
                        `:money-governed?`; `resources` may then hold no
                        microdollars (zero amounts are dropped), and with
                        nothing left the wallet opens empty.
+     :overdraft        with `:draw-from`: the most the wallet may draw from
+                       its chain in all, in microdollars, written with the
+                       wallet and never changed. A reservation whose
+                       shortfall would take the draws past it is refused
+                       before egress (`top-up!`). Without it a chain has no
+                       limit of its own; without a chain a wallet never
+                       holds more than its grant.
    The policy is recorded durably before the allocation commits (markers in
    the ledger, `run-dispatch-policy`; the chain is written with the wallet),
    and a child of a Run that opted in inherits it (not the chain). A replay
@@ -442,7 +464,7 @@
    control room (`dvergr.room.evidence`), a fork's Runs included."
   ([room run-id parent-run resources]
    (allocate-run! room run-id parent-run resources nil))
-  ([room run-id parent-run resources {:keys [draw-from] :as opts}]
+  ([room run-id parent-run resources {:keys [draw-from overdraft] :as opts}]
    (when (or (seq resources) (some? draw-from))
      (let [resources (if (some? draw-from) (into {} (remove (comp zero? val)) resources) resources)
            resource-store (resource-store! room)
@@ -477,7 +499,13 @@
            (when (and chain (not= chain (:draw-from recorded)))
              (throw (ex-info "The Run was allocated without this funding chain"
                              {:type ::dispatch-policy-conflict :run/id run-id
-                              :requested chain :recorded recorded}))))
+                              :requested chain :recorded recorded})))
+           (when (and chain (not (or (and (nil? overdraft) (nil? (:overdraft recorded)))
+                                     (and overdraft (:overdraft recorded)
+                                          (zero? (compare (bigdec overdraft) (:overdraft recorded)))))))
+             (throw (ex-info "The Run was allocated with another overdraft"
+                             {:type ::dispatch-policy-conflict :run/id run-id
+                              :requested overdraft :recorded recorded}))))
          ;; recorded before the allocation commits, so no committed
          ;; allocation of an opted-in Run is ever read without its policy
          (doseq [k dispatch-policy-keys :when (k policy)]
@@ -489,7 +517,8 @@
                                             :name (str "Run " run-id)
                                             ;; it refunds where its grant came from
                                             :refund-to parent-wallet}
-                                     chain (assoc :draw-from chain))
+                                     chain (assoc :draw-from chain)
+                                     (and chain overdraft) (assoc :draw-limit (bigdec overdraft)))
                        allocate! (if (seq resources)
                                    #(store/-allocate-resource-wallet! resource-store wallet-spec transfer)
                                    ;; nothing granted: the wallet opens empty
@@ -967,6 +996,8 @@
 
 (declare top-up!)
 
+(def ^:private overdraft-lock (Object.))
+
 (defn- draw-from!
   "Draw `amount` microdollars from `source` into `wallet`, whole: the draws
    made (`[{:id :source :destination :amount}]`), or nil when `source` does
@@ -995,14 +1026,26 @@
    grant marked as a draw (the wallet's seal returns it), under an id
    derived from `draw-key` (a dispatch's id and attempt): a replay draws
    once. Returns the draws made (`[]` when none was needed), or nil when no
-   wallet of the chain covers the shortfall. It takes no lock: its caller
-   serializes the reservations it tops up for (`dispatch/reserve-dispatch!`
-   holds the wallet's lock); a parent's top-up for its child is not
-   serialized with the parent's own reservations, so either may find the
-   other took the money and is refused (the child then tries its next
-   source)."
+   wallet of the chain covers the shortfall, or the draw would take the
+   wallet past its overdraft (`wallet-draw-limit`). A wallet without an
+   overdraft takes no lock here: its caller serializes the reservations it
+   tops up for (`dispatch/reserve-dispatch!` holds the wallet's lock); a
+   parent's top-up for its child is not serialized with the parent's own
+   reservations, so either may find the other took the money and is refused
+   (the child then tries its next source)."
   [room wallet need chain draw-key]
-  (let [shortfall (- (bigdec need) (wallet-left {:room room :wallet wallet}))]
-    (if (pos? shortfall)
-      (some #(draw-from! room % wallet shortfall draw-key) chain)
-      [])))
+  (let [draw! (fn [within?]
+                (let [shortfall (- (bigdec need) (wallet-left {:room room :wallet wallet}))]
+                  (cond
+                    (not (pos? shortfall)) []
+                    (within? shortfall) (some #(draw-from! room % wallet shortfall draw-key) chain))))]
+    (if (wallet-draw-limit room wallet)
+      ;; an overdraft is a permission with a limit: what the wallet ever
+      ;; drew and this draw stay within it. One lock for every limited
+      ;; wallet (taken after a wallet's own, never before one): its own
+      ;; reservations and its children's draws on it are serialized
+      (locking overdraft-lock
+        (draw! (fn [shortfall]
+                 (let [{:keys [limit drawn]} (wallet-draw-limit room wallet)]
+                   (<= (+ drawn shortfall) limit)))))
+      (draw! (constantly true)))))

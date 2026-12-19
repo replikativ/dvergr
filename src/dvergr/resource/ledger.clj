@@ -15,7 +15,31 @@
   [{:db/ident :dvergr.resource-account/purpose
     :db/valueType :db.type/keyword :db/cardinality :db.cardinality/one}
    {:db/ident :dvergr.ledger-marker/id :db/valueType :db.type/uuid
-    :db/cardinality :db.cardinality/one :db/unique :db.unique/value}])
+    :db/cardinality :db.cardinality/one :db/unique :db.unique/value}
+   ;; a settled model dispatch's note (`note-dispatch!`)
+   {:db/ident :dvergr.dispatch/id :db/valueType :db.type/uuid
+    :db/cardinality :db.cardinality/one :db/unique :db.unique/identity}
+   {:db/ident :dvergr.dispatch/payer :db/valueType :db.type/uuid
+    :db/cardinality :db.cardinality/one :db/index true}
+   {:db/ident :dvergr.dispatch/note :db/valueType :db.type/string
+    :db/cardinality :db.cardinality/one}])
+
+(defn dispatch-notes
+  "The notes of the dispatches wallet uuid `payer` paid, from `db`."
+  [db payer]
+  (mapv edn/read-string
+        (d/q '[:find [?n ...] :in $ ?payer
+               :where [?e :dvergr.dispatch/payer ?payer] [?e :dvergr.dispatch/note ?n]]
+             db payer)))
+
+(defn note-dispatch!
+  "Record `note` of dispatch `(:dispatch note)` paid by wallet `(:payer
+   note)` in ledger `conn`, once: the first note of a dispatch stays."
+  [conn {:keys [dispatch payer] :as note}]
+  (when-not (d/q '[:find ?e . :in $ ?id :where [?e :dvergr.dispatch/id ?id]] @conn dispatch)
+    (d/transact conn [{:dvergr.dispatch/id dispatch :dvergr.dispatch/payer payer
+                       :dvergr.dispatch/note (pr-str note)}]))
+  :noted)
 
 (defn ensure-schema! [conn]
   (doseq [attr schema :when (not (d/entity @conn (:db/ident attr)))]
@@ -69,33 +93,70 @@
   (governance/compose! conn ::purpose validate-report!)
   (governance/compose! conn ::seal seal/validate-report!))
 
-(defn- encode-chain [chain] (pr-str (vec chain)))
+(defn- encode-chain
+  "A wallet's funding terms as text: its chain, or with a `limit` on what it
+   may draw `{:chain […] :limit n}`."
+  [chain limit]
+  (pr-str (if limit {:chain (vec chain) :limit (bigdec limit)} (vec chain))))
 
 (defn account-tx-data
   "tx-data of a new wallet with its immutable `:purpose` and, for a
    closable wallet or a reservation, the wallet it refunds to (`:refund-to`,
    a uuid; `dvergr.resource.seal`), and for a closable wallet that draws on
-   demand, its funding chain (`:draw-from`, wallet uuids in order)."
-  [{:keys [id purpose refund-to draw-from] :as spec}]
+   demand, its funding chain (`:draw-from`, wallet uuids in order) and the
+   most it may draw in all (`:draw-limit`, optional)."
+  [{:keys [id purpose refund-to draw-from draw-limit] :as spec}]
   (when-not (contains? purposes purpose)
     (throw (ex-info "Dvergr resource wallet requires an explicit purpose"
                     {:type ::invalid-purpose :id id :purpose purpose})))
   (mapv #(cond-> (assoc % :dvergr.resource-account/purpose purpose)
            refund-to (assoc :dvergr.resource-account/refund-to (kontor/account-ref refund-to))
-           (seq draw-from) (assoc :dvergr.resource-account/draw-from (encode-chain draw-from)))
+           (seq draw-from) (assoc :dvergr.resource-account/draw-from (encode-chain draw-from draw-limit)))
         (kontor/open-account-tx-data spec)))
+
+(defn- funding-terms
+  "The funding terms recorded with wallet uuid `wallet` in `db`: `{:chain
+   [wallet …] :limit n-or-nil}`, or nil."
+  [db wallet]
+  (when-let [terms (some-> (d/q '[:find ?c . :in $ ?id
+                                  :where [?a :kontor.resource-account/id ?id] [?a :dvergr.resource-account/draw-from ?c]]
+                                db wallet)
+                           edn/read-string)]
+    (if (map? terms)
+      {:chain (vec (:chain terms)) :limit (:limit terms)}
+      {:chain (vec terms) :limit nil})))
 
 (defn funding-chain
   "The funding chain recorded with wallet uuid `wallet` in `db` (a vector of
    wallet uuids), or nil."
   [db wallet]
-  (some-> (d/q '[:find ?c . :in $ ?id
-                 :where [?a :kontor.resource-account/id ?id] [?a :dvergr.resource-account/draw-from ?c]]
-               db wallet)
-          edn/read-string
-          vec))
+  (:chain (funding-terms db wallet)))
 
-(defn- assert-purpose! [db {:keys [id purpose draw-from] :as spec}]
+(defn funding-limit
+  "The limit on what wallet uuid `wallet` may draw from its funding chain in
+   all, and what it drew so far, in unit `symbol`: `{:limit n :drawn n}`; nil
+   when it has no chain or its chain no limit. Draws returned at its seal
+   still count: a limit bounds what was ever drawn."
+  [db wallet symbol]
+  (when-let [limit (:limit (funding-terms db wallet))]
+    {:limit limit
+     :drawn (reduce + 0M
+                    (map second
+                         (d/q '[:find ?t ?amount
+                                :in $ ?id ?symbol
+                                :where
+                                [?w :kontor.resource-account/id ?id]
+                                [?t :kontor.resource-transfer/destination ?w]
+                                [?t :dvergr.resource-transfer/draw true]
+                                [?t :kontor.transaction/state :posted]
+                                [?p :kontor.posting/transaction ?t]
+                                [?p :kontor.posting/account ?w]
+                                [?p :kontor.posting/commodity ?c]
+                                [?c :kontor.commodity/symbol ?symbol]
+                                [?p :kontor.posting/amount ?amount]]
+                              db wallet symbol)))}))
+
+(defn- assert-purpose! [db {:keys [id purpose draw-from draw-limit] :as spec}]
   (let [{actual :dvergr.resource-account/purpose refund :dvergr.resource-account/refund-to}
         (d/pull db [:dvergr.resource-account/purpose
                     {:dvergr.resource-account/refund-to [:kontor.resource-account/id]}]
@@ -105,6 +166,13 @@
       (throw (ex-info "Resource wallet funding chain conflicts with its immutable one"
                       {:type ::draw-from-conflict :id id :requested (vec draw-from)
                        :actual (funding-chain db id)})))
+    (when (and (seq draw-from)
+               (not (= (some-> draw-limit bigdec) (:limit (funding-terms db id))))
+               (not (and draw-limit (:limit (funding-terms db id))
+                         (zero? (compare (bigdec draw-limit) (:limit (funding-terms db id)))))))
+      (throw (ex-info "Resource wallet draw limit conflicts with its immutable one"
+                      {:type ::draw-from-conflict :id id :requested draw-limit
+                       :actual (:limit (funding-terms db id))})))
     (when-not (= purpose actual)
       (throw (ex-info "Resource wallet purpose conflicts with its immutable classification"
                       {:type ::purpose-conflict :id id :requested purpose :actual actual})))
@@ -210,10 +278,15 @@
                     [?p :kontor.posting/commodity ?commodity]
                     [?commodity :kontor.commodity/symbol ?symbol]
                     [?p :kontor.posting/amount ?amount]] db)
+        ;; a draw on a funding chain (`draw!`)
+        draws (set (d/q '[:find [?id ...]
+                          :where [?t :dvergr.resource-transfer/draw true] [?t :kontor.resource-transfer/id ?id]] db))
         transfers (vals (reduce (fn [out [id kind source destination _ symbol amount]]
                                   (-> out
-                                      (update id #(merge {:id id :kind kind :source source
-                                                          :destination destination :resources {}} %))
+                                      (update id #(merge (cond-> {:id id :kind kind :source source
+                                                                  :destination destination :resources {}}
+                                                           (draws id) (assoc :draw? true))
+                                                         %))
                                       (update-in [id :resources symbol] (fnil + 0M) amount)))
                                 {} rows))
         accounts (reduce (fn [out {:keys [source destination resources]}]

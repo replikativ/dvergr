@@ -4,7 +4,8 @@
    reviewed with the files they changed, one adopted by a pinned merge. Durable
    rooms matter here: a memory room has no workspace, and a fork's uncommitted
    files were silently lost on merge."
-  (:require [clojure.java.io :as io]
+  (:require [dvergr.agent.experiment.funding :as funding]
+            [clojure.java.io :as io]
             [clojure.java.shell :as sh]
             [clojure.string :as str]
             [clojure.test :refer [deftest is testing use-fixtures]]
@@ -225,9 +226,13 @@
       (with-redefs [providers/ensure-initialized! (constantly nil)
                     chat-agent/messages->api-format (fn [messages _ _] messages)
                     model-chat/chat (wiki-writer calls)]
+        ;; as `catalog_benchmark` starts it: the job Run is the experiment's
+        ;; wallet, its cells are granted from it
         (let [job (jobs/start! room {:kind :experiment :ctx (:ctx world)}
                                #(runner/run-in room (assoc plan :experiment exp :parent-run %
-                                                           :world-parent world)))
+                                                           :funding (runner/funding-plan (:team plan) exp {})
+                                                           :world-parent world))
+                               :before-finish (fn [id _ _] (funding/close! room id)))
               done (loop [n 0]
                      (let [st (ops/invoke *daemon* dvergr.principal/local-principal :job/status {:job (str (:id job)) :wait-ms 20000})]
                        (if (or (not= "running" (:status st)) (< 8 n)) st (recur (inc n)))))

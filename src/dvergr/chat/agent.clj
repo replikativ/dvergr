@@ -157,6 +157,11 @@
   (let [chain (take-while some? (iterate ex-cause e))
         msgs (->> chain (keep ex-message) (str/join " | "))]
     (or (some #(::failure (ex-data %)) chain)
+        ;; a dispatch its wallet did not cover was refused before egress
+        ;; (`dvergr.resource.dispatch/insufficient-funds?`): the budget is
+        ;; spent, a verdict on the candidate
+        (when (some #(= :dvergr.resource.dispatch/insufficient-funds (:type (ex-data %))) chain)
+          {:kind :model :cause "budget exhausted" :limit :budget-dollars})
         {:kind :infrastructure
          :cause (subs msgs 0 (min 300 (count msgs)))
          :harness? (not (re-find infrastructure-error msgs))})))

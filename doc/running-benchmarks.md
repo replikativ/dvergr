@@ -167,6 +167,30 @@ comparisons** table does this for you:
 - "No detectable difference" is not "equal": more cases, or cases where the
   candidates differ, can still separate them.
 
+## What a run may cost
+
+Every candidate that calls models that cost runs on a grant it cannot exceed
+(doc/evaluation-model.md, "Funding"): each call reserves its worst case from the cell's wallet
+before it starts, and a call the wallet does not cover does not start (the cell's budget
+verdict). A cell's grant is the budget its candidate names, else sized to its work (its bound on
+model calls times one worst-case call, at least $2); subscription models count at list price.
+
+- **Before it starts** the runner computes what the experiment may cost at most: `run!` logs it
+  (`:experiment/funding`), calls `:on-funding` with it and returns it as `:funding`;
+  `catalog_benchmark` returns it as the job's `funding`; `room-run` prints `Funding: at most
+  $…`. `:max-total-dollars` (`--max-total-dollars`) refuses to start above a total;
+  `:overdraft-dollars` (`--overdraft-dollars`) lets each cell draw that much beyond its grant
+  from the experiment's wallet. A derived grant is a bound, not an estimate: 128 model steps of
+  a dear model is tens of dollars per cell. Name a budget, a step bound or an output limit
+  (an LLM program's `:max-output-tokens`) to lower it.
+- **While it runs and after**, `run_spend {room, run}` is a Run's statement from the ledger: its
+  grant, its overdraft draws, each model call (model, tokens, price basis, reserved, settled,
+  released, forfeited) and the Runs under it. For the experiment's job Run it shows the
+  experiment's wallet, the judge's calls and every cell.
+- **The report's cost** is each Attempt's `:spend`, which for a granted cell is what the ledger
+  charged it (settled answers and forfeited reservations).
+- What an experiment does not spend returns to the Room's root wallet when its job ends.
+
 ## Candidates
 
 - **API models** (Codex subscription, OpenAI-compatible such as Fireworks,

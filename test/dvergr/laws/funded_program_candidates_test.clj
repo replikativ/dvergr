@@ -38,6 +38,7 @@
   (:require [clojure.test :refer [deftest is testing use-fixtures]]
             [datahike.api :as dh]
             [dvergr.agent.authority :as authority]
+            [dvergr.agent.experiment.funding :as funding]
             [dvergr.agent.environment :as environment]
             [dvergr.agent.evaluation :as evaluation]
             [dvergr.agent.experiment :as experiment]
@@ -192,10 +193,17 @@
     :world (merge {:isolation :ctx :settlement :discard} world)}))
 
 (defn- evaluate!
-  "Evaluate `:candidate` of `team` in `environment` in `room`: the result."
+  "Evaluate `:candidate` of `team` in `environment` in `room`: the result. A
+   candidate that calls models runs on a grant (D6): when the environment
+   names no resources, the grant an experiment's funding gives the cell
+   (`funding/cell-grant`), which the host authorizes in the Room's root."
   [room team environment]
-  (spindel/with-world (:ctx room)
-    (spindel/value (evaluation/evaluate room team :candidate environment scorer {}))))
+  (let [grant (when-not (get-in environment [:environment/world :resources])
+                (some-> (funding/cell-grant (roster/agent team :candidate) environment) :microdollars))]
+    (when grant (funding/provision! room grant))
+    (spindel/with-world (:ctx room)
+      (spindel/value (evaluation/evaluate room team :candidate environment scorer
+                                          (cond-> {} grant (assoc :grant {resource/microdollars grant})))))))
 
 (defn- usd [room] (get (resource/balance room) resource/microdollars 0M))
 
@@ -306,7 +314,16 @@
         (is (= :budget (get-in result [:evidence :stopped-by])) "the evaluator is told what stopped it")
         (testing "what it spent before the stop is the Attempt's"
           (is (= 2 (:model-calls metrics)))
-          (is (= (* 2 call-microdollars) (get-in metrics [:spend :microdollars])))))))
+          ;; It was `(= (* 2 call-microdollars) (:microdollars spend))`: an
+          ;; Attempt's spend is now what the ledger charged its wallet. The
+          ;; model here is a double that reserves nothing, so its second
+          ;; call is charged after it returned, capped at what the wallet
+          ;; held (a real call reserves its bound first and would not have
+          ;; started); what the usage cost beyond the grant stays unpaid.
+          (is (= 300 (get-in metrics [:spend :microdollars])) "what its wallet was charged: its whole grant")
+          (is (= (* 2 call-microdollars)
+                 (+ (get-in metrics [:spend :microdollars]) (get-in metrics [:spend :unpaid-microdollars])))
+              "with what stayed unpaid, what the usage cost")))))
   (testing "the environment's budget limit lowers the program's"
     (with-ledger-room :law-fpc-l4-limit
       (fn [room]
@@ -529,9 +546,17 @@
                                 (evaluation/validate-evaluation
                                  room (roster-of granted) :candidate
                                  (env :law-fpc/l7-steps {:limits {:max-model-steps 4}}) scorer)))
+          ;; a candidate that calls models validates with its grant (D6)
           (is (nil? (evaluation/validate-evaluation
                      room (roster-of granted) :candidate
-                     (env :law-fpc/l7-budget {:limits {:budget-dollars 0.1}}) scorer)))
+                     (env :law-fpc/l7-budget {:limits {:budget-dollars 0.1}}) scorer
+                     {:grant {resource/microdollars 100000M}})))
+          (is (= ::evaluation/unfunded-candidate
+                 (try (evaluation/validate-evaluation
+                       room (roster-of granted) :candidate
+                       (env :law-fpc/l7-budget {:limits {:budget-dollars 0.1}}) scorer)
+                      (catch clojure.lang.ExceptionInfo e (:type (ex-data e)))))
+              "without one it is refused")
           (is (thrown-with-msg? clojure.lang.ExceptionInfo #"model limits"
                                 (evaluation/validate-evaluation
                                  room (roster-of (sci (call-source granted-model 1))) :candidate

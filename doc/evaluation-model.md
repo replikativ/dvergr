@@ -458,6 +458,65 @@ cases. 12 cases against 2 decides (p = 0.013); 6 against 5 says nothing
 "No detectable difference" is not "equal": it means these cases do not
 separate the two. More cases, or harder ones, may.
 
+### Funding: grants, overdrafts and statements
+
+A candidate that calls models that cost runs on a **grant**, or not at all:
+`evaluate` refuses it before any Run (`:dvergr.agent.evaluation/unfunded-candidate`) unless
+its cell has a `:grant` (a host option: a resource vector with microdollars) or its
+environment's world names microdollars in `:resources`. Candidates of fake models and programs
+that call no model need none. A grant is not part of the EnvironmentDef or the AgentDef: the
+same experiment under another grant is the same experiment.
+
+- **A grant is a hard ceiling.** The cell's Run gets a wallet of its own with that much
+  (`resource/allocate-run!`, money-governed, at list prices). Every model call reserves its
+  worst case from the wallet before it starts (`dvergr.resource.dispatch/dispatch-bound`: the
+  request's bytes as input tokens at the dearest input-side rate the request can incur, plus its
+  output limit) and settles what the answer cost when it returns; the rest goes back. A call the
+  wallet does not cover does not start (`:dvergr.resource.dispatch/insufficient-funds`): that is
+  the cell's budget verdict (`:stopped-by :budget`), not a fault. Calls made together start only
+  while the wallet covers their reservations. A call whose outcome is unknown (the transport
+  broke after the request left) forfeits its whole reservation; one the provider refused costs
+  nothing. Headroom is not pooled across cells.
+- **Overdraft, by permission.** With `:overdraft` (microdollars, beside `:grant` and a
+  `:parent-run`) a reservation the wallet does not cover draws what it lacks from the parent
+  Run's wallet, up to that limit in all (`resource/allocate-run!` `:draw-from`, `:overdraft`).
+  Each draw is a ledger transfer from the granting wallet into the cell's. Without an overdraft
+  nothing exceeds the grant.
+- **The default grant is sized to the work** (`dvergr.agent.experiment.funding/cell-grant`): a
+  named budget (the program's `:budget-dollars`, the environment's limit, the least of both) is
+  the grant; else the candidate's bound on model calls (`dvergr.agent.program/model-call-bound`:
+  an LLM program's `:max-model-steps`, default 128; a SCI program's `:max-model-calls`, default
+  50) times one worst-case call of its model (a 40 KB request at its output limit, an LLM
+  program's `:max-output-tokens` when it names one), at least $2.
+- **Subscription models at list price.** A granted cell's calls are reserved and settled at the
+  list price of the model their tokens are worth (`:list-price-of`). A Claude Code CLI call in
+  agent mode (MCP tools, many model turns) has no bound of its own: it reserves all its Run's
+  wallet holds before the CLI starts and settles the usage the CLI reports at the end (nothing
+  reported: the whole reservation is forfeited).
+- **The experiment's wallet.** An experiment's funding (`funding/plan`, `runner/funding-plan`)
+  is computed before anything starts: the cells' grants and overdraft limits over every
+  repetition, and the judge's line (cells x the judge's requests x one worst-case call). The job
+  Run that runs the experiment becomes its wallet (`funding/open!`: the total is minted into the
+  Room's root and allocated to the job Run), every cell is its child Run granted from it, a
+  judge's calls reserve from it, and what is left returns to the Room's root when the job ends
+  (`funding/close!`). `:max-total-dollars` refuses to start an experiment whose total is above it
+  (`:dvergr.agent.experiment.funding/over-total`). `runner/run-in` derives the plan when its
+  caller gives none; `experiment/run` takes it as `:funding`.
+- **The statement.** `dvergr.resource.statement/statement` reads a Run's statement from the
+  ledger: what it was granted, its overdraft (limit, drawn, each draw), and one entry per model
+  call in order (model, tokens, price basis, reserved, settled, released, forfeited), with
+  totals; `statement/subtree` adds the Runs under it and the spend by role
+  (`dvergr.agent.budget/spend-by-role`). The `run_spend {room, run}` op returns it; for an
+  experiment's job Run it shows the experiment's wallet and its cells.
+- **An Attempt's spend is the ledger's.** For a Run that ran on a grant the receipt's `:spend`
+  carries what its wallet (and the wallets of the Runs under it) was charged as `:microdollars`,
+  and the Run's totals as `:ledger` (`statement/reconcile`); the report's cost columns read it.
+  A Run that reports usage costing more than its wallet was charged, while the wallet had money
+  left, made a call outside the ledger: the evaluation certifies nothing
+  (`:dvergr.agent.evaluation/spend-mismatch`, a fault, so the cell runs again). Usage beyond an
+  exhausted wallet is no mismatch (`:unpaid-microdollars` on the spend says how much). A resumed experiment keeps its settled cells: it funds only the cells
+  that remain and charges nothing for the kept ones.
+
 ### Accounting
 
 Model spend reaches the conserved ledger (`dvergr.resource`, Kontor) when a

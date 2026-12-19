@@ -397,18 +397,53 @@
           (is (some? (cap)) "the CLI ran")
           (is (< (left room run-id) 1000000M) "an unknown outcome keeps its bound"))))))
 
-(deftest the-cli-agent-mode-and-other-direct-chat-providers-stay-refused-under-governance
+;; It was: the CLI's agent mode and its implicit text mode are refused under
+;; any model scope (`::claude-code/unbounded-cli-call`). A call of many model
+;; turns has no bound of its own, so under money governance it now reserves
+;; all its Run's wallet holds and settles what the CLI reports (D5); a Run
+;; governed by dispatch admissions alone still cannot make it.
+(deftest a-cli-call-without-a-bound-reserves-the-whole-wallet-and-other-direct-chat-providers-stay-refused
   (with-run {resource/microdollars 1000000M} list-price
     (fn [room run-id]
-      (with-cli (result-line {:input_tokens 1 :output_tokens 1})
+      (with-cli (result-line {:input_tokens 1000 :output_tokens 100})
         (fn [cap]
-          (doseq [opts [{:model "claude-code-haiku"}
-                        {:model "claude-code-haiku" :room-id "work" :tools [{:name "t" :description "t" :parameters {:type "object"}}]}]]
-            (is (= ::claude-code/unbounded-cli-call
-                   (:type (ex-data (try (chat/chat [{:role "user" :content "hello"}] opts) nil
-                                        (catch clojure.lang.ExceptionInfo e e)))))))
-          (is (nil? (cap)))
-          (is (= 1000000M (left room run-id)))))
+          (let [haiku (registry/get-model! (:list-price-of (registry/get-model! "claude-code-haiku")))
+                cost (:microdollars (pricing/priced-usage (:id haiku) {:input-tokens 1000 :output-tokens 100}))
+                agent-mode {:model "claude-code-haiku" :room-id "work"
+                            :tools [{:name "t" :description "t" :parameters {:type "object"}}]}]
+            ;; neither the implicit text mode nor the agent mode has a bound
+            ;; of its own (the agent mode is not started here: it would start
+            ;; this process's MCP listener; `dvergr.catalog.room-run-test`
+            ;; runs a CLI agent cell end to end)
+            (doseq [opts [{:model "claude-code-haiku"} agent-mode]]
+              (is (true? (:whole-grant? (p/dispatch-extent (claude-code/create {}) [{:role "user" :content "hello"}] opts)))))
+            (let [response (chat/chat [{:role "user" :content "hello"}] {:model "claude-code-haiku"})]
+              (is (true? (:usage-settled response)))
+              (is (= (- 1000000M cost) (left room run-id))
+                  "what the CLI reported is paid at list price, the rest of the wallet returned"))
+            (is (some? (cap)) "the CLI ran"))))))
+  (testing "a failed call of that kind forfeits what it reserved: the whole wallet"
+    (with-run {resource/microdollars 5000M} list-price
+      (fn [room run-id]
+        (with-cli nil
+          (fn [_]
+            (is (thrown? Exception (chat/chat [{:role "user" :content "hello"}] {:model "claude-code-haiku"})))
+            (is (= 0M (left room run-id)))
+            (is (= ::dispatch/insufficient-funds
+                   (:type (ex-data (try (chat/chat [{:role "user" :content "hello"}] {:model "claude-code-haiku"}) nil
+                                        (catch clojure.lang.ExceptionInfo e e)))))
+                "an empty wallet refuses the next one before the CLI starts"))))))
+  (testing "a Run governed by dispatch admissions alone cannot make it"
+    (with-run {resource/model-dispatches 2M} nil
+      (fn [_ _]
+        (with-cli (result-line {:input_tokens 1 :output_tokens 1})
+          (fn [cap]
+            (is (= ::dispatch/unbounded-dispatch
+                   (:type (ex-data (try (chat/chat [{:role "user" :content "hello"}] {:model "claude-code-haiku"}) nil
+                                        (catch clojure.lang.ExceptionInfo e e))))))
+            (is (nil? (cap)) "the CLI never started"))))))
+  (with-run {resource/microdollars 1000000M} list-price
+    (fn [room run-id]
       (let [direct (reify p/LLMProvider (provider-id [_] :other)
                      p/DirectChat (direct-chat [_ _ _] (throw (AssertionError. "never called"))))]
         (with-redefs [providers/ensure-initialized! (constantly nil) providers/get-provider! (constantly direct)]

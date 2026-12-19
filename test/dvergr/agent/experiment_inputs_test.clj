@@ -3,7 +3,9 @@
    same inputs: the assembled system prompt, the tools offered, the resolved
    model (`program/run-inputs`)."
   (:refer-clojure :exclude [run!])
-  (:require [clojure.string :as str]
+  (:require [dvergr.agent.experiment.funding :as funding]
+            [dvergr.test-support :as ts]
+            [clojure.string :as str]
             [clojure.test :refer [deftest is testing]]
             [dvergr.agent.environment :as environment-def]
             [dvergr.agent.evaluation :as evaluation]
@@ -94,10 +96,13 @@
 (defn- run! [room team definition & [opts]]
   (spindel/with-world (:ctx room)
     (spindel/value (experiment/run room team definition evaluators
-                                   (merge {:resume? true :complete-only? true} opts)))))
+                                   ;; the LLM candidates run on grants
+                                   (merge {:resume? true :complete-only? true
+                                           :funding (funding/plan team definition {})}
+                                          opts)))))
 
 (defn- with-room [id f]
-  (let [room (d/make-room {:id id :ctx (rctx/world) :store (memory/make)})
+  (let [room (d/make-room {:id id :ctx (rctx/world) :store (ts/ledger-store id)})
         alias-before (get @registry/aliases model-alias)]
     (try
       (registry/register-alias! model-alias "inputs-test-model-a")

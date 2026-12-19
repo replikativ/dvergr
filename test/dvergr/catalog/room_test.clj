@@ -2,7 +2,8 @@
   "A workflow defined as files (doc/room-workflows.md): checked for shape, its
    checker run in SCI with no effects, and benchmarked like a catalog
    workflow, the checker's verdict on every Attempt with its `:ad-hoc` tier."
-  (:require [dvergr.agent.experiment.runner]
+  (:require [dvergr.agent.experiment.funding :as funding]
+            [dvergr.agent.experiment.runner]
             [dvergr.tools.llm-call]
             [clojure.java.io :as io]
             [clojure.string :as str]
@@ -455,8 +456,11 @@
       (is (= [64] (map :max-model-steps
                        (candidate-programs (room-wf/experiment-plan stepped (assoc opts :max-model-steps 64))))))
       (is (= 64 (:max-model-steps (room-wf/plan stepped (assoc opts :max-model-steps 64))))))
-    (testing "without one the program default applies: the candidate is the AgentDef it was"
-      (is (= [{:kind :llm :budget-dollars 0.5}] (candidate-programs (room-wf/experiment-plan plain opts)))))
+    ;; It was `{:kind :llm :budget-dollars 0.5}`: a candidate without a
+    ;; named budget no longer carries the flat $0.50, its cell's grant is
+    ;; derived from its work (`dvergr.agent.experiment.funding/cell-grant`).
+    (testing "without one the program default applies"
+      (is (= [{:kind :llm}] (candidate-programs (room-wf/experiment-plan plain opts)))))
     (testing "the AgentDef's own bounds: 1 to 256"
       (doseq [bad [0 257 2.5 "200"]]
         (is (some #(str/includes? % ":max-model-steps")
@@ -493,8 +497,15 @@
       (is (= [0.25] (map :budget-dollars
                          (candidate-programs (room-wf/experiment-plan funded (assoc opts :budget-dollars 0.25))))))
       (is (= 0.25 (:budget-dollars (room-wf/plan funded (assoc opts :budget-dollars 0.25))))))
-    (testing "without one the default applies: $0.50"
-      (is (= [{:kind :llm :budget-dollars 0.5}] (candidate-programs (room-wf/experiment-plan plain opts)))))
+    ;; It was "the default applies: $0.50" in the candidate's program: the
+    ;; flat default is gone, the cell's grant is derived and is its budget.
+    (testing "without one the candidate names none: its cell's derived grant is its budget"
+      (is (= [{:kind :llm}] (candidate-programs (room-wf/experiment-plan plain opts))))
+      (let [plan (room-wf/experiment-plan plain opts)
+            grant (funding/cell-grant (first (vals (:roster/agents (:team plan)))) (first (:environments plan)))]
+        (is (= :derived (:basis grant)))
+        (is (= (:microdollars grant) (max funding/floor-microdollars (* (:calls grant) (:call-microdollars grant))))
+            "its bound on model calls times one worst-case call, at least the floor of $2")))
     (testing "a positive, finite number"
       (doseq [bad [0 -1 0.0 "2" ##Inf ##NaN]]
         (is (some #(str/includes? % ":budget-dollars")

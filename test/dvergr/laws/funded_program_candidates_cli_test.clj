@@ -17,8 +17,11 @@
             [dvergr.laws.funded-program-candidates-test :as laws]
             [dvergr.model.api.claude-code :as claude-code]
             [dvergr.model.chat :as model-chat]
+            [dvergr.model.pricing :as pricing]
             [dvergr.model.providers :as providers]
+            [dvergr.model.registry :as registry]
             [dvergr.resource :as resource]
+            [dvergr.resource.statement :as statement]
             [jsonista.core :as json]))
 
 (def ^:private cli-model "claude-code-haiku")
@@ -114,3 +117,46 @@
             (testing "the dispatch the Run spent is gone; the rest of its grant returned"
               (is (= {resource/microdollars 1000000M resource/model-dispatches 7M}
                      (resource/balance room))))))))))
+
+;; D5: a single-use CLI Run is granted money beside its one admission, and
+;; its call is reserved and settled at the list price of the model its
+;; tokens are worth, as any other granted call.
+(deftest d5-a-single-use-cli-run-pays-its-call-from-a-grant-at-list-price
+  (laws/with-ledger-room :law-fpc-d5-single-use
+    (fn [room]
+      (resource/install-unit! room {:symbol resource/cli-run-admissions :name "CLI Run admissions" :precision 0})
+      (resource/install-unit! room {:symbol resource/model-dispatches :name "Admission" :precision 0})
+      (resource/mint! room {:id (random-uuid) :resources {resource/microdollars 1000000M
+                                                          resource/cli-run-admissions 2M
+                                                          resource/model-dispatches 1M}})
+      (let [team (roster/make-agent
+                  (roster/make-roster)
+                  {:id :candidate :tools #{} :model-policy {:provider :claude-code :model cli-model}
+                   :program {:kind :llm :execution-mode :text :single-use? true
+                             :max-model-steps 1 :auto-compact? false}})
+            hire! (fn [resources]
+                    ;; as `evaluation/evaluate` hires a granted cell
+                    (program/hire-prepared-in! room room team :candidate
+                                               {:task "answer" :settlement :discard :resources resources}
+                                               nil nil
+                                               {:allocation {:money-governed? true :list-price? true}}))
+            cost (:microdollars (pricing/priced-usage (:list-price-of (registry/get-model! cli-model))
+                                                      {:input-tokens 100 :output-tokens 20}))]
+        (with-cli
+          (fn [{:keys [starts]}]
+            (let [handle (hire! {resource/cli-run-admissions 1M resource/microdollars 100000M})
+                  result @handle
+                  s (statement/statement room (program/run-id handle))]
+              (is (= :completed (:run/status result)) (pr-str (:run/metrics result)))
+              (is (= 1 (count (starts))) "the CLI started once")
+              (is (= 100000M (:granted s)))
+              (is (= [[:list :settle]] (map (juxt :basis :outcome) (:calls s))))
+              (is (= [(bigdec cost)] (map :settled (:calls s))) "the reported usage at list price")
+              (is (pos? cost))
+              (is (= (- 1000000M cost) (get (resource/balance room) resource/microdollars))
+                  "the rest of the grant returned"))
+            (testing "no other unit beside the admission and microdollars"
+              (is (= ::program/invalid-cli-grant
+                     (try @(hire! {resource/cli-run-admissions 1M resource/model-dispatches 1M})
+                          nil
+                          (catch clojure.lang.ExceptionInfo e (:type (ex-data e)))))))))))))

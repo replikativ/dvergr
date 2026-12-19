@@ -12,6 +12,7 @@
             [dvergr.agent.environment :as environment]
             [dvergr.discourse :as d]
             [dvergr.agent.evaluation :as evaluation]
+            [dvergr.agent.experiment.funding :as funding]
             [dvergr.agent.program :as program]
             [dvergr.agent.roster :as roster]
             [dvergr.agent.spend :as spend]
@@ -843,7 +844,12 @@
    admission ceilings are preflighted before the task is created. Cells are
    started one at a time as `run-admitted` (at most `:parallelism` running)
    admits them. Options include ordinary evaluation
-   `:from`/`:parent-run`/`:world-parent` plus host-owned `:parallelism`,
+   `:from`/`:parent-run`/`:world-parent` plus host-owned `:funding` (a
+   `dvergr.agent.experiment.funding/plan`: what each cell is granted; the
+   job Run `:parent-run` becomes the experiment's wallet before the first
+   cell starts, `funding/open!`, and whoever started that Run closes it,
+   `funding/close!`; without one the grants are split from the Room's root,
+   which is authorized their sum), `:parallelism`,
    `:max-parallelism`, `:max-attempts`, an exact `:world-setups` capability
    map for environments that name setup references, and `:protocols` likewise
    for protocol references. Every cell is the task's child: cancelling the
@@ -919,7 +925,8 @@
    (when-let [unknown (seq (remove #{:from :parent-run :world-parent :parallelism
                                      :max-parallelism :max-attempts
                                      :world-setups :protocols
-                                     :resume? :complete-only? :on-result :admit :experiment-capabilities :delegation-policy}
+                                     :resume? :complete-only? :on-result :admit :experiment-capabilities :delegation-policy
+                                     :funding}
                                    (keys opts)))]
      (invalid! "Experiment contains unknown run options"
                ::unknown-run-options {:unknown (set unknown)}))
@@ -943,6 +950,13 @@
                         :max-attempts max-attempts}))
          base-evaluation-opts (select-keys opts [:from :parent-run :world-parent :experiment-capabilities :delegation-policy])
          capabilities {:world-setups world-setups :protocols protocols}
+         ;; what each cell is granted (`funding/plan`), given by the host
+         funding-plan (:funding opts)
+         cell-funding (fn [candidate definition]
+                        (when funding-plan
+                          (funding/cell-funding funding-plan [(:candidate/id candidate)
+                                                              (:environment/content-id definition)])))
+
          ;; Validate every distinct candidate/environment pairing once before
          ;; execution. Repetitions are constructed lazily per bounded batch.
          _ (doseq [candidate (:experiment/candidates experiment)
@@ -952,7 +966,7 @@
              (evaluation/validate-evaluation
               room team (:candidate/agent candidate)
               definition (evaluator! evaluators definition)
-              (cell-evaluation-opts capabilities base-evaluation-opts
+              (cell-evaluation-opts capabilities (merge base-evaluation-opts (cell-funding candidate definition))
                                     definition)))
          cell-key (fn [job] [(get-in job [:candidate :candidate/id])
                              (get-in job [:environment :environment/content-id])
@@ -966,6 +980,19 @@
                        {:keys [done stale]} (if resume? (completed-cells room experiment current) {:done {} :stale #{}})]
                    (when (seq stale)
                      (log/info ::inputs-changed "Cells made with other inputs run again" {:experiment (:experiment/content-id experiment) :cells (count stale)}))
+                   ;; the experiment's wallet: its job Run's, holding what
+                   ;; the cells that run are granted and may overdraw, and
+                   ;; the judge's line
+                   (when funding-plan
+                     (let [total (funding/total-of funding-plan
+                                                   (->> all-jobs
+                                                        (remove #(contains? done (cell-key %)))
+                                                        (map #(subvec (cell-key %) 0 2))))]
+                       (if-let [job (:parent-run opts)]
+                         (funding/open! room job total)
+                         ;; no job Run: the cells' grants are split from
+                         ;; the Room's root
+                         (funding/provision! room total))))
                    {:current current :done done :stale stale}))]
      ;; the cells' world-parent's runtime owns it on the host (F9)
      (d/owned-task
@@ -981,7 +1008,9 @@
             ;; `run-admitted` starts it
                     cell-fns (mapv (fn [job]
                                      #(cell-task room team evaluators capabilities
-                                                 base-evaluation-opts experiment job on-result
+                                                 (merge base-evaluation-opts
+                                                        (cell-funding (:candidate job) (:environment job)))
+                                                 experiment job on-result
                                                  (boolean complete-only?) admit
                                                  (get current [(get-in job [:candidate :candidate/id])
                                                                (get-in job [:environment :environment/content-id])])))

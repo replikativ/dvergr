@@ -99,6 +99,9 @@
     (::workspace host-options) (assoc ::workspace (::workspace host-options))
     ;; the room the Run was hired in: its control room, or a fork below it
     (::hire-room host-options) (assoc ::hire-room (::hire-room host-options))
+    ;; HOST: how the Run's grant is governed (`resource/allocate-run!`'s
+    ;; options: money governance, list prices, an overdraft)
+    (:allocation host-options) (assoc ::allocation (:allocation host-options))
     (contains? host-options :operations) (assoc ::operations (:operations host-options))))
 
 (defn- update-llm-metrics! [rc f & args]
@@ -856,19 +859,50 @@
   (let [own (or (get-in agent [:agent/program :max-model-steps]) default-max-model-steps)]
     (min own (or (:max-model-steps limits) own))))
 
+(def ^:private budget-exhausted
+  "The `:failure` of a Run stopped because its budget is spent: which limit
+   stopped it, as data (`:limit`; `evaluation`'s `:stopped-by :budget`)."
+  {:kind :model :cause "budget exhausted" :limit :budget-dollars})
+
+(def ^:private default-budget-dollars
+  "The budget of an LLM Run whose program names none and that spends no
+   wallet."
+  1.0)
+
+(defn model-call-bound
+  "How many model calls a Run of `agent` makes at most under the
+   environment's `limits`: an LLM program's model steps
+   (`candidate-max-model-steps`), a SCI program's model calls
+   (`:max-model-calls`); nil for a program that calls no model."
+  [agent limits]
+  (case (get-in agent [:agent/program :kind])
+    :llm (candidate-max-model-steps agent limits)
+    :sci (when (roster/granted-models agent)
+           (get-in agent [:agent/program :max-model-calls] sci-program/default-max-model-calls))
+    nil))
+
 (defn- run-model-scope [control-room run-id rc]
   (some-> (resource/model-scope control-room run-id)
           (assoc :cancel? #(cancel-requested? rc)
                  :dispatch-owner (:dispatch-owner rc))))
 
 (defn- run-budget-dollars
-  "The budget of a Run whose program names `own` dollars: the least of it,
-   the environment's `:budget-dollars` (`limits`) and, when the Run spends a
-   wallet (`spend-wallet`), what that wallet holds."
-  [control-room run-id own limits spend-wallet]
-  (cond-> (min (double own) (double (or (:budget-dollars limits) own)))
-    spend-wallet
-    (min (/ (double (resource/wallet-microdollars control-room run-id)) 1e6))))
+  "The budget of a Run in dollars: the least of what its program names
+   (`own`, nil when it names none), the environment's `:budget-dollars`
+   (`limits`) and, when the Run spends a wallet (`spend-wallet`), what that
+   wallet holds and may still draw (its overdraft,
+   `resource/wallet-draw-limit`). A program that names no budget has
+   `default` without a wallet; with one its grant is its budget (a grant is
+   sized to the work, `dvergr.agent.experiment.funding`)."
+  [control-room run-id own default limits spend-wallet]
+  (let [wallet (when spend-wallet
+                 (let [{:keys [limit drawn]} (resource/wallet-draw-limit control-room (:wallet spend-wallet))]
+                   (/ (double (+ (resource/wallet-microdollars control-room run-id)
+                                 (if limit (max 0M (- limit drawn)) 0M)))
+                      1e6)))]
+    (apply min (map double (remove nil? [(or own (when-not wallet default))
+                                         (:budget-dollars limits)
+                                         wallet])))))
 
 (defn- init-llm-runtime!
   "Host work: build an LLM Run's working context, tools and model inputs."
@@ -999,8 +1033,8 @@
         ;; budgets): a Run allocated microdollars spends its wallet
         spend-wallet (resource/spend-wallet control-room run-id)
         budget-dollars (run-budget-dollars control-room run-id
-                                           (get-in agent [:agent/program :budget-dollars] 1.0)
-                                           limits spend-wallet)
+                                           (get-in agent [:agent/program :budget-dollars])
+                                           default-budget-dollars limits spend-wallet)
         limits (cond-> limits (seq limits) (assoc :max-model-steps max-model-steps))]
     (spindel/task
      (let [{:keys [chat-ctx posted opts activity] :as runtime}
@@ -1039,9 +1073,12 @@
           (cond
             (and (map? outcome) (contains? outcome ::step-error))
             (let [e (::step-error outcome)
-                  f {:kind :infrastructure
-                     :cause (str (ex-message e))
-                     :model-step model-step}]
+                  f (if (dispatch/insufficient-funds? e)
+                      ;; a call the Run's wallet did not cover was refused
+                      ;; before it started: its budget is spent
+                      budget-exhausted
+                      {:kind :infrastructure :cause (str (ex-message e))})
+                  f (assoc f :model-step model-step)]
               (update-llm-metrics! rc assoc :failure f)
               (throw (ex-info (str "LLM model step failed: " (:cause f))
                               {:type ::llm-model-step-failed
@@ -1251,9 +1288,13 @@
              (rethrow-cancelled t)
              ;; the protocol attributes a failure to its candidate (its
              ;; program or handler) by carrying `:failure {:kind :program}`
-             (when-let [f (some #(let [f (:failure (ex-data %))]
-                                   (when (and (map? f) (= :program (:kind f)) (roster/data-value? f)) f))
-                                (cause-chain t))]
+             (when-let [f (or (some #(let [f (:failure (ex-data %))]
+                                       (when (and (map? f) (= :program (:kind f)) (roster/data-value? f)) f))
+                                    (cause-chain t))
+                              ;; a model call the Run's wallet did not cover
+                              ;; was refused before it started: a verdict on
+                              ;; how the candidate used its budget
+                              (when (dispatch/insufficient-funds? t) budget-exhausted))]
                (update-llm-metrics! rc assoc :failure f))
              (throw (ex-info (str "Environment protocol failed: " (ex-message t))
                              {:type ::protocol-failed
@@ -1398,7 +1439,8 @@
                   spend-wallet (when grant (resource/spend-wallet control-room run-id))
                   budget-dollars (if grant
                                    (run-budget-dollars control-room run-id
-                                                       (:budget-dollars program sci-program/default-budget-dollars)
+                                                       (:budget-dollars program)
+                                                       sci-program/default-budget-dollars
                                                        limits spend-wallet)
                                    0.0)
                   chat-ctx
@@ -1666,9 +1708,11 @@
     (validate-program! (:agent/program agent) agent-ref agent)
     (when (= :sci (get-in agent [:agent/program :kind]))
       (sci-program/portable-value! task))
+    ;; one admission, and beside it at most the microdollars its one call
+    ;; is reserved from and settled at (list price)
     (when (and (get-in agent [:agent/program :single-use?])
-               (not= {resource/cli-run-admissions 1M} resources))
-      (throw (ex-info "Single-use CLI Runs require exactly one CLI admission, no other provider grants"
+               (not= {resource/cli-run-admissions 1M} (dissoc resources resource/microdollars)))
+      (throw (ex-info "Single-use CLI Runs require exactly one CLI admission, and no provider grant but microdollars"
                       {:type ::invalid-cli-grant})))
     ;; model limits bound a program that calls models: an LLM program, or a
     ;; SCI program that declares models, whose one limit is its budget
@@ -1828,7 +1872,8 @@
            (host/blocking
             (reset! allocation-state :attempting)
             (try
-              (let [allocation (resource/allocate-run! (::hire-room rc control-room) id parent-run resources)]
+              (let [allocation (resource/allocate-run! (::hire-room rc control-room) id parent-run resources
+                                                       (::allocation rc))]
                 (reset! allocation-state :allocated)
                 allocation)
               (catch Throwable t
@@ -2225,7 +2270,8 @@
     (when-not prepare-world!
       (when (seq resources) (reset! allocation-state :attempting))
       (try
-        (resource/allocate-run! (::hire-room host-options control-room) id parent-run resources)
+        (resource/allocate-run! (::hire-room host-options control-room) id parent-run resources
+                                (:allocation host-options))
         (when (seq resources) (reset! allocation-state :allocated))
         (catch Throwable t
           ;; The durable transfer may have committed even when its caller saw an

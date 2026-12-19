@@ -14,7 +14,10 @@
             [dvergr.chat.agent :as chat-agent]
             [dvergr.model.api.claude-code :as claude-code]
             [dvergr.model.chat :as model-chat]
+            [dvergr.model.pricing :as pricing]
             [dvergr.model.providers :as providers]
+            [dvergr.model.registry :as registry]
+            [dvergr.principal]
             [dvergr.ops :as ops]
             [dvergr.substrate.log :as log]
             [dvergr.substrate.paths :as paths]
@@ -297,7 +300,29 @@
           (is (= 1.0 (get-in r [:scorecard :scorecard/summary 0 :reward-mean])) "it answered through the relay")
           (is (= before (listing)) "nothing new under the checkout's .dvergr")
           (is (seq (filter #(re-find #"tools-.*-room-.*\.json$" (str %)) (file-seq (io/file home "mcp"))))
-              "the relay's tool cache is in the home, keyed by its room"))
+              "the relay's tool cache is in the home, keyed by its room")
+          ;; D5: a CLI agent call has no bound of its own, so the cell
+          ;; reserves its whole grant before the CLI starts and settles what
+          ;; the CLI reported, at the list price of the model it stands for
+          (testing "the cell reserved its whole grant and settled the CLI's reported usage at list price"
+            (let [s (runner/with-home home
+                      #(ops/invoke % dvergr.principal/local-principal :run/spend
+                                   {:room "competitors" :run (get-in r [:job :id])}))
+                  [cell] (:children s)
+                  totals (:totals cell)
+                  list-model (:list-price-of (registry/get-model! "claude-code-haiku"))
+                  cost (/ (double (:microdollars (pricing/priced-usage list-model {:input-tokens 10 :output-tokens 2})))
+                          1e6)]
+              (is (:available s) (pr-str s))
+              (is (= 1 (count (:children s))) "the job's one cell")
+              (is (pos? (:granted s)) "the job Run is the experiment's wallet")
+              (is (= 1 (:calls totals)) "one reservation for the CLI's whole agent loop")
+              (is (pos? (:granted cell)))
+              (is (== (:granted cell) (:reserved totals)) "all the cell was granted")
+              (is (pos? cost))
+              (is (== cost (:settled totals)) "the reported usage at list price")
+              (is (zero? (:forfeited totals)))
+              (is (== cost (:charged s)) "what the experiment cost"))))
         (finally (claude-code/restore-settings! settings))))))
 
 (deftest a-poll-says-how-far-the-benchmark-is

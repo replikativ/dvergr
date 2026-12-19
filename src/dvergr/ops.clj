@@ -44,11 +44,13 @@
             [dvergr.catalog.workspace :as catalog-ws]
             [dvergr.agent.trajectory :as trajectory]
             [dvergr.substrate.paths :as paths]
+            [dvergr.agent.experiment.funding :as funding]
             [dvergr.agent.experiment.runner :as runner]
             [dvergr.agent.experiment.stats :as xstats]
             [dvergr.agent.spend :as spend]
             [dvergr.jobs :as jobs]
             [dvergr.resource :as resource]
+            [dvergr.resource.statement :as statement]
             [dvergr.agent.fields :as fields]
             [dvergr.rooms :as rooms]
             [dvergr.system.db :as sdb]
@@ -655,7 +657,7 @@
    [:task [:string {:description "what the agent should do"}]]
    [:attempts {:optional true} [:int {:min 1 :max 8 :description "attempts per model (default 1)"}]]
    [:models {:optional true} [:vector {:description "model ids or aliases (default: the configured default)"} :string]]
-   [:budget-dollars {:optional true} (budget-dollars "budget per attempt in USD (default 0.50)")]
+   [:budget-dollars {:optional true} (budget-dollars "budget per attempt in USD: its grant, which it cannot exceed (default: sized to the work, its bound on model calls times one worst-case call, at least 2.00)")]
    [:profile {:optional true} [:enum {:description "developer = may edit files; worker = read-only (default)"} "developer" "worker"]]
    [:timeout-ms {:optional true} [:int {:description "per attempt (default 10 minutes)"}]]
    [:parallelism {:optional true} [:int {:min 1 :max 8 :description "attempts running at once (default 4)"}]]])
@@ -673,6 +675,56 @@
        :resources (into (sorted-map)
                         (map (fn [[k v]] [(str k) (if (number? v) (double v) v)]))
                         bal)})))
+
+(defn- run-spend-data
+  "Run `run-id`'s statement (`statement/subtree`) as plain data, amounts in
+   dollars."
+  [room run-id]
+  (let [usd #(some-> % (/ 1000000M) double)
+        totals (fn [t] (when t
+                         (-> (into {} (map (fn [[k v]] [k (if (#{:calls :tokens} k) v (usd v))])) t))))
+        child (fn child [c]
+                (cond-> {:run (str (:run c)) :role (some-> (:role c) name) :status (some-> (:status c) name)
+                         :granted (usd (:granted c)) :charged (usd (:charged c)) :left (usd (:left c))
+                         :totals (totals (:totals c))}
+                  (seq (:children c)) (assoc :children (mapv child (:children c)))))
+        s (try (statement/subtree room run-id)
+               (catch Throwable e {::unavailable (ex-message e)}))]
+    (cond
+      (nil? s) {:available false :reason "the Run has no wallet on this room's ledger, and no Run under it has one"}
+      (::unavailable s) {:available false :reason (::unavailable s)}
+      :else
+      (cond-> {:available true
+               :run (str run-id)
+               :granted (usd (:granted s))
+               :left (usd (:left s))
+               :returned (usd (:returned s))
+               :calls (mapv (fn [c]
+                              (cond-> {:ordinal (:ordinal c)
+                                       :model (:model c)
+                                       :tokens (:tokens c)
+                                       :basis (some-> (:basis c) name)
+                                       :outcome (name (:outcome c))
+                                       :reserved (usd (:reserved c))
+                                       :settled (usd (:settled c))
+                                       :released (usd (:released c))
+                                       :forfeited (usd (:forfeited c))}
+                                (and (:charged-model c) (not= (:charged-model c) (:model c)))
+                                (assoc :priced-as (:charged-model c))
+                                (pos? (or (:outstanding c) 0M)) (assoc :outstanding (usd (:outstanding c)))
+                                (:excess c) (assoc :excess (usd (:excess c)))))
+                            (:calls s))
+               :totals (totals (:totals s))
+               :charged (usd (:subtree-charged s))
+               :children (mapv child (:children s))}
+        (:overdraft s) (assoc :overdraft {:limit (usd (get-in s [:overdraft :limit]))
+                                          :drawn (usd (get-in s [:overdraft :drawn]))
+                                          :draws (mapv (fn [d] {:from (str (:from d)) :dollars (usd (:microdollars d))})
+                                                       (get-in s [:overdraft :draws]))})
+        (:by-role s) (assoc :by-role (into {} (map (fn [[role v]]
+                                                     [(name role) (usd (get v resource/microdollars 0M))]))
+                                           (:by-role s)))
+        (:by-role-error s) (assoc :by-role-error (:by-role-error s))))))
 
 (declare workflow-result)
 
@@ -805,18 +857,27 @@
    whose children are the attempts; the job data a client polls."
   [daemon r op opts]
   (let [principal *principal*
-        finish (promise)]
+        finish (promise)
+        funding (promise)]
     (-> (jobs/start! r (job-opts {:kind :workflow})
                      (fn [job-id]
                        (let [{:keys [task] :as started}
-                             (workflow/start r (assoc opts :parent-run job-id
-                                                      :daemon daemon :principal principal))]
+                             (try (workflow/start r (assoc opts :parent-run job-id
+                                                           :daemon daemon :principal principal))
+                                  (catch Throwable t (deliver funding nil) (throw t)))]
                          (deliver finish (:finish started))
+                         (deliver funding (:funding started))
                          task))
+                     ;; the job Run is the attempts' wallet: it closes when
+                     ;; the job ends, and what is left returns to the Room
+                     :before-finish (fn [id _ _] (funding/close! r id))
                              ;; The attempts' files, committed in their worlds.
                      :finish #(@finish %))
         (->> (job-data daemon))
-        (assoc :op op :task (:task opts) :poll-after-ms 10000))))
+        (assoc :op op :task (:task opts) :poll-after-ms 10000)
+        ;; what the attempts may cost at most (their grants), in dollars;
+        ;; run_spend {room, run: <job>} is the statement
+        (as-> started (if-let [f (deref funding 5000 nil)] (assoc started :funding f) started)))))
 
 (defn- workflow-result
   "A workflow's rows as the data every binding shows: the attempts with their
@@ -975,6 +1036,22 @@
     :impl (fn [daemon {:keys [room run]}]
             (when-let [r (resolve-room daemon room)]
               (wallet-data r (some-> run uuid-arg))))}
+
+   :run/spend
+   {:doc (str "A Run's statement, from the room's ledger, in dollars: what its wallet was granted, "
+              "its overdraft (limit, drawn, each draw) when it has one, and one entry per model call it "
+              "paid, in order: model, tokens (input including cached, output), price basis (`billed`: the "
+              "model's own prices; `list`: a subscription's list price), and what the call reserved, "
+              "settled (the answer's cost), released (returned unused) and forfeited (a call whose outcome "
+              "is unknown keeps its whole reservation). `totals` sums them; `charged` is what the Run cost. "
+              "`children` are the Runs under it with their totals (an experiment job's cells), `by_role` "
+              "the spend of the whole subtree by role. An experiment's job Run shows the experiment: its "
+              "wallet, its judge's calls, its cells.")
+    :kind :read
+    :schema [:map [:room Room] [:run [:string {:description "a run id (a cell's Run, or an experiment job)"}]]]
+    :impl (fn [daemon {:keys [room run]}]
+            (when-let [r (resolve-room daemon room)]
+              (run-spend-data r (uuid-arg run))))}
 
    :experiment/progress
    {:doc (str "What the experiments in a room have done so far, from its store: per experiment and "
@@ -1597,7 +1674,7 @@
              [:room {:optional true} Room]
              [:attempts {:optional true} [:int {:min 1 :max 8 :description "attempts per model (default 1)"}]]
              [:models {:optional true} [:vector {:description "model ids or aliases (default: the configured default)"} :string]]
-             [:budget-dollars {:optional true} (budget-dollars "budget per attempt in USD (default a room workflow's workflow.edn :budget-dollars, else 0.50)")]
+             [:budget-dollars {:optional true} (budget-dollars "budget per attempt in USD: its grant, which it cannot exceed (default a room workflow's workflow.edn :budget-dollars, else sized to the work: its bound on model calls times one worst-case call, at least 2.00)")]
              [:timeout-ms {:optional true} [:int {:description "per attempt (default 10 minutes)"}]]
              [:parallelism {:optional true} [:int {:min 1 :max 8 :description "attempts running at once (default 4)"}]]]
     :impl (fn [daemon {:keys [workflow room] :as args}]
@@ -1658,7 +1735,9 @@
              [:parallelism {:optional true} [:int {:min 1 :max 16 :description "attempts at a time (default 1)"}]]
              [:params {:optional true} [:map-of {:description "a room workflow's task parameters, over its workflow.edn :params"} :keyword :any]]
              [:prompt {:optional true} [:string {:description "the candidates' system prompt (default the workflow's)"}]]
-             [:budget-dollars {:optional true} (budget-dollars "budget per attempt in USD (default a room workflow's workflow.edn :budget-dollars, else 0.50)")]
+             [:budget-dollars {:optional true} (budget-dollars "budget per attempt in USD: the attempt's grant, a hard ceiling (default a room workflow's workflow.edn :budget-dollars, else sized to the work: the candidate's bound on model calls times one worst-case call at its model's prices, at least $2)")]
+             [:overdraft-dollars {:optional true} (budget-dollars "what one attempt may draw beyond its grant from the experiment's wallet, in USD (default none)")]
+             [:max-total-dollars {:optional true} (budget-dollars "refuse to start when the experiment could cost more than this in USD (the attempts' grants, their overdrafts and the judge's calls; the result's `funding` says how much)")]
              [:timeout-ms {:optional true} [:int {:description "per attempt (default 10 minutes)"}]]
              [:max-model-steps {:optional true} [:int {:min 1 :max 256 :description "model steps per attempt, the candidates' bound (default a room workflow's workflow.edn :max-model-steps, else 128)"}]]]
     :impl (fn [daemon {:keys [workflow models repetitions room] :as args}]
@@ -1716,8 +1795,21 @@
                                                       :failed-cells (get-in scorecard [:incomplete :cells] 0)}))
                   ;; no new cell once the run has taken its share of a
                   ;; subscription window (the user's own quota)
-                  plan (cond-> (assoc plan :admit (runner/admit-for models))
-                         (:parallelism args) (assoc :parallelism (:parallelism args)))]
+                  ;; what the experiment may cost at most: every cell's
+                  ;; grant, its overdraft and the judge's line, known before
+                  ;; anything starts; above `max-total-dollars` nothing does
+                  funding (try (runner/funding-plan (:team plan) exp
+                                                    (assoc (select-keys args [:overdraft-dollars :max-total-dollars])
+                                                           :judge (:judge plan)))
+                               (catch clojure.lang.ExceptionInfo e
+                                 (if (= :dvergr.agent.experiment.funding/over-total (:type (ex-data e)))
+                                   (op-error! (ex-message e) ::over-total 400 (dissoc (ex-data e) :type))
+                                   (throw e))))
+                  plan (cond-> (assoc plan :admit (runner/admit-for models) :funding funding)
+                         (:parallelism args) (assoc :parallelism (:parallelism args)))
+                  ;; the job Run is the experiment's wallet: it closes when
+                  ;; the job ends, and what is left returns to the Room
+                  close-wallet! (fn [room] (fn [id _ _] (funding/close! room id)))]
               (-> (doto
                    (if control
                             ;; The records in `control`, the worlds forked from `r`.
@@ -1725,6 +1817,7 @@
                                   #(runner/run-in control (assoc plan :experiment exp :parent-run %
                                                                  :world-parent r))
                                   :finish record-outcome!
+                                  :before-finish (close-wallet! control)
                                          ;; an allowance stopped it: running again resumes
                                   :reason-of refused-reason
                                          ;; The fixture room's work is done once the job is
@@ -1740,6 +1833,7 @@
                      (jobs/start! r (job-opts {:kind :experiment})
                                   #(runner/run-in r (assoc plan :experiment exp :parent-run %))
                                   :finish record-outcome!
+                                  :before-finish (close-wallet! r)
                                   :reason-of refused-reason))
                     (#(remember-job-plan! (:id %)
                                           {:experiment (:experiment/content-id exp)
@@ -1754,6 +1848,10 @@
                          ;; a room workflow: the content id of the bundle it read
                          :bundle (get-in plan [:dataset :metadata :bundle])
                          :room (if control (id->str (:id control)) slug)
+                         ;; what it may cost at most (cells' grants,
+                         ;; overdrafts, the judge's line), in dollars;
+                         ;; run_spend {room, run: <job>} is the statement
+                         :funding (funding/summary funding)
                          :poll-after-ms 30000)
                   (cond-> control (assoc :fixture-room slug)))))}
 

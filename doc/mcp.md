@@ -294,8 +294,8 @@ neither listed nor callable.
 
 | Profile | Toolsets | Tools |
 | --- | --- | --- |
-| `offload` (default) | rooms, worlds, attempts, catalog, wallets, repl | 26 |
-| `bench` | rooms, files, attempts, catalog, bench, wallets | 32 |
+| `offload` (default) | rooms, worlds, attempts, catalog, wallets, repl | 27 |
+| `bench` | rooms, files, attempts, catalog, bench, wallets | 33 |
 | `code` | repl, describe (its REPL calls the ops of rooms, files, worlds, reviews, attempts, catalog, bench, wallets) | 2 |
 | `readonly` | every read op | read-only only |
 | `admin` | everything | all |
@@ -310,7 +310,7 @@ neither listed nor callable.
 | `reviews` | `review_list`: reviews of retained worlds (checks, verdict, decision); `decision: escalated` is what waits for a person |
 | `catalog` | `catalog_list`, `catalog_start`: workflows with their own checker |
 | `bench` | `catalog_benchmark`, `catalog_check`, `catalog_calibrate`, `catalog_cases`, `catalog_freeze`, `catalog_deploy`, `catalog_export`, `catalog_import`, `experiment_progress`, `experiment_report`, `attempt_export` |
-| `wallets` | `room_wallet`, `models_list` |
+| `wallets` | `room_wallet`, `run_spend` (a Run's statement: grant, overdraft, each model call, the Runs under it), `models_list` |
 | `repl` | `clojure_eval` in the room's SCI sandbox |
 | `describe` | `repl_describe`: the REPL's API (dvergr namespaces, functions, signatures, docs), filtered by a query |
 | `agents` | agent administration (`agent_create`/`agent_update` take `tools`, below), `room_invite` |

@@ -350,6 +350,10 @@ names the world and Run that spent it.
 
 **B4 Who grants.** Whoever creates a funded world grants: dvergr's fork, discard and resume
 wrappers; foerster's inference when given an authority. A world nobody funded spends nothing.
+This holds for top-level cells too: an evaluation refuses a candidate that calls models that
+cost without a grant, an experiment's job Run is its wallet and grants each cell, and a grant is
+a hard ceiling that only an explicit, bounded overdraft from the granting wallet extends
+(`doc/evaluation-model.md`, "Funding").
 
 **B5 Escrow.** Dropped: dvergr opens no savepoint session; a resumed Run is funded by an ordinary
 allocation (R11).

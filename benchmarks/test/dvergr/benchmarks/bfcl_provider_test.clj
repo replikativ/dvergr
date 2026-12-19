@@ -219,13 +219,15 @@
         env (provider/environment-def irrelevance-task caps {:timeout-ms 60000})
         team (provider/candidate-roster [{:id :dv :harness :dvergr :model scripted-model}])
         calls (atom 0)
-        room (d/make-room {:id :bfcl/dv-outage :ctx (ctx/world) :store (memory/make)})]
+        ;; a store with a ledger: the dvergr candidate runs on a grant
+        room (d/make-room {:id :bfcl/dv-outage :ctx (ctx/world) :store (support/ledger-store :bfcl/dv-outage)})]
     (try
       (with-redefs [model-chat/chat (fn [_ _] (swap! calls inc) (throw (ex-info "HTTP 503 unavailable" {})))]
         (spindel/with-world (:ctx room)
           (let [result (spindel/value (evaluation/evaluate room team :dv env (:evaluator caps)
-                                                           {:world-setup (:world-setup caps)
-                                                            :protocol (:protocol caps)}))
+                                                           (support/granted room team :dv env
+                                                                            {:world-setup (:world-setup caps)
+                                                                             :protocol (:protocol caps)})))
                 attempt (first (attempts/attempts room {:limit 10}))]
             (is (pos? @calls) "the scripted provider outage was reached")
             (is (= :failed (get-in attempt [:attempt/receipt :attempt/status])))

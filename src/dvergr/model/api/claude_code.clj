@@ -19,7 +19,11 @@
    and settled at the list price of the model its tokens are worth
    (`:list-price-of`, when the Run opted into it) with the output limit set
    through `CLAUDE_CODE_MAX_OUTPUT_TOKENS` (`dispatch-extent`). The MCP agent
-   mode is refused there: its up to 60 internal turns have no per-call bound.
+   mode's up to 60 internal turns have no per-call bound: under a
+   money-governed scope such a call reserves all its Run's wallet holds
+   before the CLI starts and settles what the CLI reports at the end, at
+   list price (`dvergr.resource.dispatch/whole-wallet-bound`); under a scope
+   governed by dispatch admissions alone it is refused.
 
    Subscription usage limits are tracked from the CLI's `rate_limit_event`s:
    `rate-limit-status`, `usage-limited?` and `await-usage-window!` let long
@@ -985,24 +989,25 @@
 
   (dispatch-extent [_ messages opts]
     ;; Only the explicit text mode is one model call of known input with an
-    ;; output limit the CLI enforces; its agent mode (MCP tools) takes up to
+    ;; output limit the CLI enforces. Its agent mode (MCP tools) takes up to
     ;; `agent-max-turns` turns, and the implicit text mode runs the CLI in
-    ;; the host's environment, where nothing pins its output limit.
-    (when-not (= :text (:execution-mode opts))
-      (throw (ex-info "A governed Claude Code call needs explicit text mode (:execution-mode :text): the CLI's MCP agent mode takes many model turns and cannot be bounded per call"
-                      {:type ::unbounded-cli-call :execution-mode (:execution-mode opts)})))
-    (binding [*call-settings* (or *call-settings* @settings)]
-      (let [{:keys [images? prompt system]} (text-call-input messages opts nil)
-            limit (registry/max-output (:model opts))
-            requested (:max-tokens opts)
+    ;; the host's environment, where nothing pins its output limit: such a
+    ;; call has no bound of its own, so it reserves the whole grant of its
+    ;; Run and settles what the CLI reports at the end.
+    (if-not (= :text (:execution-mode opts))
+      {:whole-grant? true :opts opts}
+      (binding [*call-settings* (or *call-settings* @settings)]
+        (let [{:keys [images? prompt system]} (text-call-input messages opts nil)
+              limit (registry/max-output (:model opts))
+              requested (:max-tokens opts)
             ;; the CLI caps each request's max_tokens at
             ;; CLAUDE_CODE_MAX_OUTPUT_TOKENS, which a lower value lowers
-            max-output (if (and (pos-int? requested) (pos-int? limit) (< requested limit)) requested limit)]
-        {:body (if images? (image-input-message messages) {:prompt prompt :system system})
-         :body-bytes (+ (alength (.getBytes ^String (str prompt) "UTF-8"))
-                        (alength (.getBytes ^String (str system) "UTF-8")))
-         :max-output max-output
-         :opts (cond-> opts (pos-int? max-output) (assoc ::max-output-tokens max-output))})))
+              max-output (if (and (pos-int? requested) (pos-int? limit) (< requested limit)) requested limit)]
+          {:body (if images? (image-input-message messages) {:prompt prompt :system system})
+           :body-bytes (+ (alength (.getBytes ^String (str prompt) "UTF-8"))
+                          (alength (.getBytes ^String (str system) "UTF-8")))
+           :max-output max-output
+           :opts (cond-> opts (pos-int? max-output) (assoc ::max-output-tokens max-output))}))))
 
   p/ToolFormatter
 
