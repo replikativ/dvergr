@@ -397,9 +397,12 @@
          "not a model.\n\n")))
 
 (defn- receipt-models
-  "The model an Attempt's `receipt` ran and those that judged it."
+  "The model an Attempt's `receipt` ran, those its candidate called (a
+   program candidate's own calls) and those that judged it."
   [receipt]
-  (cons (:attempt/model receipt) (keys (get-in receipt [:attempt/metrics :judge-spend :by-model]))))
+  (cons (:attempt/model receipt)
+        (concat (keys (get-in receipt [:attempt/metrics :spend :by-model]))
+                (keys (get-in receipt [:attempt/metrics :judge-spend :by-model])))))
 
 (defn- attempt-models
   "The models the Attempts of ExperimentDef `exp-id` in `room` ran and were

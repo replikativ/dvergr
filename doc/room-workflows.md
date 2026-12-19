@@ -25,7 +25,8 @@ A directory in the room's repository, `workflows/<name>/`:
 
 | File | What |
 |---|---|
-| `workflow.edn` | `{:title :doc :params {…defaults} :task "template with {param}" :profile :capture ["/out"] :outputs ["/out/answer.edn"] :timeout-ms :score-on-limit :max-model-steps :budget-dollars}` |
+| `workflow.edn` | `{:title :doc :params {…defaults} :task "template with {param}" :profile :capture ["/out"] :outputs ["/out/answer.edn"] :timeout-ms :score-on-limit :max-model-steps :budget-dollars :candidates {…}}` |
+| `candidates/<name>.clj` | optional: the source of a program candidate that `:candidates` names ([Program candidates](#program-candidates)) |
 | `checker.clj` | a namespace with `(check {:files … :params … :gold …}) → {:checks {k bool} :reward 0..1}`, over the files the Attempt left under the captured directories (receipts later) |
 | `gold.edn`, `fixtures/` | the reference facts and the documents a benchmark world starts from, or |
 | `generator.clj` | `(world seed opts) → {:docs … :gold …}`, for generated benchmark sets with splits |
@@ -67,6 +68,54 @@ whose calls bill nothing.
 `:outputs` names the files the answer must be in. An LLM candidate that ends its turn while
 one is missing is told so once and continues, instead of finishing with nothing to score (a
 model sometimes ends by announcing its next step, or writes a tool call as text).
+
+### Program candidates
+
+A candidate need not be a model. A bundle may define programs that do the task in code and
+call a model only where code cannot decide:
+
+```clojure
+;; workflow.edn
+:candidates {"hybrid" {:source "candidates/hybrid.clj"
+                       :entrypoint candidate.hybrid/run
+                       :models ["claude-haiku-4-5"]
+                       :budget-dollars 0.25
+                       :timeout-ms 300000}
+             "rules"  {:source "candidates/rules.clj"
+                       :entrypoint candidate.rules/run}}
+```
+
+```clojure
+;; candidates/hybrid.clj
+(ns candidate.hybrid)
+(require '[llm] '[clojure.string :as str])
+
+(defn run [task]
+  (let [invoice (slurp "/docs/invoice.txt")
+        answer (:text (llm/call task invoice {:model "claude-haiku-4-5"}))]
+    (spit "/out/total.txt" (str/trim answer))))
+```
+
+Each named candidate is a pinned SCI program
+([agent-programs.md](agent-programs.md#pinned-sci-programs)) whose source is that bundle file:
+the candidate `:candidate/<name>` of the experiment. Its entrypoint is called with the task
+text (and `:args`, a vector, after it), in the Attempt's world: it reads the case's files and
+writes its answer with the sandbox's file functions, and the checker reads the captured
+directories as for any candidate. A checker never runs candidate source. `:timeout-ms` is the
+program's own timer (at most, and by default, ten minutes), beside the Attempt's.
+
+`:models` are the models the program may call
+([Programs that call models](agent-programs.md#programs-that-call-models)): it names one in
+each call, and its calls are metered and bounded as an LLM candidate's are. Its budget is
+the caller's `budget-dollars`, else the candidate's `:budget-dollars`, else the bundle's, else
+$0.50. A candidate without `:models` calls no model and has no budget. The source, the models
+and the budget are in the candidate's AgentDef, so a changed program is another candidate of
+another ExperimentDef.
+
+`catalog_benchmark`'s `candidates` and `room-run --candidates hybrid,rules` name the ones to
+run, beside the models; with no model named they run alone (no default model joins them).
+`catalog_check` reports a candidate whose source is not a bundle file or whose program is not
+a valid SCI program.
 
 ## Lifecycle
 
@@ -157,7 +206,10 @@ clojure -M -m dvergr.catalog.room-run examples/workflows/fake-memo \
 **Roles and separation.** `fake/replay` is only a candidate (or reviewer) and `fake/judge` only
 a judge. A bundle runs fakes only with fakes: its candidates are all fake or all real, and
 `fake/judge`, whose recorded answers say nothing of a real model's work, judges only fake
-candidates (`catalog_benchmark` and `catalog_start` refuse otherwise). A fake model runs only
+candidates (`catalog_benchmark` and `catalog_start` refuse otherwise). A
+[program candidate](#program-candidates) counts by the models it calls: `fake/replay` answers
+each of its calls with the first turn of the case's script (its text), and a program that calls no model
+is real work. A fake model runs only
 on the `:fake` provider, which registration cannot replace; only that pair is exempt from the
 dispatch governance of a governed Run, since it sends nothing.
 
@@ -165,7 +217,8 @@ dispatch governance of a governed Run, since it sends nothing.
 verifier's basis, so a fake score never shares a Scorecard with a real one. The report says
 when fake models ran on the Attempts it shows (`**Fake models:** fake/judge, fake/replay ran
 here …`, `dvergr.catalog.report/fake-note`), and every Attempt and export line names
-`fake/replay` as its model.
+`fake/replay` as its model; a program candidate's Attempt names `sci`, and the report's note
+names the fake models its calls reached.
 
 **Determinism.** The same bundle, cases and scripts give the same Attempts and
 `attempt_export` lines, except for these volatile fields: an Attempt's `:id`, `:run-id`,

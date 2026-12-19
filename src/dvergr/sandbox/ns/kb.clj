@@ -45,13 +45,15 @@
                                  "LLM provider effects exceed this sandbox's delegation ceiling"
                                  {:type ::provider-effects-disallowed})))
                        ;; The documented 2-arity: default opts. The caller's
-                       ;; opts carry no cancellation check of their own.
+                       ;; opts carry no cancellation check and name no room
+                       ;; of their own: a grant supplies its Run's.
                        (let [[prompt content opts] args
-                             opts (dissoc (or opts {}) :cancel?)
+                             opts (dissoc (or opts {}) :cancel? :room-id)
                              opts (if grant
-                                    (assoc opts
-                                           :model (model-grant/model! grant (:model opts))
-                                           :cancel? (:cancel? grant))
+                                    (cond-> (assoc opts
+                                                   :model (model-grant/model! grant (:model opts))
+                                                   :cancel? (:cancel? grant))
+                                      (:room-id grant) (assoc :room-id (:room-id grant)))
                                     opts)]
                          (when (and chat-ctx ((load/resolve! 'dvergr.chat.context/budget-exceeded?) chat-ctx))
                            (when grant (model-grant/budget-stop! grant))

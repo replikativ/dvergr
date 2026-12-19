@@ -16,6 +16,9 @@
                outside it is refused, so a function a session kept carries
                the grant to no other Run
      :cancel?  the Run's cancellation check, which each call takes (R8)
+     :room-id  the id of the room the Run works in, which each call names
+               (`:room-id`), as an LLM Run's model calls do: `fake/replay`
+               plays the script installed in that room
      :account  an atom of what the calls did: `:calls`, how many were made;
                `:in-flight`, how many have not returned; `:budget-stopped?`
                once a call was refused because the budget was exhausted;
@@ -28,12 +31,14 @@
 
 (defn grant
   "The grant of Run `run-id` for `models` (registry ids), cancelled by
-   `cancel?`."
-  [run-id models cancel?]
-  {:models (set models)
-   :scope [:sci-program run-id]
-   :cancel? cancel?
-   :account (atom {:calls 0 :in-flight 0})})
+   `cancel?`, working in the room `room-id` (its id as a string, or nil)."
+  ([run-id models cancel?] (grant run-id models cancel? nil))
+  ([run-id models cancel? room-id]
+   (cond-> {:models (set models)
+            :scope [:sci-program run-id]
+            :cancel? cancel?
+            :account (atom {:calls 0 :in-flight 0})}
+     room-id (assoc :room-id room-id))))
 
 (defn spending
   "The `resource/*spend-wallet*` value the granted Run's program executes

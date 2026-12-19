@@ -26,7 +26,11 @@
    `--fake-models` enables the deterministic fake models on the home
    (`dvergr.model.fake`): `--models fake/replay` plays the bundle's
    scripts, a `:judge {:model \"fake/judge\"}` answers from its recorded
-   judgements; free, for CI."
+   judgements; free, for CI.
+
+   `--candidates hybrid,rules` runs the bundle's program candidates of those
+   names (workflow.edn `:candidates`, `dvergr.catalog.room/candidate-program`)
+   beside the models; without `--models` they run alone."
   (:require [clojure.java.io :as io]
             [clojure.string :as str]
             [clojure.tools.cli :as cli]
@@ -42,6 +46,8 @@
 
 (def ^:private options
   [[nil "--models MODELS" "Comma-separated model ids or aliases" :parse-fn #(str/split % #",")]
+   [nil "--candidates NAMES" "Comma-separated program candidates of the bundle (workflow.edn :candidates)"
+    :parse-fn #(str/split % #",")]
    [nil "--repetitions N" "Attempts per model" :default 1 :parse-fn #(Integer/parseInt %)]
    [nil "--budget-dollars USD" "Budget per attempt (over workflow.edn's :budget-dollars, default 0.50)"
     :parse-fn #(Double/parseDouble %) :validate [#(and (pos? %) (Double/isFinite %)) "Must be positive"]]
@@ -147,7 +153,9 @@
    (created once), the bundle written into its workspace, `catalog_benchmark`
    into that room as the experiment <name> (so running again resumes it),
    once more when cells faulted (`:fault-retries`, default 1), and the report
-   from `experiment_report`. `:parallelism`, `:params` and `:prompt` go to
+   from `experiment_report`. `:candidates` names the bundle's program
+   candidates to run beside `:models` (alone when there are no models).
+   `:parallelism`, `:params` and `:prompt` go to
    `catalog_benchmark`; `:judge-fn` and `:tier` cannot cross an op and are
    refused. With `:check?`, only `catalog_calibrate`. `:on-progress`, a fn,
    gets the job's progress whenever it changes. `:fake-models? true` enables
@@ -156,8 +164,8 @@
    Returns `{:home :room :job :experiment :scorecard (the Scorecard) :failed-cells
    :report (Markdown)}`. The failed-cell count is nil if the job ended without
    a cell result or its in-process summary expired. With `:check?`, returns `{:home :room :calibration}`."
-  [{:keys [name files] :as b} {:keys [home models repetitions budget-dollars timeout-ms max-model-steps cases check? fault-retries
-                                      parallelism params prompt on-progress fake-models?]
+  [{:keys [name files] :as b} {:keys [home models candidates repetitions budget-dollars timeout-ms max-model-steps cases check?
+                                      fault-retries parallelism params prompt on-progress fake-models?]
                                :or {fault-retries 1} :as opts}]
   (when-not (re-matches #"[a-z0-9][a-z0-9-]*" (str name))
     (throw (ex-info (str "A bundle's name (its directory's) is lowercase letters, digits and dashes: " name)
@@ -185,6 +193,7 @@
           {:home (str home) :room name :calibration c})
         (let [args (cond-> {:workflow (str name "/" name) :models (vec models) :room name :name name
                             :repetitions (or repetitions 1)}
+                     (seq candidates) (assoc :candidates (vec candidates))
                      budget-dollars (assoc :budget-dollars (double budget-dollars))
                      timeout-ms (assoc :timeout-ms timeout-ms)
                      max-model-steps (assoc :max-model-steps max-model-steps)
@@ -244,8 +253,9 @@
   (let [{:keys [options arguments errors summary]} (cli/parse-opts args options)
         [dir] arguments]
     (cond
-      (or (:help options) (not dir) (seq errors) (and (not (:check options)) (empty? (:models options))))
-      (do (run! println errors) (println "Usage: room-run <bundle-dir> --models m1,m2 [options]") (println summary)
+      (or (:help options) (not dir) (seq errors)
+          (and (not (:check options)) (empty? (:models options)) (empty? (:candidates options))))
+      (do (run! println errors) (println "Usage: room-run <bundle-dir> --models m1,m2 [--candidates c1,c2] [options]") (println summary)
           (System/exit (if (:help options) 0 1)))
 
       :else
@@ -258,7 +268,8 @@
             _ (println "Bundle" (:name b) (str (:id b)) "in home" home)
             _ (println "Log:" log-file)
             {:keys [calibration scorecard failed-cells report job]}
-            (benchmark! b (cond-> {:home home :models (:models options) :repetitions (:repetitions options)
+            (benchmark! b (cond-> {:home home :models (:models options) :candidates (:candidates options)
+                                   :repetitions (:repetitions options)
                                    :check? (:check options)
                                    :fake-models? (:fake-models options)
                                    :on-progress (fn [{:keys [cells-done cells-total faults phase]}]

@@ -36,6 +36,7 @@
             [dvergr.agent.environment :as environment]
             [dvergr.agent.evaluation :as evaluation]
             [dvergr.agent.roster :as roster]
+            [dvergr.agent.sci-program :as sci-program]
             [dvergr.agent.workflow :as workflow]
             [dvergr.catalog.fixture-pack :as fixture-pack]
             [dvergr.catalog.workspace :as ws]
@@ -50,6 +51,19 @@
             [dvergr.substrate.load :as load]
             [dvergr.substrate.paths :as paths]
             [dvergr.tools.llm-call :as llm-call]))
+
+(def Candidate
+  "A program candidate (workflow.edn `:candidates`, by name): a bounded SCI
+   program whose source is a bundle file. `:models` are the models it calls
+   (`dvergr.agent.sci-program/validate!`); without them it calls none."
+  [:map {:closed true}
+   [:source [:string {:min 1}]]
+   [:entrypoint [:fn {:error/message "a qualified symbol"} qualified-symbol?]]
+   [:args {:optional true} [:vector :any]]
+   [:models {:optional true} [:vector {:min 1 :max 16} [:string {:min 1}]]]
+   [:budget-dollars {:optional true}
+    [:and number? [:> 0] [:fn {:error/message "must be finite"} #(Double/isFinite (double %))]]]
+   [:timeout-ms {:optional true} [:int {:min 1 :max 600000}]]])
 
 (def Definition
   "workflow.edn"
@@ -90,7 +104,10 @@
    ;; an attempt stopped by a limit (:timeout-ms, :max-model-steps or its
    ;; budget) is scored on the files it left, not given 0: for tasks whose
    ;; answer is a file kept up to date while the attempt works
-   [:score-on-limit {:optional true} :boolean]])
+   [:score-on-limit {:optional true} :boolean]
+   ;; program candidates, by name: `catalog_benchmark`'s `candidates` and
+   ;; `room-run --candidates` run them beside the models
+   [:candidates {:optional true} [:map-of [:re #"^[a-z0-9][a-z0-9-]*$"] Candidate]]])
 
 (def Verdict
   "What a checker returns."
@@ -106,6 +123,51 @@
          (catch Exception e
            (throw (ex-info (str path ": not EDN (" (.getMessage e) ")")
                            {:type ::invalid-bundle :file path}))))))
+
+(def ^:private default-candidate-timeout-ms
+  "A program candidate's `:timeout-ms` when its definition names none: the
+   longest a SCI program's own timer runs."
+  600000)
+
+(defn- candidate-program*
+  "The `:sci` program of candidate `name` of workflow.edn `definition`, its
+   source read from the bundle's `files`; throws when the definition names
+   no such candidate, its source is not a bundle file, or it is not a SCI
+   program. `budget-dollars` (a caller's) is over the candidate's own, which
+   is over the bundle's; a candidate without `:models` has no budget."
+  [files definition name budget-dollars]
+  (let [{:keys [source entrypoint args models timeout-ms] :as candidate}
+        (or (get-in definition [:candidates name])
+            (throw (ex-info (str "The workflow defines no candidate " (pr-str name) " (its :candidates: "
+                                 (vec (sort (keys (:candidates definition)))) ")")
+                            {:type ::unknown-candidate :candidate name})))
+        text (or (get files source)
+                 (throw (ex-info (str "Candidate " name ": its :source " (pr-str source) " is not a file of the bundle")
+                                 {:type ::invalid-bundle :candidate name :file source})))
+        ;; a budget the candidate names without models is the program's to
+        ;; refuse (`sci-program/validate!`)
+        budget (if models
+                 (or budget-dollars (:budget-dollars candidate) (:budget-dollars definition))
+                 (:budget-dollars candidate))]
+    (try
+      (sci-program/validate!
+       (cond-> {:kind :sci :source text :entrypoint entrypoint
+                :timeout-ms (or timeout-ms default-candidate-timeout-ms)}
+         args (assoc :args args)
+         models (assoc :models (set models))
+         budget (assoc :budget-dollars budget)))
+      (catch clojure.lang.ExceptionInfo e
+        (throw (ex-info (str "Candidate " name ": " (ex-message e))
+                        {:type ::invalid-bundle :candidate name}))))))
+
+(defn- candidate-problems
+  "Problems with the program candidates of workflow.edn `definition`."
+  [files definition]
+  (vec (for [name (sort (keys (:candidates definition)))
+             :let [problem (try (candidate-program* files definition name nil) nil
+                                (catch Exception e (ex-message e)))]
+             :when problem]
+         problem)))
 
 (defn- fake-problems
   "Problems with the fake scripts and judgements of `files`
@@ -149,7 +211,10 @@
        (conj "fixtures/ is empty and there are no cases/: every attempt's world would start with nothing")
 
        (and (map? definition) (= :frozen (:web definition)) (not (contains? files "web.edn")))
-       (conj "workflow.edn says :web :frozen but web.edn is missing")))))
+       (conj "workflow.edn says :web :frozen but web.edn is missing")
+
+       (and (map? definition) (not (::error definition)) (m/validate Definition definition))
+       (into (candidate-problems files definition))))))
 
 (defn bundle
   "A bundle from its files (`{relative-path text}`), or throws with its
@@ -540,15 +605,29 @@
                              reward
                              0.0)}))})))
 
+(defn candidate-program
+  "The `:sci` program of bundle `b`'s program candidate `name` (workflow.edn
+   `:candidates`): its source is the bundle file it names, its models, args
+   and timeout the definition's. A caller's `budget-dollars` is over the
+   candidate's own, which is over the bundle's `:budget-dollars`. Throws
+   `::unknown-candidate` for a name the bundle does not define."
+  [b name & [budget-dollars]]
+  (candidate-program* (:files b) (:definition b) name budget-dollars))
+
 (defn- check-fake-models!
   "Throw unless `models` (the candidates; none is the default provider's
-   model, a real one) and the bundle's judge keep fake models with fake ones
-   (`dvergr.model.fake`): the candidates are all fake or all real, and
-   `fake/judge`, whose recorded judgements say nothing of a real model's
-   work, judges only fake candidates. So a fake score never shares a
+   model, a real one, unless program candidates stand in for them), the
+   models the program candidates `programs` call, and the bundle's judge
+   keep fake models with fake ones (`dvergr.model.fake`): the candidates
+   are all fake or all real, and `fake/judge`, whose recorded judgements say
+   nothing of a real model's work, judges only fake candidates. A program
+   that calls no model is real work. So a fake score never shares a
    Scorecard, or a judge, with a real one."
-  [b models]
-  (let [fakes (set (map fake/fake-model? (or (seq models) [nil])))]
+  [b models & [programs]]
+  (let [models (concat (cond (seq models) models (seq programs) [] :else [nil])
+                       (mapcat #(or (seq (sort (:models %))) [nil]) programs))
+        fakes (set (map fake/fake-model? models))
+        models (remove nil? models)]
     (when (< 1 (count fakes))
       (throw (ex-info (str "Fake and real models in one run (" (str/join ", " models) "): a fake score "
                            "must not share a Scorecard with a real one; run them separately")
@@ -556,7 +635,9 @@
     (when (and (fake/fake-model? (get-in b [:definition :judge :model])) (contains? fakes false))
       (throw (ex-info (str "The judge " (get-in b [:definition :judge :model]) " answers from recorded "
                            "judgements and judges only fake candidates; give the bundle a real judge "
-                           "for " (if (seq models) (str/join ", " models) "the default model"))
+                           "for " (cond (seq models) (str/join ", " models)
+                                        (seq programs) "a program candidate that calls no model"
+                                        :else "the default model"))
                       {:type ::fake-judge-real-candidates :models (vec models)})))))
 
 (defn plan
@@ -598,8 +679,14 @@
       :metadata (cond-> {:bundle (str (:id b))} case-id (assoc :case case-id))})))
 
 (defn experiment-plan
-  "What `dvergr.agent.experiment.runner` needs to benchmark `b` on `models`."
-  [b {:keys [models budget-dollars timeout-ms max-model-steps prompt params tier judge-fn cases] :as opts}]
+  "What `dvergr.agent.experiment.runner` needs to benchmark `b` on `models`
+   and on its program candidates `candidates` (names of workflow.edn's
+   `:candidates`, `candidate-program`): each is a `:sci` AgentDef
+   `:candidate/<name>` in the same team, called with the task. The models a
+   program candidate calls are admitted as the model candidates are
+   (`dvergr.agent.workflow/admit-model!`) and are among the plan's `:models`.
+   Without `models`, candidates run alone: no default model joins them."
+  [b {:keys [models candidates budget-dollars timeout-ms max-model-steps prompt params tier judge-fn cases] :as opts}]
   (let [setup (world-setup b)
         ;; `:cases`: a number, that many of a dataset's cases (the same
         ;; ones every time), or the case ids
@@ -610,17 +697,31 @@
                                        (java.util.Collections/shuffle l (java.util.Random. 20261001))
                                        (vec (sort (take cases l))))
                      :else (vec (filter (set cases) all))))
-        _ (check-fake-models! b models)
+        programs (mapv (fn [name] [name (candidate-program b name budget-dollars)]) (distinct candidates))
+        _ (check-fake-models! b models (map second programs))
         ev (evaluator b {:params params :tier tier :judge-fn judge-fn})
-        {:keys [team ids]} (workflow/candidates {:models models
-                                                 :profile (or (get-in b [:definition :profile]) "developer")
-                                                 ;; the caller's over the bundle's, as :max-model-steps
-                                                 :budget-dollars (or budget-dollars
-                                                                     (get-in b [:definition :budget-dollars]))
-                                                 :prompt prompt
-                                                 ;; the caller's over the bundle's, as :timeout-ms
-                                                 :max-model-steps (or max-model-steps
-                                                                      (get-in b [:definition :max-model-steps]))})]
+        ;; program candidates stand in for the default model when no model
+        ;; is named
+        {:keys [team ids]} (if (and (empty? models) (seq programs))
+                             {:team (roster/make-roster {:id :workflow/candidates}) :ids []}
+                             (workflow/candidates {:models models
+                                                   :profile (or (get-in b [:definition :profile]) "developer")
+                                                   ;; the caller's over the bundle's, as :max-model-steps
+                                                   :budget-dollars (or budget-dollars
+                                                                       (get-in b [:definition :budget-dollars]))
+                                                   :prompt prompt
+                                                   ;; the caller's over the bundle's, as :timeout-ms
+                                                   :max-model-steps (or max-model-steps
+                                                                        (get-in b [:definition :max-model-steps]))}))
+        ;; the models the programs call, admitted as a model candidate is
+        granted (into [] (comp (mapcat (comp sort :models second)) (distinct)
+                               (map #(workflow/admit-model! {} %)))
+                      programs)
+        team (reduce (fn [team [name program]]
+                       (roster/make-agent team {:id (keyword "candidate" name)
+                                                :tools #{} :sandbox #{}
+                                                :program program}))
+                     team programs)]
     {:benchmark :room-workflow
      :capabilities {:world-setup setup :evaluator ev}
      ;; a dataset bundle: one environment per case
@@ -628,7 +729,7 @@
                      (mapv #(environment b setup ev opts %) case-ids)
                      [(environment b setup ev opts)])
      :team team
-     :models (mapv #(:agent/model-policy (roster/agent team %)) ids)
+     :models (into (mapv #(:agent/model-policy (roster/agent team %)) ids) granted)
      :dataset {:id (keyword "room-workflow" (:name b))
                :metadata (cond-> {:bundle (str (:id b))}
                            (seq (:cases b)) (assoc :cases case-ids))}}))

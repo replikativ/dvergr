@@ -33,7 +33,9 @@
    - :system     — optional system prompt string
    - :cancel?    — optional 0-arity predicate: the call is not dispatched,
                    and its stream is closed, once it holds (a Run's
-                   cancellation check, R8)"
+                   cancellation check, R8)
+   - :room-id    — optional id of the room the calling Run works in, named
+                   to the provider as an LLM Run's model calls name it"
   [prompt content opts]
   (let [uncertain? (volatile! false)]
     (try
@@ -47,7 +49,8 @@
                                                 (cond-> {:model model :max-tokens max-tokens
                                                          :model-config-key (if (:model opts) :model "LLM_CALL_MODEL")}
                                                   system (assoc :system system)
-                                                  (:cancel? opts) (assoc :cancel? (:cancel? opts)))
+                                                  (:cancel? opts) (assoc :cancel? (:cancel? opts))
+                                                  (:room-id opts) (assoc :room-id (:room-id opts)))
                                                 #(vreset! uncertain? true))]
         (cond-> {:text  (or (:content result) "")
                  :usage (:usage result)

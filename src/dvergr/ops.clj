@@ -1643,6 +1643,7 @@
     :schema [:map
              [:workflow [:string {:description "catalog workflow id, e.g. wiki/v2"}]]
              [:models [:vector {:description "model ids or aliases"} :string]]
+             [:candidates {:optional true} [:vector {:description "a room workflow's program candidates, by name (its workflow.edn :candidates): programs that run beside the models as candidates of their own; with `models` empty they run alone"} :string]]
              [:room {:optional true} [:string {:description "room id or slug that keeps the results (default: the new fixture room, so nothing resumes)"}]]
              [:environments {:optional true} [:int {:min 1 :max 50 :description "generated worlds, for workflows that generate them (wiki/v3; default 6)"}]]
              [:scale {:optional true} [:int {:min 1 :max 10 :description "documents per generated world, as a multiple (wiki/v3; default 1 = twelve documents)"}]]
@@ -1672,6 +1673,10 @@
                             :experiment-plan #(room-wf/experiment-plan b %)}))
                   plan-fn (or (:experiment-plan wf)
                               (throw (ex-info (str workflow " has no benchmark set") {:type ::no-benchmark})))
+                  ;; program candidates are a bundle's (`room-wf/candidate-program`)
+                  _ (when (and (seq (:candidates args)) (get catalog/workflows (keyword workflow)))
+                      (op-error! (str workflow " has no program candidates: `candidates` names those of a room workflow")
+                                 ::no-candidates 400 {:workflow workflow}))
                   control (when room
                             (or (resolve-room daemon room)
                                 (throw (ex-info (str "No room " room) {:type ::no-room :room room}))))
@@ -1685,12 +1690,16 @@
                                  ::invalid-experiment 400 {:name exp-name}))
                   plan (plan-fn (cond-> (cond-> (select-keys args [:models :budget-dollars :timeout-ms :max-model-steps
                                                                    :cases :params :prompt])
+                                          (seq (:candidates args)) (assoc :candidates (vec (:candidates args)))
                                           (:case-ids args) (assoc :cases (vec (:case-ids args))))
                                   (:environments args) (assoc :n (:environments args))
                                   (:split args) (assoc :split (keyword (:split args)))
                                   (:scale args) (assoc :scale (:scale args))
                                   (:prose args) (assoc :prose (:prose args))
                                   (:noise args) (assoc :noise (:noise args))))
+                  ;; the models a cell may call: the caller's, and the ones the
+                  ;; program candidates declare
+                  models (into (vec models) (map :model) (some-> (:team plan) runner/granted-models))
                   slug (str "bench-" (slugify (subs (str (:id wf)) 1)) "-" (subs (str (random-uuid)) 0 8))
                   r (do (rooms/create-room! {:title (str (:title wf) " (benchmark)") :slug slug})
                         (doto (rreg/lookup (keyword slug))

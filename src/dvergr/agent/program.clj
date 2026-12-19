@@ -1357,7 +1357,11 @@
                   specs (mapv #(select-keys % [:model]) granted)
                   grant (when (seq granted)
                           (model-grant/grant run-id (map :model granted)
-                                             #(run/cancel-requested? run-id)))
+                                             #(run/cancel-requested? run-id)
+                                             ;; as an LLM Run names its work room
+                                             ;; to its model calls
+                                             (let [room-id (:id work-room)]
+                                               (if (keyword? room-id) (subs (str room-id) 1) (str room-id)))))
                   rc (cond-> rc grant (assoc ::model-grant grant))
                   spend-wallet (when grant (resource/spend-wallet control-room run-id))
                   budget-dollars (if grant
