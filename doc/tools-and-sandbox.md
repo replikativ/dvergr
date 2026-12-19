@@ -368,19 +368,34 @@ its candidate's inputs id is the same, so editing the `:description` or `:parame
 a tool a candidate is offered, or the sandbox prompt, re-runs that candidate's cells (see
 "Resume and inputs ids" in [benchmarks.md](benchmarks.md)).
 
-## The `/drive` mount
+## Mounts and the `/drive` mount
 
-Beyond the worktree, the shell host can **union-mount** extra filesystems at
-absolute sandbox paths via `muschel.fs.mount`. The intended use is a **drive** at
-`/drive` — a place for files that aren't source code (channel uploads, generated
-artifacts, a content-addressed blob store): agents reach them with the same
-`ls`/`cat`/`grep`/redirect idioms as any other path, and the media fns
-(`doc/extract-text`, `vision/*`) read through the same FS.
+Beyond the worktree, a host can **union-mount** extra filesystems at absolute
+sandbox paths (`muschel.fs.mount`). An agent sees one filesystem: the file tools
+(`read_file`, `write_file`, `edit_file`), its SCI session's file functions (`slurp`,
+`spit`, `babashka.fs`), its shell and the media fns (`doc/extract-text`, `vision/*`)
+all resolve the world's Geschichte workspace at `/` with the same mounts over it.
 
-Mounts are supplied through the `:mounts` option on `dvergr.intake.bash/make-host`
-(or the `set-mounts-fn!` hook, resolved per workspace). The daemon installs the
-built-in drive (`dvergr.drive.*`, `dvergr.drive.integration/install!`): every room's
-shell sees its own drive at `/drive`, provisioned on first use. File contents are
+A host registers a mount provider with `dvergr.sandbox.mounts/register!`: a function
+of `{:world :workspace :room-id :chat-ctx}` answering a map of absolute path to Muschel
+filesystem, or nil when it has nothing for that world. `:chat-ctx` is present only for
+shell and model tool calls. A world keeps each provider's non-nil answer for its
+workspace, so its mounts are resolved once; a fork has its own workspace, so a Run's
+world asks the providers again with its own world. A provider that answered nil is
+asked again later; one that fails mounts nothing in that world and logs a warning. A
+mounted filesystem enforces its own access: a write under a mount is an effect with
+`:mount` in its resource and no repository system id, and a compare-and-write
+(`tools/workspace-write!` with `:expect`) refuses a mounted path, since it transacts the
+workspace's own repository. `dvergr.sandbox.mounts-test` checks these.
+
+The intended use is a **drive** at `/drive` — a place for files that aren't source
+code (channel uploads, generated artifacts, a content-addressed blob store): agents
+reach them with the same `ls`/`cat`/`grep`/redirect idioms as any other path.
+`dvergr.intake.bash/set-mounts-fn!` registers a chat-scoped provider (asked only where
+a chat context is known), and `dvergr.intake.bash/make-host` still takes explicit
+`:mounts`. The daemon installs the built-in drive (`dvergr.drive.*`,
+`dvergr.drive.integration/install!`) that way: every room's shell and model tools see
+its own drive at `/drive`, provisioned on first use. File contents are
 content-addressed blobs in a konserve store, a filestore under `.dvergr/blobs` unless
 `:blob-store` in the config names another (e.g. `{:backend :s3 :bucket … :region …}`).
 Other hosts (simmis) call the same `install!` — see

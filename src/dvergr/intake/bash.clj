@@ -42,6 +42,7 @@
    filesystem the fork branches with the rest of the room."
   (:require [clojure.string :as str]
             [dvergr.substrate.geschichte :as geschichte]
+            [dvergr.sandbox.mounts :as mounts]
             [dvergr.agent.process :as dproc]
             [muschel.budget :as mbudget]
             [muschel.builtins.posix :as posix]
@@ -349,14 +350,18 @@
                          union-mounted over the workspace via
                          muschel.fs.mount. Embedders mount e.g. a drive
                          at /drive so agents reach it with plain
-                         ls/cat/redirects."
-  [{:keys [workspace fallback-allowlist builtins mounts jail]
+                         ls/cat/redirects.
+     :filesystem         the composed filesystem to run in, built by the
+                         caller from this workspace (`dvergr.sandbox.mounts`
+                         for a room's shell); `:mounts` go over it."
+  [{:keys [workspace fallback-allowlist builtins mounts jail filesystem]
     :or {fallback-allowlist default-fallback-allowlist
          builtins           (apply dissoc posix/standard network-builtins)}}]
   (let [workspace (require-workspace (or workspace (default-workspace)))
-        filesystem (if (map? workspace)
-                     (geschichte/filesystem workspace)
-                     (fs.disk/make workspace {:mount-at "/"}))
+        filesystem (cond
+                     filesystem filesystem
+                     (map? workspace) (geschichte/filesystem workspace)
+                     :else (fs.disk/make workspace {:mount-at "/"}))
         filesystem (if (seq mounts)
                      (if (instance? muschel.fs.mount.MountFS filesystem)
                        (do (doseq [[path child] mounts]
@@ -379,23 +384,17 @@
                 :fallback-allowlist (into (set fallback-allowlist) (:commands jail))})
       {::session-key (if (map? workspace) (:id workspace) (random-uuid))})))
 
-(defonce ^{:doc "Embedder hook: (fn [chat-ctx] {\"/drive\" <muschel FS>, …})
-  or nil. Consulted once per host build (per workspace); errors are
-  swallowed to a warning — a broken mount provider must not take the
-  shell down with it."}
-  mounts-fn (atom nil))
-
 (defn set-mounts-fn!
-  "Install the embedder's mount provider (see `mounts-fn`)."
+  "Install a chat-scoped mount provider, `(fn [chat-ctx] {\"/drive\" <muschel
+   FS>, …})`, or remove it with nil. It is registered with
+   `dvergr.sandbox.mounts` under `::chat-mounts` and asked only where a chat
+   context is known (shell and model tool calls); register a provider there
+   directly to mount for every view of a world. A failing provider mounts
+   nothing and logs a warning: it must not take the shell down with it."
   [f]
-  (reset! mounts-fn f))
-
-(defn- resolve-mounts [chat-ctx]
-  (when-let [f @mounts-fn]
-    (try (f chat-ctx)
-         (catch Throwable t
-           (log/warn :bash/mounts-fn-failed {:error (.getMessage t)})
-           nil))))
+  (if f
+    (mounts/register! ::chat-mounts (fn [{:keys [chat-ctx]}] (when chat-ctx (f chat-ctx))))
+    (mounts/unregister! ::chat-mounts)))
 
 ;; A muschel session on Spindel: its env and job table live in world state
 ;; under `path` of the world `world-of` selects at each use, so a fork of
@@ -483,7 +482,9 @@
         (or (spindel/get-in-world world path)
             (let [jail (jail-config key)
                   h (make-host (cond-> {:workspace ws
-                                        :mounts (resolve-mounts chat-ctx)}
+                                        :filesystem (mounts/filesystem
+                                                     world ws {:chat-ctx chat-ctx
+                                                               :room-id (:room-id chat-ctx)})}
                                  jail (assoc :jail jail)))]
               (get-in (spindel/update-in-world! world path #(or % h)) path)))))))
 

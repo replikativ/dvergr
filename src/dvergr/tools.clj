@@ -29,6 +29,7 @@
             [dvergr.intake.bash :as bash]
             [dvergr.model.providers :as providers]
             [dvergr.resource :as resource]
+            [dvergr.sandbox.mounts :as mounts]
             [dvergr.sandbox.ns.io :as ns-io]
             [dvergr.search.secondary :as secondary]
             [dvergr.substrate.geschichte :as geschichte]
@@ -200,8 +201,9 @@
    - :workspace     - Explicit registered Geschichte workspace descriptor
                       supplied by the host. Otherwise resolve it in the world
                       of `:execution-ctx` or `:room` if no filesystem is supplied.
-   - :filesystem    - Explicit Muschel filesystem, or one built from the
-                      resolved Geschichte workspace.
+   - :filesystem    - Explicit Muschel filesystem, or the resolved Geschichte
+                      workspace with the host's mounts (`dvergr.sandbox.mounts`),
+                      the filesystem the agent's SCI session and shell see.
    - :sci-ctx       - SCI context for sandboxed eval
    - :db-conn       - Datahike connection for queries
    - :chat-ctx      - ChatContext for budget tracking
@@ -221,7 +223,11 @@
         workspace (cond
                     (some? workspace) (geschichte/assert-workspace-current! workspace)
                     (nil? filesystem) (geschichte/optional-workspace w))
-        filesystem (or filesystem (when workspace (geschichte/filesystem workspace)))]
+        filesystem (or filesystem
+                       (when workspace
+                         (mounts/filesystem (or (:world workspace) w) workspace
+                                            {:chat-ctx chat-ctx
+                                             :room-id (or (:room-id options) (:room-id chat-ctx))})))]
     (merge options
            {:cwd (or cwd (if filesystem "/" (when w (git/current-worktree-path w))))
             :workspace workspace
@@ -412,6 +418,29 @@
                            data))
            (throw e)))))
 
+(defn- own-path!
+  "Refuse a compare-and-write on a mounted path: it transacts the workspace's
+   own repository by relative path, which a mount does not belong to."
+  [ctx resolved]
+  (when-let [mount-point (mounts/owning-mount (:filesystem ctx) resolved)]
+    (throw (ex-info (str resolved " is under the mount " mount-point
+                         "; a compare-and-write works only on the workspace's own files")
+                    {:type ::mounted-path :path resolved :mount mount-point}))))
+
+(defn- file-resource
+  "The resource of a file effect on `path`: the repository it writes, or the
+   mount that owns it (which enforces its own access)."
+  [ctx path]
+  (let [mount-point (when-let [filesystem (:filesystem ctx)]
+                      (mounts/owning-mount filesystem (try (tool-path ctx path)
+                                                           (catch clojure.lang.ExceptionInfo _ nil))))]
+    (if mount-point
+      {:path (str path) :mount mount-point}
+      {:path (str path)
+       :system-id (or (:system-id ctx)
+                      (srooms/connection-system-id (get-in ctx [:workspace :world])
+                                                   (get-in ctx [:workspace :conn])))})))
+
 (defn workspace-write!
   "Write `content` to `path` in the workspace of the tool context `ctx` (its
    virtual filesystem, else its `cwd`, clamped), through the effect boundary:
@@ -441,6 +470,7 @@
                      (let [resolved (tool-path ctx path)]
                        ;; Validated-basis writes replace an existing regular
                        ;; file, with no preparatory mutations.
+                       (own-path! ctx resolved)
                        (when-not (:validated-basis ctx)
                          (make-parents! (:filesystem ctx) resolved))
                        (guarded-write! ctx resolved content (:expect opts) (:mode opts)))))
@@ -452,10 +482,7 @@
          open? (when once (volatile! true))]
      (try
        (effects/perform! (effect-boundary ctx)
-                         {:effect :fs/write :resource {:path (str path)
-                                                       :system-id (or (:system-id ctx)
-                                                                      (srooms/connection-system-id (get-in ctx [:workspace :world])
-                                                                                                   (get-in ctx [:workspace :conn])))}
+                         {:effect :fs/write :resource (file-resource ctx path)
                         ;; bytes are digested as they are (a byte array prints by identity)
                           :result-of (constantly (if (bytes? content)
                                                    (String. ^bytes content "ISO-8859-1")
@@ -491,6 +518,7 @@
         owner (Thread/currentThread) open? (volatile! true)
         write (delay
                 (let [resolved (tool-path ctx path) rel (subs resolved 1)
+                      _ (own-path! ctx resolved)
                       conn (guarded-connection ctx) old (get (geschichte.repo/worktree conn) rel)]
                   (make-parents! (:filesystem ctx) resolved)
                   (rethrow-changed
@@ -524,16 +552,14 @@
   ([ctx path] (workspace-delete! ctx path {}))
   ([ctx path opts]
    (effects/perform! (effect-boundary ctx)
-                     {:effect :fs/delete :resource {:path (str path)
-                                                    :system-id (or (:system-id ctx)
-                                                                   (srooms/connection-system-id (get-in ctx [:workspace :world])
-                                                                                                (get-in ctx [:workspace :conn])))}}
+                     {:effect :fs/delete :resource (file-resource ctx path)}
                      #(let [resolved (tool-path ctx path)]
                         (cond
                           (contains? opts :expect)
                           (rethrow-changed
                            (fn []
-                             (let [conn (guarded-connection ctx)
+                             (let [_ (own-path! ctx resolved)
+                                   conn (guarded-connection ctx)
                                    rel (subs resolved 1)
                                    present? (some? (get (geschichte.repo/worktree conn) rel))]
                                (d/transact conn (cond-> [[:db.fn/call expect-guard rel (:expect opts) false]]
