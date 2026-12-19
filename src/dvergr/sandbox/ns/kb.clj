@@ -10,6 +10,7 @@
             [dvergr.runtime.ctx :as runtime-ctx]
             [dvergr.runtime.host :as host]
             [org.replikativ.spindel.core :as spindel]
+            [dvergr.sandbox.model-grant :as model-grant]
             [dvergr.sandbox.ns.doc :as doc]
             [dvergr.room.registry :as rreg]
             [dvergr.room.store :as rstore]))
@@ -25,27 +26,46 @@
 
    Returns {:text :usage :model} or {:error}. Top-level sandboxes retain the
    historical unbounded surface. A nested authority with
-   `:provider-effects? false` removes this provider-spend bypass. With
+   `:provider-effects? false` removes this provider-spend bypass, except for
+   the Run of a SCI program that declares models: its ceiling's
+   `:model-grant` (`dvergr.sandbox.model-grant`) admits a call from that
+   program that names one of the granted models in `:model` (no default
+   model), refuses any other with `::model-grant/model-not-granted`, and
+   passes the call the Run's cancellation check. With
    `chat-ctx`, calls are the agent's spend: refused over budget and charged,
-   as the `llm_call` tool is (`dvergr.agent.turn/rebind-working-ctx!` binds it)."
+   as the `llm_call` tool is (`dvergr.agent.turn/rebind-working-ctx!` binds
+   it). A granted Run whose call is refused over budget stops
+   (`model-grant/budget-stop!`)."
   [sci-ctx & [agent-program-ceiling chat-ctx effects]]
   (let [raw-call-fn  @(load/resolve! 'dvergr.tools.llm-call/cheap-llm-call)
+        grant        (:model-grant agent-program-ceiling)
         call-fn      (fn [& args]
-                       (when (false? (:provider-effects? agent-program-ceiling))
+                       (when (and (nil? grant) (false? (:provider-effects? agent-program-ceiling)))
                          (throw (ex-info
                                  "LLM provider effects exceed this sandbox's delegation ceiling"
                                  {:type ::provider-effects-disallowed})))
-                       (when (and chat-ctx ((load/resolve! 'dvergr.chat.context/budget-exceeded?) chat-ctx))
-                         (throw (ex-info "Budget exceeded — llm call refused" {:type :budget-exceeded})))
-                       ;; The documented 2-arity: default opts.
-                       (effects/perform!
-                        effects {:effect :model/call
-                                 :resource {:model (str (or (:model (nth args 2 nil)) "cheap"))}
-                                 :result-of :text}
-                        #(let [result (apply raw-call-fn (cond-> (vec args) (= 2 (count args)) (conj {})))]
-                           (when chat-ctx
-                             ((load/resolve! 'dvergr.tools.llm-call/account-response!) chat-ctx result))
-                           result)))
+                       ;; The documented 2-arity: default opts. The caller's
+                       ;; opts carry no cancellation check of their own.
+                       (let [[prompt content opts] args
+                             opts (dissoc (or opts {}) :cancel?)
+                             opts (if grant
+                                    (assoc opts
+                                           :model (model-grant/model! grant (:model opts))
+                                           :cancel? (:cancel? grant))
+                                    opts)]
+                         (when (and chat-ctx ((load/resolve! 'dvergr.chat.context/budget-exceeded?) chat-ctx))
+                           (when grant (model-grant/budget-stop! grant))
+                           (throw (ex-info "Budget exceeded — llm call refused" {:type :budget-exceeded})))
+                         (effects/perform!
+                          effects {:effect :model/call
+                                   :resource {:model (str (or (:model opts) "cheap"))}
+                                   :result-of :text}
+                          (fn []
+                            (let [call #(let [result (raw-call-fn prompt content opts)]
+                                          (when chat-ctx
+                                            ((load/resolve! 'dvergr.tools.llm-call/account-response!) chat-ctx result))
+                                          result)]
+                              (if grant (model-grant/counted grant call) (call)))))))
         summarize-fn (fn [content & [opts]]
                        (call-fn "Summarize the key points concisely:"
                                 content (or opts {})))]
@@ -53,7 +73,7 @@
                         (doc/with-docs
                           {'call      (host/host-only "llm/call" call-fn)
                            'summarize (host/host-only "llm/summarize" summarize-fn)}
-                          '{call      [([system-prompt content] [system-prompt content opts]) "One-shot call to a CHEAP model — for mechanical language work (extract, classify, rewrite) inside a larger job, not for reasoning you should do yourself. `opts` takes :max-tokens. Available only when this sandbox has provider-effect authority."
+                          '{call      [([system-prompt content] [system-prompt content opts]) "One-shot call to a CHEAP model — for mechanical language work (extract, classify, rewrite) inside a larger job, not for reasoning you should do yourself. `opts` takes :max-tokens and :model. Available only when this sandbox has provider-effect authority; a program that declares :models names one of them in :model."
                                        [:=> [:cat :string [:maybe :string]
                                              [:? [:map [:max-tokens {:optional true} :int]
                                                   [:model {:optional true} :string]

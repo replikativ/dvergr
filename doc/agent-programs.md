@@ -202,8 +202,9 @@ outer task here; it must never block inside a body.
 
 The interpreter uses the same fork-local working context, namespace extensions,
 effects, child ownership and resource ledger as the LLM interpreter. Direct
-provider effects remain closed; funded child LLM Runs use their own attenuated
-grants. A host delegation policy must explicitly include `:sci` in its optional
+provider effects remain closed, except for the models a program declares
+([Programs that call models](#programs-that-call-models)); funded child LLM
+Runs use their own attenuated grants. A host delegation policy must explicitly include `:sci` in its optional
 `:program-kinds` set. Policies that omit that key admit only the pre-existing
 `:echo`, `:scripted` and `:llm` kinds, not this new interpreter. No policy remains
 the trusted host boundary, not a sandbox grant. Both `hire!` and child experiments
@@ -219,12 +220,81 @@ The Run retains physical ownership, its world and its wallet until the worker
 and every owned child really quiesce; no untracked eval future is used.
 
 Program data, interpreter version, sandbox extension revisions and offered
-delegation/verification scope enter the execution inputs identity. A changed
+delegation/verification scope enter the execution inputs identity, and for a
+program that declares models each granted model as the registry resolves it. A changed
 source, entrypoint or argument is a different candidate, not a live module
 reload. Workspace imports still read the selected world; reproducible fixtures
 must pin that world too. SCI Runs do not currently have LLM turn savepoints or automatic restart
 resumption. This interpreter does not admit new checkers, make inherited files
 into clean benchmark fixtures, or certify the returned answer's correctness.
+
+### Programs that call models
+
+A workflow is often a program that calls a small model where code cannot
+decide. A `:sci` program may declare the models it calls:
+
+```clojure
+{:kind :sci
+ :source "(ns example.extract) (require '[llm])
+          (defn run [task] (:text (llm/call \"Extract the total:\" (:text task) {:model \"haiku\"})))"
+ :entrypoint 'example.extract/run
+ :timeout-ms 60000
+ :models #{"haiku"}
+ :budget-dollars 0.25}
+```
+
+`:models` is a non-empty set of model ids or aliases (at most 16) and
+`:budget-dollars` a positive number (default 0.50,
+`dvergr.agent.sci-program/default-budget-dollars`). Both are program data, so
+the same source with another model or budget is another candidate. A program
+without `:models` calls no model and has no budget; `:budget-dollars` without
+`:models` is refused.
+
+The Run of such a program carries a model grant in its ceiling
+(`dvergr.sandbox.model-grant`): the granted models, each alias resolved when
+the Run starts. `:provider-effects?` stays false. The grant is the Run's own.
+It admits calls from that Run's program while it runs, and a child the Run
+hires inherits none: a child's ceiling is built from the child's own program.
+
+- **The call.** `llm/call`, `llm/summarize`, `vision/describe` and
+  `vision/extract` name their model in `:model`, and it must resolve to a
+  granted one; a call that names another, or none, is refused with
+  `:dvergr.sandbox.model-grant/model-not-granted`. There is no default model:
+  the environment's default is not in the Run's inputs. Calls stay host-only:
+  none from inside a body.
+- **The budget** is the least of the program's `:budget-dollars`, the
+  environment's `:budget-dollars` limit and the Run's wallet, as for an LLM
+  program. A call that would start with the budget exhausted is refused and
+  stops the Run, whatever the program does with the refusal: the Run fails
+  with `{:kind :model :cause "budget exhausted" :limit :budget-dollars}`,
+  which an evaluation scores as `:stopped-by :budget`.
+- **Metering.** The Run's metrics carry the granted models (`:models`), the
+  number of calls (`:model-calls`) and what they used per model (`:usage`),
+  from which an Attempt's `:spend` is derived as for an LLM candidate. A Run
+  with a microdollar wallet pays each call from it on the ledger, in charge
+  scope `[:sci-program run-id]`, each debit once by its ordinal.
+- **Inputs.** `dvergr.agent.program/run-inputs` adds `:models`: each granted
+  model's resolved id, provider, registry entry and rates, in id order, and
+  the Claude Code execution policy when one of them is a Claude Code model.
+  A registry entry that changes while the Run executes leaves it without an
+  inputs id (`:inputs-drifted?`).
+- **Admission.** A program that declares models is a paid candidate
+  (`dvergr.agent.roster/paid?`) wherever paid and unpaid are told apart. A
+  child experiment needs a funded per-cell grant and accounted providers for
+  it; a host delegation policy's `:providers` must hold the provider of each
+  granted model (`dvergr.agent.authority/agent-providers`); a Run's sandbox
+  hires it only with a grant that funds it; `agent/evaluate`, which admits
+  unfunded candidates only, refuses it. An experiment's subscription meters
+  count the models its programs declare
+  (`dvergr.agent.experiment.runner/granted-models`). Of an environment's
+  model limits only `:budget-dollars` applies to it; `:max-model-steps` is
+  refused.
+- **Cancellation.** A call takes the Run's cancellation check, so it ends
+  with the Run's one deadline.
+
+A granted program run from a trusted host caller without `:resources` has no
+wallet: its calls are bounded by its budget alone, as a top-level LLM
+candidate's are.
 
 ## Native model and tool programs
 
@@ -461,7 +531,11 @@ parent. A child may be hired with a `:role` (`:candidate`, `:judge`, ...): `spli
 divides a grant among roles, and `spend-by-role` sums what the current Run's
 subtree consumed by role (`dvergr.agent.budget`). Provider calls made from the
 Run's own sandbox (`llm/call`), and model
-candidates of an experiment it runs, stay closed. A top-level Room REPL has no
+candidates of an experiment it runs, stay closed; the one opening is the
+models a `:sci` program declares for its own Run
+([Programs that call models](#programs-that-call-models)), and a `:sci` child
+that declares models is hired, like an `:llm` child, only with a grant that
+funds it. A top-level Room REPL has no
 such program-kind ceiling.
 
 The `spawn_agent` and `propose_change` model tools are convenience adapters over

@@ -86,7 +86,7 @@
       ;; through the same boundary as the rest of the sandbox.
         (let [boundary (sandbox/agent-effect-boundary execution-ctx capability-id room-id (:receipts cctx))]
           (ns-io/add-bash-ns!    sci cctx boundary)
-          (ns-io/add-media-ns!   sci cctx boundary)
+          (ns-io/add-media-ns!   sci cctx boundary agent-program-ceiling)
           ;; model calls from code are the agent's spend, charged to this chat
           (ns-kb/add-llm-ns! sci agent-program-ceiling cctx boundary)
           (ns-io/add-process-ns! sci cctx boundary)

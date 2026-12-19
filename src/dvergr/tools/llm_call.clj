@@ -30,7 +30,10 @@
    opts:
    - :model      — model ID override (default: minimax-m3)
    - :max-tokens — max output tokens (default: 500)
-   - :system     — optional system prompt string"
+   - :system     — optional system prompt string
+   - :cancel?    — optional 0-arity predicate: the call is not dispatched,
+                   and its stream is closed, once it holds (a Run's
+                   cancellation check, R8)"
   [prompt content opts]
   (let [uncertain? (volatile! false)]
     (try
@@ -43,7 +46,8 @@
             result     (model-chat/tracked-chat [{:role "user" :content full-prompt}]
                                                 (cond-> {:model model :max-tokens max-tokens
                                                          :model-config-key (if (:model opts) :model "LLM_CALL_MODEL")}
-                                                  system (assoc :system system))
+                                                  system (assoc :system system)
+                                                  (:cancel? opts) (assoc :cancel? (:cancel? opts)))
                                                 #(vreset! uncertain? true))]
         (cond-> {:text  (or (:content result) "")
                  :usage (:usage result)

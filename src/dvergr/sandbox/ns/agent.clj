@@ -59,7 +59,9 @@
           [:source [:string {:min 1 :max 65536}]]
           [:entrypoint 'qualified-symbol?]
           [:args {:optional true} [:vector {:max 32} :any]]
-          [:timeout-ms [:int {:min 1 :max 600000}]]]]
+          [:timeout-ms [:int {:min 1 :max 600000}]]
+          [:models {:optional true} [:set {:min 1 :max 16} [:string {:min 1}]]]
+          [:budget-dollars {:optional true} [:and 'number? 'pos?]]]]
    [:echo [:map {:closed true}
            [:kind [:= :echo]]
            [:delay-ms {:optional true} [:int {:min 0 :max 600000}]]]]
@@ -606,6 +608,19 @@
                                       :program-kind kind
                                       :allowed-program-kinds allowed-kinds
                                       :funded-program-kinds (:funded-program-kinds agent-program-ceiling)})))
+                           ;; a program that declares models calls providers
+                           ;; on its own account: under a ceiling it needs a
+                           ;; grant that funds them, as an `:llm` child does.
+                           ;; The hirer's own model grant funds nothing here.
+                           (when (and allowed-kinds
+                                      (roster/granted-models definition)
+                                      (not (resource/funded-grant? (:resources opts))))
+                             (throw (ex-info
+                                     "A child program that calls models needs a grant that funds them: microdollars and model dispatches"
+                                     {:type ::program-ceiling-exceeded
+                                      :agent-ref agent-ref
+                                      :program-kind kind
+                                      :models (roster/granted-models definition)})))
                            (when (and ambient-parent
                                       (contains? opts :parent-run)
                                       (not= ambient-parent (:parent-run opts)))
@@ -838,7 +853,7 @@
         'owned-result-spin owned-result-spin-fn}
        (with-schemas
          '{roster      [([] [opts]) "Create an immutable Roster value. Options may include portable :id, :defaults, :scope, and :metadata data."]
-           make-agent   [([roster spec]) "Return a NEW Roster containing `spec`. Programs: :echo, :scripted, bounded :llm, or pinned {:kind :sci :source string :entrypoint qualified-symbol :args vector :timeout-ms n}. SCI runs source then invokes the entrypoint with task followed by args; returns bounded portable data. SCI requires explicit program-kind admission in a restrictive host policy. Pure: input unchanged."]
+           make-agent   [([roster spec]) "Return a NEW Roster containing `spec`. Programs: :echo, :scripted, bounded :llm, or pinned {:kind :sci :source string :entrypoint qualified-symbol :args vector :timeout-ms n}. SCI runs source then invokes the entrypoint with task followed by args; returns bounded portable data. A :sci program that calls models declares them: :models #{id ...} (and :budget-dollars n, default 0.50); its code then names one in (llm/call prompt content {:model id}), and it is hired or evaluated as a paid candidate (a grant that funds it). SCI requires explicit program-kind admission in a restrictive host policy. Pure: input unchanged."]
            revise-agent [([roster id patch]) "Return a NEW Roster with AgentDef `id` revised and its version incremented."]
            lookup       [([roster id-or-ref]) "Resolve an AgentDef by keyword id or versioned AgentRef. A stale versioned ref is an error."]
            ref          [([agent-def]) "Return the stable {:agent/id :agent/version} reference for an AgentDef."]

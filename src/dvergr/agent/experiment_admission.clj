@@ -24,7 +24,9 @@
 (defn plan
   "Preflight exact candidates, attenuation, aggregate resources and offered
    capabilities before creating a Job. `authority` is host-owned, never SCI
-   input. An explicit capability scope (including {}) replaces the catalog."
+   input. An explicit capability scope (including {}) replaces the catalog.
+   A paid candidate (`roster/paid?`: an LLM program, or a SCI program that
+   declares models) needs a funded per-cell grant and accounted providers."
   [team definition {:keys [parallelism resources] :or {parallelism 1 resources {}} :as opts}
    {:keys [program-kinds funded-program-kinds funded-providers max-attempts max-parallelism]
     :or {max-attempts 256 max-parallelism 16
@@ -56,14 +58,20 @@
         (invalid! "Child experiment cells require discard settlement" {}))
       (doseq [candidate candidates
               :let [agent (roster/agent team (:candidate/agent candidate))
-                    kind (get-in agent [:agent/program :kind])]]
-        (when (and (= :llm kind) (not (resource/funded-grant? grant)))
-          (invalid! "LLM candidate exceeds the delegation ceiling without funded per-cell resources"
+                    kind (get-in agent [:agent/program :kind])
+                    ;; a candidate that calls providers on its own account:
+                    ;; an LLM program, or a SCI program granted models
+                    paid? (roster/paid? agent)]]
+        (when (and paid? (not (resource/funded-grant? grant)))
+          (invalid! (if (= :llm kind)
+                      "LLM candidate exceeds the delegation ceiling without funded per-cell resources"
+                      "A program candidate that calls models exceeds the delegation ceiling without funded per-cell resources")
                     {:program-kind kind}))
-        (when (and (= :llm kind)
-                   (not (contains? funded-providers (get-in agent [:agent/model-policy :provider]))))
-          (invalid! "Funded child experiments require an accounted native provider"
-                    {:provider (get-in agent [:agent/model-policy :provider])}))
+        (when paid?
+          (let [providers (authority/agent-providers agent)]
+            (when-not (every? #(contains? funded-providers %) providers)
+              (invalid! "Funded child experiments require an accounted native provider"
+                        {:provider (first (remove #(contains? funded-providers %) providers))}))))
         (when (and program-kinds (not (contains? program-kinds kind))
                    (not (and (contains? funded-program-kinds kind)
                              (resource/funded-grant? grant))))

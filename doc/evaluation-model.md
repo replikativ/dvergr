@@ -262,7 +262,7 @@ Room path (`dvergr.agent.conversation`).
 
 | Wanted | Blocked by |
 |---|---|
-| Function candidates | A candidate is a versioned AgentDef; programs include `:echo :scripted :llm :sci`. SCI source/entrypoint programs require explicit host admission; arbitrary host closures are not portable candidates. |
+| Function candidates | A candidate is a versioned AgentDef; programs include `:echo :scripted :llm :sci`. SCI source/entrypoint programs require explicit host admission; one that declares `:models` calls them from its own code and is a paid candidate, metered and bounded as an LLM candidate is (`doc/agent-programs.md`, "Programs that call models"); arbitrary host closures are not portable candidates. |
 | Agent-authored verifiers | `Evaluator` is a host record matched by exact ref (`dvergr.agent.evaluation/make-evaluator`); the sandbox can only name a verifier its host offers (`dvergr.agent.evaluators`) |
 | Nested evaluation | SCI `hire!` forbids `:deferred`; `run-experiment!` uses exact offered verifier/setup refs and discard settlement. Funded native LLM cells require aggregate grants and transitive delegation bounds; `invoke-experiment!` resolves an exact host-admitted plan. |
 | Branch any Run | A world can only be branched when nothing runs in it; `RunHandle` rejects cross-fork use; the Run registry is process-local; RunWorlds fork with `:forkable-components #{}` |
@@ -610,7 +610,10 @@ Refactor first. Each step keeps the suite green.
    under the calling Run, against host-offered verifiers/setups, with explicit
    funding for native LLM candidates and inherited delegation bounds. Pinned
    SCI programs are admitted explicitly; arbitrary host-function candidates
-   remain distinct from portable source programs. `evaluate` certifies one
+   remain distinct from portable source programs. A SCI program that declares
+   `:models` calls them under its Run's own model grant, with
+   `:provider-effects?` still false, and is funded as an LLM candidate is.
+   `evaluate` certifies one
    unfunded candidate on one environment as a task (per-room permits bound
    how many run at once).
 3. **Run-level snapshot and branch** in `dvergr.agent.world`, replacing

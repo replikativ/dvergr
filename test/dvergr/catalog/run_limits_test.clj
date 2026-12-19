@@ -148,16 +148,16 @@
         old (with-redefs [program/interpreter-version 12]
               (run-experiment! files model {} dir))
         new (run-experiment! files model {} dir)
-        [r12 r13] (map only-receipt [old new])]
+        [r12 r14] (map only-receipt [old new])]
     (is (= 12 (get-in r12 [:attempt/metrics :interpreter-version])))
     (is (= 1.0 (:attempt/reward r12)))
-    (testing "the same ExperimentDef, resumed at version 13: its version 12 cell runs again"
+    (testing "the same ExperimentDef, resumed at version 14: its version 12 cell runs again"
       (is (= (:experiment/content-id (:experiment old)) (:experiment/content-id (:experiment new))))
       (is (= 1 (:stale-cells new)))
-      (is (= 13 (get-in r13 [:attempt/metrics :interpreter-version])))
-      (is (not= (:attempt/id r12) (:attempt/id r13))))
-    (testing "and the Scorecard holds the version 13 Attempt only"
-      (is (= [(:attempt/id r13)] (mapv :attempt/id (get-in new [:scorecard :scorecard/entries])))))))
+      (is (= 14 (get-in r14 [:attempt/metrics :interpreter-version])))
+      (is (not= (:attempt/id r12) (:attempt/id r14))))
+    (testing "and the Scorecard holds the version 14 Attempt only"
+      (is (= [(:attempt/id r14)] (mapv :attempt/id (get-in new [:scorecard :scorecard/entries])))))))
 
 ;; ---------------------------------------------------------------------------
 ;; One rule for an Attempt stopped by a limit
@@ -371,12 +371,12 @@
                                       {:protocols {(evaluation/protocol-ref p) p} :resume? true})))]
     (try
       (let [v12 (with-redefs [program/interpreter-version 12] (run-exp))
-            v13 (run-exp)
+            v14 (run-exp)
             again (run-exp)]
         (is (= 1 (count (:attempts v12))))
-        (is (not-any? :resumed? (:results v13)) "the version 12 cell runs again at version 13")
-        (is (every? :resumed? (:results again)) "and the version 13 one is kept")
-        (is (not= (set (map :attempt/id (:attempts v12))) (set (map :attempt/id (:attempts v13))))))
+        (is (not-any? :resumed? (:results v14)) "the version 12 cell runs again at version 14")
+        (is (every? :resumed? (:results again)) "and the version 14 one is kept")
+        (is (not= (set (map :attempt/id (:attempts v12))) (set (map :attempt/id (:attempts v14))))))
       (finally
         (d/close-room! room)
         (sdb/reset-conn!)
@@ -512,12 +512,12 @@
             limits12 (get-in a12 [:attempt/environment :environment/limits])]
         (is (= :verdict (:on-timeout limits12)) "written as 249f41fe wrote it")
         (is (= 12 (get-in a12 [:attempt/receipt :attempt/metrics :interpreter-version])))
-        (testing "a different experiment at version 13 runs, resuming, in the same Room"
+        (testing "a different experiment at version 14 runs, resuming, in the same Room"
           (let [new (run-room-workflow! room files model)
-                [a13] (:attempts new)]
+                [a14] (:attempts new)]
             (is (= 1 (count (:attempts new))) (pr-str (:incomplete new)))
-            (is (= 13 (get-in a13 [:attempt/receipt :attempt/metrics :interpreter-version])))
-            (is (= 1.0 (get-in a13 [:attempt/receipt :attempt/reward])))))
+            (is (= 14 (get-in a14 [:attempt/receipt :attempt/metrics :interpreter-version])))
+            (is (= 1.0 (get-in a14 [:attempt/receipt :attempt/reward])))))
         (testing "and the old Attempt is read as it was written"
           (let [read (episode/attempt room (:attempt/id a12))]
             (is (= (:attempt/content-id a12) (:attempt/content-id read)))

@@ -508,9 +508,13 @@
       (when-not (and (sequential? paths) (seq paths) (every? #(and (string? %) (str/starts-with? % "/")) paths))
         (throw (ex-info "Environment :required-outputs must be absolute paths"
                         {:type ::invalid-required-outputs :required-outputs paths}))))
+    ;; model limits bound a candidate that calls models: an LLM program, or
+    ;; a SCI program that declares models, whose one limit is its budget
     (when (and (seq model-limits)
-               (not= :llm (get-in agent [:agent/program :kind])))
-      (throw (ex-info "Environment model limits require an LLM AgentDef"
+               (not= :llm (get-in agent [:agent/program :kind]))
+               (not (and (roster/granted-models agent)
+                         (= #{:budget-dollars} (set (keys model-limits))))))
+      (throw (ex-info "Environment model limits require an LLM AgentDef, or :budget-dollars a SCI program that declares models"
                       {:type ::model-limits-require-llm
                        :agent/id (:agent/id agent)
                        :limits model-limits})))
@@ -1055,8 +1059,8 @@
    by its deadline, model-step bound or budget is: `:fault`, re-run, or
    `:verdict`, scored; unset, per cause, `limit-disposition`), for an `:llm` program `:max-model-steps`, `:budget-dollars`
    and `:required-outputs` (absolute paths the task is scored on: a turn that
-   ends without them is told once and continues), and the limit keys a
-   protocol declares. `:cancel-timeout-ms` is accepted and has no effect: a
+   ends without them is told once and continues), for a `:sci` program that
+   declares models `:budget-dollars`, and the limit keys a protocol declares. `:cancel-timeout-ms` is accepted and has no effect: a
    cancelled Run is waited for until it joined (K3).
 
    One monotonic deadline (K5, R8) covers admission, setup, allocation and

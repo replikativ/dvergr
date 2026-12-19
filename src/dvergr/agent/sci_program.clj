@@ -63,17 +63,41 @@
                  :else (invalid! "SCI programs require portable data, not pending computations or live capabilities")))]
        (walk value 0)))))
 
+(def max-models
+  "How many models a program may declare (`:models`)."
+  16)
+
+(def default-budget-dollars
+  "A granted program's `:budget-dollars` when it declares none: a room
+   workflow's LLM candidate's default."
+  0.50)
+
 (defn validate!
-  [{:keys [source entrypoint args timeout-ms] :as program}]
+  "Throw unless `program` is a SCI program: bounded source, a qualified
+   entrypoint, a portable args vector and a timeout. It may declare the
+   models it calls: `:models`, a non-empty set of model ids or aliases (at
+   most `max-models`), and with them `:budget-dollars`, a positive number
+   (default `default-budget-dollars`). A program without `:models` calls no
+   model and has no budget."
+  [{:keys [source entrypoint args timeout-ms models budget-dollars] :as program}]
   (when-not (and (= :sci (:kind program))
-                 (every? #{:kind :source :entrypoint :args :timeout-ms} (keys program))
+                 (every? #{:kind :source :entrypoint :args :timeout-ms :models :budget-dollars} (keys program))
                  (string? source) (<= 1 (count source) max-source-bytes)
                  (not (str/blank? source)) (<= (byte-count source) max-source-bytes)
                  (qualified-symbol? entrypoint)
                  (integer? timeout-ms) (<= 1 timeout-ms 600000)
                  (or (not (contains? program :args))
-                     (and (vector? args) (<= (count args) 32))))
-    (invalid! "Invalid SCI program: bounded source, qualified entrypoint, portable args vector and timeout-ms (1–600000) required"))
+                     (and (vector? args) (<= (count args) 32)))
+                 (or (not (contains? program :models))
+                     (and (set? models) (<= 1 (count models) max-models)
+                          (every? #(and (string? %) (not (str/blank? %))) models)))
+                 (or (not (contains? program :budget-dollars))
+                     (and (contains? program :models)
+                          (number? budget-dollars)
+                          (Double/isFinite (double budget-dollars))
+                          (pos? (double budget-dollars)))))
+    (invalid! (str "Invalid SCI program: bounded source, qualified entrypoint, portable args vector and timeout-ms (1–600000) required;"
+                   " :models is a non-empty set of model ids, :budget-dollars a positive number of a program with :models")))
   (portable-value! (or args []))
   program)
 

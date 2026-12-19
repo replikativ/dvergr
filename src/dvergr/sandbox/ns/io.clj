@@ -18,6 +18,7 @@
             [dvergr.sandbox.ns.doc :as doc]
             [dvergr.media.doc :as media-doc]
             [dvergr.media.vision :as vision]
+            [dvergr.sandbox.model-grant :as model-grant]
             [dvergr.substrate.geschichte :as geschichte]
             [dvergr.system.rooms :as sys-rooms]
             [geschichte.ignore :as ignore]
@@ -1230,8 +1231,13 @@
    Paths resolve through the chat-ctx's muschel FS — the same
    filesystem the shell sees, so worktree files AND mounted drives
    (e.g. /drive) both work. Bytes never enter the SCI sandbox; only
-   extracted text / parsed data comes back."
-  [sci-ctx chat-ctx & [effects]]
+   extracted text / parsed data comes back.
+
+   In the Run of a SCI program that declares models (`agent-program-ceiling`
+   carries its `:model-grant`, `dvergr.sandbox.model-grant`) a vision call
+   names one of the granted models in `:model`, as `llm/call` does: the
+   default vision model is not in the Run's inputs."
+  [sci-ctx chat-ctx & [effects agent-program-ceiling]]
   (let [read-bytes (fn [path]
                      (let [host ((load/resolve! 'dvergr.intake.bash/get-or-create-host!)
                                  chat-ctx)
@@ -1249,25 +1255,36 @@
                          :else "application/octet-stream")))
         ;; Model calls here are the agent's spend: refused over budget, and
         ;; every response charged to the chat, like the llm_call tool.
+        grant (:model-grant agent-program-ceiling)
+        ;; a granted program's vision call names a granted model
+        granted (fn [opts]
+                  (if grant
+                    (assoc opts :model (model-grant/model! grant (:model opts)))
+                    opts))
         charged (fn [f]
                   (effects/perform!
                    effects {:effect :model/call :resource {:model "vision"}}
                    (fn []
                      (when (and chat-ctx ((load/resolve! 'dvergr.chat.context/budget-exceeded?) chat-ctx))
+                       (when grant (model-grant/budget-stop! grant))
                        (throw (ex-info "Budget exceeded — vision/doc call refused" {:type :budget-exceeded})))
                      (with-bindings {vision/*on-response*
                                      (fn [r] (when chat-ctx
                                                ((load/resolve! 'dvergr.tools.llm-call/account-response!) chat-ctx r)))}
                        (f)))))
+        ;; a model call of the grant, counted (`model-grant/counted`)
+        model-call (fn [f] (charged (if grant #(model-grant/counted grant f) f)))
         extract (fn [path]
                   (charged #(media-doc/extract-text
                              (read-bytes path) (guess-mime path))))
         describe (fn [path & [opts]]
-                   (charged #(vision/describe
-                              (read-bytes path) (guess-mime path) opts)))
+                   (let [opts (granted opts)]
+                     (model-call #(vision/describe
+                                   (read-bytes path) (guess-mime path) opts))))
         extract-data (fn [path opts]
-                       (charged #(vision/extract
-                                  (read-bytes path) (guess-mime path) opts)))]
+                       (let [opts (granted opts)]
+                         (model-call #(vision/extract
+                                       (read-bytes path) (guess-mime path) opts))))]
     (sci/add-namespace! sci-ctx 'doc {'extract-text (host/host-only "doc/extract-text" extract)})
     (sci/add-namespace! sci-ctx 'vision {'describe (host/host-only "vision/describe" describe)
                                          'extract (host/host-only "vision/extract" extract-data)})))

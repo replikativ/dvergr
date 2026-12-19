@@ -26,6 +26,7 @@
             [dvergr.agent.conversation-capture :as capture]
             [dvergr.agent.invocations :as invocations]
             [dvergr.sandbox.extensions :as extensions]
+            [dvergr.sandbox.model-grant :as model-grant]
             [dvergr.agent.prompt :as prompt]
             [dvergr.agent.room-context :as room-context]
             [dvergr.room.run-traces :as run-traces]
@@ -67,7 +68,7 @@
    to a Participant is a separate, explicit speech act."
   :_runs)
 
-(def interpreter-version 13)
+(def interpreter-version 14)
 
 (def ^:private default-max-model-steps 128)
 
@@ -137,7 +138,13 @@
 (defn- child-program-authority
   "Authority made available to code and tools running inside one paid LLM Run.
    Keep this one value shared by the SCI and native-tool surfaces so a model
-   cannot bypass delegation attenuation by choosing a different interface."
+   cannot bypass delegation attenuation by choosing a different interface.
+
+   The Run of a SCI program that declares models carries its `model-grant`
+   (`:model-grant`): the one opening of `:provider-effects? false`, for
+   `llm/call` from that Run's own program and for the granted models only.
+   It is this Run's: a child's ceiling is built for the child, from the
+   child's own program, so a child inherits none."
   [run-id rc]
   (cond-> {:program-kinds #{:echo :scripted :sci}
    ;; A child that calls providers is admitted only when its grant funds
@@ -145,7 +152,8 @@
    ;; from this Run's wallet, which bound what it can spend, each dispatch's
    ;; cost reserved before it leaves (doc/design/runs-as-worlds.md, Budgets
    ;; as a tree). An unfunded child, an experiment's candidates, and provider
-   ;; calls made from this Run's own sandbox stay closed.
+   ;; calls made from this Run's own sandbox stay closed, except the models
+   ;; a SCI program declares (`:model-grant`).
            :funded-program-kinds #{:llm}
            :provider-effects? false
            :parent-run run-id
@@ -159,6 +167,7 @@
            ;; and a workspace's session outlives the Run.
            :own-child! (let [family (select-keys rc [:control-room :run-id])]
                          #(own-child! family %))}
+    (::model-grant rc) (assoc :model-grant (::model-grant rc))
     (contains? rc :experiment-capabilities)
     (assoc :experiment-capabilities (:experiment-capabilities rc))
     (contains? rc :delegation-policy)
@@ -579,6 +588,16 @@
     (get-in agent [:agent/model-policy :model])
     (update-in [:agent/model-policy :model] registry/resolve-alias)))
 
+(defn- granted-model-specs
+  "The models a SCI program of `agent` declares (`roster/granted-models`),
+   each alias resolved to its registry id now, as model specs in id order;
+   empty for a program that declares none."
+  [agent]
+  (registry/ensure-models-loaded!)
+  (->> (roster/granted-models agent)
+       (into (sorted-set) (map registry/resolve-alias))
+       (mapv (fn [id] {:model id}))))
+
 (defn- model-entry-changed!
   "When the registry entries of the models a Run calls (`specs`, nil for one
    it does not call) are no longer the ones its inputs id was computed from
@@ -670,6 +689,10 @@
      (`dvergr.agent.evaluation/make-protocol`).
    - A SCI program: exact program data, interpreter version and resolved
      sandbox extension revisions. Task data remains the EnvironmentDef's input.
+     One that declares models (`:models`) adds each granted model resolved
+     now (`model-inputs`: its registry id, provider, registry entry and
+     rates), in id order, and the Claude Code execution policy when one of
+     them is a Claude Code model.
    - Any other program: nil. A deterministic program (`:echo`, `:scripted`)
      resolves nothing at Run start: everything it does is in its AgentDef.
 
@@ -700,9 +723,13 @@
        (llm-inputs (llm-instructions agent tool-map) tool-map spec (compaction-spec agent spec nil) agent))
 
      (= :sci (get-in agent [:agent/program :kind]))
-     (cond-> {:inputs/kind :sci :program (:agent/program agent)
-              :interpreter-version interpreter-version}
-       (seq (:agent/sandbox agent)) (assoc :sandbox (extensions/refs (:agent/sandbox agent))))
+     (let [models (mapv model-inputs (granted-model-specs agent))]
+       (cond-> {:inputs/kind :sci :program (:agent/program agent)
+                :interpreter-version interpreter-version}
+         (seq (:agent/sandbox agent)) (assoc :sandbox (extensions/refs (:agent/sandbox agent)))
+         (seq models) (assoc :models models)
+         (some #(= :claude-code (:provider %)) models)
+         (assoc :provider-policy (claude-code/execution-policy))))
 
      :else nil))
   ([agent protocol host-options]
@@ -834,6 +861,15 @@
           (assoc :cancel? #(cancel-requested? rc)
                  :dispatch-owner (:dispatch-owner rc))))
 
+(defn- run-budget-dollars
+  "The budget of a Run whose program names `own` dollars: the least of it,
+   the environment's `:budget-dollars` (`limits`) and, when the Run spends a
+   wallet (`spend-wallet`), what that wallet holds."
+  [control-room run-id own limits spend-wallet]
+  (cond-> (min (double own) (double (or (:budget-dollars limits) own)))
+    spend-wallet
+    (min (/ (double (resource/wallet-microdollars control-room run-id)) 1e6))))
+
 (defn- init-llm-runtime!
   "Host work: build an LLM Run's working context, tools and model inputs."
   [control-room work-room run-id chat-id agent task rc limits budget-dollars spend-wallet]
@@ -955,16 +991,12 @@
    predecessor's checkpoint: its conversation and the next step."
   [control-room work-room run-id chat-id agent task trigger rc limits]
   (let [max-model-steps (candidate-max-model-steps agent limits)
-        budget-dollars (get-in agent [:agent/program :budget-dollars] 1.0)
-        budget-dollars (min (double budget-dollars)
-                            (double (or (:budget-dollars limits)
-                                        budget-dollars)))
         ;; the one ledger (doc/worlds-and-forks.md, Worlds, savepoints and
         ;; budgets): a Run allocated microdollars spends its wallet
         spend-wallet (resource/spend-wallet control-room run-id)
-        budget-dollars (cond-> budget-dollars
-                         spend-wallet
-                         (min (/ (double (resource/wallet-microdollars control-room run-id)) 1e6)))
+        budget-dollars (run-budget-dollars control-room run-id
+                                           (get-in agent [:agent/program :budget-dollars] 1.0)
+                                           limits spend-wallet)
         limits (cond-> limits (seq limits) (assoc :max-model-steps max-model-steps))]
     (spindel/task
      (let [{:keys [chat-ctx posted opts activity] :as runtime}
@@ -1288,9 +1320,28 @@
    raced by the Run's task. A failure of the program itself (its code threw,
    an operation it requested was denied, its result is not portable) fails
    the Run with `:failure {:kind :program}`, the candidate's; a stop or a
-   host fault (`host-fault?`) fails it without one."
+   host fault (`host-fault?`) fails it without one.
+
+   A program that declares models (`:models`) calls them from its own code
+   under its Run's model grant (`dvergr.sandbox.model-grant`, in the Run's
+   ceiling). Its budget is the least of its `:budget-dollars`
+   (`sci-program/default-budget-dollars`), the environment's limit and the
+   Run's wallet (`run-budget-dollars`), as an LLM program's. Its calls are
+   the Run's: the program executes under the Run's `resource/*model-scope*`
+   and, in charge scope `[:sci-program run-id]`, its spend wallet
+   (`resource/*spend-wallet*`), so each call is charged once, by its
+   ordinal. The Run's metrics carry the granted models (`:models`), the
+   number of calls (`:model-calls`) and what they used, per model
+   (`:usage`, the chat budget). A call refused because the budget was
+   exhausted stops the Run, whatever the program does with the refusal: it
+   fails with `:failure {:kind :model :limit :budget-dollars}`, as an LLM
+   program under evaluation does. A granted model whose registry entry
+   changed while the program ran leaves the Run without an inputs id
+   (`model-entry-changed!`). A program that declares none has no budget and
+   calls no model."
   [control-room work-room run-id chat-id agent task rc]
-  (let [program (:agent/program agent)]
+  (let [program (:agent/program agent)
+        limits (::limits agent)]
     (spindel/task
      (let [outcome
            (host/cancellable
@@ -1298,33 +1349,84 @@
                   ;; Setup or native work can consume the worker interrupt.
                   ;; Keep the Run cancellation visible to later SCI checkpoints.
                   _ (host-scope/on-cancel! #(vreset! stopped? true))
+                  ;; what the Run presents, as `run-inputs` predicts it; the
+                  ;; grant is for the models the inputs id names: an alias
+                  ;; re-registered later does not move it
+                  inputs (run-inputs agent nil rc)
+                  granted (vec (:models inputs))
+                  specs (mapv #(select-keys % [:model]) granted)
+                  grant (when (seq granted)
+                          (model-grant/grant run-id (map :model granted)
+                                             #(run/cancel-requested? run-id)))
+                  rc (cond-> rc grant (assoc ::model-grant grant))
+                  spend-wallet (when grant (resource/spend-wallet control-room run-id))
+                  budget-dollars (if grant
+                                   (run-budget-dollars control-room run-id
+                                                       (:budget-dollars program sci-program/default-budget-dollars)
+                                                       limits spend-wallet)
+                                   0.0)
                   chat-ctx
-                  (new-program-context control-room work-room run-id agent 0.0 chat-id rc)]
+                  (new-program-context control-room work-room run-id agent budget-dollars chat-id rc)]
               (register-session-release! rc chat-ctx work-room)
-              (let [inputs (run-inputs agent nil rc)
-                    _ (update-llm-metrics! rc merge {:inputs-id (inputs-id inputs)})
+              (update-llm-metrics!
+               rc merge (cond-> {:inputs-id (inputs-id inputs)}
+                          grant (assoc :models (mapv :model granted) :model-calls 0 :usage {})
+                          (and grant (seq limits)) (assoc :limits {:budget-dollars budget-dollars})))
+              (let [;; sticky, as the Run's cancellation is: a program that
+                    ;; catches the refusal of a call over budget still stops
+                    check-run! #(do (when (or @stopped? (.isInterrupted (Thread/currentThread)))
+                                      (interrupt/interrupt! "SCI program interrupted"))
+                                    (when (and grant (model-grant/budget-stopped? grant))
+                                      (throw (ex-info "Budget exceeded — the program's model budget is spent"
+                                                      {:type :budget-exceeded}))))
                     ;; the program's code acts in the Run's world: a `(task …)`
                     ;; it starts runs there
                     result (spindel/with-world (:ctx work-room)
-                             (let [sci-ctx (chat-context/sci-context-in chat-ctx (:ctx work-room))]
+                             (let [sci-ctx (chat-context/sci-context-in chat-ctx (:ctx work-room))
+                                   execute! #(sci-program/execute! sci-ctx program task check-run!)]
                                (enter-candidate! rc)
                                ;; A failure of the program itself (its code
                                ;; threw, an operation it requested was
                                ;; denied, its result is not portable) is the
                                ;; candidate's; a stop or a host fault is not.
                                (try
-                                 (sci-program/execute!
-                                  sci-ctx program task
-                                  #(when (or @stopped? (.isInterrupted (Thread/currentThread)))
-                                     (interrupt/interrupt! "SCI program interrupted")))
+                                 (if grant
+                                   (binding [resource/*model-scope* (run-model-scope control-room run-id rc)
+                                             resource/*spend-wallet* (model-grant/spending grant spend-wallet)]
+                                     (with-model-entry-checked rc run-id granted specs
+                                       (try
+                                         (execute!)
+                                         (finally
+                                           (model-grant/close! grant)
+                                           ;; what the calls used, also when
+                                           ;; the program failed or was
+                                           ;; stopped; a call still in flight
+                                           ;; has no complete usage report
+                                           (update-llm-metrics!
+                                            rc merge
+                                            {:model-calls (model-grant/calls grant)
+                                             :usage (model-step-usage (chat-context/get-budget chat-ctx)
+                                                                      (model-grant/in-flight? grant))})))))
+                                   (execute!))
                                  (catch Throwable t
                                    (when (or @stopped? (host-fault? t))
                                      (throw t))
-                                   (let [f (program-failure t)]
-                                     (update-llm-metrics! rc assoc :failure f)
-                                     (throw (ex-info (str "SCI program failed: " (:cause f))
-                                                     {:type ::program-failed :failure f}
-                                                     t)))))))]
+                                   (if (and grant (model-grant/budget-stopped? grant))
+                                     ;; which limit stopped it, as data
+                                     ;; (`:limit`): a verdict on how the
+                                     ;; candidate used its budget
+                                     (let [f {:kind :model :cause "budget exhausted" :limit :budget-dollars}]
+                                       (update-llm-metrics! rc assoc :failure f)
+                                       (throw (ex-info "SCI program exhausted its budget"
+                                                       {:type ::budget-exhausted
+                                                        :agent/id (:agent/id agent)
+                                                        :failure f}
+                                                       t)))
+                                     (let [f (program-failure t)]
+                                       (update-llm-metrics! rc assoc :failure f)
+                                       (throw (ex-info (str "SCI program failed: " (:cause f))
+                                                       {:type ::program-failed :failure f}
+                                                       t))))))))]
                 (select-keys result [:value]))))]
        (program-result :completed (:value outcome))))))
 
@@ -1352,7 +1454,7 @@
   (let [allowed (case kind
                   :scripted #{:kind :delay-ms :reply :result}
                   :echo #{:kind :delay-ms}
-                  :sci #{:kind :source :entrypoint :args :timeout-ms}
+                  :sci #{:kind :source :entrypoint :args :timeout-ms :models :budget-dollars}
                   :llm #{:kind :speaker-id :max-model-steps :budget-dollars
                          :auto-compact? :compaction-model :execution-mode :single-use? :provider-policy}
                   nil)]
@@ -1489,8 +1591,13 @@
                (not= {resource/cli-run-admissions 1M} resources))
       (throw (ex-info "Single-use CLI Runs require exactly one CLI admission, no other provider grants"
                       {:type ::invalid-cli-grant})))
-    (when (and (seq limits) (not= :llm (get-in agent [:agent/program :kind])))
-      (throw (ex-info "hire! model limits require an LLM AgentDef"
+    ;; model limits bound a program that calls models: an LLM program, or a
+    ;; SCI program that declares models, whose one limit is its budget
+    (when (and (seq limits)
+               (not= :llm (get-in agent [:agent/program :kind]))
+               (not (and (roster/granted-models agent)
+                         (= #{:budget-dollars} (set (keys limits))))))
+      (throw (ex-info "hire! model limits require an LLM AgentDef, or :budget-dollars a SCI program that declares models"
                       {:type ::limits-require-llm
                        :agent-ref agent-ref
                        :limits limits})))

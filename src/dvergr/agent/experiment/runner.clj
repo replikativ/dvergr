@@ -91,6 +91,21 @@
                   (filter subscription-providers) (map meter-provider))
         models))
 
+(defn granted-models
+  "The model specs (`{:model id}`, each alias resolved) the programs of
+   `team` declare they call (a `:sci` program's `:models`,
+   `roster/granted-models`): models a cell may call beside the ones its
+   caller names, so the subscription meters and the host's Claude Code
+   settings cover them."
+  [team]
+  (registry/ensure-models-loaded!)
+  (into []
+        (comp (mapcat (comp sort roster/granted-models))
+              (map registry/resolve-alias)
+              (distinct)
+              (map (fn [id] {:model id})))
+        (roster/agents team)))
+
 (defn admit-for
   "The admission function an experiment of `models` runs under `allowance`
    (default `default-allowance`), or nil when none of them is a subscription
@@ -576,6 +591,9 @@
     :as opts}]
   (let [started-ms (System/currentTimeMillis)
         allowance (get opts :allowance default-allowance)
+        ;; a program candidate that calls models declares them: they count
+        ;; as the caller's `:models` do
+        models (into (vec models) (granted-models team))
         metered (metered-providers models)
         before (select-keys (subscription/all-readings) metered)
         admit (admit-for models allowance)
@@ -724,7 +742,8 @@
      :team          roster of candidate AgentDefs
      :models        every model spec `{:model :provider}` a cell may call
                     (candidates and paid roles), to know whether Claude Code
-                    is involved
+                    is involved; the models the team's programs declare
+                    (`granted-models`) are added
      :dataset       `{:id kw :metadata map}`
      :metadata      goes into the ExperimentDef
      :repetitions :parallelism :experiment-id
