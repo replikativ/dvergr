@@ -3,11 +3,13 @@
             [clojure.string :as str]
             [clojure.test :refer [deftest is testing]]
             [datahike.api :as d]
+            [dvergr.drive.core :as drive]
             [dvergr.intake.bash :as bash]
             [dvergr.principal :as principal]
             [dvergr.runtime.ctx :as rctx]
             [dvergr.sandbox :as sandbox]
             [dvergr.sandbox.mounts :as mounts]
+            [dvergr.substrate.datahike :as sdh]
             [dvergr.substrate.geschichte :as g]
             [dvergr.substrate.systems :as systems]
             [dvergr.tools :as tools]
@@ -38,9 +40,11 @@
         (g/delete-repository! scope)
         (fs/delete-tree home)))))
 
-(defn- with-provider [id f body]
-  (mounts/register! id f)
-  (try (body) (finally (mounts/unregister! id))))
+(defn- with-provider
+  ([id f body] (with-provider id {} f body))
+  ([id opts f body]
+   (mounts/register! id f opts)
+   (try (body) (finally (mounts/unregister! id)))))
 
 (defn- tool-context [world & [options]]
   (tools/make-context (merge {:execution-ctx world :principal principal/local-principal} options)))
@@ -58,7 +62,7 @@
 (deftest file-tools-sci-and-shell-see-one-filesystem
   (with-world
     (fn [{:keys [world dir]}]
-      (with-provider ::extra (fn [_] {"/mnt/extra" (fs.disk/make dir {:mount-at "/"})})
+      (with-provider ::extra (fn [_] {"/mnt/extra" (mounts/shared (fs.disk/make dir {:mount-at "/"}))})
         (fn []
           (let [ctx (tool-context world)
                 sci-ctx (sci world)]
@@ -82,21 +86,101 @@
               (is (= "the workspace's own" (eval-in world sci-ctx "(slurp \"/own.md\")")))
               (is (not (fs/exists? (fs/path dir "own.md")))))))))))
 
-(deftest a-fork-resolves-its-own-mounts
+(deftest a-room-resolves-its-mounts-once-and-a-fork-inherits-them
   (with-world
     (fn [{:keys [world dir]}]
       (let [asked (atom [])]
         (with-provider ::extra (fn [{w :world}]
                                  (swap! asked conj w)
-                                 {"/mnt/extra" (fs.disk/make dir {:mount-at "/"})})
+                                 {"/mnt/extra" (mounts/shared (fs.disk/make dir {:mount-at "/"}))})
           (fn []
             (tools/execute "read_file" {:path "/mnt/extra/hello.md"} (tool-context world))
             (tools/execute "read_file" {:path "/mnt/extra/hello.md"} (tool-context world))
-            (is (= [world] @asked) "a world resolves its mounts once")
+            (is (= [world] @asked) "a world resolves a room's mounts once")
             (let [child (:world (ygg/fork! world {}))]
               (is (= "from the mount"
                      (:content (tools/execute "read_file" {:path "/mnt/extra/hello.md"} (tool-context child)))))
-              (is (= [world child] @asked) "the fork asks again, with its own world"))))))))
+              (is (= [world] @asked) "the fork inherits the answer"))))))))
+
+(defn- memory-system!
+  "Register a drive-format tree in `world` as the system \"memory-test\"."
+  [world]
+  (sdh/provision! world {:cfg {:store {:backend :memory :id (random-uuid)}
+                               :keep-history? true :commit-graph? true :schema-flexibility :write}
+                         :schema? false :extra-schema drive/fs-node-schema
+                         :system-name "memory-test" :system-type :data}))
+
+(defn- memory-files [conn]
+  (set (map :fs.node/name (drive/ls conn))))
+
+(deftest a-system-mount-forks-merges-and-discards-with-the-world
+  (with-world
+    (fn [{:keys [world]}]
+      (let [conn (memory-system! world)
+            workspace (g/current-workspace world)]
+        ;; a merge refuses a dirty parent workspace
+        (doseq [argv [["add" "."] ["commit" "-m" "own"]]]
+          (is (zero? (:exit (g/execute-git workspace argv)))))
+        (with-provider ::memory (fn [_] {"/memories/team" "memory-test"})
+          (fn []
+            (testing "the world writes its own branch"
+              (is (= :success (:type (tools/execute "write_file" {:path "/memories/team/a.md" :content "a"}
+                                                    (tool-context world)))))
+              (is (= #{"a.md"} (memory-files conn)))
+              (is (= {:mount "/memories/team" :system "memory-test"}
+                     (mounts/owning-mount (:filesystem (tool-context world)) "/memories/team/a.md"))
+                  "a write there names the system"))
+            (testing "a discarded fork leaves the system as it was"
+              (let [fork (systems/fork! world {})
+                    ctx (tool-context (:world fork))]
+                (is (= :success (:type (tools/execute "write_file" {:path "/memories/team/discarded.md"
+                                                                    :content "x"} ctx))))
+                (is (= "x" (:content (tools/execute "read_file" {:path "/memories/team/discarded.md"} ctx))))
+                (is (= #{"a.md"} (memory-files conn)) "the fork wrote its own branch")
+                (ygg/discard! fork {:deadline-ms 10000})
+                (is (= #{"a.md"} (memory-files conn)))))
+            (testing "a merged fork's writes reach the system"
+              (let [fork (systems/fork! world {})
+                    sci-ctx (sci (:world fork))]
+                (eval-in (:world fork) sci-ctx "(spit \"/memories/team/merged.md\" \"m\")")
+                (is (= #{"a.md"} (memory-files conn)))
+                (is (= :merged (:status (ygg/merge! fork {}))))
+                (is (= #{"a.md" "merged.md"} (memory-files conn)))))))))))
+
+(deftest a-mount-names-only-systems-of-its-world
+  (with-world
+    (fn [{:keys [world]}]
+      (memory-system! world)
+      (with-provider ::bad (fn [_] {"/mnt/absent" "no-such-system" "/mnt/repo" "mounts-test"})
+        (fn []
+          (let [m (mounts/mounts world {})]
+            (is (not (contains? m "/mnt/absent")) "a system the world does not hold")
+            (is (not (contains? m "/mnt/repo")) "a repository is not a drive-format tree")))))))
+
+(deftest a-chat-scoped-answer-is-not-kept-for-another-chat
+  (with-world
+    (fn [{:keys [world]}]
+      (let [home (fs/create-temp-dir {:prefix "dvergr-chat-mounts-"})]
+        (try
+          (doseq [who ["ada" "bo"]]
+            (fs/create-dirs (fs/path home who))
+            (spit (str (fs/path home who "who.md")) who))
+          (with-provider ::per-chat {:per :chat} (fn [{:keys [chat-ctx]}]
+                                                   {"/mnt/mine" (mounts/shared (fs.disk/make (str (fs/path home (:who chat-ctx)))
+                                                                                             {:mount-at "/"}))})
+            (fn []
+              (let [read-as (fn [who]
+                              (:content (tools/execute "read_file" {:path "/mnt/mine/who.md"}
+                                                       (tool-context world {:chat-ctx {:spindel-ctx world :who who}}))))]
+                (is (= "ada" (read-as "ada")))
+                (is (= "bo" (read-as "bo")))
+                (is (= :error (:type (tools/execute "read_file" {:path "/mnt/mine/who.md"} (tool-context world))))
+                    "nor seen where no chat is known"))
+              (testing "nor by another chat's shell"
+                (doseq [who ["ada" "bo"]]
+                  (is (= who (:stdout (bash/run {:spindel-ctx world :chat-id who :who who}
+                                                "cat /mnt/mine/who.md"))))))))
+          (finally (fs/delete-tree home)))))))
 
 (deftest providers-that-have-nothing-or-fail-mount-nothing
   (with-world
@@ -104,25 +188,35 @@
       (let [chat? (atom false)]
         (with-provider ::broken (fn [_] (throw (ex-info "broken provider" {})))
           (fn []
-            (with-provider ::chat-only (fn [{:keys [chat-ctx]}]
-                                         (when chat-ctx
-                                           (reset! chat? true)
-                                           {"/mnt/chat" (fs.disk/make dir {:mount-at "/"})}))
+            (with-provider ::chat-only {:per :chat} (fn [{:keys [chat-ctx]}]
+                                                      (when chat-ctx
+                                                        (reset! chat? true)
+                                                        {"/mnt/chat" (mounts/shared (fs.disk/make dir {:mount-at "/"}))}))
               (fn []
                 (testing "a failing provider does not take the tools down"
                   (is (= "the workspace's own"
                          (:content (tools/execute "read_file" {:path "/own.md"} (tool-context world))))))
-                (testing "a provider that answered nil is asked again where it has its context"
+                (testing "a chat-scoped provider is asked only where a chat is known"
                   (is (= :error (:type (tools/execute "read_file" {:path "/mnt/chat/hello.md"} (tool-context world)))))
                   (is (= "from the mount"
                          (:content (tools/execute "read_file" {:path "/mnt/chat/hello.md"}
                                                   (tool-context world {:chat-ctx {:spindel-ctx world}})))))
                   (is @chat?))))))))))
 
+(deftest a-room-provider-that-answered-nil-is-asked-again
+  (with-world
+    (fn [{:keys [world dir]}]
+      (let [ready? (atom false)]
+        (with-provider ::later (fn [_] (when @ready? {"/mnt/later" (mounts/shared (fs.disk/make dir {:mount-at "/"}))}))
+          (fn []
+            (is (= {} (mounts/mounts world {})))
+            (reset! ready? true)
+            (is (= #{"/mnt/later"} (set (keys (mounts/mounts world {})))))))))))
+
 (deftest writes-under-a-mount-name-the-mount
   (with-world
     (fn [{:keys [world dir]}]
-      (with-provider ::extra (fn [_] {"/mnt/extra" (fs.disk/make dir {:mount-at "/"})})
+      (with-provider ::extra (fn [_] {"/mnt/extra" (mounts/shared (fs.disk/make dir {:mount-at "/"}))})
         (fn []
           (let [seen (atom [])
                 ctx (tool-context world {:effect-boundary

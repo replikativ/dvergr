@@ -912,11 +912,16 @@
 (defn effect-write-refusal
   "The trunk policy refusal at an effect gate, for an effect performed in
    world `w` (nil: the trunk). File effects target repos; database effects
-   target databases. Opaque tools and native/process code may write any
-   attached system. Merge and conversation posting stay available."
+   target databases; a file effect under a mount (`:mount`) targets the room
+   system it names (`dvergr.sandbox.mounts`), and none for a shared mount.
+   Opaque tools and native/process code may write any attached system.
+   Merge and conversation posting stay available."
   [w room-id {:keys [effect resource]}]
   (when (and room-id @trunk-write-policy-hook)
     (let [types (cond
+                  ;; a mount: the room system it names, whatever its type; a
+                  ;; shared mount (no system) is not the room's to refuse
+                  (contains? resource :mount) (if (:system-id resource) #{:kb :data :repo :book} #{})
                   (contains? #{:fs/write :fs/delete :fs/mkdir :fs/move :fs/copy
                                :git/add :git/commit :room/write} effect) #{:repo}
                   (= :db/transact effect) #{:kb :data}
@@ -1621,6 +1626,14 @@
   ([db runtime-id]
    (when runtime-id
      (unambiguous-system (registry-system-index db) runtime-id))))
+
+(defn runtime-system-id
+  "The registry id of the system whose Yggdrasil id is `sid`, when a trunk
+   policy is set (as `connection-system-id`); nil otherwise or when the
+   registry does not know it (a store a fork created, not granted yet)."
+  [sid]
+  (when (and sid @trunk-write-policy-hook)
+    (:system/id (registry-system-for sid))))
 
 (defn connection-system-id
   "The registry id of `conn` in world `w`, when a trunk policy is set. Tool

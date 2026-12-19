@@ -318,7 +318,7 @@
 ;; key is the Geschichte workspace id (or legacy fallback path). A fork's new
 ;; Datahike branch gets its own host/session while the parent's remains cached.
 (defn- session-path [workspace] [:dvergr/bash-session workspace])
-(defn- host-path    [workspace] [:dvergr/bash-host workspace])
+(defn- host-path    [workspace chat-id] [:dvergr/bash-host workspace chat-id])
 
 (defn- locked-git
   "Muschel's Git builtin for the repository of `conn`, under its
@@ -383,18 +383,6 @@
                             (map? workspace) (assoc "git" (locked-git (:conn workspace))))
                 :fallback-allowlist (into (set fallback-allowlist) (:commands jail))})
       {::session-key (if (map? workspace) (:id workspace) (random-uuid))})))
-
-(defn set-mounts-fn!
-  "Install a chat-scoped mount provider, `(fn [chat-ctx] {\"/drive\" <muschel
-   FS>, …})`, or remove it with nil. It is registered with
-   `dvergr.sandbox.mounts` under `::chat-mounts` and asked only where a chat
-   context is known (shell and model tool calls); register a provider there
-   directly to mount for every view of a world. A failing provider mounts
-   nothing and logs a warning: it must not take the shell down with it."
-  [f]
-  (if f
-    (mounts/register! ::chat-mounts (fn [{:keys [chat-ctx]}] (when chat-ctx (f chat-ctx))))
-    (mounts/unregister! ::chat-mounts)))
 
 ;; A muschel session on Spindel: its env and job table live in world state
 ;; under `path` of the world `world-of` selects at each use, so a fork of
@@ -472,13 +460,14 @@
 (defn get-or-create-host!
   "Return the chat-ctx's BuiltinHost for the current workspace,
    creating it on first use. See `get-or-create-session!` for why
-   this is keyed by workspace path."
+   this is keyed by workspace path; it is also keyed by the chat, since
+   its filesystem holds the chat's own mounts (`dvergr.sandbox.mounts`)."
   [chat-ctx]
   (let [world (chat-ctx/selected-execution-context chat-ctx)]
     (spindel/with-world world
       (let [ws (require-workspace (default-workspace))
             key (:id ws)
-            path (host-path key)]
+            path (host-path key (:chat-id chat-ctx))]
         (or (spindel/get-in-world world path)
             (let [jail (jail-config key)
                   h (make-host (cond-> {:workspace ws

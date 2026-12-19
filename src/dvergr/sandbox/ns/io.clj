@@ -716,8 +716,8 @@
                                    (relative path))))}))))
 
 (defn- workspace-boundary
-  "Name what a file effect writes: the mount owning its path, which enforces
-   its own access, else the workspace's repository."
+  "Name what a file effect writes: the mount owning its path (with the room
+   system a system mount writes), else the workspace's repository."
   ([boundary workspace-resolver] (workspace-boundary boundary workspace-resolver nil))
   ([boundary workspace-resolver filesystem-resolver]
    (if-not workspace-resolver
@@ -726,16 +726,17 @@
        (update (when boundary (boundary)) :handlers
                #(into [(fn [effect next]
                          (let [path (get-in effect [:resource :path])
-                               mount-point (when (and path filesystem-resolver)
-                                             (some-> (filesystem-resolver) (mounts/owning-mount path)))
-                               workspace (when-not mount-point (workspace-resolver))
-                               id (when workspace
-                                    (sys-rooms/connection-system-id
-                                     (:world workspace) (:conn workspace)))]
-                           (next (cond
-                                   mount-point (assoc-in effect [:resource :mount] mount-point)
-                                   id (assoc-in effect [:resource :system-id] id)
-                                   :else effect))))]
+                               owner (when (and path filesystem-resolver)
+                                       (some-> (filesystem-resolver) (mounts/owning-mount path)))
+                               workspace (when-not owner (workspace-resolver))
+                               id (if owner
+                                    (some-> (:system owner) sys-rooms/runtime-system-id)
+                                    (when workspace
+                                      (sys-rooms/connection-system-id
+                                       (:world workspace) (:conn workspace))))]
+                           (next (cond-> effect
+                                   owner (assoc-in [:resource :mount] (:mount owner))
+                                   id (assoc-in [:resource :system-id] id)))))]
                       %))))))
 
 (defn add-fs-ns!

@@ -6,7 +6,7 @@
   (:require [dvergr.drive.core :as drive]
             [dvergr.drive.fs :as dfs]
             [dvergr.drive.blobs :as blobs]
-            [dvergr.intake.bash :as bash]
+            [dvergr.sandbox.mounts :as mounts]
             [dvergr.system.db :as sdb]
             [replikativ.logging :as log]))
 
@@ -32,19 +32,20 @@
                       :mime mime}}))))
 
 (defn install-mounts!
-  "Install the bash mounts-fn so every room's shell sees its drive at /drive
-   (plain ls/cat/grep + the media fns). The drive is provisioned lazily on the
-   room's first shell use (idempotent), in the chat's owning world. Errors
-   degrade to no mount, never break the shell."
+  "Mount each room's drive at /drive for its agents' file tools, SCI and
+   shell (`dvergr.sandbox.mounts`), provisioned on the room's first file use
+   in the asking world. The room-owned drive is a room system, so it forks,
+   merges and discards with the world; a host drive (`:drive-conn-fn`) is a
+   connection outside the world and mounts as a shared filesystem. Errors
+   degrade to no mount, never break the tools."
   []
-  (bash/set-mounts-fn!
-   (fn [chat-ctx]
-     (when-let [rid (:room-id chat-ctx)]
-       ;; step 6 decides the shell session's world; the chat's owner for now
-       (try {"/drive" (dfs/make (drive/ensure-room-drive! (:spindel-ctx chat-ctx) rid))}
-            (catch Throwable t
-              (log/warn ::drive-mount-failed {:room-id rid :error (.getMessage t)})
-              nil))))))
+  (mounts/register!
+   ::drive
+   (fn [{:keys [world room-id]}]
+     (when (and world room-id)
+       (let [conn (drive/ensure-room-drive! world room-id)]
+         {"/drive" (or (mounts/system-id-of world conn)
+                       (mounts/shared (dfs/make conn)))})))))
 
 (defn install!
   "Configure the blob store from `config` (`:blob-store` = a konserve store

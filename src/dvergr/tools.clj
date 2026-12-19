@@ -422,20 +422,22 @@
   "Refuse a compare-and-write on a mounted path: it transacts the workspace's
    own repository by relative path, which a mount does not belong to."
   [ctx resolved]
-  (when-let [mount-point (mounts/owning-mount (:filesystem ctx) resolved)]
+  (when-let [{mount-point :mount} (mounts/owning-mount (:filesystem ctx) resolved)]
     (throw (ex-info (str resolved " is under the mount " mount-point
                          "; a compare-and-write works only on the workspace's own files")
                     {:type ::mounted-path :path resolved :mount mount-point}))))
 
 (defn- file-resource
   "The resource of a file effect on `path`: the repository it writes, or the
-   mount that owns it (which enforces its own access)."
+   mount that owns it with the room system a system mount writes
+   (`dvergr.sandbox.mounts`); a shared mount names no system."
   [ctx path]
-  (let [mount-point (when-let [filesystem (:filesystem ctx)]
-                      (mounts/owning-mount filesystem (try (tool-path ctx path)
-                                                           (catch clojure.lang.ExceptionInfo _ nil))))]
-    (if mount-point
-      {:path (str path) :mount mount-point}
+  (let [owner (when-let [filesystem (:filesystem ctx)]
+                (mounts/owning-mount filesystem (try (tool-path ctx path)
+                                                     (catch clojure.lang.ExceptionInfo _ nil))))]
+    (if owner
+      (cond-> {:path (str path) :mount (:mount owner)}
+        (:system owner) (assoc :system-id (srooms/runtime-system-id (:system owner))))
       {:path (str path)
        :system-id (or (:system-id ctx)
                       (srooms/connection-system-id (get-in ctx [:workspace :world])
