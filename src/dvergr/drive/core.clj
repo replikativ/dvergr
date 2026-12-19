@@ -52,6 +52,12 @@
   [w room-id]
   (srooms/room-db-conn w room-id drive-db-name))
 
+(defn room-drive-system-id
+  "The Yggdrasil id of the room's own drive, or nil when it has none; resolves
+   it in no world (a fork does not branch it)."
+  [room-id]
+  (srooms/room-db-system-id room-id drive-db-name))
+
 (defonce ^{:doc "Host-pluggable room-id → drive tree conn resolver. Hosts with
   their own drive topology (e.g. simmis: named drives in a registry, attached
   to rooms via grants) install a resolver via `set-conn-resolver!` /

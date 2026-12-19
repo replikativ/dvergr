@@ -18,6 +18,7 @@
             [dvergr.sandbox.ns.doc :as doc]
             [dvergr.media.doc :as media-doc]
             [dvergr.media.vision :as vision]
+            [dvergr.sandbox.mounts :as mounts]
             [dvergr.substrate.geschichte :as geschichte]
             [dvergr.system.rooms :as sys-rooms]
             [geschichte.ignore :as ignore]
@@ -714,17 +715,30 @@
                                    (mfs/write-string! filesystem path (str content) append?)
                                    (relative path))))}))))
 
-(defn- workspace-boundary [boundary workspace-resolver]
-  (if-not workspace-resolver
-    boundary
-    (fn []
-      (update (when boundary (boundary)) :handlers
-              #(into [(fn [effect next]
-                        (let [workspace (workspace-resolver)
-                              id (sys-rooms/connection-system-id
-                                  (:world workspace) (:conn workspace))]
-                          (next (cond-> effect id (assoc-in [:resource :system-id] id)))))]
-                     %)))))
+(defn- workspace-boundary
+  "Name what a file effect writes: the mount owning its path (with the room
+   system a system mount writes), else the workspace's repository."
+  ([boundary workspace-resolver] (workspace-boundary boundary workspace-resolver nil))
+  ([boundary workspace-resolver filesystem-resolver]
+   (if-not workspace-resolver
+     boundary
+     (fn []
+       (update (when boundary (boundary)) :handlers
+               #(into [(fn [effect next]
+                         (let [path (get-in effect [:resource :path])
+                               owner (when (and path filesystem-resolver)
+                                       (some-> (filesystem-resolver) (mounts/owning-mount path)))
+                               workspace (when-not owner (workspace-resolver))
+                               id (if owner
+                                    (some-> (:system owner) sys-rooms/runtime-system-id)
+                                    (when workspace
+                                      (sys-rooms/connection-system-id
+                                       (:world workspace) (:conn workspace))))]
+                           (next (cond-> effect
+                                   owner (assoc-in [:resource :mount] (:mount owner))
+                                   (:system owner) (assoc-in [:resource :system] (:system owner))
+                                   id (assoc-in [:resource :system-id] id)))))]
+                      %))))))
 
 (defn add-fs-ns!
   "Expose a filesystem namespace backed by Muschel when `:filesystem` is
@@ -735,7 +749,7 @@
                         (if filesystem-resolver
                           (world-filesystem filesystem-resolver)
                           filesystem)
-                        (workspace-boundary (:effects options) workspace-resolver))
+                        (workspace-boundary (:effects options) workspace-resolver filesystem-resolver))
     (apply add-physical-fs-ns! sci-ctx (mapcat identity options))))
 
 (defn- git-arg-refused! [msg data]
