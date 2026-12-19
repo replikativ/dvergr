@@ -19,7 +19,16 @@
      write lands on the fork's branch, a merge carries it over, a discard
      drops it. A write under it names the system (`:system-id`), so the
      room's trunk policy applies as to any of its stores. The room drive at
-     `/drive` and a host's attached Memories are mounted this way.
+     `/drive` is mounted this way.
+   - a **repository** (`repository`): the Yggdrasil id of a Geschichte
+     repository the world holds, other than its own workspace. It has the
+     same world semantics, with one duty for the host: a merge carries
+     commits only, and settlement commits the world's own workspace, not a
+     mounted repository. The system's merge policy (`systems/register!`
+     `:policy` `:merge`) must commit what a fork wrote there, or a merge
+     drops it. A plain system id naming a repository is therefore refused;
+     `repository` declares that the host has taken this on. A host's
+     attached Memories are mounted this way.
    - a **shared** filesystem (`shared`): a host object outside the world,
      the same in every world. It is not forked, so a fork's writes reach it
      at once and a discard does not undo them; it enforces its own access.
@@ -40,7 +49,17 @@
    none), and on every composition: what one chat may see is never kept for
    another. A provider answering nil or nothing is asked again at the next
    composition; a failing or malformed one mounts nothing that time and
-   logs a warning."
+   logs a warning.
+
+   A provider registered with `:admit` decides every operation under its
+   system and repository mounts: before each read (content, metadata,
+   listings) and each write, `admit` is called with `{:world :room-id :mount
+   :system :action :path}` (`:action` is `:read` or `:write`, `:path` the
+   path under the mount) and the operation proceeds only when it answers
+   truthy; it may throw its own refusal. What a mount shows can so follow a
+   grant that changes while a world lives: the file tools, SCI and the shell
+   all pass it. A shared filesystem enforces its own access; `admit` is not
+   asked for it."
   (:require [datahike.api :as d]
             [dvergr.drive.fs :as dfs]
             [dvergr.substrate.geschichte :as geschichte]
@@ -60,16 +79,21 @@
 (defn register!
   "Install provider `f` under `id`, replacing an earlier one with that id.
    `opts` `{:per :chat}` makes it chat-scoped (see the namespace doc); the
-   default, `{:per :room}`, asks it once per room and world. Rooms that
-   already resolved their mounts keep them. Returns `id`."
+   default, `{:per :room}`, asks it once per room and world. `:admit` is a
+   function asked before every operation under the provider's system and
+   repository mounts (see the namespace doc). Rooms that already resolved
+   their mounts keep them. Returns `id`."
   ([id f] (register! id f {}))
-  ([id f {:keys [per] :or {per :room}}]
+  ([id f {:keys [per admit] :or {per :room}}]
    (when-not (fn? f)
      (throw (ex-info "A mount provider is a function" {:type ::invalid-provider :id id})))
    (when-not (#{:room :chat} per)
      (throw (ex-info "A mount provider is per :room or per :chat"
                      {:type ::invalid-provider :id id :per per})))
-   (swap! providers assoc id {:f f :per per})
+   (when-not (or (nil? admit) (fn? admit))
+     (throw (ex-info "A mount provider's :admit is a function"
+                     {:type ::invalid-provider :id id})))
+   (swap! providers assoc id {:f f :per per :admit admit})
    id))
 
 (defn unregister!
@@ -88,6 +112,15 @@
     (throw (ex-info "A shared mount needs a filesystem" {:type ::invalid-mount})))
   {::shared filesystem})
 
+(defn repository
+  "A mount of the Geschichte repository the world holds as system
+   `system-id`. Declares that the system's merge policy commits what a fork
+   wrote in it (see the namespace doc): a merge carries commits only."
+  [system-id]
+  (when-not (and (string? system-id) (seq system-id))
+    (throw (ex-info "A repository mount names a system id" {:type ::invalid-mount})))
+  {::repository system-id})
+
 ;; ---------------------------------------------------------------------------
 ;; A system's filesystem, resolved on first use
 
@@ -102,40 +135,73 @@
                       {:type ::system-not-mountable :system sid})))
     (dfs/make conn)))
 
-(defrecord SystemFS [system resolved]
+(defn- repository-filesystem
+  "The filesystem of the Geschichte repository `sid` in world `w`: the
+   world's handle (in a fork the first call branches the repository)."
+  [w sid]
+  (let [handle (systems/system w sid)]
+    (when-not (and handle (= :geschichte (yp/system-type handle)))
+      (throw (ex-info (str "System " sid " is not a repository")
+                      {:type ::system-not-mountable :system sid})))
+    (spindel/with-world w
+      (geschichte/filesystem (geschichte/workspace-for-system! w handle)))))
+
+(defn- admit!
+  "Ask the provider's `admit`, when the mount has one, whether `action` on
+   `path` may proceed; throw a refusal when it answers falsy."
+  [{:keys [context admit]} action path]
+  (when admit
+    (let [request (assoc context :action action :path path)]
+      (when-not (admit request)
+        (throw (ex-info (str (:mount request)
+                             (if (= :read action) " is not readable here" " is read-only here"))
+                        (assoc (dissoc request :world) :type ::refused :muschel/denied true)))))))
+
+(defrecord SystemFS [system resolved context admit]
   mfs/FS
   (-resolve [_ path] (mfs/-resolve @resolved path))
   (-cwd [_] (mfs/-cwd @resolved))
   (-cd! [_ path] (mfs/-cd! @resolved path))
-  (-exists? [_ path] (mfs/-exists? @resolved path))
-  (-stat [_ path] (mfs/-stat @resolved path))
-  (-list-dir [_ path] (mfs/-list-dir @resolved path))
-  (-read-file [_ path] (mfs/-read-file @resolved path))
-  (-read-bytes [_ path] (mfs/-read-bytes @resolved path))
-  (-open-source [_ path] (mfs/-open-source @resolved path))
-  (-open-sink [_ path append?] (mfs/-open-sink @resolved path append?))
-  (-mkdir [_ path] (mfs/-mkdir @resolved path))
-  (-delete [_ path] (mfs/-delete @resolved path))
-  (-rename [_ from to] (mfs/-rename @resolved from to))
-  (-touch [_ path] (mfs/-touch @resolved path))
-  (-chmod [_ path mode] (mfs/-chmod @resolved path mode))
-  (-symlink [_ target link-path] (mfs/-symlink @resolved target link-path))
-  (-chown [_ path owner group] (mfs/-chown @resolved path owner group))
+  (-exists? [this path] (admit! this :read path) (mfs/-exists? @resolved path))
+  (-stat [this path] (admit! this :read path) (mfs/-stat @resolved path))
+  (-list-dir [this path] (admit! this :read path) (mfs/-list-dir @resolved path))
+  (-read-file [this path] (admit! this :read path) (mfs/-read-file @resolved path))
+  (-read-bytes [this path] (admit! this :read path) (mfs/-read-bytes @resolved path))
+  (-open-source [this path] (admit! this :read path) (mfs/-open-source @resolved path))
+  (-open-sink [this path append?] (admit! this :write path) (mfs/-open-sink @resolved path append?))
+  (-mkdir [this path] (admit! this :write path) (mfs/-mkdir @resolved path))
+  (-delete [this path] (admit! this :write path) (mfs/-delete @resolved path))
+  (-rename [this from to]
+    (admit! this :write from)
+    (admit! this :write to)
+    (mfs/-rename @resolved from to))
+  (-touch [this path] (admit! this :write path) (mfs/-touch @resolved path))
+  (-chmod [this path mode] (admit! this :write path) (mfs/-chmod @resolved path mode))
+  (-symlink [this target link-path]
+    (admit! this :write link-path)
+    (mfs/-symlink @resolved target link-path))
+  (-chown [this path owner group] (admit! this :write path) (mfs/-chown @resolved path owner group))
   (-sandbox-relativize [_ real-path-str] (mfs/-sandbox-relativize @resolved real-path-str))
   (-physical-path [_ sandbox-path] (mfs/-physical-path @resolved sandbox-path)))
 
 (defn- system-filesystem
   "The mount of system `sid` in world `w`, or nil, with a warning, when `w`
-   does not hold it or it is a repository (its writes would stay
-   uncommitted: settlement commits only the world's own workspace). Nothing
-   is resolved until an operation under the mount; an error then fails that
-   operation only."
-  [w sid mount-point]
+   does not hold it, or it is a repository not declared as one (`repository`:
+   its writes stay uncommitted unless the host's merge policy commits them)
+   or a declared repository that is none. Nothing is resolved until an
+   operation under the mount; an error then fails that operation only.
+   `admit`, when given, is asked before every operation."
+  [w sid mount-point {:keys [repository? room-id admit]}]
   (let [type (get-in (systems/metas w) [sid :type])]
     (cond
       (nil? type) (log/warn ::system-not-held {:system sid :path mount-point})
-      (= :repo type) (log/warn ::system-not-mountable {:system sid :type type :path mount-point})
-      :else (->SystemFS sid (delay (drive-filesystem w sid))))))
+      (not= (boolean repository?) (= :repo type))
+      (log/warn ::system-not-mountable {:system sid :type type :path mount-point
+                                        :declared (if repository? :repository :system)})
+      :else (->SystemFS sid
+                        (delay (if repository? (repository-filesystem w sid) (drive-filesystem w sid)))
+                        {:world w :room-id room-id :mount mount-point :system sid}
+                        admit))))
 
 ;; ---------------------------------------------------------------------------
 ;; Providers' answers
@@ -145,7 +211,9 @@
        (every? (fn [[path mount]]
                  (and (string? path) (re-matches #"/[^\s]*[^/]" path)
                       (or (and (string? mount) (seq mount))
-                          (and (map? mount) (some? (::shared mount))))))
+                          (and (map? mount)
+                               (or (some? (::shared mount))
+                                   (and (string? (::repository mount)) (seq (::repository mount))))))))
                m)))
 
 (defn- answer
@@ -167,7 +235,7 @@
   [id room-id m]
   (into {}
         (map (fn [[path mount]]
-               (if (string? mount)
+               (if (or (string? mount) (::repository mount))
                  [path mount]
                  (let [token [id room-id path (str (random-uuid))]]
                    (swap! shared-registry assoc token (::shared mount))
@@ -196,10 +264,13 @@
       known)))
 
 (defn- mount-of
-  "The filesystem mount value `mount` names in world `w`, or nil."
-  [w mount-point mount]
+  "The filesystem mount value `mount` names in world `w`, or nil. `options`
+   holds the room and the provider's `:admit`."
+  [w mount-point mount options]
   (cond
-    (string? mount) (system-filesystem w mount mount-point)
+    (string? mount) (system-filesystem w mount mount-point options)
+    (::repository mount) (system-filesystem w (::repository mount) mount-point
+                                            (assoc options :repository? true))
     (::shared-ref mount) (or (get @shared-registry (::shared-ref mount))
                              (log/warn ::shared-mount-gone {:path mount-point}))
     :else (::shared mount)))
@@ -212,14 +283,14 @@
   [w {:keys [room-id chat-ctx]}]
   (let [registered @providers
         per-room (room-answers w room-id registered)]
-    (reduce (fn [acc [id {:keys [f per]}]]
+    (reduce (fn [acc [id {:keys [f per admit]}]]
               (let [m (if (= :chat per)
                         (when chat-ctx (answer id f {:world w :room-id room-id :chat-ctx chat-ctx}))
                         (get per-room id))]
                 (reduce-kv (fn [acc mount-point mount]
                              (if (contains? acc mount-point)
                                (do (log/warn ::mount-conflict {:provider id :path mount-point}) acc)
-                               (if-let [fs (mount-of w mount-point mount)]
+                               (if-let [fs (mount-of w mount-point mount {:room-id room-id :admit admit})]
                                  (assoc acc mount-point fs)
                                  acc)))
                            acc m)))
