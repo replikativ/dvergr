@@ -381,28 +381,33 @@ write there means:
 
 | A mount names | Built from | A fork's write | Trunk policy |
 |---|---|---|---|
-| a room system (its Yggdrasil id): a drive-format tree, Datahike file nodes and content-addressed blobs | the asking world's handle of the system | lands on the fork's branch; a merge carries it over, a discard drops it | applies: the effect names the system (`:system-id`) |
-| a shared filesystem (`mounts/shared`) | a host object outside the world | reaches the host filesystem at once; a discard does not undo it | none: the filesystem enforces its own access |
+| a room system (its Yggdrasil id): a drive-format tree, Datahike file nodes and content-addressed blobs | the asking world's handle of the system, taken on the first operation under the mount | lands on the fork's branch; a merge carries it over, a discard drops it | applies to writes: the effect names the system (`:system-id`) |
+| a shared filesystem (`mounts/shared`) | a host object outside the world, the same in every world | reaches the host filesystem at once; a discard does not undo it | none: the filesystem enforces its own access |
 
 The room's drive and a host's attached Memories are room systems; mount them as such,
 so an Attempt that is discarded leaves them as they were. A shared mount is for what
-is read-only or does not belong to a world, and is declared as one. A Geschichte
-repository other than the workspace cannot be mounted yet: its writes stay
-uncommitted until a settlement commits them, and settlement commits only the world's
-own workspace.
+is read-only or does not belong to a world, and is declared as one. A fork branches a
+mounted system only when its agent touches the mount. A Geschichte repository other
+than the workspace cannot be mounted yet: its writes stay uncommitted until a
+settlement commits them, and settlement commits only the world's own workspace.
 
 A host registers a mount provider with `dvergr.sandbox.mounts/register!`: a function
 of `{:world :room-id}` answering a map of absolute path to mount (a system id, or
-`(mounts/shared fs)`), or nil when it has nothing yet. Its non-nil answer is kept in
-the world as plain data, so a room's mounts resolve once per world; a fork inherits
-the answer and resolves each system in its own world (the first use branches it). A
-provider registered with `{:per :chat}` is asked with `:chat-ctx` too, only where a
-chat is known (shell and model tool calls), and on every composition, so what one
-chat may see is never kept for another. A provider that answered nil is asked again
-later; one that fails or answers malformed mounts nothing for that room and logs a
-warning; a system the world does not hold, or one that is not a drive-format tree,
-is left out with a warning. A write under a mount is an effect with `:mount` in its
-resource, and `:system-id` for a system mount; a compare-and-write
+`(mounts/shared fs)`), or nil when it has nothing yet. A non-empty answer is kept in
+the world as plain data (a shared filesystem in a host registry, the world holding a
+token), so a room's mounts resolve once per world; a fork inherits the answer and
+resolves each system in its own world. A provider registered with `{:per :chat}` is
+asked with `:chat-ctx` too, only where a chat is known (the file tools and the shell;
+the SCI session has no chat and sees only per-room mounts), and on every composition,
+so what one chat may see is never kept for another. A provider that answered nil,
+failed or answered malformed (with a warning) is asked again at the next composition.
+A system the world does not hold, or a repository, is left out with a warning. The
+file tools and SCI compose their filesystem on each use; the shell (and the media fns,
+which read through it) keeps one host per chat and brings its mounts up to date on
+each command. A write under a mount is an effect with `:mount` in its resource, and
+`:system` and `:system-id` for a system mount; the trunk policy checks such a write
+against that system, and none for a shared mount or a system the registry does not
+know (one a fork created, where the policy does not apply). A compare-and-write
 (`tools/workspace-write!` with `:expect`) refuses a mounted path, since it transacts the
 workspace's own repository. `dvergr.sandbox.mounts-test` checks these.
 
@@ -412,8 +417,9 @@ reach them with the same `ls`/`cat`/`grep`/redirect idioms as any other path.
 `dvergr.intake.bash/make-host` still takes explicit `:mounts`. The daemon installs the
 built-in drive (`dvergr.drive.*`, `dvergr.drive.integration/install!`) as a per-room
 provider: every room's file tools, SCI session and shell see its own drive at
-`/drive`, provisioned on first use in the asking world. A host drive
-(`:drive-conn-fn`, a connection outside the world) mounts as a shared filesystem. File contents are
+`/drive` once the room has one (a channel upload or `dvergr.drive.core/ensure-room-drive!`
+makes it; composing a filesystem never does). A host drive (`:drive-conn-fn`, a
+connection outside the world) mounts as a shared filesystem. File contents are
 content-addressed blobs in a konserve store, a filestore under `.dvergr/blobs` unless
 `:blob-store` in the config names another (e.g. `{:backend :s3 :bucket … :region …}`).
 Other hosts (simmis) call the same `install!` — see

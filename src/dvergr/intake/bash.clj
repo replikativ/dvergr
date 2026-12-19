@@ -351,17 +351,14 @@
                          muschel.fs.mount. Embedders mount e.g. a drive
                          at /drive so agents reach it with plain
                          ls/cat/redirects.
-     :filesystem         the composed filesystem to run in, built by the
-                         caller from this workspace (`dvergr.sandbox.mounts`
-                         for a room's shell); `:mounts` go over it."
-  [{:keys [workspace fallback-allowlist builtins mounts jail filesystem]
+     A room's shell gets the room's mounts from `get-or-create-host!`."
+  [{:keys [workspace fallback-allowlist builtins mounts jail]
     :or {fallback-allowlist default-fallback-allowlist
          builtins           (apply dissoc posix/standard network-builtins)}}]
   (let [workspace (require-workspace (or workspace (default-workspace)))
-        filesystem (cond
-                     filesystem filesystem
-                     (map? workspace) (geschichte/filesystem workspace)
-                     :else (fs.disk/make workspace {:mount-at "/"}))
+        filesystem (if (map? workspace)
+                     (geschichte/filesystem workspace)
+                     (fs.disk/make workspace {:mount-at "/"}))
         filesystem (if (seq mounts)
                      (if (instance? muschel.fs.mount.MountFS filesystem)
                        (do (doseq [[path child] mounts]
@@ -460,22 +457,26 @@
 (defn get-or-create-host!
   "Return the chat-ctx's BuiltinHost for the current workspace,
    creating it on first use. See `get-or-create-session!` for why
-   this is keyed by workspace path; it is also keyed by the chat, since
-   its filesystem holds the chat's own mounts (`dvergr.sandbox.mounts`)."
+   this is keyed by workspace path. It is also keyed by the chat: its
+   filesystem holds the chat's mounts (`dvergr.sandbox.mounts`), brought up
+   to date on every use. Its session (env, cwd) stays the workspace's."
   [chat-ctx]
   (let [world (chat-ctx/selected-execution-context chat-ctx)]
     (spindel/with-world world
       (let [ws (require-workspace (default-workspace))
             key (:id ws)
-            path (host-path key (:chat-id chat-ctx))]
-        (or (spindel/get-in-world world path)
-            (let [jail (jail-config key)
-                  h (make-host (cond-> {:workspace ws
-                                        :filesystem (mounts/filesystem
-                                                     world ws {:chat-ctx chat-ctx
-                                                               :room-id (:room-id chat-ctx)})}
-                                 jail (assoc :jail jail)))]
-              (get-in (spindel/update-in-world! world path #(or % h)) path)))))))
+            chat-id (:chat-id chat-ctx)
+            path (host-path key chat-id)
+            h (or (spindel/get-in-world world path)
+                  (let [jail (jail-config key)
+                        h (vary-meta (make-host (cond-> {:workspace ws}
+                                                  jail (assoc :jail jail)))
+                                     assoc ::mounts (atom {}))]
+                    (get-in (spindel/update-in-world! world path #(or % h)) path)))
+            m (mounts/mounts world {:chat-ctx chat-ctx :room-id (:room-id chat-ctx)})]
+        (when (instance? muschel.fs.mount.MountFS (:fs h))
+          (mounts/sync! (:fs h) (::mounts (meta h)) m))
+        h))))
 
 ;; ============================================================================
 ;; Public API

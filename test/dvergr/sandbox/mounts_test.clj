@@ -4,6 +4,7 @@
             [clojure.test :refer [deftest is testing]]
             [datahike.api :as d]
             [dvergr.drive.core :as drive]
+            [dvergr.drive.integration :as drive-integration]
             [dvergr.intake.bash :as bash]
             [dvergr.principal :as principal]
             [dvergr.runtime.ctx :as rctx]
@@ -12,6 +13,8 @@
             [dvergr.substrate.datahike :as sdh]
             [dvergr.substrate.geschichte :as g]
             [dvergr.substrate.systems :as systems]
+            [dvergr.system.db :as sdb]
+            [dvergr.system.rooms :as srooms]
             [dvergr.tools :as tools]
             [muschel.fs.disk :as fs.disk]
             [org.replikativ.spindel.core :as spindel]
@@ -232,3 +235,81 @@
               (is (thrown-with-msg? clojure.lang.ExceptionInfo #"under the mount /mnt/extra"
                                     (tools/workspace-write! ctx "/mnt/extra/a.md" "b" {:expect nil})))
               (is (= "a" (slurp (str (fs/path dir "a.md"))))))))))))
+
+(deftest the-shell-s-git-works-with-mounts
+  (with-world
+    (fn [{:keys [world dir]}]
+      (with-provider ::extra (fn [_] {"/mnt/extra" (mounts/shared (fs.disk/make dir {:mount-at "/"}))})
+        (fn []
+          (let [{:keys [stdout exit]} (bash/run {:spindel-ctx world :chat-id "git"} "git status; ls /mnt/extra")]
+            (is (zero? exit) stdout)
+            (is (str/includes? stdout "hello.md"))))))))
+
+(deftest the-shell-sees-a-mount-that-appears-later
+  (with-world
+    (fn [{:keys [world dir]}]
+      (let [ready? (atom false)]
+        (with-provider ::later (fn [_] (when @ready? {"/mnt/later" (mounts/shared (fs.disk/make dir {:mount-at "/"}))}))
+          (fn []
+            (is (not (zero? (:exit (bash/run {:spindel-ctx world :chat-id "c"} "cat /mnt/later/hello.md")))))
+            (reset! ready? true)
+            (is (= "from the mount" (:stdout (bash/run {:spindel-ctx world :chat-id "c"} "cat /mnt/later/hello.md"))))))))))
+
+(deftest a-fork-branches-a-mounted-system-only-when-it-is-used
+  (with-world
+    (fn [{:keys [world]}]
+      (memory-system! world)
+      (with-provider ::memory (fn [_] {"/memories/team" "memory-test"})
+        (fn []
+          (let [fork (systems/fork! world {})
+                ctx (tool-context (:world fork))]
+            (is (= "the workspace's own" (:content (tools/execute "read_file" {:path "/own.md"} ctx))))
+            (is (not (contains? (systems/held (:world fork)) "memory-test")) "reading the workspace leaves it alone")
+            (tools/execute "write_file" {:path "/memories/team/b.md" :content "b"} ctx)
+            (is (contains? (systems/held (:world fork)) "memory-test"))
+            (ygg/discard! fork {:deadline-ms 10000})))))))
+
+(deftest a-failing-provider-is-asked-again
+  (with-world
+    (fn [{:keys [world dir]}]
+      (let [calls (atom 0)]
+        (with-provider ::flaky (fn [_] (when (= 1 (swap! calls inc)) (throw (ex-info "transient" {})))
+                                 {"/mnt/flaky" (mounts/shared (fs.disk/make dir {:mount-at "/"}))})
+          (fn []
+            (is (= {} (mounts/mounts world {})))
+            (is (= #{"/mnt/flaky"} (set (keys (mounts/mounts world {})))))
+            (mounts/mounts world {})
+            (is (= 2 @calls) "a kept answer is not asked for again")))))))
+
+(deftest the-drive-mounts-once-the-room-has-one
+  (with-world
+    (fn [{:keys [world]}]
+      (memory-system! world)
+      (let [drive (atom nil)]
+        (with-redefs [drive/room-drive-system-id (fn [_] @drive)]
+          (drive-integration/install-mounts!)
+          (try
+            (is (= {} (mounts/mounts world {:room-id (random-uuid)})) "no drive yet: nothing mounted, none made")
+            (reset! drive "memory-test")
+            (let [rid (random-uuid)]
+              (is (= #{"/drive"} (set (keys (mounts/mounts world {:room-id rid})))))
+              (is (= {:mount "/drive" :system "memory-test"}
+                     (mounts/owning-mount (mounts/filesystem world (g/current-workspace world) {:room-id rid})
+                                          "/drive/x.md"))))
+            (finally (mounts/unregister! :dvergr.drive.integration/drive))))))))
+
+(deftest the-trunk-policy-checks-writes-under-a-mount-against-its-system
+  (let [hook @#'srooms/trunk-write-policy-hook
+        before @hook
+        rid (random-uuid)]
+    (try
+      (srooms/set-trunk-write-policy! (constantly :fork-only))
+      (with-redefs [sdb/systems-for-room (constantly [{:system {:system/id 1 :system/type :data}}
+                                                      {:system {:system/id 2 :system/type :repo}}])
+                    srooms/trunk-write-refusal (fn [_ _ sid] (str "refused " sid))]
+        (let [refusal #(srooms/effect-write-refusal nil rid %)]
+          (is (nil? (refusal {:effect :fs/read :resource {:path "/m/a" :mount "/m" :system-id 1}})) "a read")
+          (is (= "refused 1" (refusal {:effect :fs/write :resource {:path "/m/a" :mount "/m" :system-id 1}})))
+          (is (nil? (refusal {:effect :fs/write :resource {:path "/m/a" :mount "/m"}})) "a shared mount")
+          (is (= "refused 2" (refusal {:effect :fs/write :resource {:path "/a"}})) "the workspace's repository")))
+      (finally (reset! hook before)))))

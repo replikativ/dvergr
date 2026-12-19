@@ -33,19 +33,19 @@
 
 (defn install-mounts!
   "Mount each room's drive at /drive for its agents' file tools, SCI and
-   shell (`dvergr.sandbox.mounts`), provisioned on the room's first file use
-   in the asking world. The room-owned drive is a room system, so it forks,
-   merges and discards with the world; a host drive (`:drive-conn-fn`) is a
-   connection outside the world and mounts as a shared filesystem. Errors
-   degrade to no mount, never break the tools."
+   shell (`dvergr.sandbox.mounts`), once the room has one: a channel upload
+   (`store-upload!`) or `drive/ensure-room-drive!` makes it; composing a
+   filesystem never does. The room-owned drive is a room system, so it
+   forks, merges and discards with the world. A host drive (`:drive-conn-fn`,
+   a connection outside the world) mounts as a shared filesystem."
   []
   (mounts/register!
    ::drive
-   (fn [{:keys [world room-id]}]
-     (when (and world room-id)
-       (let [conn (drive/ensure-room-drive! world room-id)]
-         {"/drive" (or (mounts/system-id-of world conn)
-                       (mounts/shared (dfs/make conn)))})))))
+   (fn [{:keys [room-id]}]
+     (when room-id
+       (if-let [resolve-conn @drive/conn-resolver]
+         (some->> (resolve-conn room-id) dfs/make mounts/shared (hash-map "/drive"))
+         (some->> (drive/room-drive-system-id room-id) (hash-map "/drive")))))))
 
 (defn install!
   "Configure the blob store from `config` (`:blob-store` = a konserve store

@@ -140,7 +140,7 @@ can read them at `/drive` in their shell (`ls`, `cat`, `grep`) and via the media
 fns above. The daemon installs a built-in content-addressed drive
 (`dvergr.drive.*`): each room's drive is a room system mounted at `/drive` for its
 file tools, SCI session and shell (`dvergr.sandbox.mounts`), so it forks, merges and
-discards with the room's world, and uploads land there through
+discards with the room's world, once the room has one; uploads make it, through
 `dvergr.drive.integration/store-upload!` (Telegram files under `/drive/telegram/`). Blobs
 go to a filestore under `.dvergr/blobs` unless `:blob-store` names another konserve store;
 see [tools-and-sandbox.md](tools-and-sandbox.md#mounts-and-the-drive-mount).

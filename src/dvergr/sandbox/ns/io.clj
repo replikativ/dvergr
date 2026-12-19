@@ -736,6 +736,7 @@
                                        (:world workspace) (:conn workspace))))]
                            (next (cond-> effect
                                    owner (assoc-in [:resource :mount] (:mount owner))
+                                   (:system owner) (assoc-in [:resource :system] (:system owner))
                                    id (assoc-in [:resource :system-id] id)))))]
                       %))))))
 

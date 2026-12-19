@@ -227,7 +227,8 @@
                        (when workspace
                          (mounts/filesystem (or (:world workspace) w) workspace
                                             {:chat-ctx chat-ctx
-                                             :room-id (or (:room-id options) (:room-id chat-ctx))})))]
+                                             :room-id (or (:room-id options) (:room-id chat-ctx)
+                                                          (srooms/room-uuid (:room options)))})))]
     (merge options
            {:cwd (or cwd (if filesystem "/" (when w (git/current-worktree-path w))))
             :workspace workspace
@@ -437,7 +438,8 @@
                                                      (catch clojure.lang.ExceptionInfo _ nil))))]
     (if owner
       (cond-> {:path (str path) :mount (:mount owner)}
-        (:system owner) (assoc :system-id (srooms/runtime-system-id (:system owner))))
+        (:system owner) (assoc :system (:system owner)
+                               :system-id (srooms/runtime-system-id (:system owner))))
       {:path (str path)
        :system-id (or (:system-id ctx)
                       (srooms/connection-system-id (get-in ctx [:workspace :world])
