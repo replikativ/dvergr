@@ -206,7 +206,11 @@
                               (alength (.getBytes ^String (json/write-value-as-string body) "UTF-8"))
                               (dispatch/output-limit
                                model-def
-                               (some body [:max_tokens :max_completion_tokens :max_output_tokens]))))]
+                               (some body [:max_tokens :max_completion_tokens :max_output_tokens]))
+                              ;; the cache writes the provider that serves
+                              ;; the request can bill, not the list price
+                              ;; model's
+                              {:provider (p/provider-id provider)}))]
                    (make-request (p/provider-id provider) url headers body credentials opts))
         ^java.io.InputStream raw (:body response)
         ;; a cancelled call (its task cancelled, K1, or stalled, K5) closes the
@@ -347,7 +351,8 @@
             (let [{:keys [body body-bytes max-output] call-opts :opts}
                   (p/dispatch-extent provider messages opts)
                   bound (dispatch/dispatch-bound (dispatch/charged-model-def model-def)
-                                                 body body-bytes max-output)
+                                                 body body-bytes max-output
+                                                 {:provider (p/provider-id provider)})
                   record (binding [dispatch/*dispatch-bound* bound]
                            (dispatch/reserve-dispatch!))]
               (binding [dispatch/*dispatch-id* (:id record)]

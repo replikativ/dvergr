@@ -368,13 +368,15 @@
               (is (= "1000" (cap))))))))))
 
 (deftest a-governed-claude-code-call-the-wallet-cannot-cover-does-not-start
-  (with-run {resource/microdollars 100000M} list-price
+  ;; the call's bound is its 32000 output tokens at Haiku's list price and
+  ;; its few input tokens: about 16500 microdollars
+  (with-run {resource/microdollars 10000M} list-price
     (fn [room run-id]
       (with-cli (result-line {:input_tokens 1 :output_tokens 1})
         (fn [cap]
           (is (thrown? clojure.lang.ExceptionInfo (chat/chat [{:role "user" :content "hello"}] cli-call)))
           (is (nil? (cap)) "the CLI never started")
-          (is (= 100000M (left room run-id))))))))
+          (is (= 10000M (left room run-id))))))))
 
 (deftest a-governed-claude-code-call-refused-before-its-process-releases-its-reservation
   (with-run {resource/microdollars 1000000M} list-price

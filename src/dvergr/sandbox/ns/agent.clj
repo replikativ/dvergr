@@ -75,6 +75,7 @@
           [:kind [:= :llm]]
           [:max-model-steps {:optional true} [:int {:min 1 :max 256}]]
           [:budget-dollars {:optional true} [:and 'number? 'pos?]]
+          [:max-output-tokens {:optional true} 'pos-int?]
           [:auto-compact? {:optional true} :boolean]
           [:compaction-model {:optional true} :string]]]])
 

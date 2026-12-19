@@ -140,37 +140,100 @@
                                     (or (:type m) (get m "type"))))
                  (content-parts body))))
 
+(defn- maps-of
+  "Every map in request `body`, tool call arguments and tool definitions
+   included."
+  [body]
+  (filter map? (tree-seq coll? #(if (map? %) (vals %) (seq %)) body)))
+
+(defn- requested-cache-writes
+  "The cache writes request `body` asks its provider for, as rate keys:
+   `:cache-write` for a `cache_control` breakpoint (kept five minutes),
+   `:cache-write-1h` for one with `ttl` \"1h\"."
+  [body]
+  (into #{}
+        (keep (fn [m]
+                (when-let [control (or (:cache_control m) (get m "cache_control"))]
+                  (if (= "1h" (or (:ttl control) (get control "ttl"))) :cache-write-1h :cache-write))))
+        (maps-of body)))
+
+(def ^:private standard-tiers
+  "Service tiers billed at the registry's rates."
+  #{"default" "standard" "standard_only"})
+
+(defn- priority-tier?
+  "Does request `body` name a service tier the registry has no rates for
+   (`service_tier` other than the standard one)?"
+  [body]
+  (when (map? body)
+    (when-let [tier (or (:service_tier body) (get body "service_tier"))]
+      (not (contains? standard-tiers (name tier))))))
+
+(defn incurred-cache-writes
+  "The cache-write rates a request to `provider` with `body` can be billed
+   at. Anthropic's API writes a cache only where the request asks
+   (`requested-cache-writes`). Every other provider may write one on its own
+   (Codex's automatic caching, the Claude Code CLI, which sets its own
+   breakpoints) and reports it without a lifetime, so it is billed at the
+   five-minute rate (`dvergr.model.pricing/components`)."
+  [provider body]
+  (if (= :anthropic provider)
+    (requested-cache-writes body)
+    #{:cache-write}))
+
 (defn dispatch-bound
-  "A conservative bound, in microdollars, of what a request costs: its
-   `body-bytes` (an upper bound on its text input tokens), what a provider
-   adds on its own (`dispatch-overhead-tokens`) and `image-tokens` for each
-   image part, at the model's highest input-side price (input, cache
-   writes) in any of its bands (`registry/highest-pricing`, long context
-   included); plus its enforced output limit `max-output` (reasoning
-   included) at the highest output price; all doubled for what the registry
-   does not model (service tiers). Prices are USD per million
-   tokens, so microdollars per token. Explicitly zero effective rates across
-   all price bands have a zero monetary bound even without an output cap
-   (native subscriptions). Dispatch admission still applies. nil when no
-   reliable bound exists: missing/invalid prices, or a priced request without
-   an output limit or with content whose cost its size does not bound."
-  [model-def body body-bytes max-output]
-  (let [bands (remove nil? [(:pricing model-def) (get-in model-def [:long-context :pricing])])
-        valid-rate? #(and (number? %) (Double/isFinite (double %)) (not (neg? %)))]
-    (when (and (map? (:pricing model-def))
-               (valid-rate? (get-in model-def [:pricing :input]))
-               (valid-rate? (get-in model-def [:pricing :output]))
-               (every? map? bands) (every? valid-rate? (mapcat vals bands)))
-      (let [{:keys [input output cache-read cache-write cache-write-1h] :as rates}
-            (registry/highest-pricing model-def)]
-        (when (and (number? input) (number? output))
-          (if (every? zero? (vals rates))
-            0M
-            (when (and (pos-int? max-output) (pos-int? body-bytes) (not (unbounded-content? body)))
-              (let [in-price (apply max (filter number? [input cache-read cache-write cache-write-1h]))
-                    in-tokens (+ body-bytes dispatch-overhead-tokens (* image-tokens (image-count body)))]
-                (.setScale (bigdec (* 2 (+ (* in-tokens in-price) (* max-output output))))
-                           0 java.math.RoundingMode/CEILING)))))))))
+  "A bound, in microdollars, of what a request costs: its `body-bytes` (a
+   token is at least one byte, so an upper bound on its text input tokens),
+   what a provider adds on its own (`dispatch-overhead-tokens`) and
+   `image-tokens` for each image part, at the highest input-side rate the
+   request can be billed at; plus its enforced output limit `max-output`
+   (reasoning included) at the output rate. Prices are USD per million
+   tokens, so microdollars per token.
+
+   The rates are those of the band the request can reach
+   (`registry/long-context-pricing`: the long band only when its input bound
+   is above the threshold). The input-side rate is the input rate, or a cache
+   rate above it that the request can incur: cache reads always, cache
+   writes as `:cache-writes` says (a set of `:cache-write`,
+   `:cache-write-1h`; default `incurred-cache-writes` for `:provider`, default
+   the model's own). A request that names a service tier the registry does
+   not price (`service_tier`) is bounded at twice that.
+
+   Explicitly zero effective rates across all price bands have a zero
+   monetary bound even without an output cap (native subscriptions). Dispatch
+   admission still applies. nil when no reliable bound exists:
+   missing/invalid prices, or a priced request without an output limit or
+   with content whose cost its size does not bound."
+  ([model-def body body-bytes max-output]
+   (dispatch-bound model-def body body-bytes max-output nil))
+  ([model-def body body-bytes max-output {:keys [provider cache-writes]}]
+   (let [bands (remove nil? [(:pricing model-def) (get-in model-def [:long-context :pricing])])
+         valid-rate? #(and (number? %) (Double/isFinite (double %)) (not (neg? %)))]
+     (when (and (map? (:pricing model-def))
+                (valid-rate? (get-in model-def [:pricing :input]))
+                (valid-rate? (get-in model-def [:pricing :output]))
+                (every? map? bands) (every? valid-rate? (mapcat vals bands)))
+       (if (every? zero? (vals (registry/highest-pricing model-def)))
+         0M
+         (when (and (pos-int? max-output) (pos-int? body-bytes) (not (unbounded-content? body)))
+           (let [in-tokens (+ body-bytes dispatch-overhead-tokens (* image-tokens (image-count body)))
+                 long (get model-def :long-context)
+                 ;; the long band bills the whole request, input and output
+                 {:keys [input output] :as rates}
+                 (if (and long (> in-tokens (:above long)))
+                   (merge-with max (:pricing model-def) (:pricing long))
+                   (:pricing model-def))
+                 writes (or cache-writes
+                            (incurred-cache-writes (or provider (:provider model-def)) body))
+                 ;; as `pricing/rates` bills a rate the registry does not
+                 ;; list: a write at the input rate, an hour's at twice it
+                 rate-of {:cache-read (:cache-read rates input)
+                          :cache-write (:cache-write rates input)
+                          :cache-write-1h (:cache-write-1h rates (* 2 input))}
+                 in-price (apply max input (map rate-of (conj (set writes) :cache-read)))
+                 cost (+ (* in-tokens in-price) (* max-output output))]
+             (.setScale (bigdec (if (priority-tier? body) (* 2 cost) cost))
+                        0 java.math.RoundingMode/CEILING))))))))
 
 (def ^:dynamic *dispatch-id* nil)
 

@@ -949,6 +949,10 @@
               ;; An external adapter enters the work room as this Run.
               :model-opts (cond-> {:room-id (if (keyword? room-id) (subs (str room-id) 1) (str room-id))
                                    :actor (:agent/id agent) :run-id run-id}
+                            ;; the program's own output limit of each model
+                            ;; call: what a funded call reserves for
+                            (get-in agent [:agent/program :max-output-tokens])
+                            (assoc :max-tokens (get-in agent [:agent/program :max-output-tokens]))
                             mode (assoc :execution-mode mode
                                         :expected-provider-policy (:provider-policy inputs)))}})))
 
@@ -1526,7 +1530,7 @@
                   :scripted #{:kind :delay-ms :reply :result}
                   :echo #{:kind :delay-ms}
                   :sci #{:kind :source :entrypoint :args :timeout-ms :models :budget-dollars :max-model-calls}
-                  :llm #{:kind :speaker-id :max-model-steps :budget-dollars
+                  :llm #{:kind :speaker-id :max-model-steps :budget-dollars :max-output-tokens
                          :auto-compact? :compaction-model :execution-mode :single-use? :provider-policy}
                   nil)]
     (when-not allowed
@@ -1557,6 +1561,10 @@
                          (pos? (double (or budget-dollars 1.0))))))
       (throw (ex-info "LLM program :budget-dollars must be positive"
                       {:type ::invalid-budget :budget-dollars budget-dollars})))
+    (when (and (= :llm kind) (contains? program :max-output-tokens)
+               (not (pos-int? (:max-output-tokens program))))
+      (throw (ex-info "LLM program :max-output-tokens must be a positive integer"
+                      {:type ::invalid-max-output-tokens :max-output-tokens (:max-output-tokens program)})))
     (when (and (= :llm kind) (some? auto-compact?) (not (boolean? auto-compact?)))
       (throw (ex-info "LLM program :auto-compact? must be boolean"
                       {:type ::invalid-auto-compact :auto-compact? auto-compact?})))

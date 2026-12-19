@@ -1,0 +1,75 @@
+(ns dvergr.laws.dispatch-bound-test
+  "Law of the money path (D3): a dispatch's reservation is tight and still a
+   bound. `dvergr.resource.dispatch/dispatch-bound` prices a request's bytes
+   as input tokens and its output limit at the rates the request can incur,
+   and what the provider can then bill (`dvergr.model.pricing/priced-usage`
+   of any usage the request allows) never exceeds it, for every priced model
+   of the registry at its own output limit."
+  (:require [clojure.test :refer [deftest is testing]]
+            [dvergr.model.pricing :as pricing]
+            [dvergr.model.registry :as registry]
+            [dvergr.resource.dispatch :as dispatch]))
+
+(defn- priced-models []
+  (registry/ensure-models-loaded!)
+  (filter (fn [m] (and (number? (get-in m [:pricing :input])) (number? (get-in m [:pricing :output]))
+                       (some pos? (vals (registry/highest-pricing m)))))
+          (vals @@#'registry/registry)))
+
+(defn- worst-usages
+  "The usages a request of at most `in` input tokens and `out` output tokens
+   can report, each the dearest of its kind: all input uncached, all read
+   from a cache, all written to one (for five minutes, for an hour)."
+  [in out writes]
+  (cond-> [{:input-tokens in :output-tokens out}
+           {:input-tokens in :output-tokens out :cache-read-tokens in}]
+    (contains? writes :cache-write)
+    (conj {:input-tokens in :output-tokens out :cache-creation-tokens in})
+    (contains? writes :cache-write-1h)
+    (conj {:input-tokens in :output-tokens out :cache-creation-tokens in :cache-write-1h-tokens in})))
+
+(def ^:private cached-body
+  "A request that asks for cache writes of both lifetimes."
+  {:system [{:type "text" :text "s" :cache_control {:type "ephemeral" :ttl "1h"}}]
+   :messages [{:role "user" :content [{:type "text" :text "m" :cache_control {:type "ephemeral"}}]}]})
+
+(deftest the-bound-covers-what-any-priced-model-can-bill
+  (let [models (priced-models)]
+    (is (< 20 (count models)) "the registry's priced models")
+    (doseq [m models
+            bytes [1000 40000 600000]
+            [body writes] [[{:messages []} (dispatch/incurred-cache-writes (:provider m) {:messages []})]
+                           [cached-body (dispatch/incurred-cache-writes (:provider m) cached-body)]]
+            :let [out (or (:max-output m) 8192)
+                  bound (dispatch/dispatch-bound m body bytes out)
+                  in (+ bytes dispatch/dispatch-overhead-tokens)]]
+      (is (some? bound) (:id m))
+      (doseq [usage (worst-usages in out writes)
+              :let [cost (:microdollars (pricing/priced-usage (:id m) usage))]]
+        (is (<= cost bound) (pr-str (:id m) bytes usage))))))
+
+(deftest the-bound-is-the-request-s-own-worst-case
+  (let [opus (registry/get-model! "claude-opus-5-5")
+        bound #(dispatch/dispatch-bound opus %1 40000 8192)]
+    (testing "a 40 KB request to Opus with 8192 output tokens: its bytes at the input rate, its output limit at the output rate"
+      ;; (40000 + 4096) x $4 + 8192 x $20 per million; it was $1.033216: every
+      ;; request at the hour-long cache-write rate, and doubled
+      (is (= 340224M (bound {:messages []}))))
+    (testing "a request that asks for cache writes is bounded at their rate"
+      (is (= (+ (* 44096 5M) (* 8192 20M))
+             (bound {:messages [{:role "user" :content [{:type "text" :text "m" :cache_control {:type "ephemeral"}}]}]})))
+      (is (= (+ (* 44096 8M) (* 8192 20M)) (bound cached-body))))
+    (testing "a provider that writes caches on its own is bounded at the five-minute rate"
+      (is (= (+ (* 44096 5M) (* 8192 20M))
+             (dispatch/dispatch-bound opus {:prompt "p"} 40000 8192 {:provider :claude-code}))))
+    (testing "a service tier the registry does not price doubles it"
+      (is (= (* 2 340224M) (bound {:messages [] :service_tier "priority"})))
+      (is (= 340224M (bound {:messages [] :service_tier "standard_only"}))))
+    (testing "the long band counts only when the request can reach it"
+      (let [haiku (registry/get-model! "claude-haiku-5-5")
+            above (get-in haiku [:long-context :above])]
+        ;; rounded up to a whole microdollar
+        (is (= 8506M (dispatch/dispatch-bound haiku {:messages []} 40000 8192))
+            "(40000 + 4096) x $0.10 + 8192 x $0.50 per million")
+        (is (= (+ (* (+ above 4096) 0.5M) (* 8192 2.5M))
+               (dispatch/dispatch-bound haiku {:messages []} above 8192)))))))
