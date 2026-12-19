@@ -55,7 +55,8 @@
 (def Candidate
   "A program candidate (workflow.edn `:candidates`, by name): a bounded SCI
    program whose source is a bundle file. `:models` are the models it calls
-   (`dvergr.agent.sci-program/validate!`); without them it calls none."
+   (`dvergr.agent.sci-program/validate!`), within `:budget-dollars` and
+   `:max-model-calls`; without them it calls none."
   [:map {:closed true}
    [:source [:string {:min 1}]]
    [:entrypoint [:fn {:error/message "a qualified symbol"} qualified-symbol?]]
@@ -63,6 +64,9 @@
    [:models {:optional true} [:vector {:min 1 :max 16} [:string {:min 1}]]]
    [:budget-dollars {:optional true}
     [:and number? [:> 0] [:fn {:error/message "must be finite"} #(Double/isFinite (double %))]]]
+   ;; how many model calls one Attempt may make (default 50): the bound
+   ;; that holds for a model priced at zero
+   [:max-model-calls {:optional true} [:int {:min 1}]]
    [:timeout-ms {:optional true} [:int {:min 1 :max 600000}]]])
 
 (def Definition
@@ -136,7 +140,7 @@
    program. `budget-dollars` (a caller's) is over the candidate's own, which
    is over the bundle's; a candidate without `:models` has no budget."
   [files definition name budget-dollars]
-  (let [{:keys [source entrypoint args models timeout-ms] :as candidate}
+  (let [{:keys [source entrypoint args models timeout-ms max-model-calls] :as candidate}
         (or (get-in definition [:candidates name])
             (throw (ex-info (str "The workflow defines no candidate " (pr-str name) " (its :candidates: "
                                  (vec (sort (keys (:candidates definition)))) ")")
@@ -155,7 +159,8 @@
                 :timeout-ms (or timeout-ms default-candidate-timeout-ms)}
          args (assoc :args args)
          models (assoc :models (set models))
-         budget (assoc :budget-dollars budget)))
+         budget (assoc :budget-dollars budget)
+         max-model-calls (assoc :max-model-calls max-model-calls)))
       (catch clojure.lang.ExceptionInfo e
         (throw (ex-info (str "Candidate " name ": " (ex-message e))
                         {:type ::invalid-bundle :candidate name}))))))

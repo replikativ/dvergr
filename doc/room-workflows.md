@@ -37,7 +37,8 @@ A directory in the room's repository, `workflows/<name>/`:
 It is ordinary room content: versioned, forked and merged with the room, reviewable as a diff.
 
 An Attempt stopped by a limit (it runs past `:timeout-ms`, reaches its model-step bound
-`:max-model-steps`, exhausts its budget, or a SCI program's own timer stops it) scores 0,
+`:max-model-steps` or, a program candidate, its `:max-model-calls`, exhausts its budget, or a
+SCI program's own timer stops it) scores 0,
 whatever it wrote. With `:score-on-limit
 true` it is scored on the files it left instead, its `:completed?` check false: for tasks whose
 answer is a file the agent keeps current while it works. Either way its receipt says which limit
@@ -106,11 +107,18 @@ program's own timer (at most, and by default, ten minutes), beside the Attempt's
 
 `:models` are the models the program may call
 ([Programs that call models](agent-programs.md#programs-that-call-models)): it names one in
-each call, and its calls are metered and bounded as an LLM candidate's are. Its budget is
+each call, makes one call at a time, and its calls are metered and bounded as an LLM
+candidate's are. Its budget is
 the caller's `budget-dollars`, else the candidate's `:budget-dollars`, else the bundle's, else
-$0.50. A candidate without `:models` calls no model and has no budget. The source, the models
-and the budget are in the candidate's AgentDef, so a changed program is another candidate of
-another ExperimentDef.
+$0.50. `:max-model-calls` (a positive integer, default 50) is how many model calls one Attempt
+may make: the bound that holds for a subscription model, which is priced at zero; reaching
+it stops the Attempt as `:stopped-by :model-steps`. A candidate without `:models` calls no
+model and has neither. The source, the models, the budget and the call bound are in the
+candidate's AgentDef, so a changed program is another candidate of another ExperimentDef.
+
+A model call that fails on the way to the model (an outage, a provider limit) faults the
+cell, whatever the program does with the error it is returned: the cell runs again on
+resume, as an LLM candidate's does.
 
 `catalog_benchmark`'s `candidates` and `room-run --candidates hybrid,rules` name the ones to
 run, beside the models; with no model named they run alone (no default model joins them).

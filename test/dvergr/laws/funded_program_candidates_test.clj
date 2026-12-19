@@ -16,6 +16,21 @@
       the Attempt without one.
    L6 A child hired by a granted Run cannot use the parent's grant.
    L7 Unfunded admission paths refuse a granted program.
+   L9 A grant admits one model call at a time: calls a program fans out
+      through its tasks cannot pass the budget check together.
+   L10 A call that fails on the way to the model ends the Run as a fault,
+      whatever the program does with the error; a refusal by the grant is
+      the program's own and stays a verdict.
+   L11 `:max-model-calls` stops a program that loops over a model priced at
+      zero, as a verdict stopped by `:model-steps`; it is part of the
+      candidate's identity.
+
+   Also: vision calls go through the grant (each model call counted, the
+   Run's cancellation check and room, a failed one a fault), and
+   `doc/extract-text`, which calls no model, stops nothing over budget.
+
+   (L8, the catalog, is `dvergr.laws.funded-program-candidates-catalog-test`;
+   L12, Claude Code models, `dvergr.laws.funded-program-candidates-cli-test`.)
 
    No test calls a provider: the models are registry entries on a provider
    key of their own, in a copy of the registry, and
@@ -31,9 +46,12 @@
             [dvergr.agent.program :as program]
             [dvergr.agent.roster :as roster]
             [dvergr.agent.sci-program :as sci-program]
+            [dvergr.agent.workspace :as ws]
+            [dvergr.catalog.workspace :as files]
             [dvergr.chat.schema :as chat-schema]
             [dvergr.discourse :as d]
             [dvergr.model.chat :as model-chat]
+            [dvergr.model.providers :as providers]
             [dvergr.model.registry :as registry]
             [dvergr.resource :as resource]
             [dvergr.room.registry :as rreg]
@@ -42,6 +60,7 @@
             [dvergr.room.store.memory :as memory]
             [dvergr.runtime.ctx :as rctx]
             [dvergr.sandbox.model-grant :as model-grant]
+            [hasch.core :as hasch]
             [kontor.governance :as kontor-governance]
             [kontor.resource :as kontor]
             [org.replikativ.spindel.core :as spindel]))
@@ -51,6 +70,8 @@
 
 (def granted-model "The model the programs declare." "law-fpc-granted")
 (def other-model "A registered model no program declares." "law-fpc-other")
+(def free-model "A model priced at zero, as a subscription's is." "law-fpc-free")
+(def vision-model "A model that reads images." "law-fpc-vision")
 (def ^:private provider-key :law-fpc)
 
 (def ^:private usage
@@ -67,7 +88,12 @@
 (defn- register-models! []
   (doseq [id [granted-model other-model]]
     (registry/register-model! {:id id :provider provider-key
-                               :pricing {:input 1.0 :output 2.0}})))
+                               :pricing {:input 1.0 :output 2.0}}))
+  (registry/register-model! {:id free-model :provider provider-key
+                             :pricing {:input 0.0 :output 0.0}})
+  (registry/register-model! {:id vision-model :provider provider-key
+                             :capabilities #{:vision}
+                             :pricing {:input 1.0 :output 2.0}}))
 
 (defn- with-fake-models
   "Fixture: the two models in a copy of the registry, and `chat` answering
@@ -88,7 +114,7 @@
 ;; ---------------------------------------------------------------------------
 ;; Programs, rooms, evaluations
 
-(defn- sci
+(defn sci
   "A pinned SCI program running `body` (it defines `main`), with `more`
    merged into the program (`:models`, `:budget-dollars`)."
   ([body] (sci body nil))
@@ -97,7 +123,7 @@
            :entrypoint 'law.program/main :args [] :timeout-ms 60000}
           more)))
 
-(defn- team
+(defn team
   "A roster of one agent, `:candidate`, running `program`."
   [program]
   (roster/make-agent (roster/make-roster {:id :law-fpc})
@@ -117,7 +143,7 @@
 (defn- memory-room [id]
   (d/make-room {:id id :ctx (rctx/world) :store (memory/make)}))
 
-(defn- with-memory-room
+(defn with-memory-room
   "`(f room)` in a registered storeless room, closed afterwards."
   [id f]
   (let [room (memory-room id)]
@@ -140,7 +166,7 @@
       (resource/install-connection! conn id chat-id)
       [(d/make-room {:id id :ctx (rctx/world) :store (datahike-store/make conn)}) conn])))
 
-(defn- with-ledger-room [id f]
+(defn with-ledger-room [id f]
   (let [[room conn] (ledger-room id)]
     (try (f room)
          (finally
@@ -392,6 +418,64 @@
         (is (thrown-with-msg? clojure.lang.ExceptionInfo #"its own Run"
                               (model-grant/model! grant granted-model)))))))
 
+;; a function value a session kept: the scenario the grant's scope check is for
+(deftest l6-a-kept-call-function-serves-no-later-run
+  (with-memory-room :law-fpc-l6-kept
+    (fn [room]
+      (files/ensure-workspace! room)
+      (let [w (ws/open! room :candidate)
+            run! (fn [program]
+                   @(program/hire-in! room room (team program) :candidate
+                                      {:task :work :workspace (:workspace/id w)} {}))
+            call (str "\"p\" \"c\" {:model " (pr-str granted-model) "}")
+            keeper (sci (str "(defn main [_] (intern 'user 'kept llm/call) (:text (llm/call " call ")))")
+                        {:models #{granted-model}})
+            reuse (str refusal-source
+                       "(defn main [_] (refusal #((deref (resolve 'user/kept)) " call ")))")
+            first-run (run! keeper)
+            granted-run (run! (sci reuse {:models #{granted-model}}))
+            closed-run (run! (sci reuse))]
+        (is (= :completed (:run/status first-run)) (pr-str (select-keys first-run [:run/error])))
+        (is (= "an answer" (:run/value first-run)))
+        (testing "a later Run of the session, granted the same model, cannot call through it"
+          (is (= :completed (:run/status granted-run)) (pr-str (select-keys granted-run [:run/error])))
+          (is (= ::model-grant/outside-run (:run/value granted-run))))
+        (testing "nor can one that declares no models"
+          (is (= ::model-grant/outside-run (:run/value closed-run))))
+        (is (= [granted-model] @*calls*) "only the first Run's own call reached a model")))))
+
+(deftest l6-a-funded-granted-child-calls-its-own-models
+  (with-ledger-room :law-fpc-l6-funded
+    (fn [room]
+      (resource/install-unit! room {:symbol resource/model-dispatches :name "Admission" :precision 0})
+      (resource/mint! room {:id (random-uuid) :resources {resource/microdollars 100000M
+                                                          resource/model-dispatches 16M}})
+      (let [child {:id :granted :tools #{} :sandbox #{}
+                   :program (sci (str "(defn main [_] (:text (llm/call \"p\" \"c\" {:model " (pr-str granted-model) "})))")
+                                 {:models #{granted-model}})}
+            parent (sci (str "(require '[dvergr.agent :as agent])\n"
+                             "(defn main [_]"
+                             " (let [team (agent/make-agent (agent/roster) '" (pr-str child) ")"
+                             "       child (agent/hire! team :granted {:task :work :settlement :discard"
+                             "                                         :resources {\"microUSD\" 1000 \"model-dispatch\" 2}})]"
+                             "  {:value (:run/value @(agent/result-spin child)) :run (agent/run-id child)}))"))
+            result @(program/hire! room (team parent) :candidate
+                                   {:task :work :settlement :discard
+                                    :resources {resource/microdollars 5000M resource/model-dispatches 4M}})
+            child-run (get-in result [:run/value :run])
+            debit (fn [n] (room-store/-resource-receipt
+                           (:store room) (resource/spend-debit-id [:sci-program child-run] n)))]
+        (is (= :completed (:run/status result)) (pr-str (select-keys result [:run/error])))
+        (is (= "an answer" (get-in result [:run/value :value])) "the child called the model it declares")
+        (is (= [granted-model] @*calls*))
+        (testing "the child's own wallet paid, under the child's charge scope"
+          (is (uuid? child-run))
+          (is (= call-microdollars
+                 (reduce + (map #(long (get-in (debit %) [:resources resource/microdollars] 0)) (range 1 3)))))
+          (is (= (kontor/account-ref (resource/run-wallet-id child-run))
+                 (kontor/account-ref (:source (debit 1)))))
+          (is (= (- 100000M call-microdollars) (usd room)) "the rest of both grants returned"))))))
+
 ;; ---------------------------------------------------------------------------
 ;; L7
 
@@ -478,3 +562,262 @@
             (is (= :completed (:run/status result)) (pr-str (select-keys result [:run/error])))
             (is (= [::admission/refused ::admission/refused] (:run/value result)))
             (is (empty? @*calls*))))))))
+
+;; ---------------------------------------------------------------------------
+;; L9
+
+(defn- fan-out-source
+  "Source of a `main` that starts `n` tasks, each making one call to the
+   granted model as host work (`effect`, a form over `i`), and returns what
+   each got: `:answered`, or the `:type` of its refusal."
+  [effect n]
+  (str "(require '[org.replikativ.spindel.core :refer [task offload await-op]])\n"
+       "(defn call [i]"
+       " (try (if (:text (llm/call \"extract\" (str i) {:model " (pr-str granted-model) "})) :answered :error)"
+       "      (catch Exception e (or (:type (ex-data e)) :threw))))\n"
+       "(defn main [_] (let [tasks (mapv (fn [i] (task " effect ")) (range " n "))] (mapv deref tasks)))"))
+
+(deftest l9-a-grant-admits-one-call-at-a-time
+  ;; An `await-op` op runs with its task's bindings, the program's: before
+  ;; the grant admitted one call at a time, all four calls passed the budget
+  ;; check together and spent 800 microdollars of a 300 microdollar budget.
+  ;; An `offload` runs without them, outside the Run's charge scope.
+  (doseq [[via effect answered refusal]
+          [[:await-op "(await-op (fn [ok err] (ok (call i))))" 1 ::model-grant/call-in-flight]
+           [:offload "(offload (fn [] (call i)))" 0 ::model-grant/outside-run]]]
+    (testing (str "calls fanned out through " (name via))
+      (with-ledger-room (keyword (str "law-fpc-l9-" (name via)))
+        (fn [room]
+          (reset! *calls* [])
+          (let [n 4
+                calls *calls*
+                in-flight (atom 0)
+                peak (atom 0)
+                together (java.util.concurrent.CountDownLatch. n)
+                ;; the budget covers one call and part of the next
+                code (sci (fan-out-source effect n) {:models #{granted-model} :budget-dollars 0.0003})]
+            ;; a call returns once all `n` are in flight together, or after
+            ;; a wait: what a budget check per call cannot see
+            (with-redefs [model-chat/chat (fn [_messages opts]
+                                            (swap! calls conj (:model opts))
+                                            (swap! peak max (swap! in-flight inc))
+                                            (.countDown together)
+                                            (.await together 1500 java.util.concurrent.TimeUnit/MILLISECONDS)
+                                            (swap! in-flight dec)
+                                            {:content "an answer" :usage usage :model (:model opts)})]
+              (let [result (evaluate! room (team code) (env (keyword "law-fpc" (str "l9-" (name via))) {}))
+                    receipt (:attempt-receipt result)
+                    metrics (:attempt/metrics receipt)]
+                (is (= :completed (:attempt/status receipt)) (pr-str (:failure metrics)))
+                (is (= answered @peak) "never two calls in flight")
+                (is (= answered (count @calls)) "a refused call reached no model")
+                (is (= (cond-> {refusal (- n answered)} (pos? answered) (assoc :answered answered))
+                       (frequencies (get-in result [:run/result :run/value]))))
+                (is (= answered (:model-calls metrics)))
+                (is (<= (get-in metrics [:spend :microdollars] 0) 300) "within the budget")))))))))
+
+(deftest l9-the-grant-is-released-when-a-call-ends
+  (let [grant (model-grant/grant (random-uuid) [granted-model] (constantly false) nil {:max-calls 2})
+        account #(deref (:account grant))
+        refusal #(try (%) :ran (catch clojure.lang.ExceptionInfo e (:type (ex-data e))))]
+    (testing "a call that throws does not hold the grant"
+      (is (= ::boom (refusal #(model-grant/call! grant (constantly false) (fn [] (throw (ex-info "boom" {:type ::boom})))))))
+      (is (false? (:in-flight? (account))))
+      (is (= :answer (model-grant/call! grant (constantly false) (constantly :answer)))))
+    (testing "a call made inside another is refused, and stops nothing"
+      (is (= ::model-grant/call-in-flight
+             (model-grant/call! grant (constantly false)
+                                #(refusal (fn [] (model-grant/call! grant (constantly false) (constantly :nested)))))))
+      (is (nil? (model-grant/stop grant))))
+    (testing "the budget check and the call bound are checked holding the grant; either stops the Run"
+      (is (= :budget-exceeded (refusal #(model-grant/call! grant (constantly true) (constantly :over)))))
+      (is (= :budget-dollars (model-grant/stop grant)))
+      (is (false? (:in-flight? (account)))))
+    (testing "only a call that enters the provider path counts"
+      (is (zero? (model-grant/calls grant)))
+      (dotimes [_ 2] (model-grant/call! grant (constantly false) #(model-grant/provider-call! grant)))
+      (is (= 2 (model-grant/calls grant)))
+      (is (= ::model-grant/call-bound-reached
+             (refusal #(model-grant/call! grant (constantly false) (constantly :third))))))
+    (testing "what a call may ask for is bounded"
+      (is (nil? (model-grant/bounded-max-tokens nil)))
+      (is (= 300 (model-grant/bounded-max-tokens 300)))
+      (is (= model-grant/max-output-tokens (model-grant/bounded-max-tokens 1000000)))
+      (is (thrown? clojure.lang.ExceptionInfo (model-grant/bounded-max-tokens 0))))))
+
+(deftest l9-a-granted-call-takes-the-run-s-options-not-the-program-s
+  (with-memory-room :law-fpc-l9-options
+    (fn [room]
+      (let [seen (atom [])
+            code (sci (str "(defn main [_]"
+                           " (:text (llm/call \"p\" \"c\" {:model " (pr-str granted-model)
+                           " :max-tokens 1000000 :cancel? (fn [] true) :room-id \"elsewhere\""
+                           " :execution-mode :agent})))")
+                      {:models #{granted-model}})]
+        (with-redefs [model-chat/chat (fn [_messages opts]
+                                        (swap! seen conj opts)
+                                        {:content "an answer" :usage usage :model (:model opts)})]
+          (let [result @(program/hire! room (team code) :candidate {:task :work :settlement :discard})
+                [opts] @seen]
+            (is (= "an answer" (:run/value result)) (pr-str (select-keys result [:run/error])))
+            (is (= 1 (count @seen)))
+            (is (= model-grant/max-output-tokens (:max-tokens opts)) "its output is bounded")
+            (is (false? ((:cancel? opts))) "the cancellation check is the Run's")
+            (is (and (string? (:room-id opts)) (not= "elsewhere" (:room-id opts))) "and so is the room")
+            (is (nil? (:execution-mode opts)) "a model that is not Claude Code's has no execution mode")))))))
+
+;; ---------------------------------------------------------------------------
+;; L10
+
+(deftest l10-a-failed-path-to-the-model-is-a-fault
+  (testing "a provider failure the program swallows"
+    (with-ledger-room :law-fpc-l10
+      (fn [room]
+        (let [calls *calls*
+              code (sci (str "(defn main [_]"
+                             " (let [r (llm/call \"extract\" \"c\" {:model " (pr-str granted-model) "})]"
+                             "  (if (:error r) :swallowed (:text r))))")
+                        {:models #{granted-model}})]
+          (with-redefs [model-chat/chat (fn [_messages opts]
+                                          (swap! calls conj (:model opts))
+                                          (throw (ex-info "Max retries exceeded" {:status 503})))]
+            (let [result (evaluate! room (team code) (env :law-fpc/l10 {}))
+                  receipt (:attempt-receipt result)
+                  metrics (:attempt/metrics receipt)]
+              (is (= [granted-model] @calls))
+              (is (= :failed (:attempt/status receipt)) "the Run does not complete on the program's say")
+              (is (= :infrastructure (get-in metrics [:failure :kind])))
+              (is (nil? (:stopped-by metrics)))
+              (is (false? (experiment/verdict? (:attempt result))) "a fault: the cell runs again")
+              (is (= 1 (:model-calls metrics)) "the call reached the provider path")))))))
+  (testing "a refusal by the grant is the program's own: a verdict"
+    (with-ledger-room :law-fpc-l10-refusal
+      (fn [room]
+        (reset! *calls* [])
+        (let [result (evaluate! room (team (sci (call-source other-model 1) {:models #{granted-model}}))
+                                (env :law-fpc/l10-refusal {}))
+              receipt (:attempt-receipt result)]
+          (is (= :failed (:attempt/status receipt)))
+          (is (= :program (get-in receipt [:attempt/metrics :failure :kind])))
+          (is (true? (experiment/verdict? (:attempt result))))
+          (is (empty? @*calls*))))))
+  (testing "and one the program handles leaves the Run to complete"
+    (with-ledger-room :law-fpc-l10-handled
+      (fn [room]
+        (reset! *calls* [])
+        (let [code (sci (str refusal-source
+                             "(defn main [_] (refusal #(llm/call \"p\" \"c\" {:model " (pr-str other-model) "})))")
+                        {:models #{granted-model}})
+              result (evaluate! room (team code) (env :law-fpc/l10-handled {}))]
+          (is (= :completed (get-in result [:attempt-receipt :attempt/status])))
+          (is (= ::model-grant/model-not-granted (get-in result [:run/result :run/value])))
+          (is (true? (experiment/verdict? (:attempt result)))))))))
+
+;; ---------------------------------------------------------------------------
+;; L11
+
+(defn- looping-source
+  "Source of a `main` that calls `model` `n` times, whatever a call does."
+  [model n]
+  (str "(defn main [_]"
+       " (dotimes [i " n "]"
+       "  (try (llm/call \"extract\" (str i) {:model " (pr-str model) "}) (catch Throwable _ nil)))"
+       " :done)"))
+
+(deftest l11-max-model-calls-stops-a-loop-over-an-unpriced-model
+  (testing "the call that would exceed the bound stops the Run, as a verdict"
+    (with-ledger-room :law-fpc-l11
+      (fn [room]
+        (let [code (sci (looping-source free-model 10) {:models #{free-model} :max-model-calls 3})
+              result (evaluate! room (team code) (env :law-fpc/l11 {}))
+              receipt (:attempt-receipt result)
+              metrics (:attempt/metrics receipt)]
+          (is (= (repeat 3 free-model) @*calls*) "no call past the bound")
+          (is (= :failed (:attempt/status receipt)))
+          (is (= {:kind :model :limit :max-model-calls} (select-keys (:failure metrics) [:kind :limit])))
+          (is (= :model-steps (:stopped-by metrics)))
+          (is (= :model-steps (get-in result [:evidence :stopped-by])))
+          (is (true? (experiment/verdict? (:attempt result))))
+          (is (= 3 (:model-calls metrics)))
+          (is (zero? (get-in metrics [:spend :microdollars])) "the budget never saw it")))))
+  (testing "without the key the bound is 50"
+    (is (= 50 sci-program/default-max-model-calls))
+    (with-ledger-room :law-fpc-l11-default
+      (fn [room]
+        (reset! *calls* [])
+        (let [result (evaluate! room (team (sci (looping-source free-model 60) {:models #{free-model}}))
+                                (env :law-fpc/l11-default {}))]
+          (is (= 50 (count @*calls*)))
+          (is (= :model-steps (get-in result [:attempt-receipt :attempt/metrics :stopped-by])))))))
+  (testing "the bound is program data: another bound is another candidate"
+    (let [agent (roster/agent (team (sci (looping-source free-model 1) {:models #{free-model}})) :candidate)
+          bounded (assoc-in agent [:agent/program :max-model-calls] 3)]
+      (is (not= (hasch/uuid agent) (hasch/uuid bounded)))
+      (is (not= (program/inputs-id (program/run-inputs agent)) (program/inputs-id (program/run-inputs bounded))))))
+  (testing "it is a positive integer, of a program that declares models"
+    (is (map? (sci-program/validate! (sci "(defn main [_] 1)" {:models #{free-model} :max-model-calls 1}))))
+    (doseq [bad [{:max-model-calls 3}
+                 {:models #{free-model} :max-model-calls 0}
+                 {:models #{free-model} :max-model-calls 2.5}]]
+      (is (thrown? clojure.lang.ExceptionInfo (sci-program/validate! (sci "(defn main [_] 1)" bad)))))))
+
+;; ---------------------------------------------------------------------------
+;; Vision and documents
+
+(deftest vision-calls-go-through-the-grant
+  (with-memory-room :law-fpc-vision
+    (fn [room]
+      (files/ensure-workspace! room)
+      (files/seed! room {"/docs/scan.png" "not an image: the model is a stub"
+                         "/docs/note.txt" "a note"})
+      (let [extract (str "(vision/extract \"/docs/scan.png\" {:model " (pr-str vision-model)
+                         " :schema \"total (number)\" :verify-fields [:total]})")
+            hire! (fn [body]
+                    @(program/hire! room (team (sci (str "(require '[vision] '[doc])\n" refusal-source body)
+                                                    {:models #{vision-model}}))
+                                    :candidate {:task :work :settlement :discard}))]
+        (with-redefs [providers/ensure-initialized! (constantly nil)
+                      providers/get-provider (constantly {:config {}})]
+          (testing "an extraction with a verified field is two model calls of the Run"
+            (let [seen (atom [])]
+              (with-redefs [model-chat/chat (fn [_messages opts]
+                                              (swap! seen conj opts)
+                                              {:content "{\"total\": 42}" :usage usage :model (:model opts)})]
+                (let [result (hire! (str "(defn main [_]"
+                                         " {:data (:data " extract ")"
+                                         "  :note (doc/extract-text \"/docs/note.txt\")"
+                                         "  :other (refusal #(vision/describe \"/docs/scan.png\" {:model " (pr-str granted-model) "}))"
+                                         "  :default (refusal #(vision/describe \"/docs/scan.png\"))})"))]
+                  (is (= :completed (:run/status result)) (pr-str (select-keys result [:run/error])))
+                  (is (= {:total 42} (get-in result [:run/value :data])))
+                  (is (= "a note" (get-in result [:run/value :note])) "a document is read without a model")
+                  (is (= [vision-model vision-model] (mapv :model @seen)) "the extraction and the second read")
+                  (is (= 2 (get-in result [:run/metrics :model-calls])))
+                  (testing "each takes the Run's cancellation check and room"
+                    (is (every? #(false? ((:cancel? %))) @seen))
+                    (is (every? #(string? (:room-id %)) @seen)))
+                  (testing "a vision call names a granted model, as llm/call does"
+                    (is (= ::model-grant/model-not-granted (get-in result [:run/value :other])))
+                    (is (= ::model-grant/model-not-granted (get-in result [:run/value :default]))))))))
+          (testing "a call that fails on the way to the model is a fault, though extract goes on without it"
+            (with-redefs [model-chat/chat (fn [_messages _opts] (throw (ex-info "Max retries exceeded" {:status 503})))]
+              (let [result (hire! (str "(defn main [_] (:error " extract "))"))]
+                (is (= :failed (:run/status result)))
+                (is (= :infrastructure (get-in result [:run/metrics :failure :kind])))
+                (is (= 1 (get-in result [:run/metrics :model-calls])))))))))))
+
+(deftest doc-extract-text-over-budget-stops-nothing
+  (with-ledger-room :law-fpc-doc
+    (fn [room]
+      (let [;; two calls exhaust the budget; reading a document then is
+            ;; refused, and the program, which calls no further model, ends
+            code (sci (str "(require '[doc])\n" refusal-source
+                           "(defn main [_]"
+                           " (dotimes [i 2] (llm/call \"extract\" (str i) {:model " (pr-str granted-model) "}))"
+                           " (refusal #(doc/extract-text \"/docs/report.txt\")))")
+                      {:models #{granted-model} :budget-dollars 0.0003})
+            result (evaluate! room (team code) (env :law-fpc/doc {}))
+            receipt (:attempt-receipt result)]
+        (is (= :budget-exceeded (get-in result [:run/result :run/value])) "the read is refused over budget")
+        (is (= :completed (:attempt/status receipt)) "and stops nothing: no model call was refused")
+        (is (nil? (get-in receipt [:attempt/metrics :stopped-by])))))))

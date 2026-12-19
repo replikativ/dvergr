@@ -567,7 +567,8 @@
   "The limit that stopped the Run (`result`), or nil when none did: its
    deadline (`timeout?`), the environment's (`:timeout`) or a SCI program's
    own shorter timer (`deadline-timer`, `program/run-deadline`:
-   `:program-timeout`), its LLM program's model-step bound (`:model-steps`)
+   `:program-timeout`), its LLM program's model-step bound or its SCI
+   program's model-call bound (`:model-steps`)
    or its budget (`:budget`), as the program's failure names it (`:limit`)."
   [result timeout? deadline-timer]
   (cond
@@ -576,6 +577,8 @@
     :else
     (case (get-in result [:run/metrics :failure :limit])
       :max-model-steps :model-steps
+      ;; a SCI program's bound on its own model calls
+      :max-model-calls :model-steps
       :budget-dollars :budget
       nil)))
 

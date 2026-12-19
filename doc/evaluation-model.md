@@ -130,7 +130,7 @@ per cause:
 | Stopped by | `:on-limit` unset | `:on-limit :fault` | `:on-limit :verdict` |
 |---|---|---|---|
 | the deadline (`:timeout`) | a fault: the deadline may have passed for the host's reasons (a slow provider, a loaded machine), so the cell re-runs | a fault | a verdict |
-| the model-step bound (`:model-steps`) | a verdict: how the candidate used the steps it was given | a fault | a verdict |
+| the model-step bound, or a SCI program's bound on its own model calls, `:max-model-calls` (`:model-steps`) | a verdict: how the candidate used the steps it was given | a fault | a verdict |
 | the budget (`:budget`) | a verdict: how the candidate used the budget it was given | a fault | a verdict |
 | a SCI program's own `:timeout-ms`, shorter than the environment's (`:program-timeout`) | a verdict: the candidate's own bound | a fault | a verdict |
 
@@ -262,7 +262,7 @@ Room path (`dvergr.agent.conversation`).
 
 | Wanted | Blocked by |
 |---|---|
-| Function candidates | A candidate is a versioned AgentDef; programs include `:echo :scripted :llm :sci`. SCI source/entrypoint programs require explicit host admission; one that declares `:models` calls them from its own code and is a paid candidate, metered and bounded as an LLM candidate is (`doc/agent-programs.md`, "Programs that call models"); arbitrary host closures are not portable candidates. |
+| Function candidates | A candidate is a versioned AgentDef; programs include `:echo :scripted :llm :sci`. SCI source/entrypoint programs require explicit host admission; one that declares `:models` calls them from its own code, one call at a time, and is a paid candidate, metered and bounded as an LLM candidate is, with a bound on its calls for models priced at zero; a call that fails on the way to the model is a fault, as an LLM candidate's (`doc/agent-programs.md`, "Programs that call models"); arbitrary host closures are not portable candidates. |
 | Agent-authored verifiers | `Evaluator` is a host record matched by exact ref (`dvergr.agent.evaluation/make-evaluator`); the sandbox can only name a verifier its host offers (`dvergr.agent.evaluators`) |
 | Nested evaluation | SCI `hire!` forbids `:deferred`; `run-experiment!` uses exact offered verifier/setup refs and discard settlement. Funded native LLM cells require aggregate grants and transitive delegation bounds; `invoke-experiment!` resolves an exact host-admitted plan. |
 | Branch any Run | A world can only be branched when nothing runs in it; `RunHandle` rejects cross-fork use; the Run registry is process-local; RunWorlds fork with `:forkable-components #{}` |

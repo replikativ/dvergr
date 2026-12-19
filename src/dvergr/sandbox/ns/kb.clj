@@ -30,44 +30,69 @@
    the Run of a SCI program that declares models: its ceiling's
    `:model-grant` (`dvergr.sandbox.model-grant`) admits a call from that
    program that names one of the granted models in `:model` (no default
-   model), refuses any other with `::model-grant/model-not-granted`, and
-   passes the call the Run's cancellation check. With
-   `chat-ctx`, calls are the agent's spend: refused over budget and charged,
-   as the `llm_call` tool is (`dvergr.agent.turn/rebind-working-ctx!` binds
-   it). A granted Run whose call is refused over budget stops
-   (`model-grant/budget-stop!`)."
+   model) and refuses any other with `::model-grant/model-not-granted`.
+   A granted call is the grant's one call in flight (`model-grant/call!`:
+   another made meanwhile is refused, and the call bound and the budget are
+   checked holding the grant); it takes the Run's cancellation check and
+   room, and for a Claude Code model explicit text mode
+   (`model-grant/call-opts`); its `:max-tokens` is at most
+   `model-grant/max-output-tokens`. One that fails on the way to the model
+   (the `{:error}` it returns) marks the grant faulted
+   (`model-grant/fault!`): the Run ends as a fault.
+
+   With `chat-ctx`, calls are the agent's spend: refused over budget and
+   charged, as the `llm_call` tool is (`dvergr.agent.turn/rebind-working-ctx!`
+   binds it). A granted Run whose call is refused over budget or past its
+   call bound stops (`model-grant/stop`)."
   [sci-ctx & [agent-program-ceiling chat-ctx effects]]
   (let [raw-call-fn  @(load/resolve! 'dvergr.tools.llm-call/cheap-llm-call)
         grant        (:model-grant agent-program-ceiling)
+        over-budget? #(boolean (and chat-ctx ((load/resolve! 'dvergr.chat.context/budget-exceeded?) chat-ctx)))
+        ;; The call as an effect of the world, its response charged to the
+        ;; chat. What the world itself does counts for a grant: the call
+        ;; enters the provider path (`provider-call!`), and one that fails
+        ;; on the way to the model is not the program's to turn into an
+        ;; answer (`fault!`; a cancelled Run's call ends that way too). An
+        ;; effect a handler denies or answers reaches no provider.
+        perform      (fn [prompt content opts]
+                       (effects/perform!
+                        effects {:effect :model/call
+                                 :resource {:model (str (or (:model opts) "cheap"))}
+                                 :result-of :text}
+                        (fn []
+                          (let [result (if grant
+                                         (do (model-grant/provider-call! grant)
+                                             (try (raw-call-fn prompt content opts)
+                                                  (catch Throwable t
+                                                    (model-grant/usage-unknown! grant)
+                                                    (throw t))))
+                                         (raw-call-fn prompt content opts))]
+                            (when chat-ctx
+                              ((load/resolve! 'dvergr.tools.llm-call/account-response!) chat-ctx result))
+                            (when (and grant (:error result) (not ((:cancel? grant))))
+                              (model-grant/fault! grant (:error result)))
+                            result))))
         call-fn      (fn [& args]
                        (when (and (nil? grant) (false? (:provider-effects? agent-program-ceiling)))
                          (throw (ex-info
                                  "LLM provider effects exceed this sandbox's delegation ceiling"
                                  {:type ::provider-effects-disallowed})))
-                       ;; The documented 2-arity: default opts. The caller's
-                       ;; opts carry no cancellation check and name no room
-                       ;; of their own: a grant supplies its Run's.
+                       ;; The documented 2-arity: default opts. Of the
+                       ;; caller's opts only the documented ones count: the
+                       ;; cancellation check, the room and the execution
+                       ;; mode are the Run's, never the program's.
                        (let [[prompt content opts] args
-                             opts (dissoc (or opts {}) :cancel? :room-id)
-                             opts (if grant
-                                    (cond-> (assoc opts
-                                                   :model (model-grant/model! grant (:model opts))
-                                                   :cancel? (:cancel? grant))
-                                      (:room-id grant) (assoc :room-id (:room-id grant)))
-                                    opts)]
-                         (when (and chat-ctx ((load/resolve! 'dvergr.chat.context/budget-exceeded?) chat-ctx))
-                           (when grant (model-grant/budget-stop! grant))
-                           (throw (ex-info "Budget exceeded — llm call refused" {:type :budget-exceeded})))
-                         (effects/perform!
-                          effects {:effect :model/call
-                                   :resource {:model (str (or (:model opts) "cheap"))}
-                                   :result-of :text}
-                          (fn []
-                            (let [call #(let [result (raw-call-fn prompt content opts)]
-                                          (when chat-ctx
-                                            ((load/resolve! 'dvergr.tools.llm-call/account-response!) chat-ctx result))
-                                          result)]
-                              (if grant (model-grant/counted grant call) (call)))))))
+                             opts (select-keys (or opts {}) [:model :max-tokens :system])]
+                         (if grant
+                           (let [model (model-grant/model! grant (:model opts))
+                                 opts (merge (cond-> (assoc opts :model model)
+                                               (contains? opts :max-tokens)
+                                               (update :max-tokens model-grant/bounded-max-tokens))
+                                             (model-grant/call-opts grant model))]
+                             (model-grant/call! grant over-budget? #(perform prompt content opts)))
+                           (do (when (over-budget?)
+                                 (throw (ex-info "Budget exceeded — llm call refused" {:type :budget-exceeded})))
+                               (perform prompt content opts)))))
         summarize-fn (fn [content & [opts]]
                        (call-fn "Summarize the key points concisely:"
                                 content (or opts {})))]
@@ -75,7 +100,7 @@
                         (doc/with-docs
                           {'call      (host/host-only "llm/call" call-fn)
                            'summarize (host/host-only "llm/summarize" summarize-fn)}
-                          '{call      [([system-prompt content] [system-prompt content opts]) "One-shot call to a CHEAP model — for mechanical language work (extract, classify, rewrite) inside a larger job, not for reasoning you should do yourself. `opts` takes :max-tokens and :model. Available only when this sandbox has provider-effect authority; a program that declares :models names one of them in :model."
+                          '{call      [([system-prompt content] [system-prompt content opts]) "One-shot call to a CHEAP model — for mechanical language work (extract, classify, rewrite) inside a larger job, not for reasoning you should do yourself. `opts` takes :max-tokens and :model. Available only when this sandbox has provider-effect authority; a program that declares :models names one of them in :model and makes one call at a time."
                                        [:=> [:cat :string [:maybe :string]
                                              [:? [:map [:max-tokens {:optional true} :int]
                                                   [:model {:optional true} :string]

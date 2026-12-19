@@ -1236,7 +1236,12 @@
    In the Run of a SCI program that declares models (`agent-program-ceiling`
    carries its `:model-grant`, `dvergr.sandbox.model-grant`) a vision call
    names one of the granted models in `:model`, as `llm/call` does: the
-   default vision model is not in the Run's inputs."
+   default vision model is not in the Run's inputs. It is the grant's one
+   call in flight (`model-grant/call!`), takes the Run's cancellation check
+   and room, counts each model call it makes (`vision/extract` with
+   `:verify-fields` makes several) and marks the grant faulted when one
+   fails on the way to the model. `doc/extract-text` calls no model: over
+   budget it is refused, and stops nothing."
   [sci-ctx chat-ctx & [effects agent-program-ceiling]]
   (let [read-bytes (fn [path]
                      (let [host ((load/resolve! 'dvergr.intake.bash/get-or-create-host!)
@@ -1256,35 +1261,54 @@
         ;; Model calls here are the agent's spend: refused over budget, and
         ;; every response charged to the chat, like the llm_call tool.
         grant (:model-grant agent-program-ceiling)
-        ;; a granted program's vision call names a granted model
-        granted (fn [opts]
-                  (if grant
-                    (assoc opts :model (model-grant/model! grant (:model opts)))
-                    opts))
+        over-budget? #(boolean (and chat-ctx ((load/resolve! 'dvergr.chat.context/budget-exceeded?) chat-ctx)))
+        account! (fn [r] (when chat-ctx
+                           ((load/resolve! 'dvergr.tools.llm-call/account-response!) chat-ctx r)))
         charged (fn [f]
                   (effects/perform!
                    effects {:effect :model/call :resource {:model "vision"}}
                    (fn []
-                     (when (and chat-ctx ((load/resolve! 'dvergr.chat.context/budget-exceeded?) chat-ctx))
-                       (when grant (model-grant/budget-stop! grant))
+                     (when (over-budget?)
                        (throw (ex-info "Budget exceeded — vision/doc call refused" {:type :budget-exceeded})))
-                     (with-bindings {vision/*on-response*
-                                     (fn [r] (when chat-ctx
-                                               ((load/resolve! 'dvergr.tools.llm-call/account-response!) chat-ctx r)))}
+                     ;; the Var, not its value (a nil key threw here)
+                     (with-bindings {#'vision/*on-response* account!}
                        (f)))))
-        ;; a model call of the grant, counted (`model-grant/counted`)
-        model-call (fn [f] (charged (if grant #(model-grant/counted grant f) f)))
+        ;; A granted program's vision call `(f opts)`: it names a granted
+        ;; model, and is the grant's one call in flight. Each model call it
+        ;; makes takes the Run's cancellation check and room and counts; one
+        ;; that fails on the way to the model faults the grant (a cancelled
+        ;; Run's call ends that way too).
+        granted-call (fn [opts f]
+                       (let [model (model-grant/model! grant (:model opts))
+                             opts (cond-> (assoc opts :model model)
+                                    (contains? opts :max-tokens)
+                                    (update :max-tokens model-grant/bounded-max-tokens))]
+                         (model-grant/call!
+                          grant over-budget?
+                          (fn []
+                            (effects/perform!
+                             effects {:effect :model/call :resource {:model "vision"}}
+                             (fn []
+                               (with-bindings {#'vision/*on-response* account!
+                                               #'vision/*call*
+                                               {:opts (model-grant/call-opts grant model)
+                                                :before #(model-grant/provider-call! grant)
+                                                :failed (fn [e]
+                                                          (model-grant/usage-unknown! grant)
+                                                          (when-not ((:cancel? grant))
+                                                            (model-grant/fault! grant (ex-message e))))}}
+                                 (f opts))))))))
         extract (fn [path]
                   (charged #(media-doc/extract-text
                              (read-bytes path) (guess-mime path))))
         describe (fn [path & [opts]]
-                   (let [opts (granted opts)]
-                     (model-call #(vision/describe
-                                   (read-bytes path) (guess-mime path) opts))))
+                   (if grant
+                     (granted-call opts #(vision/describe (read-bytes path) (guess-mime path) %))
+                     (charged #(vision/describe (read-bytes path) (guess-mime path) opts))))
         extract-data (fn [path opts]
-                       (let [opts (granted opts)]
-                         (model-call #(vision/extract
-                                       (read-bytes path) (guess-mime path) opts))))]
+                       (if grant
+                         (granted-call opts #(vision/extract (read-bytes path) (guess-mime path) %))
+                         (charged #(vision/extract (read-bytes path) (guess-mime path) opts))))]
     (sci/add-namespace! sci-ctx 'doc {'extract-text (host/host-only "doc/extract-text" extract)})
     (sci/add-namespace! sci-ctx 'vision {'describe (host/host-only "vision/describe" describe)
                                          'extract (host/host-only "vision/extract" extract-data)})))

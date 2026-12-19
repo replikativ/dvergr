@@ -72,16 +72,24 @@
    workflow's LLM candidate's default."
   0.50)
 
+(def default-max-model-calls
+  "A granted program's `:max-model-calls` when it declares none: how many
+   model calls one Run of it may make. The default is not in the AgentDef."
+  50)
+
 (defn validate!
   "Throw unless `program` is a SCI program: bounded source, a qualified
    entrypoint, a portable args vector and a timeout. It may declare the
    models it calls: `:models`, a non-empty set of model ids or aliases (at
    most `max-models`), and with them `:budget-dollars`, a positive number
-   (default `default-budget-dollars`). A program without `:models` calls no
-   model and has no budget."
-  [{:keys [source entrypoint args timeout-ms models budget-dollars] :as program}]
+   (default `default-budget-dollars`) and `:max-model-calls`, a positive
+   integer (default `default-max-model-calls`): how many model calls one Run
+   may make, the bound that holds for a model priced at zero. A program
+   without `:models` calls no model and has neither."
+  [{:keys [source entrypoint args timeout-ms models budget-dollars max-model-calls] :as program}]
   (when-not (and (= :sci (:kind program))
-                 (every? #{:kind :source :entrypoint :args :timeout-ms :models :budget-dollars} (keys program))
+                 (every? #{:kind :source :entrypoint :args :timeout-ms :models :budget-dollars :max-model-calls}
+                         (keys program))
                  (string? source) (<= 1 (count source) max-source-bytes)
                  (not (str/blank? source)) (<= (byte-count source) max-source-bytes)
                  (qualified-symbol? entrypoint)
@@ -95,9 +103,12 @@
                      (and (contains? program :models)
                           (number? budget-dollars)
                           (Double/isFinite (double budget-dollars))
-                          (pos? (double budget-dollars)))))
+                          (pos? (double budget-dollars))))
+                 (or (not (contains? program :max-model-calls))
+                     (and (contains? program :models) (pos-int? max-model-calls))))
     (invalid! (str "Invalid SCI program: bounded source, qualified entrypoint, portable args vector and timeout-ms (1–600000) required;"
-                   " :models is a non-empty set of model ids, :budget-dollars a positive number of a program with :models")))
+                   " :models is a non-empty set of model ids, :budget-dollars a positive number and :max-model-calls a"
+                   " positive integer of a program with :models")))
   (portable-value! (or args []))
   program)
 

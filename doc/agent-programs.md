@@ -240,15 +240,18 @@ decide. A `:sci` program may declare the models it calls:
  :entrypoint 'example.extract/run
  :timeout-ms 60000
  :models #{"haiku"}
- :budget-dollars 0.25}
+ :budget-dollars 0.25
+ :max-model-calls 20}
 ```
 
-`:models` is a non-empty set of model ids or aliases (at most 16) and
+`:models` is a non-empty set of model ids or aliases (at most 16),
 `:budget-dollars` a positive number (default 0.50,
-`dvergr.agent.sci-program/default-budget-dollars`). Both are program data, so
-the same source with another model or budget is another candidate. A program
-without `:models` calls no model and has no budget; `:budget-dollars` without
-`:models` is refused.
+`dvergr.agent.sci-program/default-budget-dollars`) and `:max-model-calls` a
+positive integer (default 50, `dvergr.agent.sci-program/default-max-model-calls`).
+All three are program data, so the same source with another model, budget or
+call bound is another candidate. A program without `:models` calls no model
+and has neither a budget nor a call bound; either key without `:models` is
+refused.
 
 The Run of such a program carries a model grant in its ceiling
 (`dvergr.sandbox.model-grant`): the granted models, each alias resolved when
@@ -261,18 +264,54 @@ hires inherits none: a child's ceiling is built from the child's own program.
   granted one; a call that names another, or none, is refused with
   `:dvergr.sandbox.model-grant/model-not-granted`. There is no default model:
   the environment's default is not in the Run's inputs. Calls stay host-only:
-  none from inside a body.
+  none from inside a body. Of a call's options only `:model`, `:max-tokens`
+  and `:system` are the program's; `:max-tokens` is at most 4096
+  (`dvergr.sandbox.model-grant/max-output-tokens`).
+- **One call at a time.** A grant admits one model call at a time
+  (`dvergr.sandbox.model-grant/call!`): a call made while another of the same
+  Run has not returned is refused with
+  `:dvergr.sandbox.model-grant/call-in-flight`. The budget check, the call
+  bound and the call are one step holding the grant, so calls a program fans
+  out through its tasks cannot pass the budget check together. A call made
+  from an `offload` is outside the Run's charge scope and refused
+  (`:dvergr.sandbox.model-grant/outside-run`), as is one made through a
+  function an earlier Run of a workspace session kept.
 - **The budget** is the least of the program's `:budget-dollars`, the
   environment's `:budget-dollars` limit and the Run's wallet, as for an LLM
   program. A call that would start with the budget exhausted is refused and
   stops the Run, whatever the program does with the refusal: the Run fails
   with `{:kind :model :cause "budget exhausted" :limit :budget-dollars}`,
   which an evaluation scores as `:stopped-by :budget`.
+- **The call bound.** A budget in dollars bounds nothing for a model priced at
+  zero (a subscription's). The call that would exceed `:max-model-calls`
+  stops the Run in the same way: `{:kind :model :cause "model-call bound
+  reached" :limit :max-model-calls}`, scored as `:stopped-by :model-steps`, a
+  verdict. One `vision/extract` with `:verify-fields` makes several model
+  calls; the bound is checked when it starts.
+- **A failed path to the model is a fault.** `llm/call` returns a failed call
+  as data (`{:error …}`), and `vision/extract` goes on without a failed
+  read. When the failure is on the way to the model (transport, a provider's
+  limits or errors, a refused dispatch, a subscription window), the Run ends
+  as a fault whatever the program does with it: `:failure {:kind
+  :infrastructure}`, as an LLM program's failed model step, so the cell runs
+  again on resume and an outage writes no zeros into a Scorecard. A refusal
+  by the grant itself (`model-not-granted`, `call-in-flight`) is the
+  program's own: handled, the Run goes on; thrown, it is a program failure,
+  a verdict.
 - **Metering.** The Run's metrics carry the granted models (`:models`), the
   number of calls (`:model-calls`) and what they used per model (`:usage`),
-  from which an Attempt's `:spend` is derived as for an LLM candidate. A Run
-  with a microdollar wallet pays each call from it on the ledger, in charge
-  scope `[:sci-program run-id]`, each debit once by its ordinal.
+  from which an Attempt's `:spend` is derived as for an LLM candidate.
+  `:model-calls` counts the calls that entered the provider path, answered or
+  not: not a call the grant refused, nor one an effect handler of the world
+  denied or answered. A Run with a microdollar wallet pays each call from it
+  on the ledger, in charge scope `[:sci-program run-id]`, each debit once by
+  its ordinal.
+- **Claude Code models.** A granted call to a Claude Code model runs the CLI
+  in explicit text mode (`:execution-mode :text`), held to the execution
+  policy the Run's inputs record. Under a dispatch-governed Run it is one
+  bounded dispatch, admitted against the Run's grant before the CLI starts;
+  a call the grant does not cover starts no CLI and, as a failed path to the
+  model, ends the Run as a fault.
 - **Inputs.** `dvergr.agent.program/run-inputs` adds `:models`: each granted
   model's resolved id, provider, registry entry and rates, in id order, and
   the Claude Code execution policy when one of them is a Claude Code model.
@@ -289,8 +328,10 @@ hires inherits none: a child's ceiling is built from the child's own program.
   (`dvergr.agent.experiment.runner/granted-models`). Of an environment's
   model limits only `:budget-dollars` applies to it; `:max-model-steps` is
   refused.
-- **Cancellation.** A call takes the Run's cancellation check, so it ends
-  with the Run's one deadline.
+- **Cancellation.** A call, a vision call included, takes the Run's
+  cancellation check, so it ends with the Run's one deadline.
+- **Documents.** `doc/extract-text` calls no model: over budget it is
+  refused, and stops nothing.
 
 A granted program run from a trusted host caller without `:resources` has no
 wallet: its calls are bounded by its budget alone, as a top-level LLM

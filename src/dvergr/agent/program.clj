@@ -1312,6 +1312,23 @@
              :class (.getName (class root))}
       (seq data) (assoc :data data))))
 
+(defn- require-run-pays!
+  "Throw, as a host fault, unless the model calls made now are paid from
+   `spend-wallet`, the Run's (nil: the Run has none, nothing to check). A
+   Run's world pays from its own wallet (`resource/current-payer`), the bound
+   one only where no world with a wallet is selected: the two must be one
+   before the program's first call."
+  [run-id spend-wallet]
+  (when spend-wallet
+    (let [payer (try (resource/current-payer)
+                     (catch clojure.lang.ExceptionInfo e
+                       (throw (ex-info "The Run's world has no payer for its model calls"
+                                       {:type ::spend-wallet-mismatch :dvergr/fault true :run/id run-id}
+                                       e))))]
+      (when (not= (:wallet spend-wallet) (:wallet payer))
+        (throw (ex-info "The Run's world would pay its model calls from another wallet than the Run's"
+                        {:type ::spend-wallet-mismatch :dvergr/fault true :run/id run-id}))))))
+
 (defn- execute-sci-program
   "Run a pinned SCI program as a task (a child of the Run's task): its
    evaluation is cancellable host work, interrupted when the Run is
@@ -1332,10 +1349,18 @@
    (`resource/*spend-wallet*`), so each call is charged once, by its
    ordinal. The Run's metrics carry the granted models (`:models`), the
    number of calls (`:model-calls`) and what they used, per model
-   (`:usage`, the chat budget). A call refused because the budget was
-   exhausted stops the Run, whatever the program does with the refusal: it
-   fails with `:failure {:kind :model :limit :budget-dollars}`, as an LLM
-   program under evaluation does. A granted model whose registry entry
+   (`:usage`, the chat budget). The grant admits one call at a time, so no
+   two calls pass the budget check together. A call refused because the
+   budget was exhausted stops the Run, whatever the program does with the
+   refusal: it fails with `:failure {:kind :model :limit :budget-dollars}`,
+   as an LLM program under evaluation does. So does the call that would
+   exceed the program's `:max-model-calls`
+   (`sci-program/default-max-model-calls`), the bound that holds for a model
+   priced at zero: `:failure {:kind :model :limit :max-model-calls}`. A call
+   that fails on the way to the model (transport, provider limits, a
+   refused dispatch) ends the Run as a fault, `:failure {:kind
+   :infrastructure}`, whatever the program does with the error, as an LLM
+   program's failed model step does. A granted model whose registry entry
    changed while the program ran leaves the Run without an inputs id
    (`model-entry-changed!`). A program that declares none has no budget and
    calls no model."
@@ -1361,7 +1386,10 @@
                                              ;; as an LLM Run names its work room
                                              ;; to its model calls
                                              (let [room-id (:id work-room)]
-                                               (if (keyword? room-id) (subs (str room-id) 1) (str room-id)))))
+                                               (if (keyword? room-id) (subs (str room-id) 1) (str room-id)))
+                                             {:max-calls (:max-model-calls program sci-program/default-max-model-calls)
+                                              ;; what a Claude Code call is held to
+                                              :provider-policy (:provider-policy inputs)}))
                   rc (cond-> rc grant (assoc ::model-grant grant))
                   spend-wallet (when grant (resource/spend-wallet control-room run-id))
                   budget-dollars (if grant
@@ -1377,12 +1405,23 @@
                           grant (assoc :models (mapv :model granted) :model-calls 0 :usage {})
                           (and grant (seq limits)) (assoc :limits {:budget-dollars budget-dollars})))
               (let [;; sticky, as the Run's cancellation is: a program that
-                    ;; catches the refusal of a call over budget still stops
+                    ;; catches the refusal of a call over budget or past its
+                    ;; call bound, or the error of a call that failed on the
+                    ;; way to the model, still stops
                     check-run! #(do (when (or @stopped? (.isInterrupted (Thread/currentThread)))
                                       (interrupt/interrupt! "SCI program interrupted"))
-                                    (when (and grant (model-grant/budget-stopped? grant))
-                                      (throw (ex-info "Budget exceeded — the program's model budget is spent"
-                                                      {:type :budget-exceeded}))))
+                                    (when grant
+                                      (when-let [cause (model-grant/fault grant)]
+                                        (throw (ex-info (str "A model call failed on the way to the model: " cause)
+                                                        {:type ::model-call-failed})))
+                                      (case (model-grant/stop grant)
+                                        :budget-dollars
+                                        (throw (ex-info "Budget exceeded — the program's model budget is spent"
+                                                        {:type :budget-exceeded}))
+                                        :max-model-calls
+                                        (throw (ex-info "Model-call bound reached — the program's model calls are spent"
+                                                        {:type ::model-call-limit-exceeded}))
+                                        nil)))
                     ;; the program's code acts in the Run's world: a `(task …)`
                     ;; it starts runs there
                     result (spindel/with-world (:ctx work-room)
@@ -1397,6 +1436,7 @@
                                  (if grant
                                    (binding [resource/*model-scope* (run-model-scope control-room run-id rc)
                                              resource/*spend-wallet* (model-grant/spending grant spend-wallet)]
+                                     (require-run-pays! run-id spend-wallet)
                                      (with-model-entry-checked rc run-id granted specs
                                        (try
                                          (execute!)
@@ -1410,15 +1450,30 @@
                                             rc merge
                                             {:model-calls (model-grant/calls grant)
                                              :usage (model-step-usage (chat-context/get-budget chat-ctx)
-                                                                      (model-grant/in-flight? grant))})))))
+                                                                      (model-grant/usage-incomplete? grant))})))))
                                    (execute!))
                                  (catch Throwable t
                                    (when (or @stopped? (host-fault? t))
                                      (throw t))
-                                   (if (and grant (model-grant/budget-stopped? grant))
+                                   (cond
+                                     ;; the path to a model failed: a fault,
+                                     ;; as an LLM program's failed model
+                                     ;; step, whatever the program made of
+                                     ;; the error
+                                     (and grant (model-grant/fault grant))
+                                     (let [f {:kind :infrastructure :cause (model-grant/fault grant)}]
+                                       (update-llm-metrics! rc assoc :failure f)
+                                       (throw (ex-info (str "SCI program's model call failed: " (:cause f))
+                                                       {:type ::model-call-failed
+                                                        :agent/id (:agent/id agent)
+                                                        :failure f}
+                                                       t)))
+
                                      ;; which limit stopped it, as data
                                      ;; (`:limit`): a verdict on how the
-                                     ;; candidate used its budget
+                                     ;; candidate used its budget or its
+                                     ;; calls
+                                     (and grant (= :budget-dollars (model-grant/stop grant)))
                                      (let [f {:kind :model :cause "budget exhausted" :limit :budget-dollars}]
                                        (update-llm-metrics! rc assoc :failure f)
                                        (throw (ex-info "SCI program exhausted its budget"
@@ -1426,6 +1481,18 @@
                                                         :agent/id (:agent/id agent)
                                                         :failure f}
                                                        t)))
+
+                                     (and grant (= :max-model-calls (model-grant/stop grant)))
+                                     (let [f {:kind :model :cause "model-call bound reached" :limit :max-model-calls}]
+                                       (update-llm-metrics! rc assoc :failure f)
+                                       (throw (ex-info "SCI program exceeded its model-call bound"
+                                                       {:type ::model-call-limit-exceeded
+                                                        :agent/id (:agent/id agent)
+                                                        :max-model-calls (:max-model-calls program sci-program/default-max-model-calls)
+                                                        :failure f}
+                                                       t)))
+
+                                     :else
                                      (let [f (program-failure t)]
                                        (update-llm-metrics! rc assoc :failure f)
                                        (throw (ex-info (str "SCI program failed: " (:cause f))
@@ -1458,7 +1525,7 @@
   (let [allowed (case kind
                   :scripted #{:kind :delay-ms :reply :result}
                   :echo #{:kind :delay-ms}
-                  :sci #{:kind :source :entrypoint :args :timeout-ms :models :budget-dollars}
+                  :sci #{:kind :source :entrypoint :args :timeout-ms :models :budget-dollars :max-model-calls}
                   :llm #{:kind :speaker-id :max-model-steps :budget-dollars
                          :auto-compact? :compaction-model :execution-mode :single-use? :provider-policy}
                   nil)]

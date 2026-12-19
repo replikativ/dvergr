@@ -3,7 +3,8 @@
    (`dvergr.laws.funded-program-candidates-test` holds L1-L7): a bundle's
    program candidate runs end to end with a fake model, through the ops
    `room-run` calls: fixtures in, `/out` out, the checker's verdict, the
-   spend recorded.
+   spend recorded. And law L10 on that path: a cell whose model call failed
+   on the way to the model is a fault, and runs again on resume.
 
    No test calls a provider: the one model is `fake/replay`, which plays the
    case's script (`dvergr.model.fake`), with no stubbed model call."
@@ -12,6 +13,7 @@
             [dvergr.agent.experiment.runner :as runner]
             [dvergr.catalog.room :as room-wf]
             [dvergr.catalog.room-run :as room-run]
+            [dvergr.model.chat :as model-chat]
             [dvergr.ops :as ops]
             [dvergr.principal :as principal]))
 
@@ -27,6 +29,16 @@
        "        answer (:text (llm/call (str task \" Answer with the number only.\") invoice {:model \"fake/replay\"}))]\n"
        "    (spit \"/out/total.txt\" (str (str/trim answer) suffix))\n"
        "    answer))\n"))
+
+(def ^:private careful-source
+  "As `hybrid-source`, but it turns an error of its model call into an
+   answer of its own."
+  (str "(ns candidate.careful)\n"
+       "(require '[llm] '[clojure.string :as str])\n"
+       "(defn run [task]\n"
+       "  (let [r (llm/call (str task \" Answer with the number only.\") (slurp \"/docs/invoice.txt\") {:model \"fake/replay\"})]\n"
+       "    (spit \"/out/total.txt\" (if (:error r) \"unreadable\" (str/trim (:text r))))\n"
+       "    :done))\n"))
 
 (def ^:private rules-source
   "Reads the total with a pattern: no model."
@@ -47,6 +59,10 @@
                           :models ["fake/replay"]
                           :budget-dollars 0.25
                           :timeout-ms 30000}
+                "careful" {:source "candidates/careful.clj"
+                           :entrypoint 'candidate.careful/run
+                           :models ["fake/replay"]
+                           :max-model-calls 4}
                 "rules" {:source "candidates/rules.clj"
                          :entrypoint 'candidate.rules/run}}})
 
@@ -60,6 +76,7 @@
                       "        right? (= (:total gold) (some-> total str/trim))]\n"
                       "    {:checks {:wrote-total? (some? total) :right? right?} :reward (if right? 1.0 0.0)}))\n")
    "candidates/hybrid.clj" hybrid-source
+   "candidates/careful.clj" careful-source
    "candidates/rules.clj" rules-source
    "cases/right/fixtures/docs/invoice.txt" "Invoice 7\nWidgets 30\nGadgets 12\nShipping and handling 0\nTotal: 42\n"
    "cases/right/gold.edn" (pr-str {:total "42"})
@@ -175,3 +192,24 @@
             "a budget without models")
         (is (seq (problems {"Bad Name" {:source "candidates/rules.clj" :entrypoint 'candidate.rules/run}})))
         (is (seq (problems {"rules" {:source "candidates/rules.clj" :entrypoint 'unqualified}})))))))
+
+(deftest l10-a-cell-whose-model-call-failed-runs-again-on-resume
+  (let [b (bundle)
+        home (tmp "dvergr-law-fpc-home-")
+        ;; the candidate writes an answer of its own when its call errs
+        broken (with-redefs [model-chat/chat (fn [_messages _opts]
+                                               (throw (ex-info "Max retries exceeded" {:status 503})))]
+                 (bench! b home {:candidates ["careful"] :fake-models? true}))]
+    (testing "an outage certifies no verdict, whatever the program wrote"
+      (is (= 2 (:failed-cells broken)) (pr-str (dissoc (:job broken) :result)))
+      (is (nil? (:scorecard broken))))
+    (testing "running again runs both cells, now with a model"
+      (let [again (bench! b home {:candidates ["careful"] :fake-models? true})
+            [summary] (:scorecard/summary (:scorecard again))]
+        (is (zero? (:failed-cells again)) (pr-str (dissoc (:job again) :result)))
+        (is (= :candidate/careful (:candidate/id summary)))
+        (is (= 2 (:attempt-count summary)))
+        (is (= 1 (:passed-count summary)))))
+    (testing "the bundle's bound on the candidate's model calls is in its program"
+      (is (= 4 (:max-model-calls (room-wf/candidate-program b "careful"))))
+      (is (nil? (:max-model-calls (room-wf/candidate-program b "hybrid")))))))

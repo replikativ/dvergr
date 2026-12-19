@@ -35,7 +35,10 @@
                    and its stream is closed, once it holds (a Run's
                    cancellation check, R8)
    - :room-id    — optional id of the room the calling Run works in, named
-                   to the provider as an LLM Run's model calls name it"
+                   to the provider as an LLM Run's model calls name it
+   - :execution-mode, :expected-provider-policy — optional, a Claude Code
+                   call's explicit text mode and the policy it is held to
+                   (`dvergr.model.api.claude-code/execution-policy`)"
   [prompt content opts]
   (let [uncertain? (volatile! false)]
     (try
@@ -50,7 +53,10 @@
                                                          :model-config-key (if (:model opts) :model "LLM_CALL_MODEL")}
                                                   system (assoc :system system)
                                                   (:cancel? opts) (assoc :cancel? (:cancel? opts))
-                                                  (:room-id opts) (assoc :room-id (:room-id opts)))
+                                                  (:room-id opts) (assoc :room-id (:room-id opts))
+                                                  (:execution-mode opts) (assoc :execution-mode (:execution-mode opts))
+                                                  (:expected-provider-policy opts)
+                                                  (assoc :expected-provider-policy (:expected-provider-policy opts)))
                                                 #(vreset! uncertain? true))]
         (cond-> {:text  (or (:content result) "")
                  :usage (:usage result)

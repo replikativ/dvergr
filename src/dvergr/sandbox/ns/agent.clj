@@ -61,7 +61,8 @@
           [:args {:optional true} [:vector {:max 32} :any]]
           [:timeout-ms [:int {:min 1 :max 600000}]]
           [:models {:optional true} [:set {:min 1 :max 16} [:string {:min 1}]]]
-          [:budget-dollars {:optional true} [:and 'number? 'pos?]]]]
+          [:budget-dollars {:optional true} [:and 'number? 'pos?]]
+          [:max-model-calls {:optional true} 'pos-int?]]]
    [:echo [:map {:closed true}
            [:kind [:= :echo]]
            [:delay-ms {:optional true} [:int {:min 0 :max 600000}]]]]
@@ -853,7 +854,7 @@
         'owned-result-spin owned-result-spin-fn}
        (with-schemas
          '{roster      [([] [opts]) "Create an immutable Roster value. Options may include portable :id, :defaults, :scope, and :metadata data."]
-           make-agent   [([roster spec]) "Return a NEW Roster containing `spec`. Programs: :echo, :scripted, bounded :llm, or pinned {:kind :sci :source string :entrypoint qualified-symbol :args vector :timeout-ms n}. SCI runs source then invokes the entrypoint with task followed by args; returns bounded portable data. A :sci program that calls models declares them: :models #{id ...} (and :budget-dollars n, default 0.50); its code then names one in (llm/call prompt content {:model id}), and it is hired or evaluated as a paid candidate (a grant that funds it). SCI requires explicit program-kind admission in a restrictive host policy. Pure: input unchanged."]
+           make-agent   [([roster spec]) "Return a NEW Roster containing `spec`. Programs: :echo, :scripted, bounded :llm, or pinned {:kind :sci :source string :entrypoint qualified-symbol :args vector :timeout-ms n}. SCI runs source then invokes the entrypoint with task followed by args; returns bounded portable data. A :sci program that calls models declares them: :models #{id ...} (and :budget-dollars n, default 0.50; :max-model-calls n, default 50); its code then names one in (llm/call prompt content {:model id}), one call at a time, and it is hired or evaluated as a paid candidate (a grant that funds it). SCI requires explicit program-kind admission in a restrictive host policy. Pure: input unchanged."]
            revise-agent [([roster id patch]) "Return a NEW Roster with AgentDef `id` revised and its version incremented."]
            lookup       [([roster id-or-ref]) "Resolve an AgentDef by keyword id or versioned AgentRef. A stale versioned ref is an error."]
            ref          [([agent-def]) "Return the stable {:agent/id :agent/version} reference for an AgentDef."]
