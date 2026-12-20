@@ -805,3 +805,33 @@
   (let [usage {:input-tokens 1000 :output-tokens 10 :cache-creation-tokens 300 :cache-write-tokens 300}]
     (is (= {:input 1000 :output 10 :cache-write 300} (:tokens (spend/of-usage "gpt-5.6-luna" usage))))
     (is (= 300 (get-in (spend/of-roles {:driver "gpt-5.6-luna"} {:driver usage}) [:tokens :cache-write])))))
+
+(deftest parallel-calls-share-an-owner-but-settle-independently
+  (with-funded-run
+    2M 10000M
+    (fn [room run-id]
+      (let [owner (dispatch/make-dispatch-owner)
+            both (java.util.concurrent.CountDownLatch. 2)
+            release (promise)]
+        (binding [resource/*model-scope* (assoc resource/*model-scope* :dispatch-owner owner)
+                  gateway/*request-fn* (fn [_]
+                                         (.countDown both)
+                                         @release
+                                         {:status 200})]
+          (let [workers (mapv (fn [cost]
+                                (future
+                                  (dispatch/with-dispatch-accounting
+                                    (binding [dispatch/*dispatch-bound* 3000M] (gateway/request! request))
+                                    (dispatch/settle-dispatches! cost))
+                                  :done))
+                              [1000M 100M])]
+            (try
+              (is (.await both 10 java.util.concurrent.TimeUnit/SECONDS))
+              (is (= 2 (count (:calls (dispatch/dispatch-accounting-state owner)))))
+              (is (= 4000M (left room run-id)))
+              (finally
+                (deliver release true)
+                (doseq [w workers] (is (= :done (deref w 10000 :timeout))))))
+            (dispatch/reconcile-dispatch-owner! owner room (resource/run-wallet-id run-id))
+            (is (= :complete (:reservation-reconciliation (dispatch/dispatch-accounting-state owner))))
+            (is (= 8900M (left room run-id)))))))))

@@ -58,12 +58,22 @@ balance. Recovery neither refunds nor sweeps that shared hold, which can also
 serve other calls or Runs. Returning actual available allowance remains a
 separate operation.
 
-This contract covers current-process governed dispatch ownership: HTTP
-dispatches, and the one CLI call of a Claude Code explicit text execution
-([runs.md](runs.md#explicit-claude-text-execution)), whose process start is its
-provider entry. It does not reconstruct native closures or unfinished call
-journals after process loss, prove publication/acceptance, or make arbitrary
-consumer usage charging atomic. Evaluation judges and money-only Runs that did
-not opt into money governance (`dvergr.resource/allocate-run!`
-`{:money-governed? true}`) do not acquire a new governed scope implicitly. Stronger restart and charge-handoff contracts require
-their own explicit witnesses and integration with their actual native owner.
+The owner tracks HTTP calls, Claude Code text calls and the CLI agent's
+relay calls. Each parallel call owns its reservations through physical
+exit. A granted judge is a separate Run. Its owner reconciles dispatches
+before closing the judge's wallet, including after a failed observation.
+A failed grant allocation also requests wallet closure, since the transfer
+may already have committed.
+
+A trusted host funds the development account with
+`(resource/pay-in! room {:id id :who "lab" :why "evaluation" :microdollars 1000000M})`.
+Keep the same UUID for retries of that payment. The ledger records the
+payer and reason with the transfer. `resource/mint!` remains available
+for nonmonetary units. A mixed grant requires separate commands with
+distinct IDs.
+
+This contract covers current-process dispatch ownership. It does not
+reconstruct native closures after process loss, prove publication or
+make arbitrary consumer charging atomic. Money-only Runs must opt into
+governance at allocation with `{:money-governed? true}`. Add
+`:list-price? true` to charge subscriptions at list price.

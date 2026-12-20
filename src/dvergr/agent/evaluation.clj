@@ -613,7 +613,7 @@
    that costs is refused before it is sent (`dispatch/reserve-dispatch!`,
    `::dispatch/insufficient-funds` with `:ungranted? true`); a fake model, or
    one whose call is bounded at nothing, is called as before."
-  {:ungranted? true :admission? false})
+  {:ungranted? true :admission? false :list-price? true})
 
 (defn- observe!
   "Call `observe` (the evaluator's, on `observation`) for the Attempt of Run

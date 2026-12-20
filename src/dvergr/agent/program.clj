@@ -373,8 +373,10 @@
    room owner actor
    (fn [id]
      (let [owner-of-dispatches (dispatch/make-dispatch-owner)]
-       (resource/allocate-run! room id owner resources {:money-governed? true :list-price? true})
        (try
+         ;; Funding can commit before an acknowledgement is lost. Close
+         ;; the worker's custody even if allocation itself throws.
+         (resource/allocate-run! room id owner resources {:money-governed? true :list-price? true})
          (f (assoc (resource/model-scope room id) :dispatch-owner owner-of-dispatches) id)
          (finally
            (dispatch/reconcile-dispatch-owner! owner-of-dispatches room (resource/run-wallet-id id))

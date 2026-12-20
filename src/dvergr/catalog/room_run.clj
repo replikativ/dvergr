@@ -38,6 +38,7 @@
             [datahike.blob :as blob]
             [dvergr.agent.experiment :as experiment]
             [dvergr.agent.experiment.runner :as runner]
+            [dvergr.agent.experiment.funding :as funding]
             [dvergr.catalog.room :as room-wf]
             [dvergr.ops :as ops]
             [dvergr.rooms.files :as room-files]
@@ -160,6 +161,18 @@
     (throw (ex-info (str "The room's workflows/" (:name b) "/ is not the bundle given")
                     {:type ::bundle-mismatch :expected (str (:id b)) :found found}))))
 
+(defn- retry-amount
+  "Subtract in integral microdollars. Subtracting display doubles first
+   can round a retry up by a microdollar. An unreadable statement confirms
+   no return and permits no retry."
+  [amount {:keys [no-wallet available granted returned]}]
+  (cond
+    no-wallet amount
+    (and available (number? granted) (number? returned))
+    (max 0M (- amount (max 0M (- (funding/microdollars granted)
+                                 (funding/microdollars returned)))))
+    :else 0M))
+
 (defn benchmark!
   "Benchmark bundle `b` (with its `:files`, e.g. from `room-wf/read-dir`) in
    the home `home`, through the ops an MCP client calls: the room <name>
@@ -239,30 +252,19 @@
                                       (cond-> {:room name :title (get-in b [:definition :title]) :experiment exp-id}
                                         (get-in job [:result :scorecard])
                                         (assoc :scorecard (get-in job [:result :scorecard])))))
-              ;; what a job took of `amount`, the amount it was given: what
-              ;; its wallet was granted less what it returned, read from
-              ;; its statement. A job without a wallet took nothing. When
-              ;; the statement cannot be read, or does not say what the
-              ;; wallet was granted and returned, the job counts as having
-              ;; taken all it was given: an amount is never granted twice
-              ;; because its first use could not be confirmed.
-              taken (fn [job amount]
-                      (let [{:keys [available no-wallet granted returned]}
-                            (try (ops/invoke daemon principal/local-principal :run/spend {:room name :run (:id job)})
-                                 (catch Throwable _ nil))]
-                        (cond
-                          no-wallet 0.0
-                          (and available (number? granted) (number? returned)) (max 0.0 (- granted returned))
-                          :else amount)))
+              statement (fn [job]
+                          (try (ops/invoke daemon principal/local-principal :run/spend {:room name :run (:id job)})
+                               (catch Throwable _ nil)))
               [done exp-id report]
               ;; the amount is the call's, and so is `max-total-dollars`:
               ;; a retry gets what the earlier jobs left of the lesser
-              (loop [n 0 amount (if (and amount-dollars max-total-dollars)
-                                  (min amount-dollars max-total-dollars)
-                                  amount-dollars)]
+              (loop [n 0 amount (when amount-dollars
+                                  (funding/microdollars (if max-total-dollars
+                                                          (min amount-dollars max-total-dollars)
+                                                          amount-dollars)))]
                 (let [{exp-id :experiment :as job}
                       (ops/invoke daemon principal/local-principal :catalog/benchmark
-                                  (cond-> args amount (assoc :amount-dollars (double amount))))
+                                  (cond-> args amount (assoc :amount-dollars (funding/dollars amount))))
                       ;; what it may cost at most, known before any cell starts
                       _ (when (and on-funding (zero? n)) (on-funding (:funding job)))
                       _ (try (verify! b (:bundle job))
@@ -277,7 +279,7 @@
                   ;; call would grant a fresh share
                   ;; nor when its funding did not cover cells: a retry
                   ;; gets what is left of the amount, and none without any
-                  (let [left (when amount (- amount (taken job amount)))]
+                  (let [left (when amount (retry-amount amount (statement job)))]
                     (if (and (= "completed" (:status st)) (not (contains? #{"refused" "unfunded"} (:reason st)))
                              (or (pos? (or (get-in st [:result :failed-cells]) 0))
                                  (not (:complete report))) (< n fault-retries)

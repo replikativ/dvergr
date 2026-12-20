@@ -216,6 +216,36 @@ model calls times one worst-case call, at least $2); subscription models count a
   provider prompt, a grader version) has a development account of its own, empty until it is
   topped up; what an earlier room holds stays there.
 
+### Paying for observation and review
+
+A cell's candidate and its judge have separate wallets. For example,
+`:judge {:model "claude-code-haiku" :requests 1 :max-output-tokens 1024}`
+budgets one observation per cell at the subscription's list price. A fixed
+`:judge {:dollars-per-cell 0.05}` also works. The experiment funds the
+judge from its own account, even when the candidate is free. An observation
+without a grant can still use a free fixture. A paid call, including one
+through a subscription, is refused before dispatch. The receipt records
+`:judge-spend` separately from the candidate's spend. Check
+`:notional-microdollars` for subscription value and `:microdollars` for
+billed cost.
+
+The tau2 runner includes its model judge in the plan unless the caller
+supplies a local `:judge-fn`. A workflow's model reviewer also needs a
+budget. Tools called through a Claude Code agent's relay run under that
+Run's dispatch owner. The CLI reserves the available wallet for its own
+call. An additional paid tool call needs available funds or an authorized
+draw. A governed agent CLI uses the subscription environment and retains
+PATH for its relay. Only CLAUDE_CONFIG_DIR and CLAUDE_CODE_OAUTH_TOKEN
+are accepted as explicit environment overrides.
+
+A resume compares each stored Attempt's inputs ID and, for subscription
+models, its charging ID. Changing the referenced list-price entry can
+change which calls fit the grant, so affected cells run again. An older
+Attempt with no charging ID retains the previous inputs-only comparison.
+New cells must match the charging ID selected at planning, including when
+rates change between repetitions. A mismatch leaves the experiment
+incomplete and produces no Scorecard for that execution.
+
 ## Candidates
 
 - **API models** (Codex subscription, OpenAI-compatible such as Fireworks,

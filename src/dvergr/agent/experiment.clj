@@ -354,7 +354,7 @@
    `experiment-job` describes it) is asked when the cell is about to start: a
    refused cell does not run and becomes a `:refused` result (a governor's
    decision, e.g. a subscription allowance; resuming runs it later)."
-  [room team evaluators capabilities opts experiment job on-result contain? admit predicted]
+  [room team evaluators capabilities opts experiment job on-result contain? admit predicted expected-charging]
   (let [definition (:environment job)
         candidate (:candidate job)]
     (spindel/task
@@ -376,18 +376,22 @@
              ;; The Run records what it presented; a resume keeps a cell only
              ;; when that is what it predicts, and a Scorecard takes a cell
              ;; only then too, so kept and new cells never differ in their
-             ;; inputs. A difference (a world setup that rewrites the
+             ;; inputs or charging terms. A difference (a world setup that rewrites the
              ;; workspace's skills or AGENTS.md, which the prompt reads) leaves
              ;; the cell without a usable verdict.
              a (:attempt result)
              result (cond-> result
-                      (and a (not= predicted (inputs-id a)))
+                      (and a (or (not= predicted (inputs-id a))
+                                 (not= expected-charging (charging-id a))))
                       (assoc :unpredicted? true))]
          (when (:unpredicted? result)
-           (log/warn ::inputs-not-predicted "A cell's Run recorded other inputs than predicted: it enters no Scorecard" {:experiment (:experiment/content-id experiment)
-                                                                                                                         :candidate (:candidate/id candidate)
-                                                                                                                         :environment (:environment/content-id definition)
-                                                                                                                         :predicted predicted :recorded (inputs-id a)}))
+           (log/warn ::inputs-not-predicted
+                     "A cell's inputs or charging terms differed from the plan: it enters no Scorecard"
+                     {:experiment (:experiment/content-id experiment)
+                      :candidate (:candidate/id candidate)
+                      :environment (:environment/content-id definition)
+                      :predicted predicted :recorded (inputs-id a)
+                      :expected-charging expected-charging :recorded-charging (charging-id a)}))
          (when on-result
            (host/blocking (try (on-result result) (catch Throwable _ nil))))
          result)))))
@@ -1035,9 +1039,9 @@
          ;; that, and so must a new one), and for a resume the cells done
          plan! (fn []
                  (let [current (current-inputs-ids room team experiment protocols world-setups opts)
+                       charging (current-charging-ids team experiment protocols)
                        {:keys [done stale]} (if resume?
-                                              (completed-cells room experiment current
-                                                               (current-charging-ids team experiment protocols))
+                                              (completed-cells room experiment current charging)
                                               {:done {} :stale #{}})]
                    (when (seq stale)
                      (log/info ::inputs-changed "Cells made with other inputs run again" {:experiment (:experiment/content-id experiment) :cells (count stale)}))
@@ -1058,13 +1062,13 @@
                                   :cells (count (:unfunded funded))
                                   :short-dollars (funding/dollars (:short-microdollars funded))
                                   :available-dollars (funding/dollars (:available funded))}))
-                     {:current current :done done :stale stale :funded funded
+                     {:current current :charging charging :done done :stale stale :funded funded
                       :unfunded (into #{} (map #(cell-key (nth to-run %))) (:unfunded funded))})))]
      ;; the cells' world-parent's runtime owns it on the host (F9)
      (d/owned-task
       (or (:world-parent opts) room)
       (fn [] (spindel/task
-              (let [{:keys [current done stale funded unfunded]} (host/blocking (plan!))
+              (let [{:keys [current charging done stale funded unfunded]} (host/blocking (plan!))
                     resumed (keep (fn [job]
                                     (when-let [a (get done (cell-key job))]
                                       {:attempt a :experiment/job (experiment-job job)
@@ -1078,8 +1082,8 @@
                                                         (cell-funding (:candidate job) (:environment job)))
                                                  experiment job on-result
                                                  (boolean complete-only?) admit
-                                                 (get current [(get-in job [:candidate :candidate/id])
-                                                               (get-in job [:environment :environment/content-id])])))
+                                                 (get current (subvec (cell-key job) 0 2))
+                                                 (get charging (subvec (cell-key job) 0 2))))
                                    (remove #(or (contains? done (cell-key %)) (contains? unfunded (cell-key %)))
                                            all-jobs))
                     ;; cells the funding does not cover: not run, never on

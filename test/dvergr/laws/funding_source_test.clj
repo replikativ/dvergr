@@ -343,7 +343,16 @@
               (is (nil? (:inputs-id m)))
               (is (nil? (:charging-id m)))
               (is (true? (experiment/inputs-drifted? (:attempt (first (:results drifted)))))
-                  "it counts in no Scorecard"))))))))
+                  "it counts in no Scorecard")))
+          (testing "a price change between planning and admission cannot enter the Scorecard"
+            (let [result (runner/run-funded
+                          room {:capabilities {:evaluator scorer} :team team
+                                :experiment definition :benchmark :law-fs
+                                :admit (fn [_] (list-price! 6.0) nil)
+                                :funding (runner/funding-plan team definition
+                                                              {:source :development :amount-dollars 0.05})})]
+              (is (= 1 (get-in result [:scorecard :incomplete :unpredicted])))
+              (is (nil? (get-in result [:scorecard :scorecard/content-id]))))))))))
 
 ;; ---------------------------------------------------------------------------
 ;; Conservation: what leaves the source is spent or returns

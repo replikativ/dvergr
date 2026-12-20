@@ -118,11 +118,11 @@
                              (java.nio.file.Files/readAttributes path "basic:size,lastModifiedTime,creationTime"
                                                                  (make-array java.nio.file.LinkOption 0)))))})))
 
-(defn- text-environment []
+(defn- subscription-environment []
   (let [configured (:env (call-settings))
         allowed #{"CLAUDE_CONFIG_DIR" "CLAUDE_CODE_OAUTH_TOKEN"}]
     (when-not (every? allowed (keys configured))
-      (throw (ex-info "Unsupported text-provider environment override" {:type ::invalid-environment})))
+      (throw (ex-info "Unsupported subscription environment override" {:type ::invalid-environment})))
     (cond-> (merge {"PATH" "/usr/bin:/bin" "HOME" (or (System/getenv "HOME") (System/getProperty "user.home"))}
                    (into {} (keep #(when-let [v (System/getenv %)] [% v])) allowed)
                    configured)
@@ -165,7 +165,7 @@
   []
   {:version 1 :mode :text :cli-version (cli-version true)
    :binary-id (hasch/uuid (cli-binary))
-   :environment-id (hasch/uuid (select-keys (text-environment) ["CLAUDE_CONFIG_DIR"]))
+   :environment-id (hasch/uuid (select-keys (subscription-environment) ["CLAUDE_CONFIG_DIR"]))
    :settings-id (hasch/uuid (select-keys (call-settings) [:cli :system-note :stall-timeout-ms]))})
 
 ;; ============================================================================
@@ -730,8 +730,13 @@
   (let [pb (doto (ProcessBuilder. ^java.util.List (if *owned-session?* (cli-process/command cmd) cmd))
              (.redirectErrorStream false)
              (.directory (cli-work-dir)))]
-    (if *owned-session?*
-      (do (.clear (.environment pb)) (.putAll (.environment pb) ^java.util.Map (text-environment)))
+    ;; A list-priced CLI agent must not inherit API billing settings.
+    ;; Keep PATH for its executable and MCP relay (e.g. /usr/bin/env bb).
+    (if (or *owned-session?* (::bounded-agent? (call-settings)))
+      (let [env (cond-> (subscription-environment)
+                  (not *owned-session?*) (assoc "PATH" (or (System/getenv "PATH") "/usr/bin:/bin")))]
+        (.clear (.environment pb))
+        (.putAll (.environment pb) ^java.util.Map env))
       (when-let [env (:env (call-settings))]
         (.putAll (.environment pb) ^java.util.Map env)))
     (p/before-dispatch!)
@@ -787,8 +792,10 @@
     ;; only fields this knows: a usage of nothing but unfamiliar fields is
     ;; no usage (nil), and one without `input_tokens` or `output_tokens` is
     ;; partial (it prices nothing under a grant: `dvergr.model.chat`)
-    (when (some #(contains? usage %) [:input_tokens :output_tokens
-                                      :cache_read_input_tokens :cache_creation_input_tokens])
+    (when (and (map? usage)
+               (let [counts (vals (select-keys usage [:input_tokens :output_tokens
+                                                      :cache_read_input_tokens :cache_creation_input_tokens]))]
+                 (and (seq counts) (every? nat-int? counts))))
       (cond-> {}
         (contains? usage :input_tokens) (assoc :input-tokens (+ input cache-read cache-creation)
                                                :raw-input-tokens input)
@@ -819,7 +826,7 @@
    into a work room calls the tools natively over MCP with a run token, which
    ends with the call, however it ends."
   [messages opts]
-  (binding [*call-settings* (or *call-settings* @settings)
+  (binding [*call-settings* (assoc (or *call-settings* @settings) ::bounded-agent? (some? (:budget-microdollars opts)))
             *owned-session?* (= :text (:execution-mode opts))
             *max-output-tokens* (when (= :text (:execution-mode opts)) (::max-output-tokens opts))]
     (when (and (:expected-provider-policy opts)

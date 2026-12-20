@@ -523,6 +523,15 @@
                     "the reservation is the CLI's own ceiling")
                 (is (true? (:usage-settled response)))
                 (is (= (- 1000000M (price {:input-tokens 1000 :output-tokens 100})) (left room run-id)))))))))
+    (testing "a governed subscription refuses an explicit API billing override before launching"
+      (with-run {resource/microdollars 1000000M} list-price
+        (fn [room run-id]
+          (with-agent-cli (result-line {:input_tokens 1 :output_tokens 1})
+            (fn [args]
+              (claude-code/configure! {:env {"ANTHROPIC_API_KEY" "fixture"}})
+              (is (thrown? Exception (call)))
+              (is (nil? (args)))
+              (is (= 1000000M (left room run-id))))))))
     ;; The usage of an `error_max_budget_usd` result leaves out the response
     ;; that crossed the ceiling (Claude Code's cost tracking), so it is short
     ;; of what the call cost: the call costs its whole reservation, and what
@@ -601,12 +610,17 @@
         stop (fn [m] (line (merge {:subtype "error_max_budget_usd" :is_error true :total_cost_usd 1.25} m)))
         ;; no usage at all; one count alone; nothing this knows
         incomplete [["absent" {}]
+                    ["null input" {:usage {:input_tokens nil :output_tokens 0}}]
+                    ["negative output" {:usage {:input_tokens 1 :output_tokens -1}}]
+                    ["fractional cache" {:usage {:input_tokens 1 :output_tokens 2 :cache_read_input_tokens 0.5}}]
                     ["output tokens alone" {:usage {:output_tokens 2000}}]
                     ["input tokens alone" {:usage {:input_tokens 400000}}]
                     ["unfamiliar fields alone" {:usage {:server_tool_use {:web_search_requests 3}}}]]]
     (testing "the CLI's usage is read by the fields this knows"
       (let [parse #'claude-code/parse-result-usage]
         (is (nil? (parse {})))
+        (is (= {:input-tokens 0 :raw-input-tokens 0 :output-tokens 0}
+               (parse {:usage {:input_tokens 0 :output_tokens 0}})))
         (is (nil? (parse {:usage {:server_tool_use {:web_search_requests 3}}})) "nothing known: no usage")
         (is (= {:output-tokens 2000} (parse {:usage {:output_tokens 2000}})) "one count alone stays one count")
         (is (= {:input-tokens 10 :raw-input-tokens 10 :output-tokens 2}

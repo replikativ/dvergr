@@ -24,7 +24,9 @@
             [dvergr.substrate.paths :as paths]
             [dvergr.test-support]))
 
-(defn- tmp [prefix] (str (System/getProperty "java.io.tmpdir") "/" prefix (random-uuid)))
+(defn- tmp [prefix]
+  ;; The CLI writes observations from its own working directory.
+  (.getAbsolutePath (io/file (System/getProperty "java.io.tmpdir") (str prefix (random-uuid)))))
 
 (defn- bundle-dir
   "The test bundle as a directory, as `room-run` is given one."
@@ -632,3 +634,6 @@
       (is (zero? failed-cells))
       (is (= (agent-ids 7) (map :candidate/agent-content-id (:experiment/candidates exp))))
       (is (not= (agent-ids 200) (agent-ids 7))))))
+
+(deftest a-retry-one-microdollar-short-remains-short
+  (is (= 9999M (#'room-run/retry-amount 10002M {:available true :granted 0.01 :returned 0.009997}))))

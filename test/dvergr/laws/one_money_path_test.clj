@@ -11,6 +11,7 @@
             [datahike.api :as dh]
             [dvergr.agent.environment :as environment]
             [dvergr.agent.evaluation :as evaluation]
+            [dvergr.agent.program :as program]
             [dvergr.agent.experiment :as experiment]
             [dvergr.agent.experiment.funding :as funding]
             [dvergr.agent.experiment.runner :as runner]
@@ -346,10 +347,33 @@
   [room parent]
   (filter #(= :judge (:run/actor %)) (run/runs room {:root-run-id parent :limit 1000})))
 
+(deftest a-lost-judge-allocation-acknowledgement-returns-the-grant
+  (with-ledger-room :law-omp-judge-ack
+    (fn [room]
+      (ts/mint! room {:id (random-uuid) :resources {resource/microdollars 100000M}})
+      (let [job (start-run! room nil 100000M governed)
+            allocate resource/allocate-run!
+            child (atom nil)]
+        (with-redefs [resource/allocate-run!
+                      (fn [r id parent grant opts]
+                        (allocate r id parent grant opts)
+                        (reset! child id)
+                        (throw (ex-info "ack lost" {})))]
+          (is (thrown? Throwable
+                       (spindel/with-world (:ctx room)
+                         (program/on-granted-worker! room job :judge {resource/microdollars 50000M}
+                                                     (fn [_ _] (is false "no work after failed admission")))))))
+        (is (uuid? @child))
+        (is (= 100000M (left room job)))
+        (is (nil? (lifecycle/closure-state (resource/run-wallet-id @child))))
+        (end-run! room job)
+        (is (= 100000M (usd room)))))))
+
 (deftest d6-a-judge-is-paid-from-a-grant-of-its-own
   (with-ledger-room :law-omp-judge
     (fn [room]
-      (let [asks (atom 1)
+      (let [judge-model (atom model)
+            asks (atom 1)
             ;; called when the judge has made its calls
             asked (atom (fn []))
             judged (evaluation/make-evaluator
@@ -358,9 +382,9 @@
                                 (let [answers (vec (repeatedly
                                                     @asks
                                                     #(let [{:keys [error usage] :as r}
-                                                           (llm-call/cheap-llm-call "judge" "the answer" {:model model :max-tokens 50})]
+                                                           (llm-call/cheap-llm-call "judge" "the answer" {:model @judge-model :max-tokens 50})]
                                                        (when-not error
-                                                         (resource/charge-usage! model usage {:settled? (:usage-settled r) :priced (:priced r)}))
+                                                         (resource/charge-usage! @judge-model usage {:settled? (:usage-settled r) :priced (:priced r)}))
                                                        (cond (:budget-refused? r) :refused error :failed :else :judged))))]
                                   (@asked)
                                   (assoc default :judgement (if (every? #{:judged} answers) :judged :refused)
@@ -409,6 +433,21 @@
               (is (= (* 3 bound) (bigdec (get-in (judge-spend result) [:ledger :granted]))))
               (is (= call-cost (bigdec (get-in (judge-spend result) [:ledger :charged])))))
             (end-run! room job)))
+        (testing "subscription judges need a grant and record list price separately from bills"
+          (registry/register-model! {:id "law-omp-sub" :provider provider-key
+                                     :pricing {:input 0.0 :output 0.0} :list-price-of model})
+          (reset! judge-model "law-omp-sub")
+          (reset! entered [])
+          (let [job (start-run! room nil 100000M governed)]
+            (is (= :refused (get-in (judge! job nil) [:evidence :judgement])))
+            (is (empty? @entered))
+            (let [spend (judge-spend (judge! job (* 3 bound)))]
+              (is (= 1 (count @entered)))
+              (is (zero? (:microdollars spend)))
+              (is (= call-cost (bigdec (:notional-microdollars spend))))
+              (is (= (- 100000M call-cost) (left room job))))
+            (end-run! room job))
+          (reset! judge-model model))
         (testing "the judge's grant bounds the judge, whatever the experiment's wallet holds"
           (reset! entered [])
           (reset! asks 2)

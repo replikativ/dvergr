@@ -93,3 +93,14 @@
         (doseq [usage (worst-usages in out #{:cache-write :cache-write-1h})
                 :let [cost (:microdollars (pricing/priced-usage "law-bound-long" usage))]]
           (is (<= cost bound) (pr-str usage)))))))
+
+(deftest image-tiles-and-thinking-within-the-output-limit
+  (let [m (registry/get-model! "claude-opus-5-5")
+        body {:messages [{:role "user" :content [{:type "image" :source {:type "base64" :data "AA=="}}
+                                                 {"type" "input_image" "image_url" "data:image/png;base64,AA=="}]}]
+              :thinking {:type "enabled" :budget_tokens 6000}}
+        out 8192
+        in (+ 1000 dispatch/dispatch-overhead-tokens (* 2 dispatch/image-tokens))
+        cost (pricing/priced-usage (:id m) {:input-tokens in :output-tokens out :reasoning-tokens 6000})]
+    (is (= (+ (* in 4M) (* out 20M)) (dispatch/dispatch-bound m body 1000 out)))
+    (is (<= (:microdollars cost) (dispatch/dispatch-bound m body 1000 out)))))

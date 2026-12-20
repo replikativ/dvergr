@@ -12,6 +12,7 @@
             [dvergr.agent.episode :as attempts]
             [dvergr.agent.evaluation :as evaluation]
             [dvergr.agent.experiment :as experiment]
+            [dvergr.agent.experiment.runner :as runner]
             [dvergr.agent.roster :as roster]
             [dvergr.agent.run :as run]
             [dvergr.agent.room-context :as room-context]
@@ -554,3 +555,12 @@
                (is (not (experiment/verdict? attempt)))
                (is (some? result)))))
         (finally (d/close-room! room))))))
+
+(deftest the-experiment-funds-its-model-judge
+  (let [opts {:domain {:domain "retail"} :task-ids [] :candidates []
+              :user-fn (constantly {:content "hi"})
+              :judge {:model test-model/scripted-model :max-tokens 137}}]
+    (with-redefs [runner/run! identity]
+      (is (= {:model test-model/scripted-model :requests 1 :max-output-tokens 137}
+             (:judge (tx/run! opts))))
+      (is (nil? (:judge (tx/run! (assoc opts :judge-fn (constantly true)))))))))
