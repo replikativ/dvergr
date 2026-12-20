@@ -26,6 +26,7 @@
             [dvergr.resource :as resource]
             [dvergr.resource.lifecycle :as wallet]
             [dvergr.room.evidence :as evidence]
+            [dvergr.room.operation :as operation]
             [dvergr.room.registry :as rreg]
             [dvergr.room.store :as store]
             [dvergr.runtime.host :as host]
@@ -348,16 +349,67 @@
       (throw error))
     (job room r)))
 
-(defn start!
-  "Start a durable Job under its original parent's admission lease. The lease
-   precedes work construction and survives exceptions after Run admission.
-   Host only."
-  [room opts work & options]
-  (host/refuse-in-body! "jobs/start!" {:room-id (:id room)})
+(defn- start-admitted!
+  [room opts work options]
   (let [id (or (:id opts) (random-uuid))]
     (run/call-with-child-admission!
      room (:parent opts) id
      (fn [_] (apply start-unowned! room (assoc opts :id id) work options)))))
+
+(defn operation-args
+  "What identifies a `start!` under an operation id: the job's descriptor
+   (its room, kind, owner, parent, native observation, whether it names the
+   world its task runs in, and its host callbacks, `:finish`, `:reason-of`,
+   `:before-finish` and `:settled`, each by its stable name,
+   `dvergr.room.operation/identify`: an unnamed one is refused) and
+   `:op-args`, the caller's description of the work, which a function
+   cannot carry. The caller's data adds to the descriptor and never
+   replaces it."
+  [room opts options]
+  {:job {:room (:id room)
+         :kind (:kind opts)
+         :actor (or (:actor opts) :dvergr)
+         :parent (:parent opts)
+         :observation (:observation opts)
+         :world? (contains? opts :ctx)
+         :options (into (sorted-map)
+                        (map (fn [[k f]] [k (operation/identify k f)]))
+                        (apply hash-map options))}
+   :work (:op-args opts)})
+
+(defn start!
+  "Start a durable Job under its original parent's admission lease. The lease
+   precedes work construction and survives exceptions after Run admission.
+   Host only.
+
+   With `:op-id` (an operation id, `dvergr.room.operation`) the job is
+   started once per id in `room`'s control room. `:op-args` (required with
+   it) describes the work as data; with the job's descriptor it is the
+   operation's arguments (`operation-args`), its callbacks named (a var, or
+   `dvergr.room.operation/named`). A repeat with the same
+   arguments returns the job the first call started (with `:op-id` and
+   `:repeated? true`; a resumed job's last Run), never a second one; other
+   arguments under the id are refused (`:dvergr.room.operation/op-conflict`)."
+  [room opts work & options]
+  (host/refuse-in-body! "jobs/start!" {:room-id (:id room)})
+  (if-let [op-id (:op-id opts)]
+    (do
+      (when-not (contains? opts :op-args)
+        (throw (ex-info "A job started under an operation id describes its work as :op-args"
+                        {:type ::op-args-required :op-id op-id})))
+      (operation/admit!
+       room (let [run (random-uuid)]
+              {:id op-id :kind (keyword "job" (name (:kind opts)))
+               :args (operation-args room opts options)
+               :run? true :run run
+               :authz (operation/job-authz run (:id (evidence/control-room room)) (or (:actor opts) :dvergr))})
+       (fn [{:operation/keys [id run]}]
+         (assoc (start-admitted! room (assoc (dissoc opts :op-id :op-args) :id run) work options)
+                :op-id id))
+       :observe (fn [{:keys [id run resumed-as status]}]
+                  (assoc (job room (run/run room (or resumed-as run)))
+                         :op-id id :op-status status :repeated? true))))
+    (start-admitted! room opts work options)))
 
 (defn- settlement-observation [room r]
   (let [id (:run/id r)]

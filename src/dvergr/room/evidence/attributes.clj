@@ -6,11 +6,12 @@
   (:require [dvergr.chat.schema :as schema]
             [dvergr.resource.ledger :as ledger]
             [dvergr.resource.seal :as seal]
+            [dvergr.room.store.operations :as operations]
             [kontor.schema :as kontor-schema]))
 
 (def attribute-namespaces
   "The namespaces of the evidence attributes, derived from their schemas:
-   Runs, Attempts, Scorecards, Reviews and the conserved-resource ledger
+   Runs, Attempts, Scorecards, Reviews, operation records and the conserved-resource ledger
    (Kontor's resource schema and dvergr's wallet purposes, markers, seals and
    funding chains). The one place that says what is evidence."
   (into #{}
@@ -21,7 +22,8 @@
                 schema/review-schema
                 kontor-schema/resource
                 ledger/schema
-                seal/schema)))
+                seal/schema
+                operations/schema)))
 
 (defn attribute?
   "Is `attr` an evidence attribute?"

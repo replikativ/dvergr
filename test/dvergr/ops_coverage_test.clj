@@ -49,11 +49,17 @@
    :-list-attempts        {:read-by #{:attempt/list}}
    :-store-scorecard!     :runtime
    :-load-scorecard       {:read-by #{:scorecard/detail}}
-   :-list-scorecards      {:read-by #{:scorecard/list}}})
+   :-list-scorecards      {:read-by #{:scorecard/list}}
+   ;; operation ids: admitted and settled by the ops that start work
+   :-admit-operation!     {:written-by #{:catalog/benchmark :catalog/start}}
+   :-load-operation       {:read-by #{:op/status}}
+   :-settle-operation!    :runtime
+   :-operation-scope      :runtime})
 
 (def ^:private protocols
   [store/PRoomStore store/PResourceStore store/PResourceReadView store/PTopUps store/PAttentionStore
-   store/PAttemptStore store/PScorecardStore])
+   store/PAttemptStore store/PScorecardStore
+   store/POperationStore])
 
 (defn- methods-of [protocol]
   (set (map (comp keyword name) (keys (:sigs protocol)))))

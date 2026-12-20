@@ -295,7 +295,7 @@ neither listed nor callable.
 | Profile | Toolsets | Tools |
 | --- | --- | --- |
 | `offload` (default) | rooms, worlds, attempts, catalog, wallets, repl | 28 |
-| `bench` | rooms, files, attempts, catalog, bench, wallets | 34 |
+| `bench` | rooms, files, attempts, catalog, bench, wallets | 35 |
 | `code` | repl, describe (its REPL calls the ops of rooms, files, worlds, reviews, attempts, catalog, bench, wallets) | 2 |
 | `readonly` | every read op | read-only only |
 | `admin` | everything | all |
@@ -309,7 +309,7 @@ neither listed nor callable.
 | `runs` | the blocking `workflow_attempt`; Runs |
 | `reviews` | `review_list`: reviews of retained worlds (checks, verdict, decision); `decision: escalated` is what waits for a person |
 | `catalog` | `catalog_list`, `catalog_start`: workflows with their own checker |
-| `bench` | `catalog_benchmark`, `catalog_check`, `catalog_calibrate`, `catalog_cases`, `catalog_freeze`, `catalog_deploy`, `catalog_export`, `catalog_import`, `experiment_progress`, `experiment_report`, `attempt_export` |
+| `bench` | `catalog_benchmark`, `catalog_check`, `catalog_calibrate`, `catalog_cases`, `catalog_freeze`, `catalog_deploy`, `catalog_export`, `catalog_import`, `experiment_progress`, `experiment_report`, `attempt_export`, `op_status` |
 | `wallets` | `room_wallet` (with the statement of the room's development account, or of the pool `source` names: its top-ups and what each Run funded from it took and gave back), `run_spend` (a Run's statement: grant, funding chain draws, each model call, the Runs under it), `wallet_topup` (pay money into a room's development account, naming who and why: the one way money enters; host-wide admin rights), `models_list` |
 | `repl` | `clojure_eval` in the room's SCI sandbox |
 | `describe` | `repl_describe`: the REPL's API (dvergr namespaces, functions, signatures, docs), filtered by a query |
@@ -361,6 +361,24 @@ around 40, and every definition costs context in every session.
   child Runs, so a client can restart and poll again (`job_list`), and a job outlives the
   daemon: after a restart it reads as it finished, or `failed` with reason `orphaned` if the
   daemon stopped while it ran. A workflow runs up to `parallelism` attempts at once (default 4).
+- **A job start is safe to repeat with an `op-id`.** `catalog_benchmark` and `catalog_start`
+  take an optional `op-id`, a UUID the client chooses. The first call with it starts the job and
+  answers with its `op-id`; the same call again (same `op-id`, the same other arguments, the
+  same principal), while the job runs or after it ended, answers with that job as `job_status`
+  does, marked `repeated: true`, and never starts a second one. The same `op-id` with other
+  arguments is refused (409). After a call whose answer was lost (a timeout, a dropped
+  connection, a daemon restart), `op_status {room, op-id}` (in the `bench` toolset) says
+  whether it was admitted and how it went: `status` `running`, `waiting` (stopped at a
+  resumable boundary, `reason` says which), `completed`, `failed` or `cancelled` (`failed` with `reason` `orphaned` when the daemon stopped while it ran, or
+  before its job started), and its `job`. `room` is the `room` the call named; a call without
+  one (its job runs in a new room) is kept in the home's own room: leave `room` out of
+  `op_status` too. An `op-id` names one operation of that room; a failed operation is not run
+  again under its id: retry with a new one. `op_status` shows an operation only to who may read
+  its job (its owner and room, as recorded when it was admitted, also when the job never
+  started); to anyone else it answers 404, as for an unknown id. Without an `op-id` the call
+  works as before, but its answer carries `warnings: ["no op-id: a retry after a lost answer may
+  start this work again; …"]`: a client that retries should send one. (Local callers, in
+  process, are not warned.)
 - **A room's reads are live.** Every read op is also a resource (`room://{room}/messages`,
   `experiment://{room}/progress`, …). Subscribing to one about a room sends
   `notifications/resources/updated` after every durable change of that room (a message, a Run,

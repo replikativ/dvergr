@@ -19,6 +19,7 @@
             [dvergr.chat.schema :as schema]
             [dvergr.chat.persist :as persist]
             [dvergr.room.store :as store]
+            [dvergr.room.store.operations :as operations]
             [dvergr.scorecard.bounds :as read-bounds]
             [dvergr.resource.ledger :as resource-ledger]
             [dvergr.resource.seal :as wallet-seal]
@@ -2249,6 +2250,14 @@
   (-ledger-id [{:keys [conn]}] (get-in @conn [:config :store :id]))
   (-recover-ledger! [{:keys [conn]} opts] (wallet-seal/recover! conn opts)))
 
+(extend-type DatahikeStore
+  store/POperationStore
+  (-operation-scope [{:keys [conn]}] conn)
+  (-admit-operation! [{:keys [conn]} room-id record]
+    (operations/admit! conn (assoc record :operation/room room-id)))
+  (-load-operation [{:keys [conn]} room-id op-id] (operations/load-record @conn room-id op-id))
+  (-settle-operation! [{:keys [conn]} room-id op-id outcome] (operations/settle! conn room-id op-id outcome)))
+
 (extend-protocol store/PFactFeed
   DatahikeStore
   (-listen! [this key f]
@@ -2331,6 +2340,7 @@
   ([conn artifacts]
    (schema/ensure-full-schema! conn)
    (resource-ledger/ensure-schema! conn)
+   (operations/ensure-schema! conn)
    (attempt-governance/govern! conn)
    (resource-ledger/govern! conn)
    (->DatahikeStore conn artifacts)))
@@ -2341,7 +2351,7 @@
   '[store/PMessageSnapshot store/PRoomStore store/PRunCheckpointStore store/PMessageBatchStore
     store/PAttemptStore store/PBoundedAttemptStore store/PScorecardStore store/PBoundedScorecardStore
     store/PAttentionStore store/PResourceStore store/PResourceReadView store/PFundingChain
-    store/PWalletSeal store/PReviewStore])
+    store/PWalletSeal store/PReviewStore store/POperationStore])
 
 (defmacro ^:private deflazy-store [type-name]
   `(deftype ~type-name [~'resolved ~'run-store ~'listeners]

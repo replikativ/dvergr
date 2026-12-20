@@ -353,6 +353,37 @@
     "Return an exact certified Scorecard in one Room, or nil. Validate limits at
      this boundary too, and bound relations before child or payload reads."))
 
+(defprotocol POperationStore
+  "Operation ids (`dvergr.room.operation`): the control store's record of
+   each operation a caller named by id, keyed by its room and id (an id
+   names one operation of its room): `{:operation/id :operation/room
+   :operation/admission :operation/kind :operation/args-hash
+   :operation/status :operation/admitted-at :operation/authz}` with the
+   optional `:operation/run`, `:operation/run-room`, `:operation/result`,
+   `:operation/error` and `:operation/settled-at`. Admission and settlement
+   are each decided by one write against the store's current value; a record
+   is never removed."
+  (-operation-scope [this]
+    "What this store's records are kept in (its connection, its state):
+     identical for every store over the same records, so that a process
+     orders its callers of one operation also across two stores over one
+     connection.")
+  (-admit-operation! [this room-id record]
+    "Record `record` (status `:admitted`, `:operation/room` `room-id`)
+     unless room `room-id` has a record with its id: `{:admitted stored}`
+     when the stored record carries `record`'s unique `:operation/admission`
+     token (this call wrote it, also when its write was not acknowledged),
+     else `{:existing stored}`.")
+  (-load-operation [this room-id op-id]
+    "The record of operation `op-id` of room `room-id`, or nil.")
+  (-settle-operation! [this room-id op-id outcome]
+    "Move operation `op-id` of room `room-id` from `:admitted` to
+     `(:operation/status outcome)` (`:completed`, `:failed` or
+     `:cancelled`), with its `:operation/result` or `:operation/error`. Only
+     the first settlement is written. Returns the stored record."))
+
+(def operation-statuses #{:admitted :completed :failed :cancelled})
+
 ;; =============================================================================
 ;; Helpers
 ;; =============================================================================

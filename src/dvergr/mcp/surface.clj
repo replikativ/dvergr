@@ -43,7 +43,7 @@
 
    :catalog/benchmark :bench, :catalog/check :bench, :catalog/calibrate :bench,
    :catalog/export :bench, :catalog/import :bench, :catalog/cases :bench, :catalog/deploy :bench, :catalog/freeze :bench, :experiment/progress :bench,
-   :experiment/report :bench
+   :experiment/report :bench, :op/status :bench
 
    :room/wallet :wallets, :run/spend :wallets, :wallet/topup :wallets, :models/list :wallets
 

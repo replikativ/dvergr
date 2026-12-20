@@ -149,6 +149,72 @@ with it; `:run/room` is the room it was hired and admitted in.
   when its control room opens again, a fork's Runs included, and recorded
   `:discarded`: its world did not survive the stop.
 
+## Operation ids
+
+An operation that starts work may be named by an id its caller chooses, so
+that repeating it is safe (`dvergr.room.operation`): `jobs/start!` (with
+`:op-args`, the work described as data), `program/hire!`/`hire-in!` and
+`runner/run!` take `:op-id`, and
+the `catalog_benchmark` and `catalog_start` ops take `op-id`
+([mcp.md](mcp.md)). Without one, nothing changes: the operation runs as one
+no one else can name, and nothing is recorded for it.
+
+- **Record.** The control room of the room the operation names keeps
+  `(room, op-id) → {kind, args hash, status, the Run it starts}`, admitted
+  by one write that succeeds only while the id is absent in that room. The
+  write carries a token its caller drew: the caller whose token the record
+  holds runs the operation, also when its write was not acknowledged. An id
+  names one operation of its room; in another room it is another one.
+- **Arguments.** What identifies the call: a job's descriptor (room, kind,
+  owner, parent, observation, callbacks) and its `:op-args`; a hire's agent,
+  AgentDef, task and options and what the host gives it (experiment
+  capabilities by reference, delegation policy, operations, allocation, checkpoints or
+  bases, a resume, the reviewed speaker source, the protocol by its ref);
+  an experiment run's ExperimentDef inputs, its capabilities by reference
+  and the settings that change how it runs (the Claude Code CLI, its
+  environment, by hash, and context note, the preflight's budget and
+  stratum function, retries, funding including the judge allowance); an op's arguments and principal. A function
+  among them (a job's `:finish`, `:reason-of`, `:before-finish` or
+  `:settled`, a preflight's stratum function, a world preparer) counts by
+  a stable name: a var (`#'my.ns/f`) or `(dvergr.room.operation/named ref
+  f)`; an unnamed one is refused (`:dvergr.room.operation/unidentified-fn`),
+  since two functions must not read as the same call.
+- **One writer.** A home has one writer (its lock), so an admitted
+  operation runs in that process or nowhere. In the process, callers of
+  one operation are ordered by what keeps its record (the store's
+  connection: two store values over one connection, such as one that
+  resolves lazily and one that does not, order them as one). The caller
+  registers its token before writing. As soon as the admission is visible,
+  a matching live token identifies the start in progress. A retry has a
+  fresh token and cannot revive an abandoned start. A record that is admitted,
+  has neither a Run nor an outcome, and that no caller of this process
+  runs, was left by a process that stopped: it reads `:failed`, reason
+  `:orphaned`.
+- **Repeat.** The same id with the same kind and arguments joins: while the
+  first call is starting it, the repeat waits for it; then, and after the
+  operation ended, it is answered from the record and never starts anything
+  (a job: the same job, or the Run its resume chain ends in; a hire: the record, whose `:run/id` is the Run; an
+  experiment run: the first call's result while it runs, then what the
+  record kept, including the funding summary and any unfunded cells).
+  The same id with other arguments is refused
+  (`:dvergr.room.operation/op-conflict`).
+- **Outcome.** An operation that starts a Run records the Run's id at
+  admission, before the Run starts, and its status is the Run's (at the end
+  of its resume chain): `:running`, `:waiting` with the Run's reason (a
+  budget or attention boundary; a restart leaves it waiting), or how it
+  ended. So a restart's reconciliation is the operation's
+  outcome: a Run the stopped process left running is failed `:orphaned`
+  (Restart, above), and so is the operation; one admitted whose Run never
+  started reads `:failed`, reason `:orphaned`, and is not run again under
+  its id. An operation without a Run (`runner/run!`) records its outcome
+  when it ends. `dvergr.room.operation/status` and the `op_status` op read
+  it.
+- **Who reads it.** Each record keeps, from its admission, who may read it
+  (`:operation/authz`): an operation that starts a Run, who may read that
+  job (its owner and room, also before or without the job); a host
+  operation without a Run (`runner/run!`), who may administer the home.
+  `op_status` decides on that record.
+
 ## How a turn ends
 
 Cancellation and failed exchanges suppress intermediate assistant text
