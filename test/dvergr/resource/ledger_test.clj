@@ -96,8 +96,9 @@
                        (doseq [id [a b kontor/source-id kontor/sink-id]]
                          (is (= (kontor/balance conn (kontor/account-ref id))
                                 (get-in view [:accounts id :balance]))))))]
-        (send! {:kind :mint :source kontor/source-account :destination (kontor/account-ref a)
-                :resources {"microUSD" 100M "dispatch" 10M}})
+        (ledger/top-up! conn {:id (random-uuid) :who "test" :why "pinned balances"
+                              :destination (kontor/account-ref a)
+                              :resources {"microUSD" 100M "dispatch" 10M}})
         (check!)
         (send! {:kind :grant :source (kontor/account-ref a) :destination (kontor/account-ref b)
                 :resources {"microUSD" 30M "dispatch" 3M}})

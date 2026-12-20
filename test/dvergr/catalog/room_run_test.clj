@@ -14,13 +14,19 @@
             [dvergr.chat.agent :as chat-agent]
             [dvergr.model.api.claude-code :as claude-code]
             [dvergr.model.chat :as model-chat]
+            [dvergr.model.pricing :as pricing]
             [dvergr.model.providers :as providers]
+            [dvergr.model.registry :as registry]
+            [dvergr.principal]
             [dvergr.ops :as ops]
+            [dvergr.room.store :as store]
             [dvergr.substrate.log :as log]
             [dvergr.substrate.paths :as paths]
             [dvergr.test-support]))
 
-(defn- tmp [prefix] (str (System/getProperty "java.io.tmpdir") "/" prefix (random-uuid)))
+(defn- tmp [prefix]
+  ;; The CLI writes observations from its own working directory.
+  (.getAbsolutePath (io/file (System/getProperty "java.io.tmpdir") (str prefix (random-uuid)))))
 
 (defn- bundle-dir
   "The test bundle as a directory, as `room-run` is given one."
@@ -44,12 +50,17 @@
 
 (defn- broken [_ _] (throw (ex-info "Max retries exceeded" {:status 503})))
 
-(defn- bench! [model b home & {:as opts}]
+(defn- bench!
+  "D8: the benchmark's money is paid into its room by the test's operator
+   and named as its source (`dvergr.test-support/funds`), unless `:funding`
+   gives the funding options (`{}`: none)."
+  [model b home & {:as opts}]
   (with-redefs [providers/ensure-initialized! (constantly nil)
                 chat-agent/messages->api-format (fn [messages _ _] messages)
                 model-chat/chat model]
-    (room-run/benchmark! b (merge {:home home :models ["claude-haiku-4-5"] :repetitions 2 :timeout-ms 60000}
-                                  opts))))
+    (room-run/benchmark! b (merge (get opts :funding (dvergr.test-support/funds))
+                                  {:home home :models ["claude-haiku-4-5"] :repetitions 2 :timeout-ms 60000}
+                                  (dissoc opts :funding)))))
 
 (defn- loose-files
   "Files and directories under `dir` named like the old side channels."
@@ -138,6 +149,70 @@
       (is (= (:experiment failed) (:experiment done)) "the same experiment, resumed")
       (is (= 2 @calls) "only the faulted cell ran")
       (is (= 1.0 (get-in done [:scorecard :scorecard/summary 0 :reward-mean]))))))
+
+;; Review 2, finding 4: `max-total-dollars` bounds the whole call. A retry of
+;; faulted cells is a job of its own; it gets what the earlier jobs left of
+;; the ceiling, not the ceiling again.
+(deftest max-total-dollars-bounds-the-benchmark-across-its-fault-retries
+  (let [b (room-wf/bundle "competitors" room-test/files)
+        calls (atom 0)
+        ;; answers once, at $0.00105, then loses its connection: a fault
+        model (fn [messages _]
+                (if (not-any? #(= :tool-result (or (:role %) (:message/role %))) messages)
+                  (do (swap! calls inc)
+                      {:content "" :tool-calls [{:id (str "w" (random-uuid)) :name "write_file"
+                                                 :input {:path "/out/competitors.md" :content "Wato"}}]
+                       :usage {:input-tokens 800 :output-tokens 50} :stop-reason :tool-use})
+                  (throw (ex-info "Max retries exceeded" {:status 503}))))
+        run (fn [max-total]
+              (reset! calls 0)
+              (bench! model b (tmp "dvergr-room-run-home-") :repetitions 1 :fault-retries 1
+                      :budget-dollars 0.01 :max-total-dollars max-total))]
+    (testing "a ceiling that covers the cell twice: the faulted cell runs again"
+      (let [r (run 0.02)]
+        (is (= 2 @calls) "the first job's cell and its retry")
+        (is (not= "unfunded" (get-in r [:job :reason])))))
+    (testing "a ceiling the first job's spend leaves too little of: the retry's cell is not funded"
+      ;; the cell is granted $0.01 and spends $0.00105 before it faults:
+      ;; $0.00945 of the $0.0105 are left, less than its grant
+      (let [r (run 0.0105)]
+        (is (= 1 @calls) "the retry started no cell")
+        (is (= "unfunded" (get-in r [:job :reason])))
+        (is (= 1 (get-in r [:job :result :unfunded :cells])))))))
+
+;; Review 3, finding 2: what a job took of the amount is read from its
+;; statement. A statement that cannot be read confirms nothing, so the job
+;; counts as having taken all it was given: the amount is not granted again.
+(deftest an-amount-is-not-granted-again-when-its-first-use-cannot-be-confirmed
+  (let [b (room-wf/bundle "competitors" room-test/files)
+        calls (atom 0)
+        ;; answers once, at $0.00105, then loses its connection: a fault
+        model (fn [messages _]
+                (if (not-any? #(= :tool-result (or (:role %) (:message/role %))) messages)
+                  (do (swap! calls inc)
+                      {:content "" :tool-calls [{:id (str "w" (random-uuid)) :name "write_file"
+                                                 :input {:path "/out/competitors.md" :content "Wato"}}]
+                       :usage {:input-tokens 800 :output-tokens 50} :stop-reason :tool-use})
+                  (throw (ex-info "Max retries exceeded" {:status 503}))))
+        ;; an amount that covers the cell's grant of $0.01 twice
+        run (fn []
+              (reset! calls 0)
+              (bench! model b (tmp "dvergr-room-run-home-") :repetitions 1 :fault-retries 1 :budget-dollars 0.01
+                      :funding (assoc (dvergr.test-support/funds) :amount-dollars 0.02)))]
+    (testing "a statement that says what the first job took: the retry gets the rest of the amount"
+      (run)
+      (is (= 2 @calls) "the first job's cell and its retry"))
+    (testing "a statement that cannot be read: the first job counts as having taken the whole amount"
+      (with-redefs-fn {#'ops/run-spend-data (fn [_ _] {:available false :reason "the ledger could not be read"})}
+        (fn []
+          (let [r (run)]
+            (is (= 1 @calls) "no second job was granted the amount again")
+            (is (= 1 (get-in r [:job :result :failed-cells])) "the faulted cell stays faulted: running again resumes it")))))
+    (testing "nor a statement without what the wallet was granted and returned"
+      (with-redefs-fn {#'ops/run-spend-data (fn [_ _] {:available true})}
+        (fn []
+          (run)
+          (is (= 1 @calls)))))))
 
 (deftest an-old-experiment-directory-is-refused
   (let [home (tmp "dvergr-room-run-old-")]
@@ -292,12 +367,163 @@
         (let [r (with-redefs-fn
                   {#'providers/ensure-initialized! (fn [] (providers/register-claude-code! {}))
                    #'claude-code/cli-work-dir (constantly (.getParentFile ^java.io.File script))}
-                  #(room-run/benchmark! b {:home home :models ["claude-code-haiku"] :repetitions 1 :timeout-ms 120000}))]
+                  ;; D8: funded from the room's development account,
+                  ;; which the test's operator paid into
+                  #(room-run/benchmark! b (merge (dvergr.test-support/funds)
+                                                 {:home home :models ["claude-code-haiku"] :repetitions 1 :timeout-ms 120000})))]
           (is (zero? (:failed-cells r)) (pr-str (dissoc (:job r) :result)))
           (is (= 1.0 (get-in r [:scorecard :scorecard/summary 0 :reward-mean])) "it answered through the relay")
           (is (= before (listing)) "nothing new under the checkout's .dvergr")
           (is (seq (filter #(re-find #"tools-.*-room-.*\.json$" (str %)) (file-seq (io/file home "mcp"))))
-              "the relay's tool cache is in the home, keyed by its room"))
+              "the relay's tool cache is in the home, keyed by its room")
+          ;; D5: a CLI agent call has no bound of its own, so the cell
+          ;; reserves its whole grant before the CLI starts and settles what
+          ;; the CLI reported, at the list price of the model it stands for
+          (testing "the cell reserved its whole grant and settled the CLI's reported usage at list price"
+            (let [s (runner/with-home home
+                      #(ops/invoke % dvergr.principal/local-principal :run/spend
+                                   {:room "competitors" :run (get-in r [:job :id])}))
+                  [cell] (:children s)
+                  totals (:totals cell)
+                  list-model (:list-price-of (registry/get-model! "claude-code-haiku"))
+                  cost (/ (double (:microdollars (pricing/priced-usage list-model {:input-tokens 10 :output-tokens 2})))
+                          1e6)]
+              (is (:available s) (pr-str s))
+              (is (= 1 (count (:children s))) "the job's one cell")
+              (is (pos? (:granted s)) "the job Run is the experiment's wallet")
+              (is (= 1 (:calls totals)) "one reservation for the CLI's whole agent loop")
+              (is (pos? (:granted cell)))
+              (is (== (:granted cell) (:reserved totals)) "all the cell was granted")
+              (is (pos? cost))
+              (is (== cost (:settled totals)) "the reported usage at list price")
+              (is (zero? (:forfeited totals)))
+              (is (== cost (:charged s)) "what the experiment cost"))))
+        (finally (claude-code/restore-settings! settings))))))
+
+;; Review 2, finding 1: a CLI agent cell reserves its whole grant, the CLI
+;; is given it as its ceiling, and a CLI that reports a cost beyond it all
+;; the same is stopped by its budget: a verdict that says so, the grant
+;; consumed and not a microdollar more, the rest shown as unpaid.
+(deftest a-claude-code-cell-that-overruns-its-grant-is-stopped-by-its-budget
+  (if-not (bb?)
+    (dvergr.test-support/skip! "a-claude-code-cell-that-overruns-its-grant-is-stopped-by-its-budget: no bb on PATH")
+    (let [home (tmp "dvergr-room-run-cc-over-")
+          dir (io/file (tmp "fake-claude-over-"))
+          ;; the same agent, reporting two billion input tokens, and keeping
+          ;; the ceiling it was started with
+          over (-> fake-claude
+                   (str/replace ":usage {:input_tokens 10 :output_tokens 2}"
+                                ":usage {:input_tokens 2000000000 :output_tokens 2}")
+                   (str "\n(spit \"" (io/file dir "ceiling") "\" (str (opt \"--max-budget-usd\")))\n"))
+          script (doto (io/file dir "claude") io/make-parents (spit over) (.setExecutable true))
+          settings (claude-code/settings-snapshot)
+          b (room-wf/bundle "competitors" room-test/files)]
+      (is (str/includes? over "2000000000"))
+      (try
+        (claude-code/configure! {:cli (.getAbsolutePath ^java.io.File script)})
+        (let [r (with-redefs-fn
+                  {#'providers/ensure-initialized! (fn [] (providers/register-claude-code! {}))
+                   #'claude-code/cli-work-dir (constantly (.getParentFile ^java.io.File script))}
+                  #(room-run/benchmark! b (merge (dvergr.test-support/funds)
+                                                 {:home home :models ["claude-code-haiku"] :repetitions 1
+                                                  :fault-retries 0 :timeout-ms 120000})))
+              s (runner/with-home home
+                  #(ops/invoke % dvergr.principal/local-principal :run/spend
+                               {:room "competitors" :run (get-in r [:job :id])}))
+              [cell] (:children s)
+              receipts (runner/with-home home
+                         (fn [daemon]
+                           (let [room (ops/resolve-room daemon "competitors")]
+                             (mapv :attempt/receipt (store/-list-attempts (:store room) (:id room) {})))))
+              metrics (:attempt/metrics (first receipts))]
+          (is (zero? (:failed-cells r)) (pr-str (dissoc (:job r) :result)))
+          (testing "the CLI was started with the cell's grant as its ceiling"
+            (is (== (:granted cell) (Double/parseDouble (slurp (io/file dir "ceiling"))))))
+          (testing "the Attempt is a verdict stopped by its budget"
+            (is (= 1 (count receipts)))
+            (is (= :budget (:stopped-by metrics)) (pr-str (:failure metrics)))
+            (is (= {:kind :model :limit :budget-dollars} (select-keys (:failure metrics) [:kind :limit]))))
+          (testing "the ledger charged the grant and nothing more; the rest is unpaid, and said"
+            (is (== (:granted cell) (get-in cell [:totals :charged])))
+            (is (zero? (get-in cell [:left] 0)))
+            (is (pos? (get-in cell [:totals :unpaid])))
+            (is (pos? (:unpaid cell)))
+            (is (pos? (:unpaid s)) "the job's statement says it too")
+            (is (== (:charged s) (:charged-list s)) "all of it at the subscription's list price: not billed")
+            (is (pos? (get-in metrics [:spend :unpaid-microdollars])))
+            (is (zero? (get-in metrics [:spend :microdollars])) "a subscription's calls: nothing was paid")
+            (is (== (* 1e6 (:granted cell)) (get-in metrics [:spend :notional-microdollars]))
+                "at list price, what the wallet was charged"))
+          (testing "the report's Grants section shows the budget stop and what stayed unpaid"
+            (let [line (some #(when (re-find #"^\| claude-code-haiku\S* \| 1 \| \$" %) %)
+                             (str/split-lines (subs (:report r) (str/index-of (:report r) "## Grants"))))
+                  cols (mapv str/trim (str/split (str line) #"\|"))]
+              (is (some? line) (:report r))
+              ;; | Candidate | Attempts | Granted | Charged | Paid | Returned | Forfeited | Refused | Budget stops | Unpaid |
+              (is (= (nth cols 3) (nth cols 4)) "charged all it was granted")
+              (is (= "$0.0000" (nth cols 5)) "nothing paid")
+              (is (= "1" (nth cols 9)) "one attempt stopped by its budget")
+              (is (not= "$0.0000" (nth cols 10)) "and its unpaid cost"))))
+        (finally (claude-code/restore-settings! settings))))))
+
+;; Review 3, finding 5: a tool the CLI calls over the relay is its Run's
+;; work. One that calls a model (here `llm/call` from `clojure_eval`)
+;; reserves from the Run's wallet, which the CLI's own call holds reserved
+;; whole: it is refused before any provider is asked, and the refusal is on
+;; the Run's statement. Nothing is spent outside the cell's grant.
+(deftest a-model-call-over-the-relay-is-the-run-s-and-refused-while-its-grant-is-reserved
+  (if-not (bb?)
+    (dvergr.test-support/skip! "a-model-call-over-the-relay-is-the-run-s-and-refused-while-its-grant-is-reserved: no bb on PATH")
+    (let [home (tmp "dvergr-room-run-cc-relay-")
+          dir (io/file (tmp "fake-claude-relay-"))
+          starts (io/file dir "starts")
+          answer (io/file dir "relay-answer")
+          ;; the same agent; it also calls a model through clojure_eval and
+          ;; keeps what the relay answered. Every start of the CLI is
+          ;; recorded: a model call that got through would start it again
+          ;; (the one provider here is the CLI itself).
+          relaying (-> fake-claude
+                       (str/replace "(slurp *in*)"
+                                    (str "(slurp *in*)\n(spit \"" starts "\" \"start\\n\" :append true)"))
+                       (str/replace "    (.close w)"
+                                    (str "    (spit \"" answer "\" (json/generate-string (rpc 4 \"tools/call\" {:name \"clojure_eval\" :arguments {:code \"(llm/call \\\"Say hi.\\\" \\\"\\\" {:model \\\"claude-code-haiku\\\"})\"}})))\n    (.close w)")))
+          script (doto (io/file dir "claude") io/make-parents (spit relaying) (.setExecutable true))
+          settings (claude-code/settings-snapshot)
+          b (room-wf/bundle "competitors" room-test/files)]
+      (is (str/includes? relaying "clojure_eval"))
+      (is (str/includes? relaying "starts"))
+      (try
+        (claude-code/configure! {:cli (.getAbsolutePath ^java.io.File script)})
+        (let [r (with-redefs-fn
+                  {#'providers/ensure-initialized! (fn [] (providers/register-claude-code! {}))
+                   #'claude-code/cli-work-dir (constantly (.getParentFile ^java.io.File script))}
+                  #(room-run/benchmark! b (merge (dvergr.test-support/funds)
+                                                 {:home home :models ["claude-code-haiku"] :repetitions 1
+                                                  :fault-retries 0 :timeout-ms 120000})))
+              s (runner/with-home home
+                  #(ops/invoke % dvergr.principal/local-principal :run/spend
+                               {:room "competitors" :run (get-in r [:job :id])}))
+              [cell] (:children s)
+              cell-statement (runner/with-home home
+                               #(ops/invoke % dvergr.principal/local-principal :run/spend
+                                            {:room "competitors" :run (:run cell)}))
+              list-model (:list-price-of (registry/get-model! "claude-code-haiku"))
+              cost (/ (double (:microdollars (pricing/priced-usage list-model {:input-tokens 10 :output-tokens 2})))
+                      1e6)]
+          (is (zero? (:failed-cells r)) (pr-str (dissoc (:job r) :result)))
+          (is (.exists answer) "the agent called clojure_eval over the relay")
+          (testing "the model call made over the relay reached no provider"
+            (is (= ["start"] (str/split-lines (slurp starts))) "the CLI started once: the cell's own call")
+            (is (re-find #"(?i)insufficient|not cover|wallet|budget" (slurp answer)) (slurp answer)))
+          (testing "it was the Run's call: refused on the Run's wallet, and on its statement"
+            (is (= 1 (count (:refused cell-statement))) (pr-str cell-statement))
+            (is (= "claude-code-haiku" (:model (first (:refused cell-statement)))))
+            (is (= 1 (get-in cell [:totals :refused]))))
+          (testing "the cell paid its own call and nothing else"
+            (is (= 1 (get-in cell [:totals :calls])) "one reservation: the CLI's whole agent loop")
+            (is (== cost (get-in cell [:totals :settled])))
+            (is (== cost (:charged s)) "what the experiment cost")
+            (is (nil? (:unpaid s)))))
         (finally (claude-code/restore-settings! settings))))))
 
 (deftest a-poll-says-how-far-the-benchmark-is
@@ -311,6 +537,68 @@
     (is (seq @seen))
     (is (every? #(= 2 (:cells-total %)) @seen) (pr-str @seen))
     (is (= {:cells-done 2 :cells-total 2 :faults 0 :phase "done"} (last @seen)))))
+
+;; D8: dvergr creates no money. A benchmark names its source and amount; money
+;; enters the room by a top-up that names who and why.
+(deftest a-benchmark-is-funded-from-the-room-s-development-account
+  (let [b (room-wf/bundle "competitors" room-test/files)
+        home (tmp "dvergr-room-run-home-")
+        calls (atom 0)
+        answer "Wato\nPromptQL\nDust\nBuzz\n"
+        wallet #(runner/with-home home
+                  (fn [daemon] (ops/invoke daemon dvergr.principal/local-principal :room/wallet {:room "competitors"})))]
+    (testing "without a source and an amount no job starts"
+      (let [e (try (bench! (writer calls answer) b home :funding {}) nil
+                   (catch clojure.lang.ExceptionInfo e e))]
+        (is (= ::ops/no-source (:type (ex-data e))) (pr-str e))
+        (is (zero? @calls))))
+    (testing "an amount without money in the source funds nothing: both cells are reported unfunded"
+      (let [r (bench! (writer calls answer) b home :funding {:source :development :amount-dollars 1000.0})]
+        (is (zero? @calls) "nothing ran on credit")
+        (is (= "unfunded" (get-in r [:job :reason])))
+        (is (= 2 (get-in r [:job :result :unfunded :cells])))
+        (is (nil? (:scorecard r)))))
+    (let [funding (atom nil)
+          per-cell (fn [] (/ (:total-dollars @funding) (:cells @funding)))]
+      (testing "a top-up that covers one cell: one runs, the other waits"
+        (let [r (bench! (writer calls answer) b home
+                        :on-funding #(reset! funding %)
+                        :funding {:source :development :amount-dollars 1000.0
+                                  :top-up {:dollars 11.0 :who "operator" :why "one cell"}})]
+          (is (< 10.0 (per-cell) 11.0) "a derived grant: one fits into the top-up")
+          (is (= {:source "development" :amount-dollars 1000.0} (select-keys @funding [:source :amount-dollars])))
+          (is (= 2 @calls) "the funded cell's two calls")
+          (is (= "unfunded" (get-in r [:job :reason])))
+          (is (= 1 (get-in r [:job :result :unfunded :cells])))
+          (is (nil? (:scorecard r)) "no Scorecard while a cell has not run")))
+      (testing "after another top-up, running again runs the unfunded cell and keeps the other"
+        (let [r (bench! (writer calls answer) b home
+                        :funding {:source :development :amount-dollars 1000.0
+                                  :top-up {:dollars 11.0 :who "operator" :why "the other cell"}})]
+          (is (= 4 @calls))
+          (is (zero? (:failed-cells r)) (pr-str (dissoc (:job r) :result)))
+          (is (nil? (get-in r [:job :result :unfunded])))
+          (is (= 1.0 (get-in r [:scorecard :scorecard/summary 0 :reward-mean])))))
+      (testing "the room's wallet shows the account and who paid what into it, and why"
+        (let [{:keys [development]} (wallet)]
+          (is (:available development))
+          (is (= [{:dollars 11.0 :who "operator" :why "one cell"}
+                  {:dollars 11.0 :who "operator" :why "the other cell"}]
+                 (mapv #(select-keys % [:dollars :who :why]) (:top-ups development))))
+          (is (< 0.0 (:dollars development) 22.0) "what was paid in less what the cells spent"))))))
+
+(deftest the-funding-flags-reach-benchmark
+  (let [seen (atom nil)]
+    (with-redefs [log/to-file! (constantly nil)
+                  room-run/benchmark! (fn [_ opts] (reset! seen opts) (throw (ex-info "stop here" {})))]
+      (is (thrown-with-msg? clojure.lang.ExceptionInfo #"stop here"
+                            (room-run/-main (bundle-dir) "--models" "claude-haiku-4-5"
+                                            "--source" "development" "--amount-dollars" "20"
+                                            "--top-up-dollars" "50" "--who" "operator" "--why" "a pilot"
+                                            "--home" (tmp "dvergr-room-run-home-")))))
+    (is (= {:source "development" :amount-dollars 20.0
+            :top-up {:dollars 50.0 :who "operator" :why "a pilot"}}
+           (select-keys @seen [:source :amount-dollars :top-up])))))
 
 (deftest the-default-home-is-under-dvergr-home
   (is (str/ends-with? (room-run/default-home "vat-codes") "workflow-runs/vat-codes")))
@@ -346,3 +634,6 @@
       (is (zero? failed-cells))
       (is (= (agent-ids 7) (map :candidate/agent-content-id (:experiment/candidates exp))))
       (is (not= (agent-ids 200) (agent-ids 7))))))
+
+(deftest a-retry-one-microdollar-short-remains-short
+  (is (= 9999M (#'room-run/retry-amount 10002M {:available true :granted 0.01 :returned 0.009997}))))

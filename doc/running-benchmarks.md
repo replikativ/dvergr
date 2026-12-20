@@ -20,6 +20,7 @@ home. A moved home is adopted; a copied one is refused.
 (require '[dvergr.benchmarks.bird.experiment :as bird])
 (bird/run! {:dir "runs/bird-held-out" :split :eval :sample 10 :seed 1
             :parallelism 2
+            :source :development :amount-dollars 100
             :candidates [{:id :sqlite  :model "codex-subscription-luna" :engine :sqlite}
                          {:id :datalog :model "codex-subscription-luna" :engine :datalog}]})
 ```
@@ -31,8 +32,14 @@ command line:
 
 ```bash
 clojure -M -m dvergr.catalog.room-run examples/workflows/bank-booking \
-  --models codex-subscription-luna,claude-code-haiku --cases 30 --home runs/bank-booking
+  --models codex-subscription-luna,claude-code-haiku --cases 30 --home runs/bank-booking \
+  --source development --amount-dollars 100 --budget-dollars 1
 ```
+
+Both examples assume a funded development account. For a new CLI home an operator can
+include `--top-up-dollars 100 --who lab --why "initial benchmark budget"` on the first
+invocation. Omit those flags on subsequent invocations. Each CLI top-up is a new payment.
+For a retryable payment use `wallet_topup` with a stable UUID.
 
 `room-run` calls the ops an MCP client calls, in process (`dvergr.ops/invoke`
 on the home's daemon, no MCP transport): it opens the home (default
@@ -166,6 +173,85 @@ comparisons** table does this for you:
   return the table as data (`paired`).
 - "No detectable difference" is not "equal": more cases, or cases where the
   candidates differ, can still separate them.
+
+## What a run may cost
+
+Every candidate that calls models that cost runs on a grant it cannot exceed
+(doc/evaluation-model.md, "Funding"): each call reserves its worst case from the cell's wallet
+before it starts, and a call the wallet does not cover does not start (the cell's budget
+verdict). A cell's grant is the budget its candidate names, else sized to its work (its bound on
+model calls times one worst-case call, at least $2); subscription models count at list price.
+
+- **Where the money comes from.** dvergr creates no money. An experiment whose cells are granted
+  some names its source and an amount: `run!`'s `:source` and `:amount-dollars`,
+  `catalog_benchmark`'s `source` and `amount-dollars`, `room-run --source development
+  --amount-dollars USD`. The source is an account of the ledger of the experiment's room:
+  `:development` (its development account) or a pool's id. Money enters a room only by a top-up
+  that names who paid it in and why: the `wallet_topup` op (host-wide admin rights; also as
+  `catalog_benchmark`'s `top-up`, paid into the room that keeps the experiment), `run!`'s
+  `:top-up {:dollars :who :why}` (paid in before the first cell), `room-run --top-up-dollars USD
+  --who NAME --why TEXT`, or `runner/top-up!` on a home whose experiment room exists.
+  `room_wallet` shows the account, its top-ups and what each job took from it and gave back.
+  Without a source and an amount nothing starts. The amount is the call's ceiling: cells it, or
+  what the source holds, does not cover do not run, the result carries `:unfunded {:cells
+  :short-dollars :available-dollars}`, and running again after a top-up (or with a larger
+  amount) runs them.
+- **Before it starts** the runner computes what the experiment may cost at most: `run!` logs it
+  (`:experiment/funding`), calls `:on-funding` with it and returns it as `:funding`;
+  `catalog_benchmark` returns it as the job's `funding`; `room-run` prints `Funding: at most
+  $…`. `:max-total-dollars` (`--max-total-dollars`) refuses to start above a total, and
+  bounds what the call takes in all, its pilot and fault retries included.
+  Each attempt has a fixed grant. If a reservation cannot fit, that attempt stops on its
+  budget even if its parent has funds left. A derived grant is a bound, not an estimate: 128 model steps of
+  a dear model is tens of dollars per cell. Name a budget, a step bound or an output limit
+  (an LLM program's `:max-output-tokens`) to lower it.
+- **While it runs and after**, `run_spend {room, run}` is a Run's statement from the ledger: its
+  grant, any host funding chain draws, each model call (model, tokens, price basis, reserved, settled,
+  released, forfeited), the calls its wallet did not cover (`refused`) and the Runs under it.
+  For the experiment's job Run it shows the experiment's wallet, the judge's calls and every
+  cell.
+- **The report's cost** is each Attempt's `:spend`, which for a granted cell is read from what
+  the ledger charged it (settled answers and forfeited reservations). Its **Grants** section
+  shows the ledger's side per candidate: granted, charged, paid (not a subscription's calls),
+  returned, forfeited, the calls refused before they were sent, the attempts stopped by their
+  budget, and what stayed unpaid (cost a Claude Code agent reported beyond the ceiling it was
+  given).
+- **A candidate no granted Run can call** (a model without a price or outside the registry, the
+  Codex CLI fallback) is refused before anything starts, with the reason.
+- What an experiment does not spend returns to its source when its job ends.
+- `run!` keeps each ExperimentDef in a room of its own, so a new ExperimentDef (a changed
+  provider prompt, a grader version) has a development account of its own, empty until it is
+  topped up; what an earlier room holds stays there.
+
+### Paying for observation and review
+
+A cell's candidate and its judge have separate wallets. For example,
+`:judge {:model "claude-code-haiku" :requests 1 :max-output-tokens 1024}`
+budgets one observation per cell at the subscription's list price. A fixed
+`:judge {:dollars-per-cell 0.05}` also works. The experiment funds the
+judge from its own account, even when the candidate is free. An observation
+without a grant can still use a free fixture. A paid call, including one
+through a subscription, is refused before dispatch. The receipt records
+`:judge-spend` separately from the candidate's spend. Check
+`:notional-microdollars` for subscription value and `:microdollars` for
+billed cost.
+
+The tau2 runner includes its model judge in the plan unless the caller
+supplies a local `:judge-fn`. A workflow's model reviewer also needs a
+budget. Tools called through a Claude Code agent's relay run under that
+Run's dispatch owner. The CLI reserves the available wallet for its own
+call. An additional paid tool call needs available funds or an authorized
+draw. A governed agent CLI uses the subscription environment and retains
+PATH for its relay. Only CLAUDE_CONFIG_DIR and CLAUDE_CODE_OAUTH_TOKEN
+are accepted as explicit environment overrides.
+
+A resume compares each stored Attempt's inputs ID and, for subscription
+models, its charging ID. Changing the referenced list-price entry can
+change which calls fit the grant, so affected cells run again. An older
+Attempt with no charging ID retains the previous inputs-only comparison.
+New cells must match the charging ID selected at planning, including when
+rates change between repetitions. A mismatch leaves the experiment
+incomplete and produces no Scorecard for that execution.
 
 ## Candidates
 

@@ -28,6 +28,11 @@
   (with-redefs-fn {#'registry/registry (atom @registry/registry)
                    #'providers/providers (atom @providers/providers)}
     (fn []
-      (registry/register-model! {:id scripted-model :provider provider-key})
+      ;; priced at zero: a candidate that names it runs on a grant as any
+      ;; model candidate does, and a grant needs a model whose call can be
+      ;; bounded (`dvergr.agent.experiment.funding/unboundable`); its
+      ;; scripted answers cost nothing
+      (registry/register-model! {:id scripted-model :provider provider-key
+                                 :pricing {:input 0.0 :output 0.0}})
       (providers/register! provider-key (claude-code/create {}))
       (f))))

@@ -55,7 +55,9 @@
     (support/skip! "steering-by-the-partial-grade-beats-best-of-n: no SpreadsheetBench data")
     (let [[task cells] (task-with-numeric-answers)
           k (count cells)
-          runs 20
+          ;; Twenty trials let ordinary coin noise fail this comparison
+          ;; (10/20 in CI). Keep both thresholds and sample more searches.
+          runs 100
           success (fn [opts]
                     (count (filter #(:correct (provider/grade task (:writes %)))
                                    (repeatedly runs #(smc/run task (assoc opts :generate (coin-model cells)

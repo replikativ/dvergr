@@ -27,6 +27,7 @@
             [dvergr.mcp.surface :as surface]
             [dvergr.ops :as ops]
             [dvergr.principal :as principal]
+            [dvergr.resource :as resource]
             [dvergr.runtime.host-lifetime :as host-lifetime]
             [dvergr.rooms.files :as room-files]
             [dvergr.rooms.facts :as facts]
@@ -181,7 +182,19 @@
           sci-ctx (cond-> (chat-context/sci-context-in cctx (:ctx room))
                     repl? (repl/install! dmn selection room))]
         ;; the REPL's dvergr.ops functions run for this caller, whoever defined them
-      (binding [repl/*caller* {:principal principal :selection selection}]
+      ;; a run token's agent (a Claude Code CLI working for a Run) calls
+      ;; its tools as that Run's work: under the Run's model scope and
+      ;; spend binding (`principal/run-scope`), so a tool that calls a
+      ;; model is paid from the Run's wallet through its dispatch owner, or
+      ;; refused when the wallet does not cover it (as while the CLI's own
+      ;; call holds the whole grant reserved). Never outside a grant.
+      (binding [repl/*caller* {:principal principal :selection selection}
+                resource/*model-scope* (if-let [scope (principal/run-scope principal)]
+                                         (:model-scope scope)
+                                         resource/*model-scope*)
+                resource/*spend-wallet* (if-let [scope (principal/run-scope principal)]
+                                          (:spend-wallet scope)
+                                          resource/*spend-wallet*)]
         (execute tname input (make-context {:sci-ctx  sci-ctx
                                             :db-conn  (:db-conn cctx)
                                             :chat-ctx cctx

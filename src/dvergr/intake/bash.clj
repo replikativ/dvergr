@@ -42,6 +42,7 @@
    filesystem the fork branches with the rest of the room."
   (:require [clojure.string :as str]
             [dvergr.substrate.geschichte :as geschichte]
+            [dvergr.sandbox.mounts :as mounts]
             [dvergr.agent.process :as dproc]
             [muschel.budget :as mbudget]
             [muschel.builtins.posix :as posix]
@@ -317,7 +318,7 @@
 ;; key is the Geschichte workspace id (or legacy fallback path). A fork's new
 ;; Datahike branch gets its own host/session while the parent's remains cached.
 (defn- session-path [workspace] [:dvergr/bash-session workspace])
-(defn- host-path    [workspace] [:dvergr/bash-host workspace])
+(defn- host-path    [workspace chat-id] [:dvergr/bash-host workspace chat-id])
 
 (defn- locked-git
   "Muschel's Git builtin for the repository of `conn`, under its
@@ -349,7 +350,8 @@
                          union-mounted over the workspace via
                          muschel.fs.mount. Embedders mount e.g. a drive
                          at /drive so agents reach it with plain
-                         ls/cat/redirects."
+                         ls/cat/redirects.
+     A room's shell gets the room's mounts from `get-or-create-host!`."
   [{:keys [workspace fallback-allowlist builtins mounts jail]
     :or {fallback-allowlist default-fallback-allowlist
          builtins           (apply dissoc posix/standard network-builtins)}}]
@@ -378,24 +380,6 @@
                             (map? workspace) (assoc "git" (locked-git (:conn workspace))))
                 :fallback-allowlist (into (set fallback-allowlist) (:commands jail))})
       {::session-key (if (map? workspace) (:id workspace) (random-uuid))})))
-
-(defonce ^{:doc "Embedder hook: (fn [chat-ctx] {\"/drive\" <muschel FS>, …})
-  or nil. Consulted once per host build (per workspace); errors are
-  swallowed to a warning — a broken mount provider must not take the
-  shell down with it."}
-  mounts-fn (atom nil))
-
-(defn set-mounts-fn!
-  "Install the embedder's mount provider (see `mounts-fn`)."
-  [f]
-  (reset! mounts-fn f))
-
-(defn- resolve-mounts [chat-ctx]
-  (when-let [f @mounts-fn]
-    (try (f chat-ctx)
-         (catch Throwable t
-           (log/warn :bash/mounts-fn-failed {:error (.getMessage t)})
-           nil))))
 
 ;; A muschel session on Spindel: its env and job table live in world state
 ;; under `path` of the world `world-of` selects at each use, so a fork of
@@ -473,19 +457,26 @@
 (defn get-or-create-host!
   "Return the chat-ctx's BuiltinHost for the current workspace,
    creating it on first use. See `get-or-create-session!` for why
-   this is keyed by workspace path."
+   this is keyed by workspace path. It is also keyed by the chat: its
+   filesystem holds the chat's mounts (`dvergr.sandbox.mounts`), brought up
+   to date on every use. Its session (env, cwd) stays the workspace's."
   [chat-ctx]
   (let [world (chat-ctx/selected-execution-context chat-ctx)]
     (spindel/with-world world
       (let [ws (require-workspace (default-workspace))
             key (:id ws)
-            path (host-path key)]
-        (or (spindel/get-in-world world path)
-            (let [jail (jail-config key)
-                  h (make-host (cond-> {:workspace ws
-                                        :mounts (resolve-mounts chat-ctx)}
-                                 jail (assoc :jail jail)))]
-              (get-in (spindel/update-in-world! world path #(or % h)) path)))))))
+            chat-id (:chat-id chat-ctx)
+            path (host-path key chat-id)
+            h (or (spindel/get-in-world world path)
+                  (let [jail (jail-config key)
+                        h (vary-meta (make-host (cond-> {:workspace ws}
+                                                  jail (assoc :jail jail)))
+                                     assoc ::mounts (atom {}))]
+                    (get-in (spindel/update-in-world! world path #(or % h)) path)))
+            m (mounts/mounts world {:chat-ctx chat-ctx :room-id (:room-id chat-ctx)})]
+        (when (instance? muschel.fs.mount.MountFS (:fs h))
+          (mounts/sync! (:fs h) (::mounts (meta h)) m))
+        h))))
 
 ;; ============================================================================
 ;; Public API

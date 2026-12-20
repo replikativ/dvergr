@@ -26,7 +26,8 @@
             [dvergr.benchmarks.tau2.core :as t2]
             [dvergr.benchmarks.tau2.episode :as episode]
             [dvergr.benchmarks.live :as live]
-            [dvergr.benchmarks.pyjson :as pj]))
+            [dvergr.benchmarks.pyjson :as pj]
+            [dvergr.resource.dispatch :as dispatch]))
 
 (def version
   "2: the customer's messages reach a Dvergr-harness candidate as sent, without
@@ -95,10 +96,21 @@
                               ;; The evaluation's own timeout cancels the Run.
                               :timeout-ms nil})]
                 (when-let [failure (:failure outcome)]
-                  ;; An infrastructure fault is a failed Run, never a verdict.
-                  (throw (ex-info (str "tau2 conversation failed (" (name (:source failure)) "): "
-                                       (:message failure))
-                                  {:type ::infrastructure-fault :failure failure})))
+                  (if (:budget-refused? failure)
+                    ;; A model call of the conversation (the candidate's or
+                    ;; the customer's: both are this Run's) was refused
+                    ;; before it started, the Run's wallet not covering it:
+                    ;; the Run's budget is spent. Typed as the refusal was
+                    ;; (`dispatch/insufficient-funds?`), so the Run records
+                    ;; a budget stop, a verdict, and not a fault to run
+                    ;; again.
+                    (throw (ex-info (str "tau2 conversation stopped on the Run's budget ("
+                                         (name (:source failure)) "): " (:message failure))
+                                    {:type ::dispatch/insufficient-funds :failure failure}))
+                    ;; An infrastructure fault is a failed Run, never a verdict.
+                    (throw (ex-info (str "tau2 conversation failed (" (name (:source failure)) "): "
+                                         (:message failure))
+                                    {:type ::infrastructure-fault :failure failure}))))
                 ;; the candidate stopped at its own bound, not at one of tau2's
                 (if-let [limit (episode/candidate-limits (:termination outcome))]
                   (program/candidate-limit limit outcome)

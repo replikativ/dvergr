@@ -3,7 +3,8 @@
    verifier: each operator, nesting, refusal of a malformed check before any
    Run, the environment's identity, a room's own benchmark in SCI, and a
    candidate that is never given the check."
-  (:require [clojure.string :as str]
+  (:require [dvergr.test-support :as ts]
+            [clojure.string :as str]
             [clojure.test :refer [deftest is testing use-fixtures]]
             [dvergr.agent.checks :as checks]
             [dvergr.agent.environment :as environment]
@@ -279,7 +280,8 @@
         (is (every? #(= 0.0 (get-in % [:attempt/receipt :attempt/reward])) kept))))))
 
 (deftest an-llm-candidate-is-given-the-task-not-the-check
-  (let [room (d/make-room {:id :checks-llm :ctx (rctx/world) :store (memory/make)})
+  ;; a store with a ledger: an LLM candidate runs on a grant
+  (let [room (d/make-room {:id :checks-llm :ctx (rctx/world) :store (ts/ledger-store :checks-llm)})
         seen (atom [])
         team (roster/make-agent (roster/make-roster)
                                 {:id :candidate :tools #{}
@@ -294,7 +296,8 @@
                                 (swap! seen conj (pr-str (chat/get-messages ctx)))
                                 (chat/add-message! ctx {:role :assistant :content "routed"})
                                 :complete)]
-                  (spindel/value (evaluation/evaluate room team :candidate definition evaluators/expect-evaluator {})
+                  (spindel/value (evaluation/evaluate room team :candidate definition evaluators/expect-evaluator
+                                                      (ts/granted room team :candidate definition))
                                  30000 ::timeout))]
           (is (not= ::timeout r))
           (is (seq @seen) "the model was asked")

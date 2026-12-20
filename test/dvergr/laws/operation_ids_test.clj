@@ -55,6 +55,7 @@
             [dvergr.room.store.operations :as store-operations]
             [dvergr.runtime.ctx :as rctx]
             [dvergr.substrate.paths :as paths]
+            [dvergr.test-support :as ts]
             [dvergr.system.db :as sdb]
             [org.replikativ.spindel.core :as spindel]))
 
@@ -136,7 +137,7 @@
       (op dm :room/create {:slug "op-bench"})
       (with-fake-models
         (let [op-id (str (random-uuid))
-              args {:workflow "wiki/v1" :models ["claude-haiku-4-5"] :room "op-bench" :op-id op-id}
+              args (merge (ts/funds) {:workflow "wiki/v1" :models ["claude-haiku-4-5"] :room "op-bench" :op-id op-id})
               room (ops/resolve-room dm "op-bench")
               answers (concurrently 4 #(op dm :catalog/benchmark args))]
           (testing "N concurrent duplicates admit once: one job, one Attempt per cell"
@@ -179,7 +180,7 @@
               (is (= (:room elsewhere) (:job-room status)) "the record names the new room before it existed")
               (is (str/starts-with? (:room elsewhere) "bench-wiki-v1-"))))
           (testing "catalog_start: concurrent duplicates start one job"
-            (let [start-args {:workflow "wiki/v1" :attempts 1 :models ["claude-haiku-4-5"] :op-id (str (random-uuid))}
+            (let [start-args (merge (ts/funds) {:workflow "wiki/v1" :attempts 1 :models ["claude-haiku-4-5"] :op-id (str (random-uuid))})
                   answers (concurrently 3 #(op dm :catalog/start start-args))
                   done (settled dm (:id (first answers)))]
               (is (every? map? answers) (pr-str (remove map? answers)))
@@ -198,7 +199,7 @@
   (let [dir (str (System/getProperty "java.io.tmpdir") "/dvergr-op-ids-restart-" (random-uuid))
         started (str (random-uuid))
         unstarted (str (random-uuid))
-        args {:workflow "wiki/v1" :models ["claude-haiku-4-5"] :room "op-restart"}
+        args (merge (ts/funds) {:workflow "wiki/v1" :models ["claude-haiku-4-5"] :room "op-restart"})
         killed (fn [write-run?]
                  (fn [room opts _work & _]
                    (let [at (java.util.Date.)
@@ -372,7 +373,9 @@
             op-id (random-uuid)
             opts (assoc (room-wf/experiment-plan (room-wf/bundle "competitors" competitors)
                                                  {:models ["claude-haiku-4-5"] :timeout-ms 60000})
-                        :daemon dm :experiment-id :op-ids :repetitions 1 :parallelism 1 :op-id op-id)]
+                        :daemon dm :experiment-id :op-ids :repetitions 1 :parallelism 1 :op-id op-id
+                        ;; D8: paid into the experiment's room and named as its source
+                        :source :development :amount-dollars 1000.0 :top-up (:top-up (ts/funds)))]
         (with-redefs [providers/ensure-initialized! (constantly nil)
                       chat-agent/messages->api-format (fn [messages _ _] messages)
                       model-chat/chat (competitor-writer calls)]

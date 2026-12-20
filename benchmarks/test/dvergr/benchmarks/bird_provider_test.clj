@@ -11,7 +11,6 @@
             [dvergr.benchmarks.bird.experiment :as bird-experiment]
             [dvergr.benchmarks.bird.provider :as provider]
             [dvergr.discourse :as d]
-            [dvergr.room.store.memory :as memory]
             [dvergr.test-support :as support]
             [org.replikativ.spindel.core :as spindel]))
 
@@ -41,13 +40,14 @@
         team (provider/candidate-roster [{:id engine :model "claude-code-sonnet" :engine engine}])]
     (spindel/with-world (:ctx room)
       (:attempt-receipt
-       (spindel/value (evaluation/evaluate room team engine env (:evaluator caps) {:protocol (:protocol caps)})
+       (spindel/value (evaluation/evaluate room team engine env (:evaluator caps)
+                                           (support/granted room team engine env {:protocol (:protocol caps)}))
                       130000 ::timeout)))))
 
 (deftest every-engine-answers-and-is-graded-by-its-rows
   (if-not (bird/available?)
     (support/skip! "every-engine-answers-and-is-graded-by-its-rows: no BIRD dev set")
-    (let [room (d/make-room {:ctx (runtime/world) :id :bird/provider-test :store (memory/make)})]
+    (let [room (d/make-room {:ctx (runtime/world) :id :bird/provider-test :store (support/ledger-store :bird/provider-test)})]
       (try
         (doseq [engine [:sqlite :pg-datahike :datalog]]
           (testing (name engine)
@@ -129,7 +129,7 @@
 (deftest a-submitted-query-that-fails-comes-back
   (if-not (bird/available?)
     (support/skip! "a-submitted-query-that-fails-comes-back: no BIRD dev set")
-    (let [room (d/make-room {:ctx (runtime/world) :id :bird/provider-test-2 :store (memory/make)})]
+    (let [room (d/make-room {:ctx (runtime/world) :id :bird/provider-test-2 :store (support/ledger-store :bird/provider-test-2)})]
       (try
         (let [seen (atom [])
               receipt (evaluate! room :sqlite [["submit" "SELECT nope FROM superhero"]
@@ -146,7 +146,7 @@
 (deftest an-answer-instead-of-a-submission-gets-one-reminder
   (if-not (bird/available?)
     (support/skip! "an-answer-instead-of-a-submission-gets-one-reminder: no BIRD dev set")
-    (let [room (d/make-room {:ctx (runtime/world) :id :bird/provider-test-3 :store (memory/make)})
+    (let [room (d/make-room {:ctx (runtime/world) :id :bird/provider-test-3 :store (support/ledger-store :bird/provider-test-3)})
           replies (fn [contents]
                     (fn [_question]
                       (let [left (atom contents)]
@@ -162,7 +162,8 @@
                       team (provider/candidate-roster [{:id :sqlite :model "claude-code-sonnet" :engine :sqlite}])]
                   (spindel/with-world (:ctx room)
                     (:attempt-receipt
-                     (spindel/value (evaluation/evaluate room team :sqlite env (:evaluator caps) {:protocol (:protocol caps)})
+                     (spindel/value (evaluation/evaluate room team :sqlite env (:evaluator caps)
+                                                         (support/granted room team :sqlite env {:protocol (:protocol caps)}))
                                     130000 ::timeout)))))]
       (try
         (is (= {:submitted true :runs true :correct true}

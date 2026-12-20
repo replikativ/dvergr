@@ -18,6 +18,7 @@
             [dvergr.resource :as resource]
             [dvergr.resource.lifecycle :as lifecycle]
             [dvergr.room.store :as store]
+            [dvergr.test-support :as ts]
             [konserve.core :as k]
             [org.replikativ.spindel.core :as spindel]
             [dvergr.agent.wait-support :refer [await!]]))
@@ -140,7 +141,7 @@
                             :where [?c :room/slug ?slug] [?c :chat/id ?id]]
                           @conn (store/room-id->slug (:id room)))]
          (resource/install-connection! conn (:id room) chat-id)
-         (resource/mint! room {:id (random-uuid) :resources {resource/microdollars 1000000M}})
+         (ts/mint! room {:id (random-uuid) :resources {resource/microdollars 1000000M}})
          (let [handle (program/hire! room @#'prefix/team :worker
                                      {:task "invalid retained bytes"
                                       :resources {resource/microdollars 100000M}})

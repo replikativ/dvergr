@@ -17,10 +17,12 @@
             [dvergr.artifact :as artifact]
             [dvergr.agent.attempt :as attempt]
             [dvergr.discourse :as d]
+            [dvergr.agent.experiment.funding :as funding]
             [dvergr.agent.program :as program]
             [dvergr.agent.run :as run]
             [dvergr.agent.roster :as roster]
             [dvergr.agent.spend :as spend]
+            [dvergr.resource.statement :as statement]
             [dvergr.resource :as resource]
             [dvergr.room.registry :as registry]
             [dvergr.rooms.forks :as forks]
@@ -174,10 +176,17 @@
    `:stopped-by`, the limit that stopped the Run (`stopped-by`: `:timeout`,
    `:program-timeout`, `:model-steps` or `:budget`), and the setup and execution evidence) and returns portable evidence; a
    `:spend` it returns (`dvergr.agent.spend`) is the Attempt's bill on the
-   receipt, else the Run's own metrics are. Model calls `observe` makes (a
-   judge's, charged with `resource/charge-usage!`) are paid by the wallet the
-   Run was granted from and recorded apart, as `:judge-spend` in the
-   receipt's metrics: the experiment's cost, not the candidate's.
+   receipt, else the Run's own metrics are; for a Run that ran on a grant
+   its cost is the ledger's (`dvergr.resource.statement/reconcile`:
+   `:microdollars` what its wallet was charged, `:ledger` the totals), and
+   reported usage that cost more than the wallet paid is a fault
+   (`::spend-mismatch`, no Attempt). Model calls `observe` makes (a
+   judge's) are paid from the observation's own grant (`evaluate`'s
+   `:judge-grant`; without one a call that costs is refused) and recorded
+   apart, as `:judge-spend` in the receipt's metrics, read from the ledger
+   as the Attempt's spend is (`:microdollars` what was paid,
+   `:notional-microdollars` what a subscription's calls are worth): the
+   experiment's cost, not the candidate's.
    `verify` receives the EnvironmentDef plus that evidence and returns
    `{:checks {keyword boolean} :reward number}`,
    and optionally `:metrics`, a portable map of what it measured (the receipt
@@ -508,9 +517,13 @@
       (when-not (and (sequential? paths) (seq paths) (every? #(and (string? %) (str/starts-with? % "/")) paths))
         (throw (ex-info "Environment :required-outputs must be absolute paths"
                         {:type ::invalid-required-outputs :required-outputs paths}))))
+    ;; model limits bound a candidate that calls models: an LLM program, or
+    ;; a SCI program that declares models, whose one limit is its budget
     (when (and (seq model-limits)
-               (not= :llm (get-in agent [:agent/program :kind])))
-      (throw (ex-info "Environment model limits require an LLM AgentDef"
+               (not= :llm (get-in agent [:agent/program :kind]))
+               (not (and (roster/granted-models agent)
+                         (= #{:budget-dollars} (set (keys model-limits))))))
+      (throw (ex-info "Environment model limits require an LLM AgentDef, or :budget-dollars a SCI program that declares models"
                       {:type ::model-limits-require-llm
                        :agent/id (:agent/id agent)
                        :limits model-limits})))
@@ -545,7 +558,7 @@
       (when (and fork (= run-id (:run-id @(:meta fork))) (forks/deferred? fork))
         fork))))
 
-(declare effect-log observation-payer certification-candidate)
+(declare effect-log certification-candidate)
 
 (defn- limit-disposition
   "What an Attempt stopped by the limit `stopped` (`stopped-by`) is, given its
@@ -563,7 +576,8 @@
   "The limit that stopped the Run (`result`), or nil when none did: its
    deadline (`timeout?`), the environment's (`:timeout`) or a SCI program's
    own shorter timer (`deadline-timer`, `program/run-deadline`:
-   `:program-timeout`), its LLM program's model-step bound (`:model-steps`)
+   `:program-timeout`), its LLM program's model-step bound or its SCI
+   program's model-call bound (`:model-steps`)
    or its budget (`:budget`), as the program's failure names it (`:limit`)."
   [result timeout? deadline-timer]
   (cond
@@ -572,6 +586,8 @@
     :else
     (case (get-in result [:run/metrics :failure :limit])
       :max-model-steps :model-steps
+      ;; a SCI program's bound on its own model calls
+      :max-model-calls :model-steps
       :budget-dollars :budget
       nil)))
 
@@ -592,21 +608,64 @@
                 prepared (assoc :log (str (:ref prepared))))
      :artifact prepared}))
 
-(defn- observation-payer
-  "Who pays for the model calls an Attempt's observation makes (a judge): the
-   wallet the candidate's Run was granted from, its parent Run's or else the
-   control Room's, when it holds microdollars. Judging is the experiment's
-   cost, never the candidate's: the candidate's wallet is not charged (and was
-   returned when its Run ended)."
-  [room durable]
-  (if-let [parent (:run/parent durable)]
-    (resource/spend-wallet room parent)
-    (resource/room-spend-wallet room)))
+(def ^:private ungranted-observation
+  "The model scope of an observation that was granted no money: a model call
+   that costs is refused before it is sent (`dispatch/reserve-dispatch!`,
+   `::dispatch/insufficient-funds` with `:ungranted? true`); a fake model, or
+   one whose call is bounded at nothing, is called as before."
+  {:ungranted? true :admission? false :list-price? true})
+
+(defn- observe!
+  "Call `observe` (the evaluator's, on `observation`) for the Attempt of Run
+   `run-id` and return `{:evidence e :judge-spend spend-or-nil :judge-run
+   id-or-nil}`.
+
+   Judging is the experiment's cost, never the candidate's, and it is paid
+   work as any: with `judge-grant` (microdollars, an experiment's
+   `:judge-per-cell`) the observation is the work of a Run of its own (actor
+   `:judge`, a child of `parent`, the Run the candidate's was granted from,
+   else a root) whose wallet holds exactly that grant, split from `parent`'s
+   wallet or the Room's root: every model call reserves a bound of its cost
+   from it before it starts, subscription models at their list price, none
+   exceeds it, its dispatches are reconciled and its wallet closed before
+   the observation returns (`program/on-granted-worker!`), and its spend is
+   read from the ledger (`statement/reconcile`: `:microdollars` what was
+   paid, `:notional-microdollars` what a subscription's calls are worth).
+   Without a grant no model call that costs is made (`ungranted-observation`):
+   the calls it records cost nothing."
+  [room parent run-id judge-grant observe observation]
+  (if (and judge-grant (pos? judge-grant))
+    (let [judge-run (atom nil)
+          calls (atom nil)
+          evidence (program/on-granted-worker!
+                    room parent :judge {resource/microdollars (bigdec judge-grant)}
+                    (fn [scope id]
+                      (reset! judge-run id)
+                      ;; its own charge scope: the wallet pays each call when
+                      ;; it settles, the scope records the usage
+                      (let [judging (resource/spending (resource/spend-wallet room id) [:observe run-id])]
+                        (try
+                          (resource/with-spend-scope judging
+                            (binding [resource/*model-scope* scope]
+                              (observe observation)))
+                          (finally (reset! calls @(:calls judging)))))))
+          reported (some-> (seq @calls) spend/of-calls)
+          {:keys [spend]} (statement/reconcile (or reported spend/zero) (statement/subtree room @judge-run))]
+      {:evidence evidence
+       :judge-run @judge-run
+       ;; a judge that made no call cost nothing: no line
+       :judge-spend (when (or reported (pos? (get-in spend [:ledger :charged] 0))) spend)})
+    (let [judging (resource/spending nil [:observe run-id])
+          evidence (resource/with-spend-scope judging
+                     (binding [resource/*model-scope* (assoc ungranted-observation :room room)]
+                       (observe observation)))]
+      {:evidence evidence
+       :judge-spend (some-> (seq @(:calls judging)) spend/of-calls)})))
 
 (defn- certification-candidate
   [{:keys [room world-room setup-evidence execution-evidence definition evaluator agent run-id
            result durable started-at started-nanos timeout? extra-metrics effect-receipts
-           deadline-timer timeout-ms]}]
+           deadline-timer timeout-ms judge-grant]}]
   (let [;; which timer the deadline was: the environment's, or a SCI
         ;; program's own shorter `:timeout-ms` (`program/run-deadline`), and
         ;; how long it was
@@ -616,33 +675,29 @@
                      ;; the environment's, as `evaluate` resolved it (its
                      ;; default when the definition names none)
                      {:timer :environment :timeout-ms timeout-ms}))
-        ;; the observation's model calls (a judge's), in their own charge
-        ;; scope: observing this Run again does not charge them twice
-        judging (resource/spending (observation-payer room durable) [:observe run-id])
         stopped (stopped-by result timeout? deadline-timer)
         ;; the environment's deadline, not the program's own timer
         environment-timeout? (= :timeout stopped)
         disposition (when stopped
                       (limit-disposition stopped (get-in definition [:environment/limits :on-limit])))
-        ;; a scope lease on the payer: a payer that is closing refuses the
-        ;; observation before any provider call
-        evidence (resource/with-spend-scope judging
-                   ((:observe evaluator)
-                    {:room room
-                     :agent agent
-                     :world/room world-room
-                     :setup/evidence setup-evidence
-                     :execution/evidence execution-evidence
-                     :environment definition
-                     :run-id run-id
-                     :result result
-                     :durable durable
-                     ;; the Run was cancelled at the environment's deadline
-                     :timed-out? environment-timeout?
-                     ;; the limit that stopped it, if one did
-                     :stopped-by stopped
-                     :default (default-evidence {:result result
-                                                 :durable durable})}))
+        ;; the observation, on the judge's own grant or on none (`observe!`)
+        {:keys [evidence judge-spend]}
+        (observe! room (:run/parent durable) run-id judge-grant (:observe evaluator)
+                  {:room room
+                   :agent agent
+                   :world/room world-room
+                   :setup/evidence setup-evidence
+                   :execution/evidence execution-evidence
+                   :environment definition
+                   :run-id run-id
+                   :result result
+                   :durable durable
+                   ;; the Run was cancelled at the environment's deadline
+                   :timed-out? environment-timeout?
+                   ;; the limit that stopped it, if one did
+                   :stopped-by stopped
+                   :default (default-evidence {:result result
+                                               :durable durable})})
         _ (when-not (and (map? evidence) (roster/data-value? evidence))
             (throw (ex-info "Evaluator evidence must be a portable map"
                             {:type ::invalid-evidence :evidence evidence})))
@@ -654,11 +709,20 @@
         ;; What the Attempt cost, on every receipt: an LLM program's Run
         ;; carries its chat budget in :run/metrics; a protocol Run's observer
         ;; puts its provider's usage, folded by `spend`, under :spend.
-        attempt-spend (or (:spend evidence)
-                          (spend/of-metrics (:run/metrics result)))
-        ;; what judging the Attempt cost (the observation's model calls), kept
-        ;; apart: it is the experiment's cost, not the candidate's
-        judge-spend (some-> (seq @(:calls judging)) spend/of-calls)
+        reported-spend (or (:spend evidence)
+                           (spend/of-metrics (:run/metrics result)))
+        ;; A Run that ran on a grant: its cost is what its wallet (and the
+        ;; wallets of the Runs under it) was charged, read from the ledger
+        ;; (`dvergr.resource.statement`). Usage it reports that costs more
+        ;; than that was not paid through the ledger: no Attempt.
+        {attempt-spend :spend spend-mismatch :mismatch}
+        (statement/reconcile reported-spend (statement/subtree room run-id))
+        _ (when spend-mismatch
+            (throw (ex-info "The Run reported model usage that cost more than its wallet was charged"
+                            (merge {:type ::spend-mismatch :run/id run-id} spend-mismatch))))
+        ;; what judging the Attempt cost (`judge-spend`, the observation's
+        ;; model calls) is kept apart: the experiment's cost, not the
+        ;; candidate's
         log (effect-log room effect-receipts)
         elapsed-ms (long (/ (- (System/nanoTime) started-nanos) 1000000))
         receipt
@@ -841,7 +905,7 @@
 (defn- scored-attempt
   "Observe and verify the ended Run while its deferred stores are held."
   [{:keys [room definition evaluator agent result durable fork run-id handle timeout? timeout-ms
-           setup-evidence captured world-sink started-at started-nanos metrics settlement]}]
+           setup-evidence captured world-sink started-at started-nanos metrics settlement judge-grant]}]
   (when-let [report (:run/settlement-report result)]
     (throw (ex-info "Run world teardown requires recovery"
                     {:type ::settlement-recovery-required :run/id run-id
@@ -873,6 +937,7 @@
           :result result :durable durable
           :started-at started-at :started-nanos started-nanos
           :timeout? timeout? :timeout-ms timeout-ms :extra-metrics metrics
+          :judge-grant judge-grant
           :deadline-timer (:deadline-timer (program/execution handle))})]
     {:attempt (attempt/make-attempt definition agent receipt evidence settlement)
      :evidence evidence
@@ -1002,14 +1067,33 @@
         {:keys [settlement resources]
          :or {settlement :review}}
         (:environment/world definition)
-        model-limits (when agent (require-supported-policy! definition agent protocol))]
+        model-limits (when agent (require-supported-policy! definition agent protocol))
+        {:keys [grant judge-grant]} opts]
     (when-let [unknown (seq (remove #{:from :parent-run :world-setup
                                       :protocol :metrics :world-parent
-                                      :hold? :experiment-capabilities :delegation-policy}
+                                      :hold? :experiment-capabilities :delegation-policy
+                                      :grant :judge-grant}
                                     (keys opts)))]
       (throw (ex-info "Evaluation contains unknown options"
                       {:type ::unknown-evaluation-options
                        :unknown (set unknown)})))
+    (when-not (or (nil? grant)
+                  (and (map? grant) (pos? (get grant resource/microdollars 0))
+                       (not (contains? resources resource/microdollars))))
+      (throw (ex-info "An evaluation's :grant is a resource vector with microdollars, for an environment whose :resources name none"
+                      {:type ::invalid-grant :grant grant :resources resources})))
+    (when-not (or (nil? judge-grant) (and (number? judge-grant) (pos? judge-grant)))
+      (throw (ex-info "An evaluation's :judge-grant is a positive amount of microdollars: what its observation may spend"
+                      {:type ::invalid-judge-grant :judge-grant judge-grant})))
+    ;; every paid call is funded: a candidate that calls models that cost
+    ;; runs on a grant, a wallet of its own (fake models are free)
+    (when (and agent (funding/needs-grant? agent)
+               (not (pos? (get (merge resources grant) resource/microdollars 0))))
+      (throw (ex-info (str "A candidate that calls models needs a grant: its cell's :grant (an experiment's "
+                           "funding gives it, dvergr.agent.experiment.funding), or :resources with microdollars "
+                           "in its environment's world")
+                      {:type ::unfunded-candidate :agent/id (:agent/id agent)
+                       :models (funding/models agent)})))
     (when-not agent
       (throw (ex-info "Evaluation AgentDef does not exist in the Roster"
                       {:type ::unknown-agent :agent-ref agent-ref})))
@@ -1028,7 +1112,14 @@
                :settlement settlement
                :allowed #{:review :discard}})))
     {:world-setup world-setup :protocol protocol :agent agent :timeout-ms timeout-ms
-     :settlement settlement :resources resources :model-limits model-limits}))
+     :settlement settlement :resources (merge resources grant) :model-limits model-limits
+     :judge-grant judge-grant
+     ;; money a cell is given is a hard ceiling, whether its host grants
+     ;; it (`:grant`) or its environment names it (`:resources`): its Run
+     ;; reserves every dispatch from it, subscription models at their list
+     ;; price. The cell has no authority to draw more from the job.
+     :allocation (when (pos? (get (merge resources grant) resource/microdollars 0))
+                   {:money-governed? true :list-price? true})}))
 
 (defn validate-evaluation
   "Throw when `evaluate` would refuse these arguments; nil otherwise. Starts
@@ -1055,8 +1146,8 @@
    by its deadline, model-step bound or budget is: `:fault`, re-run, or
    `:verdict`, scored; unset, per cause, `limit-disposition`), for an `:llm` program `:max-model-steps`, `:budget-dollars`
    and `:required-outputs` (absolute paths the task is scored on: a turn that
-   ends without them is told once and continues), and the limit keys a
-   protocol declares. `:cancel-timeout-ms` is accepted and has no effect: a
+   ends without them is told once and continues), for a `:sci` program that
+   declares models `:budget-dollars`, and the limit keys a protocol declares. `:cancel-timeout-ms` is accepted and has no effect: a
    cancelled Run is waited for until it joined (K3).
 
    One monotonic deadline (K5, R8) covers admission, setup, allocation and
@@ -1083,6 +1174,23 @@
    what was certified from the store, not from the task's outcome; a resumed
    experiment keeps such a cell.
 
+   A candidate that calls models that cost (`funding/needs-grant?`: an LLM
+   program, a SCI program that declares models, unless every model is a fake
+   one) runs on a grant or not at all (`::unfunded-candidate`): HOST `:grant`
+   (a resource vector with microdollars, split from `:parent-run`'s wallet
+   or the Room's root) gives its Run a wallet that is a hard ceiling: every
+   dispatch reserves a bound of its cost from it before it starts,
+   subscription models at their list price, and one it does not cover is
+   refused: the Attempt's budget verdict (`:stopped-by :budget`). Microdollars an
+   environment's own `:resources` name are its cell's grant in the same
+   way: a hard ceiling, reserved from, at list prices. The model calls of
+   the observation (a judge) are paid from a grant of their own: HOST
+   `:judge-grant` (microdollars, an experiment's `:judge-per-cell`) gives
+   the observation a Run with a wallet of exactly that, split from
+   `:parent-run`'s wallet or the Room's root, a hard ceiling too; without
+   one the observation makes no model call that costs (it is refused before
+   it is sent).
+
    Options may provide `:from` and structural `:parent-run`. `:world-parent`
    (default `room`) is the Room the attempt's world forks: a world inside
    another Run's world, while `room` keeps the durable Run and Attempt. The
@@ -1094,7 +1202,7 @@
   ([room team agent-ref definition evaluator
     {:keys [from parent-run world-setup protocol metrics world-parent hold?]
      :or {from :environment} :as opts}]
-   (let [{:keys [world-setup protocol agent timeout-ms settlement resources model-limits]}
+   (let [{:keys [world-setup protocol agent timeout-ms settlement resources model-limits allocation judge-grant]}
          (preflight room team agent-ref definition evaluator opts)]
      (let [;; the evaluation's process-local claim record: who holds the Run's
            ;; world (admission, the Run, the scorer, the commit, the custody)
@@ -1182,6 +1290,7 @@
                                                  hire-opts prepare-world! hosted-protocol
                                                  (cond-> (assoc (select-keys opts [:experiment-capabilities :delegation-policy])
                                                                 :deadline-nanos deadline-nanos)
+                                                   allocation (assoc :allocation allocation)
                                                    (seq (:checkpoints world-setup))
                                                    (assoc :checkpoints (:checkpoints world-setup))))]
                                      (swap! state #(cond-> (assoc % :handle handle)
@@ -1236,6 +1345,7 @@
                                  :setup-evidence setup-evidence :captured captured :world-sink world-sink
                                  :started-at started-at :started-nanos started-nanos :metrics metrics
                                  :settlement settlement :hold? hold? :state state
+                                 :judge-grant judge-grant
                                  :cleanup! discard! :settlement-outcome settlement-outcome}
                             scored (host/cancellable (score! ctx))]
                         ;; The claim is the first act of the commit's start:

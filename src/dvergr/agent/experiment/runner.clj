@@ -42,11 +42,14 @@
             [dvergr.agent.evaluation :as evaluation]
             [dvergr.agent.environment :as environment]
             [dvergr.agent.experiment :as experiment]
+            [dvergr.agent.experiment.funding :as funding]
             [dvergr.agent.experiment.preflight :as preflight]
+            [dvergr.jobs :as jobs]
             [dvergr.agent.roster :as roster]
             [dvergr.model.api.claude-code :as cc]
             [dvergr.model.registry :as registry]
             [dvergr.model.subscription :as subscription]
+            [dvergr.resource :as resource]
             [dvergr.room.operation :as operation]
             [dvergr.room.store :as store]
             [dvergr.substrate.paths :as paths]
@@ -91,6 +94,21 @@
   (into #{} (comp (map #(model-provider (if (map? %) % {:model %})))
                   (filter subscription-providers) (map meter-provider))
         models))
+
+(defn granted-models
+  "The model specs (`{:model id}`, each alias resolved) the programs of
+   `team` declare they call (a `:sci` program's `:models`,
+   `roster/granted-models`): models a cell may call beside the ones its
+   caller names, so the subscription meters and the host's Claude Code
+   settings cover them."
+  [team]
+  (registry/ensure-models-loaded!)
+  (into []
+        (comp (mapcat (comp sort roster/granted-models))
+              (map registry/resolve-alias)
+              (distinct)
+              (map (fn [id] {:model id})))
+        (roster/agents team)))
 
 (defn admit-for
   "The admission function an experiment of `models` runs under `allowance`
@@ -287,12 +305,22 @@
                         {:type ::world-setup-reference-mismatch}))))
     setups))
 
+(declare funding-plan)
+
 (defn run-in
   "The experiment `experiment` (an ExperimentDef) of `team` in `room`, as a
    task: every cell an evaluation in a fork of `room`, certified into its
    store, resumable; `:parent-run` makes every cell's Run its child. With
    `:world-parent`, the cells fork that room instead while `room` keeps the
    records (a benchmark set's fixture room, reported in the caller's room).
+   The cells run on grants (`:funding`, a `funding-plan`; without the key
+   the plan derived from the candidates and the caller's `:source` and
+   `:amount-dollars`, `:funding nil` for none): from `:parent-run`'s wallet,
+   which this makes the experiment's, funded from the source (`run-funded`
+   starts such a job), else split from the Room's development account.
+   Cells that are granted money need a source and an amount
+   (`funding/require-source!`); cells they do not cover do not run (the
+   result's `:unfunded`).
    Called on the host it is a root task of the world of the room the cells
    fork (`:world-parent`, else `room`), whose Runs' results it awaits; called
    in a body it is the body's child. `capabilities` is
@@ -306,7 +334,7 @@
    certified from the store (`report`, `progress`), not from the task's
    outcome; running again resumes from it."
   [room {:keys [capabilities team experiment parallelism benchmark parent-run
-                world-parent admit resume?]
+                world-parent admit resume? funding]
          :or {parallelism 1 resume? true} :as options}]
   (let [{:keys [protocol evaluator]} capabilities
         world-setups (world-setups! capabilities)
@@ -328,7 +356,54 @@
                :parent-run parent-run
                :world-parent world-parent
                :admit admit}
+              ;; the cells' grants: the caller's plan, else the derived one
+              (when-let [funding (if (contains? options :funding)
+                                   funding
+                                   (funding-plan team experiment options))]
+                {:funding funding})
               (select-keys options authority/host-option-keys))))))
+
+(def funding-option-keys
+  "The options of `run!` that fund an experiment's cells: a benchmark's
+   `run!` forwards them."
+  [:source :amount-dollars :top-up :max-total-dollars :on-funding])
+
+(defn funding-plan
+  "What `experiment` over `team` may cost at most and what each cell is
+   granted (`dvergr.agent.experiment.funding/plan`), from a caller's options:
+   `:source` and `:amount-dollars` (where its money comes from, and how much
+   of it the caller grants),
+   `:max-total-dollars`, `:judge`."
+  [team experiment options]
+  (funding/plan team experiment (select-keys options [:max-total-dollars :judge
+                                                      :source :amount-dollars])))
+
+(defn run-funded
+  "HOST: `run-in` as a job Run of `room` that is the experiment's wallet
+   (`:funding`, a `funding-plan` that names its source and amount): every
+   cell its child, granted from it; the wallet closes when the job ends and
+   what is left returns to the source. Refused before the job starts when
+   the plan grants money and names no source or amount. Blocks until the
+   job settled; the experiment's result with `:settlement` (`funding/close!`:
+   what the job's wallet was granted and returned), or throws what failed
+   it."
+  [room options]
+  (funding/require-source! (:funding options))
+  ;; a source that is no account of this ledger is refused here too
+  (when (pos? (:total (:funding options) 0M))
+    (resource/source-wallet room (:source (:funding options))))
+  (let [settled (promise)
+        closed (atom nil)
+        job (jobs/start! room {:kind :experiment}
+                         (fn [id] (run-in room (assoc options :parent-run id)))
+                         :before-finish (fn [id _ _] (reset! closed (funding/close! room id)))
+                         :settled (fn [status value] (deliver settled [status value])))
+        [status value] @settled]
+    (cond
+      (= :completed status) (cond-> value @closed (assoc :settlement @closed))
+      (instance? Throwable value) (throw value)
+      :else (throw (ex-info "The experiment's job did not complete"
+                            {:type ::job-not-completed :status status :job (:id job)})))))
 
 ;; ---------------------------------------------------------------------------
 ;; A home of its own: an experiment's directory is a dvergr home
@@ -548,6 +623,21 @@
    (with-home dir
      (fn [daemon] (op daemon :experiment/report {:room (:slug (only-room daemon room))})))))
 
+(defn top-up!
+  "Pay `:dollars` into the development account of an experiment room of the
+   home `dir` (room `room`, a slug; default its only experiment room), as
+   `:who` and for `:why` (text): the one way money enters a home
+   (`dvergr.resource/pay-in!` through the `wallet_topup` op). `:id`, a
+   uuid, makes a repeated call pay in once. Returns the op's result: the
+   top-up and the account's balance. A new experiment's room exists once
+   `run!` ran (its `:top-up` pays in before the first cell)."
+  ([dir top-up] (top-up! dir nil top-up))
+  ([dir room {:keys [dollars who why id]}]
+   (with-home dir
+     (fn [daemon]
+       (op daemon :wallet/topup (cond-> {:room (:slug (only-room daemon room)) :dollars dollars :who who :why why}
+                                  id (assoc :id (str id))))))))
+
 (defn open-experiment
   "Open the home `dir` to read the experiment kept in room `room` (a slug;
    default its only experiment room) with the store functions:
@@ -577,6 +667,9 @@
     :as opts}]
   (let [started-ms (System/currentTimeMillis)
         allowance (get opts :allowance default-allowance)
+        ;; a program candidate that calls models declares them: they count
+        ;; as the caller's `:models` do
+        models (into (vec models) (granted-models team))
         metered (metered-providers models)
         before (select-keys (subscription/all-readings) metered)
         admit (admit-for models allowance)
@@ -615,18 +708,50 @@
         ;; the cells made with other inputs when this call started (its
         ;; first run, the pilot's when there is one): they run again
         stale-cells (atom nil)
+        ;; what the experiment may cost at most, known before anything
+        ;; starts; above `:max-total-dollars` nothing does
+        funding (funding/require-source! (funding-plan team experiment-def opts))
+        ;; an explicit top-up of the room's development account, by its
+        ;; operator: the one way money enters (a replay of its :id pays in
+        ;; once)
+        _ (when-let [t (:top-up opts)]
+            (op daemon :wallet/topup (cond-> {:room slug :dollars (:dollars t) :who (:who t) :why (:why t)}
+                                       (:id t) (assoc :id (str (:id t))))))
+        _ (log/info :experiment/funding "What the experiment may cost at most" (assoc (funding/summary funding) :room slug))
+        _ (when-let [f (:on-funding opts)] (f (funding/summary funding)))
+        ;; the amount is the call's: a later job of it (after the pilot, a
+        ;; retry of faulted cells) gets what the earlier ones left of it.
+        ;; `:max-total-dollars` bounds the call the same way: what all its
+        ;; jobs take together, not each job's plan again
+        amount-left (atom (let [amount (:amount funding)
+                                ceiling (some-> (:max-total-dollars opts) funding/microdollars)]
+                            (if (and amount ceiling) (min amount ceiling) amount)))
         run-once (fn run-once
                    ([] (run-once admit))
                    ([admit]
                    ;; Wait outside the Runs: inside one, the wait would count
                    ;; against the evaluation's own timeout.
                     (when uses-cc? (cc/await-usage-window! {:threshold usage-pause-threshold}))
-                    (let [spin (run-in room {:capabilities capabilities :team team :admit admit
-                                             :experiment experiment-def :parallelism parallelism
-                                             :benchmark benchmark})]
-                      (let [r (spindel/value spin)]
-                        (compare-and-set! stale-cells nil (:stale-cells r 0))
-                        r))))]
+                    (let [options {:capabilities capabilities :team team :admit admit
+                                   :experiment experiment-def :parallelism parallelism
+                                   :benchmark benchmark}
+                          ;; cells that are granted money run under a job
+                          ;; Run, the experiment's wallet
+                          r (if (pos? (:total funding))
+                              (if (pos? @amount-left)
+                                (run-funded room (assoc options :funding (assoc funding :amount @amount-left)))
+                                ;; the amount is spent: nothing more is
+                                ;; funded, kept cells are read
+                                (spindel/value (run-in room (assoc options :funding (assoc funding :amount 0M)))))
+                              (spindel/value (run-in room options)))
+                          {:keys [granted returned state]} (:settlement r)]
+                      ;; what the job took of the amount: what its wallet
+                      ;; was granted less what it returned (all of the
+                      ;; grant while its return is not confirmed)
+                      (when granted
+                        (swap! amount-left #(max 0M (- % (- granted (if (= :sealed state) returned 0M))))))
+                      (compare-and-set! stale-cells nil (:stale-cells r 0))
+                      r)))]
     (let [estimate (when-let [pf (:preflight opts)]
                      (run-preflight! {:preflight pf :experiment experiment-def :team team :metered metered
                                       :parallelism parallelism :admit admit :run-once run-once}))]
@@ -636,6 +761,7 @@
         (do (record-calibration! metered started-ms (:attempts (meta estimate)))
             {:dir dir :room slug :experiment-room room-id :experiment experiment-def
              :stale-cells (or @stale-cells 0)
+             :funding (funding/summary funding)
              :preflight estimate :stopped :over-budget})
         (let [result (loop [n 0]
                        (let [r (run-once)]
@@ -645,7 +771,7 @@
                          ;; connection): a fresh run with one such cell had
                          ;; no Scorecard, its report nothing to show.
                          (if (let [inc (:incomplete (:scorecard r))]
-                               (and inc (not (:refused r))
+                               (and inc (not (:refused r)) (not (:unfunded r))
                                     (or (and (< n fault-retries) (or (pos? (:faults inc 0)) (seq (:errors inc))))
                                         (and uses-cc? (< n usage-retries) (cc/usage-limited?)))))
                            (recur (inc n))
@@ -665,6 +791,18 @@
            :receipts (mapv (fn [a] (assoc (:attempt/receipt a) :attempt/id (:attempt/id a)))
                            (keep :attempt (:results result)))
            :refused (:refused result)
+           ;; cells the funding source or the amount did not cover: they
+           ;; did not run; running again after a top-up (or with a larger
+           ;; amount) funds them
+           :unfunded (when-let [u (:unfunded result)]
+                       {:cells (:cells u)
+                        :short-dollars (funding/dollars (:short-microdollars u))
+                        :available-dollars (funding/dollars (:available-microdollars u))})
+           ;; what it could cost at most: the cells' grants and
+           ;; the judge's line; its source and amount, and what is left of
+           ;; the amount
+           :funding (cond-> (funding/summary funding)
+                      (:amount funding) (assoc :amount-left-dollars (funding/dollars @amount-left)))
            :preflight estimate
            ;; a fresh process has no reading before its first call: then
            ;; the first one taken during the run
@@ -718,14 +856,17 @@
    the ExperimentDef's host metadata records: parallelism, retries, the
    allowance, the preflight's budget, the Claude Code CLI, its environment
    (hashed: the values never enter a record) and context note, the usage
-   waits. Display-only options (`:title`) and callbacks (`:on-room`) are
+   waits, and its funding (source, amount, ceiling, top-up). Display-only options (`:title`) and callbacks (`:on-room`) are
    not part of it; a preflight's stratum function counts by its stable name
    (a var, or `dvergr.room.operation/named`), and an unnamed one is
    refused (`:dvergr.room.operation/unidentified-fn`)."
   [{:keys [capabilities preflight claude-env] :as opts}]
   (cond-> (select-keys opts [:benchmark :experiment-id :environments :team :dataset :metadata :models
                              :repetitions :parallelism :fault-retries :allowance :claude-cli
-                             :host-context-note :usage-pause-threshold :usage-retries])
+                             :host-context-note :usage-pause-threshold :usage-retries
+                             ;; its funding: another source, amount, ceiling
+                             ;; or top-up is another operation
+                             :source :amount-dollars :max-total-dollars :top-up])
     capabilities (assoc :capabilities (capability-refs capabilities))
     preflight (assoc :preflight {:budget (:budget preflight)
                                  :stratum-fn (operation/identify :stratum-fn (:stratum-fn preflight))})
@@ -753,7 +894,7 @@
 (defn run!
   "Run (or resume) an experiment. Returns `{:dir :room :experiment-room
    :experiment :results :failed-cells :stale-cells :scorecard :receipts :refused
-   :preflight :subscription :report}` (`:room` is the slug of the room that
+   :unfunded :funding :preflight :subscription :report}` (`:room` is the slug of the room that
    keeps it, `:results` the number of cell results, `:stale-cells` the cells
    an earlier run made with other inputs, which ran again, `:receipts` the Attempts' receipts,
    `:report` the `experiment/report` Markdown). A preflight stop returns
@@ -774,7 +915,8 @@
      :team          roster of candidate AgentDefs
      :models        every model spec `{:model :provider}` a cell may call
                     (candidates and paid roles), to know whether Claude Code
-                    is involved
+                    is involved; the models the team's programs declare
+                    (`granted-models`) are added
      :dataset       `{:id kw :metadata map}`
      :metadata      goes into the ExperimentDef
      :repetitions :parallelism :experiment-id
@@ -794,6 +936,24 @@
                     with cells left has no pilot Attempt with a verdict
                     (`:unpiloted`; a faulted pilot cell measures nothing);
                     the result's `:preflight` is the estimate
+     :source        where the money of cells that are granted some comes
+                    from: `:development`, the development account of the
+                    experiment's room, or the uuid of a pool of its ledger
+                    (`dvergr.resource/source-wallet`). dvergr creates no
+                    money: without `:source` and `:amount-dollars` such an
+                    experiment starts nothing
+     :amount-dollars what the call may take from the source in all (its
+                    pilot and retries included). The result's `:funding`
+                    says what the experiment could cost at most
+                    (`:total-dollars`); with less, or with a source that
+                    holds less, the cells not covered do not run, the result
+                    carries `:unfunded {:cells :short-dollars
+                    :available-dollars}`, and running again after a top-up
+                    runs them. What is not spent returns to the source
+     :top-up        `{:dollars d :who \"…\" :why \"…\" :id uuid?}`: first pay
+                    that much into the room's development account (the
+                    `wallet_topup` op, `top-up!`): a ledger entry naming
+                    who and why; with an `:id`, running again pays in once
      :allowance     what the experiment may take of the subscriptions its
                     models use (`default-allowance`; nil: no bound): once
                     reached no new cell starts, the result carries

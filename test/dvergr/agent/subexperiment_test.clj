@@ -18,6 +18,7 @@
             [dvergr.resource.lifecycle :as lifecycle]
             [dvergr.room.registry :as registry]
             [dvergr.room.store.memory :as memory]
+            [dvergr.test-support :as ts]
             [org.replikativ.spindel.core :as spindel]
             [dvergr.runtime.ctx :as rctx]))
 
@@ -65,7 +66,7 @@
                      :candidates [(roster/agent team :cell)]})
         allocate! resource/allocate-run!]
     (try
-      (resource/mint! room {:id (random-uuid) :resources grant})
+      (ts/mint! room {:id (random-uuid) :resources grant})
       ;; A Job's :before-finish asks for its wallet's close and does not wait
       ;; for the seal (ledger-hold-return-fix-v4 §6; a Run waits, a Job does
       ;; not): the refund lands at the seal, which may come after the result.
@@ -144,7 +145,7 @@
     (try
       (spindel/with-world (:ctx control) (registry/register! control))
       (spindel/with-world (:ctx clean) (registry/register! clean))
-      (resource/mint! control {:id (random-uuid) :resources grant})
+      (ts/mint! control {:id (random-uuid) :resources grant})
       (resource/allocate-run! control parent nil grant)
       (spindel/with-world (:ctx control)
         (let [result (spindel/value (invocations/invoke! control control authority offer team {:resources grant}))]

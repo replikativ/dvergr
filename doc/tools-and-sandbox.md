@@ -368,19 +368,74 @@ its candidate's inputs id is the same, so editing the `:description` or `:parame
 a tool a candidate is offered, or the sandbox prompt, re-runs that candidate's cells (see
 "Resume and inputs ids" in [benchmarks.md](benchmarks.md)).
 
-## The `/drive` mount
+## Mounts and the `/drive` mount
 
-Beyond the worktree, the shell host can **union-mount** extra filesystems at
-absolute sandbox paths via `muschel.fs.mount`. The intended use is a **drive** at
-`/drive` — a place for files that aren't source code (channel uploads, generated
-artifacts, a content-addressed blob store): agents reach them with the same
-`ls`/`cat`/`grep`/redirect idioms as any other path, and the media fns
-(`doc/extract-text`, `vision/*`) read through the same FS.
+Beyond the worktree, a host can **union-mount** extra filesystems at absolute
+sandbox paths (`muschel.fs.mount`). An agent sees one filesystem: the file tools
+(`read_file`, `write_file`, `edit_file`), its SCI session's file functions (`slurp`,
+`spit`, `babashka.fs`), its shell and the media fns (`doc/extract-text`, `vision/*`)
+all resolve the world's Geschichte workspace at `/` with the same mounts over it.
 
-Mounts are supplied through the `:mounts` option on `dvergr.intake.bash/make-host`
-(or the `set-mounts-fn!` hook, resolved per workspace). The daemon installs the
-built-in drive (`dvergr.drive.*`, `dvergr.drive.integration/install!`): every room's
-shell sees its own drive at `/drive`, provisioned on first use. File contents are
+A mount is a path where something durable appears, and what it names decides what a
+write there means:
+
+| A mount names | Built from | A fork's write | Trunk policy |
+|---|---|---|---|
+| a room system (its Yggdrasil id): a drive-format tree, Datahike file nodes and content-addressed blobs | the asking world's handle of the system, taken on the first operation under the mount | lands on the fork's branch; a merge carries it over, a discard drops it | applies to writes: the effect names the system (`:system-id`) |
+| a repository (`mounts/repository` of its Yggdrasil id): a Geschichte repository the world holds, other than its workspace | the asking world's handle of the repository, taken on the first operation under the mount | lands in the fork's branch, uncommitted; a merge carries it over only when the system's merge policy commits it first, a discard drops it | applies to writes, as for a room system |
+| a shared filesystem (`mounts/shared`) | a host object outside the world, the same in every world | reaches the host filesystem at once; a discard does not undo it | none: the filesystem enforces its own access |
+
+The room's drive and a host's attached Memories are room systems; mount them as such,
+so an Attempt that is discarded leaves them as they were. A shared mount is for what
+is read-only or does not belong to a world, and is declared as one. A fork branches a
+mounted system only when its agent touches the mount.
+
+A merge carries commits only, and settlement commits the world's own workspace, not a
+mounted repository. A host that mounts one therefore registers the system with a merge
+policy that commits what a fork wrote before merging it down (`systems/register!`
+`:policy` `:merge`), and says so by naming it with `mounts/repository`. A plain system
+id naming a repository mounts nothing and logs a warning.
+
+A host registers a mount provider with `dvergr.sandbox.mounts/register!`: a function
+of `{:world :room-id}` answering a map of absolute path to mount (a system id,
+`(mounts/repository id)` or `(mounts/shared fs)`), or nil when it has nothing yet. A non-empty answer is kept in
+the world as plain data (a shared filesystem in a host registry, the world holding a
+token), so a room's mounts resolve once per world; a fork inherits the answer and
+resolves each system in its own world. A provider registered with `{:per :chat}` is
+asked with `:chat-ctx` too, only where a chat is known (the file tools and the shell;
+the SCI session has no chat and sees only per-room mounts), and on every composition,
+so what one chat may see is never kept for another. A provider that answered nil,
+failed or answered malformed (with a warning) is asked again at the next composition.
+A system the world does not hold, or a repository not declared as one, is left out with
+a warning.
+
+A provider registered with `:admit` decides every operation under its system and
+repository mounts. Before each read (content, metadata, listings) and each write, the
+function is called with `{:world :room-id :mount :system :action :path}`, where
+`:action` is `:read` or `:write` and `:path` is the path under the mount; the operation
+proceeds only when it answers truthy, and it may throw its own refusal. A host uses it
+where what an agent may see can change while its world lives (a grant withdrawn during
+a Run): the file tools, SCI and the shell all pass it. A shared filesystem enforces its
+own access and is not asked.
+
+The file tools and SCI compose their filesystem on each use; the shell (and the media fns,
+which read through it) keeps one host per chat and brings its mounts up to date on
+each command. A write under a mount is an effect with `:mount` in its resource, and
+`:system` and `:system-id` for a system mount; the trunk policy checks such a write
+against that system, and none for a shared mount or a system the registry does not
+know (one a fork created, where the policy does not apply). A compare-and-write
+(`tools/workspace-write!` with `:expect`) refuses a mounted path, since it transacts the
+workspace's own repository. `dvergr.sandbox.mounts-test` checks these.
+
+The intended use is a **drive** at `/drive` — a place for files that aren't source
+code (channel uploads, generated artifacts, a content-addressed blob store): agents
+reach them with the same `ls`/`cat`/`grep`/redirect idioms as any other path.
+`dvergr.intake.bash/make-host` still takes explicit `:mounts`. The daemon installs the
+built-in drive (`dvergr.drive.*`, `dvergr.drive.integration/install!`) as a per-room
+provider: every room's file tools, SCI session and shell see its own drive at
+`/drive` once the room has one (a channel upload or `dvergr.drive.core/ensure-room-drive!`
+makes it; composing a filesystem never does). A host drive (`:drive-conn-fn`, a
+connection outside the world) mounts as a shared filesystem. File contents are
 content-addressed blobs in a konserve store, a filestore under `.dvergr/blobs` unless
 `:blob-store` in the config names another (e.g. `{:backend :s3 :bucket … :region …}`).
 Other hosts (simmis) call the same `install!` — see

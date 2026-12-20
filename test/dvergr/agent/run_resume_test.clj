@@ -24,6 +24,7 @@
             [dvergr.room.store.datahike :as datahike-store]
             [dvergr.runtime.ctx :as rctx]
             [dvergr.sandbox]
+            [dvergr.test-support :as ts]
             [kontor.governance :as kontor-governance]
             [org.replikativ.spindel.core :as spindel]))
 
@@ -153,7 +154,7 @@
 (deftest a-failed-resume-before-its-claim-leaves-the-old-run-untouched
   (let [[room conn] (resource-room :resume-failure-room)]
     (try
-      (resource/mint! room {:id (random-uuid) :resources (md 10000000M)})
+      (ts/mint! room {:id (random-uuid) :resources (md 10000000M)})
       (let [first-run
             (with-redefs [providers/ensure-initialized! (constantly nil)
                           chat-agent/run-agent-turn!
@@ -243,7 +244,7 @@
                :model-policy {:provider :codex-subscription :model "codex-subscription-sol"}
                :program {:kind :llm :max-model-steps 6 :auto-compact? false :budget-dollars 5.0}})]
     (try
-      (resource/mint! room {:id (random-uuid) :resources (md 10000000M)})
+      (ts/mint! room {:id (random-uuid) :resources (md 10000000M)})
       (let [first-run
             ;; step 0 spends $0.25 from the wallet, then the model call fails
             (with-redefs [providers/ensure-initialized! (constantly nil)

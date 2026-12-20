@@ -130,7 +130,7 @@ per cause:
 | Stopped by | `:on-limit` unset | `:on-limit :fault` | `:on-limit :verdict` |
 |---|---|---|---|
 | the deadline (`:timeout`) | a fault: the deadline may have passed for the host's reasons (a slow provider, a loaded machine), so the cell re-runs | a fault | a verdict |
-| the model-step bound (`:model-steps`) | a verdict: how the candidate used the steps it was given | a fault | a verdict |
+| the model-step bound, or a SCI program's bound on its own model calls, `:max-model-calls` (`:model-steps`) | a verdict: how the candidate used the steps it was given | a fault | a verdict |
 | the budget (`:budget`) | a verdict: how the candidate used the budget it was given | a fault | a verdict |
 | a SCI program's own `:timeout-ms`, shorter than the environment's (`:program-timeout`) | a verdict: the candidate's own bound | a fault | a verdict |
 
@@ -262,7 +262,7 @@ Room path (`dvergr.agent.conversation`).
 
 | Wanted | Blocked by |
 |---|---|
-| Function candidates | A candidate is a versioned AgentDef; programs include `:echo :scripted :llm :sci`. SCI source/entrypoint programs require explicit host admission; arbitrary host closures are not portable candidates. |
+| Function candidates | A candidate is a versioned AgentDef; programs include `:echo :scripted :llm :sci`. SCI source/entrypoint programs require explicit host admission; one that declares `:models` calls them from its own code, one call at a time, and is a paid candidate, metered and bounded as an LLM candidate is, with a bound on its calls for models priced at zero; a call that fails on the way to the model is a fault, as an LLM candidate's (`doc/agent-programs.md`, "Programs that call models"); arbitrary host closures are not portable candidates. |
 | Agent-authored verifiers | `Evaluator` is a host record matched by exact ref (`dvergr.agent.evaluation/make-evaluator`); the sandbox can only name a verifier its host offers (`dvergr.agent.evaluators`) |
 | Nested evaluation | SCI `hire!` forbids `:deferred`; `run-experiment!` uses exact offered verifier/setup refs and discard settlement. Funded native LLM cells require aggregate grants and transitive delegation bounds; `invoke-experiment!` resolves an exact host-admitted plan. |
 | Branch any Run | A world can only be branched when nothing runs in it; `RunHandle` rejects cross-fork use; the Run registry is process-local; RunWorlds fork with `:forkable-components #{}` |
@@ -458,6 +458,119 @@ cases. 12 cases against 2 decides (p = 0.013); 6 against 5 says nothing
 "No detectable difference" is not "equal": it means these cases do not
 separate the two. More cases, or harder ones, may.
 
+### Funding: grants and statements
+
+A candidate that calls models that cost runs on a **grant**, or not at all:
+`evaluate` refuses it before any Run (`:dvergr.agent.evaluation/unfunded-candidate`) unless
+its cell has a `:grant` (a host option: a resource vector with microdollars) or its
+environment's world names microdollars in `:resources`. Candidates of fake models and programs
+that call no model need none. A grant is not part of the EnvironmentDef or the AgentDef: the
+same experiment under another grant is the same experiment.
+
+- **A grant is a hard ceiling.** The cell's Run gets a wallet of its own with that much
+  (`resource/allocate-run!`, money-governed, at list prices). Every model call reserves its
+  worst case from the wallet before it starts (`dvergr.resource.dispatch/dispatch-bound`: the
+  request's bytes as input tokens at the dearest input-side rate the request can incur, plus its
+  output limit) and settles what the answer cost when it returns; the rest goes back. A call the
+  wallet does not cover does not start (`:dvergr.resource.dispatch/insufficient-funds`): that is
+  the cell's budget verdict (`:stopped-by :budget`), not a fault. Calls made together start only
+  while the wallet covers their reservations. A call whose outcome is unknown (the transport
+  broke after the request left) forfeits its whole reservation; one the provider refused costs
+  nothing. Headroom is not pooled across cells.
+- **A fixed grant per attempt.** Even when the parent has money left, a cell cannot draw
+  more. The host can give a new attempt a larger grant within the program and environment
+  limits. A judge has its own grant. The host's separate on-demand funding chains
+  (`resource/allocate-run!` with `:draw-from`) are never installed by evaluation.
+- **The default grant is sized to the work** (`dvergr.agent.experiment.funding/cell-grant`): a
+  named budget (the program's `:budget-dollars`, the environment's limit, the least of both) is
+  the grant; else the candidate's bound on model calls (`dvergr.agent.program/model-call-bound`:
+  an LLM program's `:max-model-steps`, default 128; a SCI program's `:max-model-calls`, default
+  50) times one worst-case call of its model (a 40 KB request at its output limit, an LLM
+  program's `:max-output-tokens` when it names one), at least $2.
+- **Subscription models at list price.** A granted cell's calls are reserved and settled at the
+  list price of the model their tokens are worth (`:list-price-of`). That money is notional:
+  the ledger charges it, nobody was billed it (see "An Attempt's spend" below).
+- **A Claude Code agent call reserves its whole grant, and the CLI enforces it.** The call a
+  Run's own Claude Code agent makes into its work room (MCP tools, many model turns:
+  `dvergr.model.api.claude-code/agent-call?`) has no bound of its own. It reserves all its
+  Run's wallet holds before the CLI starts, the CLI gets that amount as its ceiling
+  (`--max-budget-usd`), and the usage it reports at the end is settled (nothing reported: the
+  whole reservation is forfeited). When the CLI stops on the ceiling, or reports a cost above
+  the reservation all the same, the Run's budget is spent: the wallet is charged what it held
+  and no more, the Attempt is a verdict `:stopped-by :budget`, and the cost beyond the grant is
+  on the statement and the spend as unpaid (`:unpaid`, `:unpaid-microdollars`). The CLI's usage
+  at such a stop leaves out the response that crossed the ceiling, so the call counts as its
+  whole reservation, plus what the CLI itself counted beyond it. Every other Claude Code call
+  under a grant (a judge, a tool's model call, a compaction, a vision call) is one bounded
+  text call with its own reservation.
+- **Models no granted Run can call are refused in the plan.** A granted candidate whose model
+  has no price (no bound of a call's cost can be reserved), is not in the registry, or answers
+  through a provider whose call cannot be bounded (the Codex CLI fallback) starts nothing:
+  `funding/plan` and `workflow/start` throw `:dvergr.agent.experiment.funding/unboundable` with
+  the reason per candidate and model (`funding/unboundable`). Content without a bound (a remote
+  URL, a PDF) is known only at the call, which is refused then
+  (`:dvergr.resource.dispatch/unbounded-dispatch`, a fault).
+- **Where the money comes from.** dvergr creates no money. Whoever creates an experiment names
+  its funding source and an amount (`:source`, `:amount-dollars`): an account of the Room's
+  ledger (`dvergr.resource/source-wallet`), which is the Room's development account
+  (`:development`, its root wallet) or a pool its caller opened (`resource/open-pool!`). Money
+  enters a Room's ledger in one way, a top-up (`dvergr.resource/pay-in!`, the `wallet_topup`
+  op): one mint into the development account, written with who paid it in and why
+  (`resource/top-ups`, `room_wallet`), under an id its caller chooses, so a repeated top-up pays
+  in once. A ledger transfer has both its accounts in one ledger: a caller whose money is in
+  another book (a company's budget) posts its side there and pays in here under the same id. An
+  experiment whose cells are granted money and that names no source or no amount starts nothing
+  (`:dvergr.agent.experiment.funding/no-source`).
+- **The experiment's wallet.** An experiment's funding (`funding/plan`, `runner/funding-plan`)
+  is computed before anything starts: the cells' grants over every
+  repetition, and the judge's line (cells x the judge's requests x one worst-case call). Its
+  total is what the experiment may cost at most, and what dvergr proposes its caller grants it.
+  The job Run that runs the experiment becomes its wallet (`funding/open!`): what the cells it
+  funds need is moved from the source into it in the Run's one allocation (a replay moves
+  nothing more), every cell is its child Run granted from it, each judge gets a separate grant from it,
+  and what is left returns to the source when the job ends (`funding/close!`, which waits for
+  it). `:max-total-dollars` refuses to start an experiment whose total is above it
+  (`:dvergr.agent.experiment.funding/over-total`), and bounds what a call of `runner/run!` or
+  `room-run` takes in all: its pilot and its retries of faulted cells are jobs of their own
+  and get what the earlier ones left of it. `runner/run-in` derives the plan when its
+  caller gives none; `experiment/run` takes it as `:funding`.
+- **Unfunded cells.** Cells are funded in the order they run while the amount, and what the
+  source holds, cover them (`funding/fund`). The others do not run, never on credit: the result
+  carries `:unfunded` (how many, what they need), the job's reason is `unfunded`, and no
+  Scorecard is persisted. Running the experiment again after a top-up, or with a larger amount,
+  runs them and keeps the rest. The amount is per job; `runner/run!` and `room-run`, which may
+  start more than one job in a call (a pilot, a retry of faulted cells), give a later job what
+  the earlier ones left of it. A workflow's attempts (`workflow_start`) are no resumable cells:
+  when the amount or the source does not cover all of them, none starts
+  (`:dvergr.agent.experiment.funding/short`).
+- **The statement.** `dvergr.resource.statement/statement` reads a Run's statement from the
+  ledger: what it was granted, any host funding chain draws, and one entry per model
+  call in order (model, tokens, price basis, reserved, settled, released, forfeited), the calls
+  the wallet did not cover (`:refused`: refused before they were sent, with the bound they
+  asked for), with totals (`:charged`, the part of it at list price `:charged-list`, and
+  `:unpaid`); `statement/subtree` adds the Runs under it and the spend by role
+  (`dvergr.agent.budget/spend-by-role`). The `run_spend {room, run}` op returns it; for an
+  experiment's job Run it shows the experiment's wallet and its cells. `statement/account` is
+  the funding source's side: what the account holds, what was paid into it (its top-ups, with
+  who and why), and per Run funded from it what the Run took and gave back; its balance is
+  paid-in + returned - granted (and what moved between it and a pool). `room_wallet` returns it
+  as `development`, and for a pool with `source`.
+- **An Attempt's spend is the ledger's.** For a Run that ran on a grant the receipt's `:spend`
+  is read from what its wallet (and the wallets of the Runs under it) was charged
+  (`statement/reconcile`), and keeps the spend contract: `:microdollars` is what was paid (the
+  charges at the calls' own prices), `:notional-microdollars` all the charges at list price
+  when a subscription's call was among them, so subscription work never counts as billed
+  money. `:ledger` carries the Run's totals (calls, refused calls, granted, charged, returned,
+  reserved, settled, released, forfeited), `:provisional-microdollars` the part of the cost
+  that is reservations not settled yet (counted at their bound), and the report's Grants
+  section reads them.
+  A Run that reports usage costing more than its wallet was charged, while the wallet had money
+  left, made a call outside the ledger: the evaluation certifies nothing
+  (`:dvergr.agent.evaluation/spend-mismatch`, a fault, so the cell runs again). Usage beyond an
+  exhausted wallet is no mismatch (`:unpaid-microdollars` on the spend says how much). A
+  resumed experiment keeps its settled cells: it funds only the cells that remain and charges
+  nothing for the kept ones.
+
 ### Accounting
 
 Model spend reaches the conserved ledger (`dvergr.resource`, Kontor) when a
@@ -610,7 +723,10 @@ Refactor first. Each step keeps the suite green.
    under the calling Run, against host-offered verifiers/setups, with explicit
    funding for native LLM candidates and inherited delegation bounds. Pinned
    SCI programs are admitted explicitly; arbitrary host-function candidates
-   remain distinct from portable source programs. `evaluate` certifies one
+   remain distinct from portable source programs. A SCI program that declares
+   `:models` calls them under its Run's own model grant, with
+   `:provider-effects?` still false, and is funded as an LLM candidate is.
+   `evaluate` certifies one
    unfunded candidate on one environment as a task (per-room permits bound
    how many run at once).
 3. **Run-level snapshot and branch** in `dvergr.agent.world`, replacing

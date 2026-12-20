@@ -8,6 +8,8 @@
             [dvergr.agent.checkpoint :as checkpoint]
             [dvergr.agent.environment :as environment]
             [dvergr.agent.evaluation :as evaluation]
+            [dvergr.agent.experiment.funding :as funding]
+            [dvergr.resource :as resource]
             [dvergr.agent.roster :as roster]
             [dvergr.agent.run :as run]
             [dvergr.benchmarks.coding-workspace :as capture]
@@ -141,9 +143,15 @@
           :world (cond-> {:isolation :ctx :settlement :discard}
                    setup (assoc :setup (evaluation/world-setup-ref setup)))})]
     (spindel/with-world (:ctx room)
-      (let [evaluation (evaluation/evaluate room team label definition evaluator
+      (let [;; a candidate that calls models runs on a grant, split from
+            ;; the Room's development account, which its host paid into
+            ;; (`dvergr.resource/pay-in!`); the Run's wallet is a hard
+            ;; ceiling (`dvergr.agent.experiment.funding`)
+            grant (some-> (roster/agent team label) (funding/cell-grant definition) :microdollars)
+            evaluation (evaluation/evaluate room team label definition evaluator
                                             (cond-> {:from :foerster
                                                      :hold? hold? :metrics metadata}
+                                              grant (assoc :grant {resource/microdollars grant})
                                               setup (assoc :world-setup setup)))]
         (task-value! evaluation)))))
 

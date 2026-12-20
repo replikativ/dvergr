@@ -10,6 +10,7 @@
             [dvergr.agent.world :as world]
             [dvergr.discourse :as d]
             [dvergr.room.store.memory :as memory]
+            [dvergr.test-support :as ts]
             [dvergr.room.registry :as registry]
             [dvergr.substrate.geschichte :as gs]
             [geschichte.bytes :as bytes]
@@ -79,7 +80,10 @@
 (defn- with-room-workspace [f]
   (let [config {:store {:backend :memory :id (random-uuid)} :schema-flexibility :write
                 :keep-history? true :commit-graph? true}
-        room (d/make-room {:id (keyword (str "checkpoint-" (random-uuid))) :ctx (rctx/world) :store (memory/make)})]
+        ;; a store with a ledger: `checkpoint-prediction-test`'s LLM
+        ;; candidate runs on a grant
+        id (keyword (str "checkpoint-" (random-uuid)))
+        room (d/make-room {:id id :ctx (rctx/world) :store (ts/ledger-store id)})]
     (db/create-database config)
     (let [conn (db/connect config)]
       (try

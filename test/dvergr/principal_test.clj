@@ -386,6 +386,22 @@
   (testing "a developer Run is the room's whole capability"
     (is (= :admin (:action (ops/authz-request (daemon nil) :workflow/start {:room "r" :task "t" :profile "developer"}))))
     (is (= :write (:action (ops/authz-request (daemon nil) :workflow/start {:room "r" :task "t"})))))
+  (testing "a top-up creates money: the host's operator's act, on its own and inside a benchmark's call (D8)"
+    (let [[seen authz] (recorder (constantly true))]
+      (ops/authorize! (daemon authz) alice :wallet/topup {:room "authz-open" :dollars 1.0 :who "w" :why "y"})
+      (is (some #{[:admin [:room "authz-open"] nil]} (map #(assoc % 2 nil) @seen)) "it acts on the room")
+      (is (some #{[:admin [:global] nil]} @seen) "and needs host-wide admin rights"))
+    (let [[seen authz] (recorder (constantly true))]
+      (ops/authorize! (daemon authz) alice :catalog/benchmark
+                      {:workflow "wiki/v1" :models ["m"] :top-up {:dollars 1.0 :who "w" :why "y"}})
+      (is (some #{[:admin [:global] nil]} @seen)))
+    (let [[seen authz] (recorder (constantly true))]
+      (ops/authorize! (daemon authz) alice :catalog/start
+                      {:workflow "wiki/v1" :top-up {:dollars 1.0 :who "w" :why "y"}})
+      (is (some #{[:admin [:global] nil]} @seen)))
+    (let [[seen authz] (recorder (constantly true))]
+      (ops/authorize! (daemon authz) alice :catalog/benchmark {:workflow "wiki/v1" :models ["m"]})
+      (is (not-any? #{[:admin [:global] nil]} @seen) "a benchmark without one does not")))
   (testing "an export to a file writes the host's state root"
     (let [[seen authz] (recorder (constantly true))]
       (ops/authorize! (daemon authz) alice :attempt/export {:room "authz-open" :file "x.jsonl"})

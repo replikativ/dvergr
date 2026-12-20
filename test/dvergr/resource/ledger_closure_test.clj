@@ -27,6 +27,7 @@
             [dvergr.room.store.datahike :as datahike-store]
             [dvergr.runtime.ctx :as rctx]
             [dvergr.system.forks :as forks]
+            [dvergr.test-support :as ts]
             [kontor.governance :as kontor-governance]
             [org.replikativ.spindel.core :as spindel]
             [org.replikativ.spindel.yggdrasil :as ygg])
@@ -50,7 +51,7 @@
       (resource/install-connection! conn id chat-id)
       (let [room (d/make-room {:id id :ctx (rctx/world) :store (datahike-store/make conn)})]
         (resource/install-unit! room {:symbol dispatch :name "Native model dispatch admission" :precision 0})
-        (resource/mint! room {:id (random-uuid) :resources resources})
+        (ts/mint! room {:id (random-uuid) :resources resources})
         [room conn]))))
 
 (defn- close! [room conn]

@@ -12,6 +12,7 @@
             [dvergr.agent.episode :as attempts]
             [dvergr.agent.evaluation :as evaluation]
             [dvergr.agent.experiment :as experiment]
+            [dvergr.agent.experiment.runner :as runner]
             [dvergr.agent.roster :as roster]
             [dvergr.agent.run :as run]
             [dvergr.agent.room-context :as room-context]
@@ -22,7 +23,6 @@
             [dvergr.discourse :as d]
             [dvergr.model.chat :as model-chat]
             [dvergr.room.registry :as registry]
-            [dvergr.room.store.memory :as memory]
             [dvergr.runtime.preparation :as preparation]
             [org.replikativ.spindel.core :as spindel]))
 
@@ -67,6 +67,10 @@
          (let [a (get (actions task) @(cursor task))]
            (if (and a (user? a)) (emit task) {:content "Done on my side."}))))}))
 
+;; Every candidate here names a model, so each of its cells runs on a grant
+;; (`evaluation/evaluate` refuses one without): the rooms keep a ledger
+;; (`support/ledger-store`), and a test pays the grant in as an operator
+;; would (`support/granted`, `support/funded-plan`).
 (defn- team []
   (tx/candidate-roster [{:id :gold :harness :reference :model test-model/scripted-model}]))
 
@@ -79,12 +83,13 @@
           caps (provider/capabilities dom {:user-fn (user-fn-for task)
                                            :agent-generate agent-generate})
           env (provider/environment-def dom "0" caps {:timeout-ms 60000})
-          room (d/make-room {:ctx (rctx/world) :id :tau2/provider-retail :store (memory/make)})]
+          room (d/make-room {:ctx (rctx/world) :id :tau2/provider-retail :store (support/ledger-store :tau2/provider-retail)})]
       (try
         (spindel/with-world (:ctx room)
           (let [result @(evaluation/evaluate room (team) :gold env (:evaluator caps)
-                                             {:world-setup (:world-setup caps)
-                                              :protocol (:protocol caps)})
+                                             (support/granted room (team) :gold env
+                                                              {:world-setup (:world-setup caps)
+                                                               :protocol (:protocol caps)}))
                 receipt (:attempt-receipt result)
                 attempt (first (attempts/attempts room {:limit 10}))]
             (is (= 1.0 (:attempt/reward receipt)))
@@ -124,13 +129,14 @@
                                            :agent-generate agent-generate
                                            :judge-fn judge})
           env (provider/environment-def dom "108" caps {:timeout-ms 60000})
-          room (d/make-room {:ctx (rctx/world) :id :tau2/provider-judge :store (memory/make)})]
+          room (d/make-room {:ctx (rctx/world) :id :tau2/provider-judge :store (support/ledger-store :tau2/provider-judge)})]
       (is (some #{"NL_ASSERTION"} (get-in task ["evaluation_criteria" "reward_basis"])))
       (try
         (spindel/with-world (:ctx room)
           (let [result @(evaluation/evaluate room (team) :gold env (:evaluator caps)
-                                             {:world-setup (:world-setup caps)
-                                              :protocol (:protocol caps)})
+                                             (support/granted room (team) :gold env
+                                                              {:world-setup (:world-setup caps)
+                                                               :protocol (:protocol caps)}))
                 receipt (:attempt-receipt result)
                 evidence (:attempt/evidence (first (attempts/attempts room {:limit 10})))]
             (is (= 1.0 (:attempt/reward receipt)))
@@ -172,8 +178,9 @@
                                        {(evaluation/evaluator-ref (:evaluator caps)) (:evaluator caps)}
                                        {:world-setups {(evaluation/world-setup-ref (:world-setup caps)) (:world-setup caps)}
                                         :protocols {(evaluation/protocol-ref (:protocol caps)) (:protocol caps)}
+                                        :funding (support/funded-plan room team exp)
                                         :resume? true})))
-          room (d/make-room {:ctx (rctx/world) :id :tau2/provider-telecom :store (memory/make)})]
+          room (d/make-room {:ctx (rctx/world) :id :tau2/provider-telecom :store (support/ledger-store :tau2/provider-telecom)})]
       (try
         (let [first-run (run-exp room)]
           (is (= 2 (count (:attempts first-run))))
@@ -216,14 +223,15 @@
                 env (provider/environment-def dom "0" caps {:timeout-ms 120000})
                 team (tx/candidate-roster [{:id :dv :harness :dvergr :action-space action-space
                                             :model test-model/scripted-model}] dom)
-                room (d/make-room {:ctx (rctx/world) :id (keyword "tau2" (str "provider-dv-" (name action-space)))
-                                   :store (memory/make)})]
+                room-id (keyword "tau2" (str "provider-dv-" (name action-space)))
+                room (d/make-room {:ctx (rctx/world) :id room-id :store (support/ledger-store room-id)})]
             (try
               (with-redefs [model-chat/chat (scripted-chat responses)]
                 (spindel/with-world (:ctx room)
                   (let [result @(evaluation/evaluate room team :dv env (:evaluator caps)
-                                                     {:world-setup (:world-setup caps)
-                                                      :protocol (:protocol caps)})
+                                                     (support/granted room team :dv env
+                                                                      {:world-setup (:world-setup caps)
+                                                                       :protocol (:protocol caps)}))
                         receipt (:attempt-receipt result)
                         attempt (first (attempts/attempts room {:limit 10}))]
                     (is (= :completed (:attempt/status receipt)) (pr-str (:run/result result)))
@@ -267,8 +275,8 @@
                 env (provider/environment-def dom "0" caps {:timeout-ms 120000})
                 team (tx/candidate-roster [{:id :dv :harness :dvergr :action-space action-space
                                             :model test-model/scripted-model}] dom)
-                room (d/make-room {:ctx (rctx/world) :id (keyword "tau2" (str "greeting-race-" (name action-space)))
-                                   :store (memory/make)})
+                room-id (keyword "tau2" (str "greeting-race-" (name action-space)))
+                room (d/make-room {:ctx (rctx/world) :id room-id :store (support/ledger-store room-id)})
                 preparing (promise)
                 greeted (promise)
                 ;; what each side saw when it stopped waiting for the other
@@ -304,8 +312,9 @@
                 (fn []
                   (spindel/with-world (:ctx room)
                     (let [result @(evaluation/evaluate room team :dv env (:evaluator caps)
-                                                       {:world-setup (:world-setup caps)
-                                                        :protocol (:protocol caps)})
+                                                       (support/granted room team :dv env
+                                                                        {:world-setup (:world-setup caps)
+                                                                         :protocol (:protocol caps)}))
                           receipt (:attempt-receipt result)
                           attempt (first (attempts/attempts room {:limit 10}))]
                       (is (true? (deref lease-open-at-greeting 0 nil))
@@ -335,13 +344,14 @@
           caps (provider/capabilities dom {:user-fn (constantly {:content "I need help with an exchange."})})
           env (provider/environment-def dom "0" caps {:timeout-ms 120000})
           team (tx/candidate-roster [{:id :dv :harness :dvergr :model test-model/scripted-model}] dom)
-          room (d/make-room {:ctx (rctx/world) :id :tau2/provider-dv-outage :store (memory/make)})]
+          room (d/make-room {:ctx (rctx/world) :id :tau2/provider-dv-outage :store (support/ledger-store :tau2/provider-dv-outage)})]
       (try
         (with-redefs [model-chat/chat (fn [_ _] (throw (ex-info "HTTP 503 unavailable" {})))]
           (spindel/with-world (:ctx room)
             (let [result @(evaluation/evaluate room team :dv env (:evaluator caps)
-                                               {:world-setup (:world-setup caps)
-                                                :protocol (:protocol caps)})
+                                               (support/granted room team :dv env
+                                                                {:world-setup (:world-setup caps)
+                                                                 :protocol (:protocol caps)}))
                   attempt (first (attempts/attempts room {:limit 10}))]
               (is (not (experiment/verdict? attempt))
                   (pr-str (select-keys (:attempt/receipt attempt)
@@ -360,15 +370,16 @@
           caps (provider/capabilities dom {:user-fn (constantly {:content "I need help with an exchange."})})
           env (provider/environment-def dom "0" caps {:timeout-ms 120000})
           team (tx/candidate-roster [{:id :dv :harness :dvergr :action-space :repl :model test-model/scripted-model}] dom)
-          room (d/make-room {:ctx (rctx/world) :id :tau2/provider-dv-repl-setup :store (memory/make)})
+          room (d/make-room {:ctx (rctx/world) :id :tau2/provider-dv-repl-setup :store (support/ledger-store :tau2/provider-dv-repl-setup)})
           calls (atom 0)]
       (try
         (with-redefs [episode/install-tau2-fns! (fn [& _] (throw (ex-info "SCI namespace install failed" {})))
                       model-chat/chat (fn [_ _] (swap! calls inc) {:content "Done. ###STOP###" :usage usage})]
           (spindel/with-world (:ctx room)
             (let [result @(evaluation/evaluate room team :dv env (:evaluator caps)
-                                               {:world-setup (:world-setup caps)
-                                                :protocol (:protocol caps)})
+                                               (support/granted room team :dv env
+                                                                {:world-setup (:world-setup caps)
+                                                                 :protocol (:protocol caps)}))
                   attempt (first (attempts/attempts room {:limit 10}))]
               (is (not (experiment/verdict? attempt))
                   (pr-str (select-keys (:attempt/receipt attempt)
@@ -407,20 +418,21 @@
    (`tx/candidate-roster`) in an environment of `env-opts`
    (`provider/environment-def`), the customer asking once, the reference
    candidate's turns from `agent-generate`, the Dvergr candidate's from
-   `chat` (`model.chat/chat`)."
-  [spec env-opts {:keys [agent-generate chat]}]
+   `chat` (`model.chat/chat`); `user-fn` plays the customer instead."
+  [spec env-opts {:keys [agent-generate chat user-fn]}]
   (let [dom (without-nl (t2/load-domain "retail"))
-        caps (provider/capabilities dom (cond-> {:user-fn (constantly {:content "I need help with an exchange."})}
+        caps (provider/capabilities dom (cond-> {:user-fn (or user-fn (constantly {:content "I need help with an exchange."}))}
                                           agent-generate (assoc :agent-generate (constantly agent-generate))))
         env (provider/environment-def dom "0" caps (merge {:timeout-ms 120000} env-opts))
         team (tx/candidate-roster [(assoc spec :id :limited :model test-model/scripted-model)] dom)
-        room (d/make-room {:ctx (rctx/world) :id (keyword "tau2" (str "limited-" (random-uuid)))
-                           :store (memory/make)})]
+        room-id (keyword "tau2" (str "limited-" (random-uuid)))
+        room (d/make-room {:ctx (rctx/world) :id room-id :store (support/ledger-store room-id)})]
     (try
       (with-redefs [model-chat/chat (or chat model-chat/chat)]
         (spindel/with-world (:ctx room)
           @(evaluation/evaluate room team :limited env (:evaluator caps)
-                                {:world-setup (:world-setup caps) :protocol (:protocol caps)})
+                                (support/granted room team :limited env
+                                                 {:world-setup (:world-setup caps) :protocol (:protocol caps)}))
           (is (empty? (run/active-runs (:id room))))
           (first (attempts/attempts room {:limit 10}))))
       (finally (d/close-room! room)))))
@@ -461,6 +473,48 @@
           (is (= :max-steps (get-in a [:attempt/evidence :result :termination])))
           (is (not (contains? (:attempt/metrics r) :stopped-by))))))))
 
+;; Review 3, finding 14: a model call of the conversation that the Run's
+;; wallet does not cover is refused before it starts
+;; (`dispatch/insufficient-funds?`). The candidate's calls and the customer's
+;; are both the Run's, so either refusal is the Run's budget stop: a verdict
+;; that names the limit, as an LLM program's is. It was: the episode ended as
+;; an infrastructure fault and its cell ran again.
+(deftest a-model-call-the-wallet-does-not-cover-is-a-budget-stop-for-both-participants
+  (if-not checkout?
+    (support/skip! "a-model-call-the-wallet-does-not-cover-is-a-budget-stop-for-both-participants: no ../tau2-bench checkout")
+    (let [refused (fn [& _]
+                    (throw (ex-info "The Run's wallet does not cover the dispatch's bound"
+                                    {:type :dvergr.resource.dispatch/insufficient-funds :bound 4197M})))
+          {tool "name" args "arguments"}
+          (first (get-in (t2/load-domain "retail") [:tasks "0" "evaluation_criteria" "actions"]))
+          answering (fn [_] {:content "How can I help?" :usage usage})
+          budget-stop (fn [a]
+                        (let [r (:attempt/receipt a)
+                              m (:attempt/metrics r)]
+                          (is (= :failed (:attempt/status r)) (pr-str (:failure m)))
+                          (is (= :budget (:stopped-by m)))
+                          (is (= {:kind :model :cause "budget exhausted" :limit :budget-dollars} (:failure m)))
+                          (is (experiment/verdict? a) "a verdict: the cell does not run again")))]
+      (testing "the reference candidate's call is refused"
+        (budget-stop (limited-attempt {:harness :reference} {} {:agent-generate refused})))
+      (testing "the Dvergr candidate's call is refused"
+        (budget-stop (limited-attempt {:harness :dvergr} {} {:chat refused})))
+      (testing "the customer's call is refused"
+        (budget-stop (limited-attempt {:harness :reference} {} {:agent-generate answering :user-fn refused})))
+      (testing "the customer's call is refused while the Dvergr candidate is fine"
+        (budget-stop (limited-attempt {:harness :dvergr} {}
+                                      {:chat (fn [_ _] {:content "How can I help?" :usage usage})
+                                       :user-fn (let [n (atom 0)]
+                                                  (fn [request]
+                                                    (if (= 1 (swap! n inc))
+                                                      {:content "I need help with an exchange."}
+                                                      (refused request))))})))
+      (testing "any other failure of a participant's call stays a fault"
+        (let [a (limited-attempt {:harness :reference} {}
+                                 {:agent-generate (fn [_] (throw (ex-info "HTTP 503 unavailable" {})))})]
+          (is (not (experiment/verdict? a)))
+          (is (not= :budget (get-in a [:attempt/receipt :attempt/metrics :stopped-by]))))))))
+
 (deftest the-experiment-refuses-a-retired-limit
   ;; the environment's limits are projected from the experiment's: the retired
   ;; :on-timeout was dropped there, and a timeout certified by the default
@@ -483,14 +537,15 @@
           caps (provider/capabilities dom {:user-fn (user-fn-for task)
                                            :agent-generate agent-generate})
           env (provider/environment-def dom "0" caps {:timeout-ms 120000})
-          room (d/make-room {:ctx (rctx/world) :id :tau2/provider-handler-throw :store (memory/make)})
+          room (d/make-room {:ctx (rctx/world) :id :tau2/provider-handler-throw :store (support/ledger-store :tau2/provider-handler-throw)})
           started (System/nanoTime)]
       (try
         (with-redefs-fn {#'episode/bound-exceeded! (fn [& _] (throw (ex-info "handler bug" {:where :customer})))}
           #(spindel/with-world (:ctx room)
              (let [result @(evaluation/evaluate room (team) :gold env (:evaluator caps)
-                                                {:world-setup (:world-setup caps)
-                                                 :protocol (:protocol caps)})
+                                                (support/granted room (team) :gold env
+                                                                 {:world-setup (:world-setup caps)
+                                                                  :protocol (:protocol caps)}))
                    attempt (first (attempts/attempts room {:limit 10}))
                    evidence (:attempt/evidence attempt)]
                (is (< (/ (- (System/nanoTime) started) 1e9) 60) "not at the episode's timeout")
@@ -500,3 +555,12 @@
                (is (not (experiment/verdict? attempt)))
                (is (some? result)))))
         (finally (d/close-room! room))))))
+
+(deftest the-experiment-funds-its-model-judge
+  (let [opts {:domain {:domain "retail"} :task-ids [] :candidates []
+              :user-fn (constantly {:content "hi"})
+              :judge {:model test-model/scripted-model :max-tokens 137}}]
+    (with-redefs [runner/run! identity]
+      (is (= {:model test-model/scripted-model :requests 1 :max-output-tokens 137}
+             (:judge (tx/run! opts))))
+      (is (nil? (:judge (tx/run! (assoc opts :judge-fn (constantly true)))))))))

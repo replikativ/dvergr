@@ -202,8 +202,9 @@ outer task here; it must never block inside a body.
 
 The interpreter uses the same fork-local working context, namespace extensions,
 effects, child ownership and resource ledger as the LLM interpreter. Direct
-provider effects remain closed; funded child LLM Runs use their own attenuated
-grants. A host delegation policy must explicitly include `:sci` in its optional
+provider effects remain closed, except for the models a program declares
+([Programs that call models](#programs-that-call-models)); funded child LLM
+Runs use their own attenuated grants. A host delegation policy must explicitly include `:sci` in its optional
 `:program-kinds` set. Policies that omit that key admit only the pre-existing
 `:echo`, `:scripted` and `:llm` kinds, not this new interpreter. No policy remains
 the trusted host boundary, not a sandbox grant. Both `hire!` and child experiments
@@ -219,12 +220,128 @@ The Run retains physical ownership, its world and its wallet until the worker
 and every owned child really quiesce; no untracked eval future is used.
 
 Program data, interpreter version, sandbox extension revisions and offered
-delegation/verification scope enter the execution inputs identity. A changed
+delegation/verification scope enter the execution inputs identity, and for a
+program that declares models each granted model as the registry resolves it. A changed
 source, entrypoint or argument is a different candidate, not a live module
 reload. Workspace imports still read the selected world; reproducible fixtures
 must pin that world too. SCI Runs do not currently have LLM turn savepoints or automatic restart
 resumption. This interpreter does not admit new checkers, make inherited files
 into clean benchmark fixtures, or certify the returned answer's correctness.
+
+### Programs that call models
+
+A workflow is often a program that calls a small model where code cannot
+decide. A `:sci` program may declare the models it calls:
+
+```clojure
+{:kind :sci
+ :source "(ns example.extract) (require '[llm])
+          (defn run [task] (:text (llm/call \"Extract the total:\" (:text task) {:model \"haiku\"})))"
+ :entrypoint 'example.extract/run
+ :timeout-ms 60000
+ :models #{"haiku"}
+ :budget-dollars 0.25
+ :max-model-calls 20}
+```
+
+`:models` is a non-empty set of model ids or aliases (at most 16),
+`:budget-dollars` a positive number (without one the Run's grant is its budget;
+`dvergr.agent.sci-program/default-budget-dollars` only for a Run without a wallet) and `:max-model-calls` a
+positive integer (default 50, `dvergr.agent.sci-program/default-max-model-calls`).
+All three are program data, so the same source with another model, budget or
+call bound is another candidate. A program without `:models` calls no model
+and has neither a budget nor a call bound; either key without `:models` is
+refused.
+
+The Run of such a program carries a model grant in its ceiling
+(`dvergr.sandbox.model-grant`): the granted models, each alias resolved when
+the Run starts. `:provider-effects?` stays false. The grant is the Run's own.
+It admits calls from that Run's program while it runs, and a child the Run
+hires inherits none: a child's ceiling is built from the child's own program.
+
+- **The call.** `llm/call`, `llm/summarize`, `vision/describe` and
+  `vision/extract` name their model in `:model`, and it must resolve to a
+  granted one; a call that names another, or none, is refused with
+  `:dvergr.sandbox.model-grant/model-not-granted`. There is no default model:
+  the environment's default is not in the Run's inputs. Calls stay host-only:
+  none from inside a body. Of a call's options only `:model`, `:max-tokens`
+  and `:system` are the program's; `:max-tokens` is at most 4096
+  (`dvergr.sandbox.model-grant/max-output-tokens`).
+- **One call at a time.** A grant admits one model call at a time
+  (`dvergr.sandbox.model-grant/call!`): a call made while another of the same
+  Run has not returned is refused with
+  `:dvergr.sandbox.model-grant/call-in-flight`. The budget check, the call
+  bound and the call are one step holding the grant, so calls a program fans
+  out through its tasks cannot pass the budget check together. A call made
+  from an `offload` is outside the Run's charge scope and refused
+  (`:dvergr.sandbox.model-grant/outside-run`), as is one made through a
+  function an earlier Run of a workspace session kept.
+- **The budget** is the least of the program's `:budget-dollars`, the
+  environment's `:budget-dollars` limit and the Run's wallet, as for an LLM
+  program; a program that names none has its grant. A call that would start with the budget exhausted is refused and
+  stops the Run, whatever the program does with the refusal: the Run fails
+  with `{:kind :model :cause "budget exhausted" :limit :budget-dollars}`,
+  which an evaluation scores as `:stopped-by :budget`. So does a call whose
+  worst case the Run's wallet does not cover: every call reserves its bound
+  before it starts, and the wallet's refusal
+  (`:dvergr.resource.dispatch/insufficient-funds`) is the same budget stop, not
+  a fault (doc/evaluation-model.md, "Funding").
+- **The call bound.** A budget in dollars bounds nothing for a model priced at
+  zero (a subscription's). The call that would exceed `:max-model-calls`
+  stops the Run in the same way: `{:kind :model :cause "model-call bound
+  reached" :limit :max-model-calls}`, scored as `:stopped-by :model-steps`, a
+  verdict. One `vision/extract` with `:verify-fields` makes several model
+  calls; the bound is checked when it starts.
+- **A failed path to the model is a fault.** `llm/call` returns a failed call
+  as data (`{:error …}`), and `vision/extract` goes on without a failed
+  read. When the failure is on the way to the model (transport, a provider's
+  limits or errors, a refused admission, a subscription window), the Run ends
+  as a fault whatever the program does with it: `:failure {:kind
+  :infrastructure}`, as an LLM program's failed model step, so the cell runs
+  again on resume and an outage writes no zeros into a Scorecard. A refusal
+  by the grant itself (`model-not-granted`, `call-in-flight`) is the
+  program's own: handled, the Run goes on; thrown, it is a program failure,
+  a verdict.
+- **Metering.** The Run's metrics carry the granted models (`:models`), the
+  number of calls (`:model-calls`) and what they used per model (`:usage`),
+  from which an Attempt's `:spend` is derived as for an LLM candidate.
+  `:model-calls` counts the calls that entered the provider path, answered or
+  not: not a call the grant refused, nor one an effect handler of the world
+  denied or answered. A Run with a microdollar wallet pays each call from it
+  on the ledger, in charge scope `[:sci-program run-id]`, each debit once by
+  its ordinal.
+- **Claude Code models.** A granted call to a Claude Code model runs the CLI
+  in explicit text mode (`:execution-mode :text`), held to the execution
+  policy the Run's inputs record. Under a dispatch-governed Run it is one
+  bounded dispatch, reserved from the Run's wallet before the CLI starts, at
+  the list price of the model its tokens are worth; a call the wallet does
+  not cover starts no CLI and is the Run's budget stop.
+- **Inputs.** `dvergr.agent.program/run-inputs` adds `:models`: each granted
+  model's resolved id, provider, registry entry and rates, in id order, and
+  the Claude Code execution policy when one of them is a Claude Code model.
+  A registry entry that changes while the Run executes leaves it without an
+  inputs id (`:inputs-drifted?`).
+- **Admission.** A program that declares models is a paid candidate
+  (`dvergr.agent.roster/paid?`) wherever paid and unpaid are told apart. A
+  child experiment needs a funded per-cell grant and accounted providers for
+  it; a host delegation policy's `:providers` must hold the provider of each
+  granted model (`dvergr.agent.authority/agent-providers`); a Run's sandbox
+  hires it only with a grant that funds it; `agent/evaluate`, which admits
+  unfunded candidates only, refuses it. An experiment's subscription meters
+  count the models its programs declare
+  (`dvergr.agent.experiment.runner/granted-models`). Of an environment's
+  model limits only `:budget-dollars` applies to it; `:max-model-steps` is
+  refused.
+- **Cancellation.** A call, a vision call included, takes the Run's
+  cancellation check, so it ends with the Run's one deadline.
+- **Documents.** `doc/extract-text` calls no model: over budget it is
+  refused, and stops nothing.
+
+A granted program that an evaluation runs has a wallet: `evaluate` refuses a
+candidate that calls models that cost without a grant (its cell's `:grant`, or
+microdollars in its environment's `:resources`), and an LLM candidate alike
+(doc/evaluation-model.md, "Funding"). Only a program hired directly by a trusted
+host caller without `:resources` runs without one, bounded by its budget alone.
 
 ## Native model and tool programs
 
@@ -339,20 +456,23 @@ a direct model call and the summarizer itself have separate admission needs.
 When the Room has a Datahike resource store, `hire!` may atomically split a
 positive resource vector from the current Run (or the Room root at top level):
 
-First, a trusted host provisions the Room root with an idempotent receipt ID;
-this API is deliberately absent from SCI:
+First, a trusted host pays money into the Room's development account (its root
+wallet) as a top-up that names who paid it in and why, with an idempotent
+receipt ID; this API is deliberately absent from SCI, and it is the one way
+money enters a Room's ledger:
 
 ```clojure
 (require '[dvergr.resource :as resource])
 
-(resource/mint! room
-                {:id #uuid "3f1e13e2-f5ca-4f88-a847-f45978599d40"
-                 :resources {"microUSD" 1000000}})
+(resource/pay-in! room
+                  {:id #uuid "3f1e13e2-f5ca-4f88-a847-f45978599d40"
+                   :microdollars 1000000
+                   :who "operator" :why "a pilot"})
 ```
 
-The stable `:id` is part of the effect protocol: retrying the same provisioning
-request cannot mint twice. An operator may instead install and fund other
-coordinates through the same trusted host boundary.
+The stable `:id` is part of the effect protocol: retrying the same top-up
+cannot pay in twice. An operator may instead install and provision other
+coordinates through the same trusted host boundary (`resource/mint!`).
 
 The room-bound SCI program can then inspect and split only its available
 authority:
@@ -461,7 +581,11 @@ parent. A child may be hired with a `:role` (`:candidate`, `:judge`, ...): `spli
 divides a grant among roles, and `spend-by-role` sums what the current Run's
 subtree consumed by role (`dvergr.agent.budget`). Provider calls made from the
 Run's own sandbox (`llm/call`), and model
-candidates of an experiment it runs, stay closed. A top-level Room REPL has no
+candidates of an experiment it runs, stay closed; the one opening is the
+models a `:sci` program declares for its own Run
+([Programs that call models](#programs-that-call-models)), and a `:sci` child
+that declares models is hired, like an `:llm` child, only with a grant that
+funds it. A top-level Room REPL has no
 such program-kind ceiling.
 
 The `spawn_agent` and `propose_change` model tools are convenience adapters over

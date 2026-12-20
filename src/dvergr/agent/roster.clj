@@ -20,6 +20,22 @@
                     {:type ::non-portable-data :label label :value value})))
   value)
 
+(defn granted-models
+  "The models a `:sci` program of `agent` declares it calls (its `:models`,
+   ids or aliases as declared), or nil: a program that declares none calls
+   no model, and no other program kind declares any."
+  [agent]
+  (let [{:keys [kind models]} (:agent/program agent)]
+    (when (= :sci kind) (not-empty models))))
+
+(defn paid?
+  "Does a Run of `agent` call providers on its own account: an `:llm`
+   program, or a `:sci` program that declares models (`granted-models`)?
+   Admission tells paid candidates from unpaid ones by this."
+  [agent]
+  (or (= :llm (get-in agent [:agent/program :kind]))
+      (some? (granted-models agent))))
+
 (def ^:private friendly-keys
   {:id :agent/id
    :version :agent/version

@@ -38,6 +38,7 @@
             [dvergr.room.store.datahike :as datahike-store]
             [dvergr.room.store.governance :as governance]
             [dvergr.runtime.ctx :as rctx]
+            [dvergr.test-support :as ts]
             [dvergr.tools :as tools]
             [kontor.governance :as kontor-governance]
             [kontor.resource.identity :as kontor]
@@ -60,7 +61,7 @@
       (resource/install-connection! conn id chat-id)
       (let [room (d/make-room {:id id :ctx (rctx/world) :store (datahike-store/make conn)})]
         (resource/install-unit! room {:symbol dispatch :name "Native model dispatch admission" :precision 0})
-        (resource/mint! room {:id (random-uuid) :resources resources})
+        (ts/mint! room {:id (random-uuid) :resources resources})
         [room conn]))))
 
 (defn- close! [room conn]
@@ -1566,7 +1567,7 @@
         other (shared-ledger-room conn)
         historical (random-uuid)]
     (try
-      (resource/mint! other {:id (random-uuid) :resources {usd 500M}})
+      (ts/mint! other {:id (random-uuid) :resources {usd 500M}})
       (without-seal-guard conn
                           #(do (ledger/open-account! conn {:id historical :purpose :world})
                                (kontor.resource/transfer! conn {:id (random-uuid) :kind :grant

@@ -33,6 +33,7 @@
             [dvergr.benchmarks.tau2.schemas :as schemas]
             [dvergr.chat.agent :as chat-agent]
             [dvergr.resource :as resource]
+            [dvergr.resource.dispatch :as dispatch]
             [dvergr.chat.context :as cc]
             [dvergr.discourse :as d]
             [dvergr.discourse.attention :as attention]
@@ -98,16 +99,37 @@
       (assoc :root {:class (.getName (class root)) :message (.getMessage ^Throwable root)
                     :frames (mapv str (take 15 (.getStackTrace ^Throwable root)))}))))
 
+(defn- budget-refusal?
+  "Is `error` (a Throwable, or a generation's error result,
+   `gen/error-result`) a model call refused before it started because the
+   Run's wallet did not cover it (`dispatch/insufficient-funds?`)?"
+  [error]
+  (cond
+    (instance? Throwable error) (dispatch/insufficient-funds? error)
+    (gen/error-result? error) (= ::dispatch/insufficient-funds (:type (::gen/data error)))
+    :else false))
+
 (defn- fault!
-  "Record an infrastructure fault (never scored as model behavior)."
+  "End the episode on `error` (a Throwable, a generation's error result or a
+   message) from `source`: an infrastructure fault (never scored as model
+   behavior), unless it is a model call the Run's wallet did not cover
+   (`budget-refusal?`). That one is typed (`:budget-refused? true`): the
+   candidate's calls and the customer's are both the Run's, so its budget is
+   spent, which the protocol reports as a budget stop, not a fault to run
+   again (`dvergr.benchmarks.tau2.provider`)."
   [{:keys [failure] :as episode} source error]
   (compare-and-set! failure nil
-                    {:source source
-                     :class (if (instance? Throwable error) (.getName (class error)) "error-result")
-                     :message (if (instance? Throwable error) (.getMessage ^Throwable error) (str error))
-                     :data (when (instance? clojure.lang.ExceptionInfo error)
-                             (pr-str (ex-data error)))
-                     :stack (when (instance? Throwable error) (stack-head error))})
+                    (cond-> {:source source
+                             :class (cond (instance? Throwable error) (.getName (class error))
+                                          (gen/error-result? error) (or (::gen/class error) "error-result")
+                                          :else "error-result")
+                             :message (cond (instance? Throwable error) (.getMessage ^Throwable error)
+                                            (gen/error-result? error) (str (::gen/error error))
+                                            :else (str error))
+                             :data (cond (instance? clojure.lang.ExceptionInfo error) (pr-str (ex-data error))
+                                         (gen/error-result? error) (some-> (::gen/data error) pr-str))
+                             :stack (when (instance? Throwable error) (stack-head error))}
+                      (budget-refusal? error) (assoc :budget-refused? true)))
   (end! episode :infrastructure-error))
 
 (defn- faulting
@@ -470,6 +492,13 @@
                               (fault! episode :agent-model
                                       (ex-info (str "Model provider failed: " (:cause @failure))
                                                {:failure @failure})))
+                            ;; a call the Run's wallet did not cover was
+                            ;; refused before it started: the episode ends
+                            ;; on the Run's budget, typed as such
+                            (when (and (= :error outcome) (= :budget-dollars (:limit @failure)))
+                              (fault! episode :agent-model
+                                      (ex-info "The Run's wallet did not cover the candidate's model call"
+                                               {:type ::dispatch/insufficient-funds :failure @failure})))
                             (when (= :continue outcome) (add-steps! episode 2))
                             outcome))))})
      ;; Nothing: the working ctx hydrates from the store when the agent's
@@ -578,9 +607,13 @@
                  ;; A bound ends the episode before it cancels the generation.
                  ;; Its cancellation result belongs to teardown.
                  (and open? (gen/error-result? reply))
-                 (do (d/release-obligation! p obligation)
+                 ;; The fault first: the turn's failed Run ends an open
+                 ;; episode as the candidate's error (`watch-candidate-runs!`),
+                 ;; and the conversation may read the failure the moment the
+                 ;; episode has ended.
+                 (do (fault! episode :agent-model reply)
+                     (d/release-obligation! p obligation)
                      (run/finish-durably! run-id :failed {:reason :provider-error})
-                     (fault! episode :agent-model (::gen/error reply))
                      nil)
 
                  (and open? (string? reply) (not (str/blank? reply)))
@@ -639,7 +672,7 @@
                  (host/blocking
                   (cond
                     (ended? episode) nil
-                    (gen/error-result? reply) (do (fault! episode :user-model (::gen/error reply)) nil)
+                    (gen/error-result? reply) (do (fault! episode :user-model reply) nil)
                     (not (and (string? reply) (not (str/blank? reply))))
                     (do (end! episode :user-error) nil)
                     (some #(str/includes? reply %) t2/user-stop-tokens)

@@ -20,6 +20,7 @@
             [dvergr.room.store :as store]
             [dvergr.room.store.datahike :as datahike-store]
             [dvergr.runtime.ctx :as rctx]
+            [dvergr.test-support :as ts]
             [kontor.gate :as gate]
             [kontor.resource.identity :as kontor])
   (:import [java.io IOException]
@@ -44,7 +45,7 @@
       (let [room (d/make-room {:id id :ctx (rctx/world) :store (datahike-store/make conn)})
             runs (atom [])]
         (try
-          (resource/mint! room {:id (random-uuid) :resources {resource/microdollars minted}})
+          (ts/mint! room {:id (random-uuid) :resources {resource/microdollars minted}})
           (f room conn runs)
           (finally
             ;; children first, pools last (opened first)
@@ -486,9 +487,12 @@
         (is (not (contains? (resource/model-scope room run-id) :draw-from)))
         (in-run room run-id
                 (fn []
-                  (is (= ::dispatch/dispatch-accounting-failed
+                  ;; it was `::dispatch/dispatch-accounting-failed`: a grant
+                  ;; is a hard ceiling with or without a chain, and the
+                  ;; refusal now says so (a budget verdict, not a fault)
+                  (is (= ::dispatch/insufficient-funds
                          (:type (refusal #(dispatch! 4000M 1M (fn [_] {:status 200})))))
-                      "a reservation the wallet cannot cover is refused as before")
+                      "a reservation the wallet cannot cover is refused before egress")
                   (dispatch! 2000M 500M (fn [_] {:status 200}))))
         (is (= 10000M (md room pool)) "nothing was drawn")
         (is (= 2500M (md room run-id)))))))

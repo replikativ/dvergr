@@ -1,6 +1,8 @@
 (ns dvergr.agent.checkpoint-prediction-test
-  (:require [clojure.string :as str]
-            [clojure.test :refer [deftest is]]
+  (:require [dvergr.test-support :as ts]
+            [dvergr.test-model :as test-model]
+            [clojure.string :as str]
+            [clojure.test :refer [deftest is use-fixtures]]
             [datahike.api :as db]
             [dvergr.agent.checkpoint-admission-test :as fixture]
             [dvergr.agent.environment :as environment]
@@ -19,6 +21,8 @@
             [geschichte.repo :as repo]
             [muschel.fs :as fs]
             [org.replikativ.spindel.core :as spindel]))
+
+(use-fixtures :each test-model/with-scripted-model)
 
 (defn- commit-files! [conn marker]
   (repo/write! conn "AGENTS.md" (bytes/utf8 (str "# Instructions\n" marker "\n")))
@@ -43,11 +47,11 @@
               (let [ok? (= "answer" (:result evidence))]
                 {:checks {:answer? ok?} :reward (if ok? 1.0 0.0)}))}))
 
-(defn- fixture-experiment [capability]
+(defn- fixture-experiment [room capability]
   (let [team (roster/make-agent
               (roster/make-roster)
               {:id :candidate :tools #{:clojure_eval} :sandbox #{}
-               :model-policy {:provider :test :model "checkpoint-inputs-test"}
+               :model-policy {:provider :test-scripted :model test-model/scripted-model}
                :program {:kind :llm :max-model-steps 2 :budget-dollars 1.0 :auto-compact? false}})
         env (environment/make-environment
              {:id :checkpoint/prediction :task "answer" :verifier {:id :checkpoint/prediction :version 1}
@@ -59,6 +63,8 @@
                      :candidates [(roster/agent team :candidate)] :repetitions 1})]
     {:team team :definition definition
      :options {:world-setups {(evaluation/world-setup-ref capability) capability}
+               ;; the LLM candidate runs on a grant
+               :funding (ts/funded-plan room team definition)
                :resume? true :complete-only? true}}))
 
 (deftest explicit-host-workspace-override-refuses-before-checkpoint-allocation
@@ -66,7 +72,7 @@
    (fn [room conn]
      (commit-files! conn "C1")
      (let [preparations (atom 0) capability (setup (checkpoint conn) preparations)
-           {:keys [team definition options]} (fixture-experiment capability)
+           {:keys [team definition options]} (fixture-experiment room capability)
            branches (db/branches conn)]
        (binding [workspace/*workspace-dir* "/not-the-selected-checkpoint"]
          (let [error (try (experiment/run room team definition {(evaluation/evaluator-ref scorer) scorer} options)
@@ -82,7 +88,7 @@
      (commit-files! conn "Checkpoint guide marker")
      (let [preparations (atom 0)
            capability (setup (checkpoint conn) preparations)
-           {:keys [team definition options]} (fixture-experiment capability)
+           {:keys [team definition options]} (fixture-experiment room capability)
            prompts (atom [])
            execute! #(spindel/value
                       (experiment/run room team definition

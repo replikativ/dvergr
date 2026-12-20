@@ -18,6 +18,8 @@
             [dvergr.sandbox.ns.doc :as doc]
             [dvergr.media.doc :as media-doc]
             [dvergr.media.vision :as vision]
+            [dvergr.sandbox.model-grant :as model-grant]
+            [dvergr.sandbox.mounts :as mounts]
             [dvergr.substrate.geschichte :as geschichte]
             [dvergr.system.rooms :as sys-rooms]
             [geschichte.ignore :as ignore]
@@ -714,17 +716,30 @@
                                    (mfs/write-string! filesystem path (str content) append?)
                                    (relative path))))}))))
 
-(defn- workspace-boundary [boundary workspace-resolver]
-  (if-not workspace-resolver
-    boundary
-    (fn []
-      (update (when boundary (boundary)) :handlers
-              #(into [(fn [effect next]
-                        (let [workspace (workspace-resolver)
-                              id (sys-rooms/connection-system-id
-                                  (:world workspace) (:conn workspace))]
-                          (next (cond-> effect id (assoc-in [:resource :system-id] id)))))]
-                     %)))))
+(defn- workspace-boundary
+  "Name what a file effect writes: the mount owning its path (with the room
+   system a system mount writes), else the workspace's repository."
+  ([boundary workspace-resolver] (workspace-boundary boundary workspace-resolver nil))
+  ([boundary workspace-resolver filesystem-resolver]
+   (if-not workspace-resolver
+     boundary
+     (fn []
+       (update (when boundary (boundary)) :handlers
+               #(into [(fn [effect next]
+                         (let [path (get-in effect [:resource :path])
+                               owner (when (and path filesystem-resolver)
+                                       (some-> (filesystem-resolver) (mounts/owning-mount path)))
+                               workspace (when-not owner (workspace-resolver))
+                               id (if owner
+                                    (some-> (:system owner) sys-rooms/runtime-system-id)
+                                    (when workspace
+                                      (sys-rooms/connection-system-id
+                                       (:world workspace) (:conn workspace))))]
+                           (next (cond-> effect
+                                   owner (assoc-in [:resource :mount] (:mount owner))
+                                   (:system owner) (assoc-in [:resource :system] (:system owner))
+                                   id (assoc-in [:resource :system-id] id)))))]
+                      %))))))
 
 (defn add-fs-ns!
   "Expose a filesystem namespace backed by Muschel when `:filesystem` is
@@ -735,7 +750,7 @@
                         (if filesystem-resolver
                           (world-filesystem filesystem-resolver)
                           filesystem)
-                        (workspace-boundary (:effects options) workspace-resolver))
+                        (workspace-boundary (:effects options) workspace-resolver filesystem-resolver))
     (apply add-physical-fs-ns! sci-ctx (mapcat identity options))))
 
 (defn- git-arg-refused! [msg data]
@@ -1230,8 +1245,18 @@
    Paths resolve through the chat-ctx's muschel FS — the same
    filesystem the shell sees, so worktree files AND mounted drives
    (e.g. /drive) both work. Bytes never enter the SCI sandbox; only
-   extracted text / parsed data comes back."
-  [sci-ctx chat-ctx & [effects]]
+   extracted text / parsed data comes back.
+
+   In the Run of a SCI program that declares models (`agent-program-ceiling`
+   carries its `:model-grant`, `dvergr.sandbox.model-grant`) a vision call
+   names one of the granted models in `:model`, as `llm/call` does: the
+   default vision model is not in the Run's inputs. It is the grant's one
+   call in flight (`model-grant/call!`), takes the Run's cancellation check
+   and room, counts each model call it makes (`vision/extract` with
+   `:verify-fields` makes several) and marks the grant faulted when one
+   fails on the way to the model. `doc/extract-text` calls no model: over
+   budget it is refused, and stops nothing."
+  [sci-ctx chat-ctx & [effects agent-program-ceiling]]
   (let [read-bytes (fn [path]
                      (let [host ((load/resolve! 'dvergr.intake.bash/get-or-create-host!)
                                  chat-ctx)
@@ -1249,25 +1274,59 @@
                          :else "application/octet-stream")))
         ;; Model calls here are the agent's spend: refused over budget, and
         ;; every response charged to the chat, like the llm_call tool.
+        grant (:model-grant agent-program-ceiling)
+        over-budget? #(boolean (and chat-ctx ((load/resolve! 'dvergr.chat.context/budget-exceeded?) chat-ctx)))
+        account! (fn [r] (when chat-ctx
+                           ((load/resolve! 'dvergr.tools.llm-call/account-response!) chat-ctx r)))
         charged (fn [f]
                   (effects/perform!
                    effects {:effect :model/call :resource {:model "vision"}}
                    (fn []
-                     (when (and chat-ctx ((load/resolve! 'dvergr.chat.context/budget-exceeded?) chat-ctx))
+                     (when (over-budget?)
                        (throw (ex-info "Budget exceeded — vision/doc call refused" {:type :budget-exceeded})))
-                     (with-bindings {vision/*on-response*
-                                     (fn [r] (when chat-ctx
-                                               ((load/resolve! 'dvergr.tools.llm-call/account-response!) chat-ctx r)))}
+                     ;; the Var, not its value (a nil key threw here)
+                     (with-bindings {#'vision/*on-response* account!}
                        (f)))))
+        ;; A granted program's vision call `(f opts)`: it names a granted
+        ;; model, and is the grant's one call in flight. Each model call it
+        ;; makes takes the Run's cancellation check and room and counts; one
+        ;; that fails on the way to the model faults the grant (a cancelled
+        ;; Run's call ends that way too).
+        granted-call (fn [opts f]
+                       (let [model (model-grant/model! grant (:model opts))
+                             opts (cond-> (assoc opts :model model)
+                                    (contains? opts :max-tokens)
+                                    (update :max-tokens model-grant/bounded-max-tokens))]
+                         (model-grant/call!
+                          grant over-budget?
+                          (fn []
+                            (effects/perform!
+                             effects {:effect :model/call :resource {:model "vision"}}
+                             (fn []
+                               (with-bindings {#'vision/*on-response* account!
+                                               #'vision/*call*
+                                               {:opts (model-grant/call-opts grant model)
+                                                :before #(model-grant/provider-call! grant)
+                                                :failed (fn [e budget-refused?]
+                                                          (cond
+                                                            ;; refused before it started: nothing was used
+                                                            budget-refused? (model-grant/budget-refused! grant)
+                                                            :else
+                                                            (do (model-grant/usage-unknown! grant)
+                                                                (when-not ((:cancel? grant))
+                                                                  (model-grant/fault! grant (ex-message e))))))}}
+                                 (f opts))))))))
         extract (fn [path]
                   (charged #(media-doc/extract-text
                              (read-bytes path) (guess-mime path))))
         describe (fn [path & [opts]]
-                   (charged #(vision/describe
-                              (read-bytes path) (guess-mime path) opts)))
+                   (if grant
+                     (granted-call opts #(vision/describe (read-bytes path) (guess-mime path) %))
+                     (charged #(vision/describe (read-bytes path) (guess-mime path) opts))))
         extract-data (fn [path opts]
-                       (charged #(vision/extract
-                                  (read-bytes path) (guess-mime path) opts)))]
+                       (if grant
+                         (granted-call opts #(vision/extract (read-bytes path) (guess-mime path) %))
+                         (charged #(vision/extract (read-bytes path) (guess-mime path) opts))))]
     (sci/add-namespace! sci-ctx 'doc {'extract-text (host/host-only "doc/extract-text" extract)})
     (sci/add-namespace! sci-ctx 'vision {'describe (host/host-only "vision/describe" describe)
                                          'extract (host/host-only "vision/extract" extract-data)})))

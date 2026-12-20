@@ -1,5 +1,6 @@
 (ns dvergr.benchmarks.rss-test
-  (:require [clojure.test :refer [deftest is]]
+  (:require [dvergr.test-support :as ts]
+            [clojure.test :refer [deftest is]]
             [clojure.string :as str]
             [dvergr.agent.evaluation :as evaluation]
             [datahike.api :as db]
@@ -57,7 +58,8 @@
 
 (deftest rss-repair-through-real-sci-tools-and-disposal
   (doseq [variant [:unchanged :repaired :failed :scaffold-changed]]
-    (let [room (d/make-room {:id :rss-coding-run :ctx (ctx/world) :store (memory/make)})
+    ;; a store with a ledger: the coder runs on a grant
+    (let [room (d/make-room {:id :rss-coding-run :ctx (ctx/world) :store (ts/ledger-store :rss-coding-run)})
           repo (workspace/open-memory-workspace! room)
           repo-cfg (:config @repo)
           source (if (= :unchanged variant) rss/original-source repaired-source)
@@ -98,7 +100,8 @@
                                 {:content "Saved source and tests." :tool-calls nil
                                  :usage {:input-tokens 0 :output-tokens 0} :stop-reason :end-turn}))))]
             (let [computation (evaluation/evaluate room team :coder (rss/definition) (rss/evaluator)
-                                                   {:world-setup (rss/world-setup)})]
+                                                   (ts/granted room team :coder (rss/definition)
+                                                               {:world-setup (rss/world-setup)}))]
               (let [result (spindel/value computation)
                     receipt (:attempt-receipt result)
                     persisted (first (store/-list-attempts (:store room) (:id room) {}))]

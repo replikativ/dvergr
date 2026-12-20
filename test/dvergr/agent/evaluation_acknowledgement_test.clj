@@ -5,7 +5,8 @@
    deadline), with its effect log written and referenced with the Attempt;
    and the evaluation's join waits for what its custody of the Run still has
    to do (cancel, the Run's end, the uncertified world's discard)."
-  (:require [clojure.core.async :as async]
+  (:require [dvergr.test-support :as ts]
+            [clojure.core.async :as async]
             [clojure.string :as str]
             [clojure.test :refer [deftest is testing use-fixtures]]
             [datahike.api :as dh]
@@ -62,7 +63,9 @@
            (finally (doseq [room @*rooms*] (d/close-room! room)))))))
 
 (defn- test-room [prefix]
-  (let [room (d/make-room {:id (keyword (str prefix "-" (random-uuid))) :ctx (rctx/world) :store (memory/make)})]
+  ;; a store with a ledger: an LLM candidate runs on a grant
+  (let [id (keyword (str prefix "-" (random-uuid)))
+        room (d/make-room {:id id :ctx (rctx/world) :store (ts/ledger-store id)})]
     (swap! *rooms* conj room)
     room))
 
@@ -89,7 +92,9 @@
 
 (defn- evaluate! [room team env ev opts]
   (spindel/with-world (:ctx room)
-    (try {:value (spindel/value (evaluation/evaluate room team :candidate env ev opts) 30000 ::timeout)}
+    (try {:value (spindel/value (evaluation/evaluate room team :candidate env ev
+                                                     (ts/granted room team :candidate env opts))
+                                30000 ::timeout)}
          (catch clojure.lang.ExceptionInfo e {:error e}))))
 
 (defn- fault [{:keys [error]}]

@@ -9,7 +9,6 @@
             [dvergr.benchmarks.spreadsheetbench.core :as sb]
             [dvergr.benchmarks.spreadsheetbench.provider :as provider]
             [dvergr.discourse :as d]
-            [dvergr.room.store.memory :as memory]
             [dvergr.test-support :as support]
             [rechentafel.cell]
             [rechentafel.eval]
@@ -64,7 +63,8 @@
         team (provider/candidate-roster [{:id :scripted :model "claude-code-sonnet"}])]
     (spindel/with-world (:ctx room)
       (:attempt-receipt
-       (spindel/value (evaluation/evaluate room team :scripted env (:evaluator caps) {:protocol (:protocol caps)})
+       (spindel/value (evaluation/evaluate room team :scripted env (:evaluator caps)
+                                           (support/granted room team :scripted env {:protocol (:protocol caps)}))
                       310000 ::timeout)))))
 
 (deftest a-range-write-fills-it
@@ -83,7 +83,7 @@
   (if-not (sb/available?)
     (support/skip! "writing-the-gold-answer-is-graded-correct: no SpreadsheetBench data")
     (let [task (some #(when (= "17-35" (:id %)) %) (sb/tasks))
-          room (d/make-room {:ctx (runtime/world) :id :spreadsheetbench/provider-test :store (memory/make)})]
+          room (d/make-room {:ctx (runtime/world) :id :spreadsheetbench/provider-test :store (support/ledger-store :spreadsheetbench/provider-test)})]
       (try
         (let [r (evaluate! room task [["write" {"cells" (gold-writes task)}] ["submit" {}]])]
           (is (= 1.0 (:attempt/reward r)) (pr-str (:attempt/checks r))))

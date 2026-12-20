@@ -5,6 +5,7 @@
   (:require [clojure.string :as str]
             [clojure.test :refer [deftest is testing]]
             [dvergr.catalog.wiki :as wiki]
+            [dvergr.test-support :as ts]
             [dvergr.chat.agent :as chat-agent]
             [dvergr.model.chat :as model-chat]
             [dvergr.model.providers :as providers]
@@ -39,7 +40,7 @@
       (with-redefs [providers/ensure-initialized! (constantly nil)
                     chat-agent/messages->api-format (fn [messages _ _] messages)
                     model-chat/chat (scripted-model calls complete?)]
-        (wiki/experiment! {:dir dir :models ["claude-haiku-4-5"] :repetitions 2 :timeout-ms 60000}))
+        (wiki/experiment! (merge (ts/funds) {:dir dir :models ["claude-haiku-4-5"] :repetitions 2 :timeout-ms 60000})))
       (finally
         (paths/set-home! prev)
         (sdb/reset-conn!)))))

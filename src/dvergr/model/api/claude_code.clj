@@ -14,12 +14,22 @@
    response, of which only the opening run of calls executes.
 
    Under a model scope (a dispatch-governed Run, `dvergr.resource/model-scope`)
-   only the explicit text mode (`:execution-mode :text`) runs: one CLI call is
-   one bounded dispatch (`dvergr.model.provider/BoundedDirectChat`), reserved
-   and settled at the list price of the model its tokens are worth
-   (`:list-price-of`, when the Run opted into it) with the output limit set
-   through `CLAUDE_CODE_MAX_OUTPUT_TOKENS` (`dispatch-extent`). The MCP agent
-   mode is refused there: its up to 60 internal turns have no per-call bound.
+   a call that is no agent call runs in the explicit text mode
+   (`:execution-mode :text`, also when its caller did not ask for it: a
+   judge, a tool's model call, a compaction): one CLI call is one bounded
+   dispatch (`dvergr.model.provider/BoundedDirectChat`), reserved and settled
+   at the list price of the model its tokens are worth (`:list-price-of`,
+   when the Run opted into it) with the output limit set through
+   `CLAUDE_CODE_MAX_OUTPUT_TOKENS` (`dispatch-extent`). Only the MCP agent
+   mode (`agent-call?`: the Run's own agent into its work room) has no
+   per-call bound, its up to 60 internal turns: under a money-governed scope
+   it reserves all its Run's wallet holds before the CLI starts
+   (`dvergr.resource.dispatch/whole-wallet-bound`), the CLI is given that
+   reservation as its ceiling (`--max-budget-usd`), and what the CLI reports
+   at the end is settled at list price; a CLI that stopped on its ceiling, or
+   reports a cost above the reservation, ended the Run's budget
+   (`dvergr.model.chat`). Under a scope governed by dispatch admissions alone
+   an agent call is refused.
 
    Subscription usage limits are tracked from the CLI's `rate_limit_event`s:
    `rate-limit-status`, `usage-limited?` and `await-usage-window!` let long
@@ -31,6 +41,7 @@
             [dvergr.model.provider :as p]
             [dvergr.model.quirks :as quirks]
             [dvergr.model.registry :as registry]
+            [dvergr.resource :as resource]
             [dvergr.resource.dispatch :as dispatch]
             [dvergr.model.subscription :as subscription]
             [dvergr.chat.tool-schema :as tool-schema]
@@ -107,11 +118,11 @@
                              (java.nio.file.Files/readAttributes path "basic:size,lastModifiedTime,creationTime"
                                                                  (make-array java.nio.file.LinkOption 0)))))})))
 
-(defn- text-environment []
+(defn- subscription-environment []
   (let [configured (:env (call-settings))
         allowed #{"CLAUDE_CONFIG_DIR" "CLAUDE_CODE_OAUTH_TOKEN"}]
     (when-not (every? allowed (keys configured))
-      (throw (ex-info "Unsupported text-provider environment override" {:type ::invalid-environment})))
+      (throw (ex-info "Unsupported subscription environment override" {:type ::invalid-environment})))
     (cond-> (merge {"PATH" "/usr/bin:/bin" "HOME" (or (System/getenv "HOME") (System/getProperty "user.home"))}
                    (into {} (keep #(when-let [v (System/getenv %)] [% v])) allowed)
                    configured)
@@ -154,7 +165,7 @@
   []
   {:version 1 :mode :text :cli-version (cli-version true)
    :binary-id (hasch/uuid (cli-binary))
-   :environment-id (hasch/uuid (select-keys (text-environment) ["CLAUDE_CONFIG_DIR"]))
+   :environment-id (hasch/uuid (select-keys (subscription-environment) ["CLAUDE_CONFIG_DIR"]))
    :settings-id (hasch/uuid (select-keys (call-settings) [:cli :system-note :stall-timeout-ms]))})
 
 ;; ============================================================================
@@ -599,20 +610,41 @@
                                 :env {"DVERGR_HOME" (paths/home)
                                       "DVERGR_MCP_TOKEN" token}}}}))))
 
+(defn agent-call?
+  "Would a call with `opts` run the CLI as an agent into a work room
+   (`agent-invocation`): not the explicit text mode, a `:room-id`, tools,
+   and the relay?"
+  [opts]
+  (boolean (and (not= :text (:execution-mode opts))
+                (:room-id opts)
+                (seq (keep :name (:tools opts)))
+                (relay-command))))
+
 (defn- agent-invocation
   "When `opts` name a work room (`:room-id`) and tools, the CLI runs as an
    agent INTO that room: dvergr's tools over MCP, natively called, and the
    CLI's own loop; the call returns its final answer. Its run token
-   (`:token`) is revoked when the call ends (`run-claude-streaming`). Else
-   nil (the text protocol)."
+   (`:token`) is revoked when the call ends (`run-claude-streaming`), and
+   carries the calling Run's model scope (`principal/run-scope`): a tool
+   the CLI calls over the relay is that Run's work, paid from its wallet or
+   refused. Else nil (the text protocol)."
   [opts]
   (when-not (contains? #{nil :text} (:execution-mode opts))
     (throw (ex-info "Unsupported Claude Code execution mode" {:type ::invalid-mode})))
   (let [room-id (:room-id opts)
         tool-names (vec (keep :name (:tools opts)))]
     (when (and (not= :text (:execution-mode opts)) room-id (seq tool-names) (relay-command))
-      (let [token (principal/mint-run-token! {:actor (or (:actor opts) :claude-code)
-                                              :room room-id :tools tool-names})]
+      (let [token (principal/mint-run-token!
+                   {:actor (or (:actor opts) :claude-code)
+                    :room room-id :tools tool-names
+                    ;; the tools the CLI calls over the relay are this
+                    ;; call's Run's work: they run under its model scope
+                    ;; (its payer and dispatch owner) and its spend binding,
+                    ;; so a tool that calls a model reserves from the Run's
+                    ;; wallet, which this call's reservation has emptied
+                    :run-scope (when resource/*model-scope*
+                                 {:model-scope resource/*model-scope*
+                                  :spend-wallet resource/*spend-wallet*})})]
         (if-let [config (agent-mcp-config room-id tool-names token)]
           {:mcp-config config
            :token token
@@ -658,7 +690,12 @@
       agent (into ["--allowedTools" (str/join " " (:allowed agent))])
       system (into ["--system-prompt" system])
       (:image-input? opts) (into ["--input-format" "stream-json"])
-      effort (into ["--effort" effort]))))
+      effort (into ["--effort" effort])
+      ;; a call that reserved its Run's whole grant (the agent mode): the
+      ;; reservation is the ceiling the CLI enforces on its own cost
+      (pos? (or (:budget-microdollars opts) 0))
+      (into ["--max-budget-usd" (.toPlainString (.setScale (/ (bigdec (:budget-microdollars opts)) 1000000M)
+                                                           6 java.math.RoundingMode/FLOOR))]))))
 
 ;; ============================================================================
 ;; Streaming Event Processing
@@ -693,8 +730,13 @@
   (let [pb (doto (ProcessBuilder. ^java.util.List (if *owned-session?* (cli-process/command cmd) cmd))
              (.redirectErrorStream false)
              (.directory (cli-work-dir)))]
-    (if *owned-session?*
-      (do (.clear (.environment pb)) (.putAll (.environment pb) ^java.util.Map (text-environment)))
+    ;; A list-priced CLI agent must not inherit API billing settings.
+    ;; Keep PATH for its executable and MCP relay (e.g. /usr/bin/env bb).
+    (if (or *owned-session?* (::bounded-agent? (call-settings)))
+      (let [env (cond-> (subscription-environment)
+                  (not *owned-session?*) (assoc "PATH" (or (System/getenv "PATH") "/usr/bin:/bin")))]
+        (.clear (.environment pb))
+        (.putAll (.environment pb) ^java.util.Map env))
       (when-let [env (:env (call-settings))]
         (.putAll (.environment pb) ^java.util.Map env)))
     (p/before-dispatch!)
@@ -747,7 +789,13 @@
         output (or (:output_tokens usage) 0)
         cache-read (or (:cache_read_input_tokens usage) 0)
         cache-creation (or (:cache_creation_input_tokens usage) 0)]
-    (when (seq usage)
+    ;; only fields this knows: a usage of nothing but unfamiliar fields is
+    ;; no usage (nil), and one without `input_tokens` or `output_tokens` is
+    ;; partial (it prices nothing under a grant: `dvergr.model.chat`)
+    (when (and (map? usage)
+               (let [counts (vals (select-keys usage [:input_tokens :output_tokens
+                                                      :cache_read_input_tokens :cache_creation_input_tokens]))]
+                 (and (seq counts) (every? nat-int? counts))))
       (cond-> {}
         (contains? usage :input_tokens) (assoc :input-tokens (+ input cache-read cache-creation)
                                                :raw-input-tokens input)
@@ -778,7 +826,7 @@
    into a work room calls the tools natively over MCP with a run token, which
    ends with the call, however it ends."
   [messages opts]
-  (binding [*call-settings* (or *call-settings* @settings)
+  (binding [*call-settings* (assoc (or *call-settings* @settings) ::bounded-agent? (some? (:budget-microdollars opts)))
             *owned-session?* (= :text (:execution-mode opts))
             *max-output-tokens* (when (= :text (:execution-mode opts)) (::max-output-tokens opts))]
     (when (and (:expected-provider-policy opts)
@@ -879,8 +927,11 @@
             stderr @stderr-future]
         (when @cancelled?
           (throw (CancellationException. "LLM call cancelled")))
-        ;; An error result carries an error message, never a model reply.
-        (when (:is_error result-event)
+        ;; An error result carries an error message, never a model reply. The
+        ;; CLI's own budget ceiling (`--max-budget-usd`) is not a failure of
+        ;; the call: it reports what the turns cost, which is settled, and
+        ;; says the budget stopped it (`:budget-stopped?`).
+        (when (and (:is_error result-event) (not= "error_max_budget_usd" (:subtype result-event)))
           (let [text (str (:result result-event))
                 data {:exit-code exit-code :subtype (:subtype result-event)
                       :result text :stderr stderr}]
@@ -898,14 +949,18 @@
                                                                       (set (keep :name tools)))
                                                     :tool-calls #(some->> % (coerce-arguments tools) not-empty))
                                             {:text raw-content :tool-calls nil})]
-            {:content text
-             :tool-calls tool-calls
-             :usage (parse-result-usage result-event)
-             :stop-reason (if (seq tool-calls) :tool-use :end-turn)
-             :model (when model-key (name model-key))
-             :served (into #{} (map name) (keys model-usage))
-             :id (:session_id result-event)
-             :cost-usd (:total_cost_usd result-event)})
+            (cond->
+             {:content text
+              :tool-calls tool-calls
+              :usage (parse-result-usage result-event)
+              :stop-reason (if (seq tool-calls) :tool-use :end-turn)}
+              (= "error_max_budget_usd" (:subtype result-event))
+              (assoc :content "" :tool-calls nil :stop-reason :budget :budget-stopped? true)
+              true (assoc
+                    :model (when model-key (name model-key))
+                    :served (into #{} (map name) (keys model-usage))
+                    :id (:session_id result-event)
+                    :cost-usd (:total_cost_usd result-event))))
           (throw (ex-info (str "claude CLI failed (exit " exit-code ")")
                           {:exit-code exit-code
                            :stderr stderr
@@ -984,25 +1039,29 @@
   p/BoundedDirectChat
 
   (dispatch-extent [_ messages opts]
-    ;; Only the explicit text mode is one model call of known input with an
-    ;; output limit the CLI enforces; its agent mode (MCP tools) takes up to
-    ;; `agent-max-turns` turns, and the implicit text mode runs the CLI in
-    ;; the host's environment, where nothing pins its output limit.
-    (when-not (= :text (:execution-mode opts))
-      (throw (ex-info "A governed Claude Code call needs explicit text mode (:execution-mode :text): the CLI's MCP agent mode takes many model turns and cannot be bounded per call"
-                      {:type ::unbounded-cli-call :execution-mode (:execution-mode opts)})))
-    (binding [*call-settings* (or *call-settings* @settings)]
-      (let [{:keys [images? prompt system]} (text-call-input messages opts nil)
-            limit (registry/max-output (:model opts))
-            requested (:max-tokens opts)
+    ;; The agent mode (MCP tools into the Run's work room) takes up to
+    ;; `agent-max-turns` turns: it has no bound of its own, so it reserves
+    ;; the whole grant of its Run and settles what the CLI reports at the
+    ;; end. Every other call under a model scope is one model call of known
+    ;; input, and runs in the explicit text mode, where the CLI enforces its
+    ;; output limit: also one whose caller named no mode (a judge, a tool's
+    ;; model call, a compaction), which would else reserve, and on a failure
+    ;; forfeit, a whole wallet for one answer.
+    (if (agent-call? opts)
+      {:whole-grant? true :opts opts}
+      (binding [*call-settings* (or *call-settings* @settings)]
+        (let [opts (assoc opts :execution-mode :text)
+              {:keys [images? prompt system]} (text-call-input messages opts nil)
+              limit (registry/max-output (:model opts))
+              requested (:max-tokens opts)
             ;; the CLI caps each request's max_tokens at
             ;; CLAUDE_CODE_MAX_OUTPUT_TOKENS, which a lower value lowers
-            max-output (if (and (pos-int? requested) (pos-int? limit) (< requested limit)) requested limit)]
-        {:body (if images? (image-input-message messages) {:prompt prompt :system system})
-         :body-bytes (+ (alength (.getBytes ^String (str prompt) "UTF-8"))
-                        (alength (.getBytes ^String (str system) "UTF-8")))
-         :max-output max-output
-         :opts (cond-> opts (pos-int? max-output) (assoc ::max-output-tokens max-output))})))
+              max-output (if (and (pos-int? requested) (pos-int? limit) (< requested limit)) requested limit)]
+          {:body (if images? (image-input-message messages) {:prompt prompt :system system})
+           :body-bytes (+ (alength (.getBytes ^String (str prompt) "UTF-8"))
+                          (alength (.getBytes ^String (str system) "UTF-8")))
+           :max-output max-output
+           :opts (cond-> opts (pos-int? max-output) (assoc ::max-output-tokens max-output))}))))
 
   p/ToolFormatter
 
