@@ -194,34 +194,49 @@
   (let [[room conn] (#'fixtures/resource-test-room :sci-child-experiment-test)
         resources {"microUSD" 100M "model-dispatch" 2M}
         scorer (evaluation/make-evaluator
-                {:id :sci/completion :version 1
+                {:id :sci/total :version 1
                  :observe (fn [{:keys [default]}] default)
-                 :verify (fn [_ _] {:checks {:completed? true} :reward 1.0})})
+                 :verify (fn [env evidence]
+                           (let [task (:environment/task env)
+                                 correct? (= (* (:units task) (:price task)) (:result evidence))]
+                             {:checks {:total? correct?} :reward (if correct? 1.0 0.0)}))})
         code (definition
                "(require '[dvergr.agent :as agent])
-                (defn main [task]
-                  (let [team (agent/make-agent (agent/roster) {:id :echo :tools #{} :sandbox #{} :program {:kind :echo}})
-                        env (agent/environment {:id :sci/env :task task :verifier {:id :sci/completion :version 1}
+                (defn main [seed]
+                  (let [task {:units (inc (:base seed)) :price 7}
+                        worker {:kind :sci :source (str \"(ns worker) (defn main [row] (* \"
+                                                       \"(\" (:quantity seed) \" row) (\" (:rate seed) \" row)))\")
+                                :entrypoint 'worker/main :args [] :timeout-ms 60000}
+                        team (-> (agent/roster)
+                                 (agent/make-agent {:id :echo :tools #{} :sandbox #{} :program {:kind :echo}})
+                                 (agent/make-agent {:id :worker :tools #{} :sandbox #{} :program worker}))
+                        env (agent/environment {:id :sci/env :task task :verifier {:id :sci/total :version 1}
                                                :world {:isolation :ctx :settlement :discard
                                                        :resources {\"microUSD\" 20M \"model-dispatch\" 1M}}})
                         exp (agent/experiment {:id :sci/experiment :dataset (agent/dataset {:id :sci/data :environments [env]})
-                                               :candidates [(agent/lookup team :echo)] :repetitions 1})
-                        result @(agent/run-experiment! team exp {:resources {\"microUSD\" 20M \"model-dispatch\" 1M}})]
-                    {:status (:status result) :entries (count (get-in result [:scorecard :scorecard/entries])) :job (:job result)}))")]
+                                               :candidates [(agent/lookup team :echo) (agent/lookup team :worker)] :repetitions 1})
+                        result @(agent/run-experiment! team exp {:resources {\"microUSD\" 40M \"model-dispatch\" 2M}})]
+                    {:status (:status result) :entries (count (get-in result [:scorecard :scorecard/entries]))
+                     :scores (into {} (map (juxt :candidate/id :reward-mean)
+                                            (get-in result [:scorecard :scorecard/summary])))
+                     :winner (:candidate/id (apply max-key :reward-mean (get-in result [:scorecard :scorecard/summary])))
+                     :job (:job result)}))")]
     (try
       (spindel/with-world (:ctx room)
         (registry/register! room)
         (resource/install-unit! room {:symbol "model-dispatch" :name "Dispatches" :precision 0})
         (ts/mint! room {:id (random-uuid) :resources resources})
         (let [h (program/hire-in! room room (team code) :coordinator
-                                  {:task :work :resources resources :settlement :discard}
+                                  {:task {:base 5 :quantity :units :rate :price} :resources resources :settlement :discard}
                                   {:delegation-policy policy
                                    :experiment-capabilities {:evaluators {(evaluation/evaluator-ref scorer) scorer}
                                                              :world-setups {}}})
               result @h]
           (is (= :completed (:run/status result)) (pr-str (select-keys result [:run/error])))
           (is (= :completed (get-in result [:run/value :status])))
-          (is (= 1 (get-in result [:run/value :entries])))
+          (is (= 2 (get-in result [:run/value :entries])))
+          (is (= {:echo 0.0 :worker 1.0} (get-in result [:run/value :scores])))
+          (is (= :worker (get-in result [:run/value :winner])))
           (is (= resources (resource/balance room)))
           (is (every? #(empty? (resource/run-wallet-balance room (:run/id %))) (run/runs room)))))
       (finally (#'fixtures/close-resource-test-room! room conn)))))

@@ -273,13 +273,23 @@
   (let [messages (compaction/get-active-messages chat-ctx)]
     {:messages messages :capacity (history-window window messages opts schemas)}))
 
+(defn request-estimate
+  "Estimate an active history before provider formatting, without opening a
+   chat or running a summary. Use the same tool and output accounting as a
+   turn. A fit does not authorize dispatch or guarantee provider admission."
+  [messages window opts]
+  (let [capacity (history-window window messages opts (definitions (:tools opts)))
+        size (compaction/total-context-tokens messages)]
+    {:estimated-input size :capacity capacity :fits? (<= size capacity)
+     :output-reserve (max 0 (or (get-in opts [:model-opts :max-tokens]) 0))}))
+
 (defn racing-capacity
   "A racing summary cannot make room for a candidate already in flight.
    Return the same history allowance used for synchronous compaction, or
    nil when the candidate must compact synchronously."
   [chat-ctx window opts]
-  (let [{:keys [messages capacity]} (turn-history chat-ctx window opts (definitions (:tools opts)))]
-    (when (<= (compaction/total-context-tokens messages) capacity) capacity)))
+  (let [{:keys [fits? capacity]} (request-estimate (compaction/get-active-messages chat-ctx) window opts)]
+    (when fits? capacity)))
 
 (defn- protected-overflow? [messages capacity]
   ;; Only construct compaction groups on the overflow path. Even removing

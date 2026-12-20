@@ -2,6 +2,7 @@
   (:require [clojure.test :refer [deftest is testing]]
             [datahike.api :as dh]
             [dvergr.agent.budget :as budget]
+            [dvergr.agent.harness :as harness]
             [dvergr.agent.program :as program]
             [dvergr.agent.roster :as roster]
             [dvergr.agent.run :as run]
@@ -688,6 +689,8 @@
               durable (program/observe room handle)
               fork (spindel/with-world (:ctx room)
                      (registry/lookup (:run/world durable)))]
+          (is (thrown? clojure.lang.ExceptionInfo
+                       (harness/abandon-automatic! room (:run/id durable))))
           (is (= :completed (:run/status result)))
           (is (= :review (:run/settlement-status result)))
           (is (= :review (:run/settlement-status durable)))
@@ -2073,8 +2076,9 @@
           (is (empty? (filter #(= (program/run-id handle)
                                   (get-in % [:metadata :run-id]))
                               (d/messages room {:limit 10}))))
-          (spindel/with-world (:ctx room)
-            (d/discard (registry/lookup (:run/world result))))))
+          (is (= :discarded (harness/abandon-automatic! room (:run/id result))))
+          (is (= :discarded (:run/settlement-status (program/observe room handle))))
+          (is (= :discarded (harness/abandon-automatic! room (:run/id result))))))
       (finally
         (d/close-room! room)))))
 

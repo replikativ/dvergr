@@ -596,10 +596,35 @@
           (str "\n\n" agent-prompt)))
    {:tools tool-map :isolation :sci :profile :workflow}))
 
+(defn- initial-messages [instructions task]
+  [{:role :system :content instructions}
+   {:role :user :content (result-content task)}])
+
+(defn- output-options [agent]
+  (when-let [limit (get-in agent [:agent/program :max-output-tokens])]
+    {:max-tokens limit}))
+
 (defn prompt-id
   "The content id of system prompt `instructions` (`:attempt/prompt-id`)."
   [instructions]
   (hasch/uuid [:dvergr/llm-system-prompt instructions]))
+
+(defn preview-llm
+  "Read-only first-turn estimate for a fresh LLM hire in the bound world.
+   Bind the workspace world if one exists, otherwise its parent. Reads skills
+   and the workspace guide. No hire, reservation, compaction or model call.
+   The prompt id identifies the assembled instructions, not the task."
+  [agent task]
+  (when-not (= :llm (get-in agent [:agent/program :kind]))
+    (throw (ex-info "Expected an LLM agent" {:type ::not-llm})))
+  (let [tool-map (tools/normalize-tools (or (:agent/tools agent) #{}))
+        instructions (llm-instructions agent tool-map)
+        messages (mapv (fn [{:keys [role content]}]
+                         {:message/role role :message/content content})
+                       (initial-messages instructions task))
+        window (chat-agent/turn-window (:model (resolve-model-spec agent)))]
+    (assoc (chat-agent/request-estimate messages window {:tools tool-map :model-opts (output-options agent)})
+           :tools (vec (sort (keys tool-map))) :prompt-id (prompt-id instructions))))
 
 (defn- model-inputs
   "What the Run's model is, resolved now: the alias resolved to its registry
@@ -1063,8 +1088,8 @@
                                      :budget-dollars budget-dollars}))))
     (if resumed
       (chat-context/replace-messages! chat-ctx resumed)
-      (do (chat-context/add-message! chat-ctx {:role :system :content instructions})
-          (chat-context/add-message! chat-ctx {:role :user :content (result-content task)})))
+      (doseq [message (initial-messages instructions task)]
+        (chat-context/add-message! chat-ctx message)))
     ;; Pin the exchange inputs once. The dispatch and cancellation checks
     ;; themselves run on every entry, even when the Run resumes.
     (let [mode (get-in agent [:agent/program :execution-mode])
@@ -1084,12 +1109,9 @@
               :summary-route compaction
               :run-id run-id :before-dispatch #(enter-provider! rc)
               ;; An external adapter enters the work room as this Run.
-              :model-opts (cond-> {:room-id (if (keyword? room-id) (subs (str room-id) 1) (str room-id))
-                                   :actor (:agent/id agent) :run-id run-id}
-                            ;; the program's own output limit of each model
-                            ;; call: what a funded call reserves for
-                            (get-in agent [:agent/program :max-output-tokens])
-                            (assoc :max-tokens (get-in agent [:agent/program :max-output-tokens]))
+              :model-opts (cond-> (merge {:room-id (if (keyword? room-id) (subs (str room-id) 1) (str room-id))
+                                          :actor (:agent/id agent) :run-id run-id}
+                                         (output-options agent))
                             mode (assoc :execution-mode mode
                                         :expected-provider-policy (:provider-policy inputs)))}})))
 

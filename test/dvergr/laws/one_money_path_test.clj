@@ -11,6 +11,7 @@
             [datahike.api :as dh]
             [dvergr.agent.environment :as environment]
             [dvergr.agent.evaluation :as evaluation]
+            [dvergr.agent.harness :as harness]
             [dvergr.agent.program :as program]
             [dvergr.agent.experiment :as experiment]
             [dvergr.agent.experiment.funding :as funding]
@@ -33,6 +34,7 @@
             [dvergr.resource.lifecycle :as lifecycle]
             [dvergr.resource.statement :as statement]
             [dvergr.room.registry :as rreg]
+            [dvergr.room.operation :as operation]
             [dvergr.room.store :as room-store]
             [dvergr.room.store.datahike :as datahike-store]
             [dvergr.runtime.ctx :as rctx]
@@ -867,13 +869,21 @@
                                        :program {:kind :llm :max-model-steps 2 :budget-dollars 1.0
                                                  :max-output-tokens 512 :auto-compact? false}})
             chain [(resource/funding-wallet room)]]
-        (doseq [setup [nil (constantly nil)]]
+        (doseq [setup [nil (operation/named ::setup (constantly nil))]]
           (let [before (usd room)
-                handle (program/hire-prepared-in! room room agents :candidate {:task "hi"}
+                op-id (random-uuid)
+                estimate (program/preview-llm (roster/agent agents :candidate) "hi")
+                handle (program/hire-prepared-in! room room agents :candidate {:task "hi" :op-id op-id}
                                                   setup nil {:allocation (assoc governed :draw-from chain)})
                 result @handle
                 id (:run/id result)
                 s (statement/statement room id)]
+            (is (= 512 (:output-reserve estimate)))
+            (is (:fits? estimate))
+            (is (= (:prompt-id estimate) (get-in result [:run/metrics :prompt-id])))
+            (is (not= op-id id))
+            (is (= [id :completed true call-cost]
+                   ((juxt :run :execution-status :settled? :charged) (harness/receipt room op-id))))
             (is (= :completed (:run/status result)) (pr-str (select-keys result [:run/status :run/error :run/reason])))
             (is (some? (lifecycle/wallet-seal room (resource/run-wallet-id id))))
             (is (= 0M (:granted s)))

@@ -655,6 +655,28 @@ The existing room-wide surface remains compatible:
 It is now a projection over active Runs; room-wide cancel delegates to targeted
 cancellation for every Run in that Room.
 
+## Host preview and settlement
+
+Before hiring, bind the workspace world (or the seeded parent for a new
+workspace) and call `program/preview-llm` with the roster agent and task.
+It assembles the initial messages, skills, workspace guide and tool set.
+The result includes `:fits?`, `:capacity`, `:estimated-input`, `:output-reserve`,
+`:tools` and `:prompt-id`. The ID covers the instructions only. The estimate
+uses the turn's history accounting before provider formatting. It reserves
+nothing, runs no compaction and cannot predict later tool results. Dispatch
+still checks the formatted request and available funds.
+
+For an idempotent hire, read `dvergr.agent.harness/receipt` with the room
+and operation ID. It reports the original Run's execution and settlement
+separately. `:settled?` indicates a sealed wallet. Inspect `:charged` and
+`:accounting` for grants, draws, returns and uncertain spend. A successor
+named by `:resumed-as` has its own wallet. In-flight receipts can be partial.
+
+Use `program/cancel!` for live work. After join, a host can call
+`harness/abandon-automatic!` with the room and Run ID to release an automatic
+hire held after waiting for funds or a failed merge. Discard is repeatable.
+Explicit review and deferred publication remain under their own policies.
+
 ## UI projection
 
 Simmis and other clients can build active/recent Run cards directly:
