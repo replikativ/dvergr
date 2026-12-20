@@ -14,8 +14,17 @@
    - Each store decides an admission once, also under direct contention and
      for a write whose acknowledgement was lost (its admission token), and
      an acknowledged admission survives the process's crash.
+   - A duplicate through a second store over the same connection joins the
+     first caller (one writer per home: what no caller of this process runs
+     and started nothing is orphaned).
    - A repeat answers with the Run its resume chain ends in, as `op_status`
-     reads it; `op_status` shows an operation only to who may read its job.
+     reads it; `op_status` shows an operation only to who may read it, as
+     its record says from admission on (its job's owner and room; a host
+     operation: who administers the home).
+   - What the host gives a hire, and a caller's functions (a job's
+     callbacks, a preflight's stratum function), are part of the
+     arguments: functions by a stable name, an unnamed one is refused.
+   - An MCP start without an op-id answers with a warning; with one, none.
 
    The entry points: the `catalog_benchmark` op (a job), `program/hire!` (a
    Run), `jobs/start!` and `runner/run!` (an experiment in a home), with fake
@@ -33,6 +42,7 @@
             [dvergr.chat.agent :as chat-agent]
             [dvergr.discourse :as d]
             [dvergr.jobs :as jobs]
+            [dvergr.mcp.server :as mcp-server]
             [dvergr.model.chat :as model-chat]
             [dvergr.model.providers :as providers]
             [dvergr.ops :as ops]
@@ -257,6 +267,50 @@
           (is (= 1 (count (run/runs room {:limit 100}))))))
       (finally (d/close-room! room)))))
 
+(defn- prepare-a [_room] nil)
+(defn- prepare-b [_room] nil)
+
+(deftest what-the-host-gives-a-hire-is-part-of-its-arguments
+  (let [room (d/make-room {:id :op-ids-hire-host :ctx (rctx/world) :store (memory/make)})
+        team (roster/make-agent (roster/make-roster {:id :op-team})
+                                {:id :worker :program {:kind :scripted :delay-ms 50 :reply :done}})
+        policy {:tools #{} :sandboxes #{#{}} :providers #{} :max-attempts 2}
+        op-id (random-uuid)
+        hire #(spindel/with-world (:ctx room)
+                (program/hire-in! room room team :worker {:task "work" :op-id op-id} %))
+        args-of (fn [prepare protocol host-options]
+                  (operation/args-hash (program/hire-operation-args room room team :worker {:task "work"}
+                                                                    prepare protocol host-options)))
+        refusal (fn [f] (try (f) nil (catch clojure.lang.ExceptionInfo e (ex-data e))))]
+    (try
+      (testing "another delegation policy under the id is another call"
+        (let [first-hire (hire {:delegation-policy policy})]
+          (is (not (map? first-hire)) "the first call hires")
+          (is (= (program/run-id first-hire) (:run/id (hire {:delegation-policy policy}))) "a repeat is answered")
+          (is (= ::operation/op-conflict (:type (refusal #(hire {:delegation-policy (assoc policy :max-attempts 3)})))))
+          (is (= 1 (count (run/runs room {:limit 100}))))))
+      (testing "each host option counts: capabilities by reference, operations, checkpoints, a resume, the speaker"
+        (let [base (args-of nil nil {})]
+          (doseq [host-options [{:experiment-capabilities {:evaluators {{:verifier/id :a} (fn [& _])}}}
+                                {:operations #{:room/messages}}
+                                {:checkpoints {:sid-a (random-uuid)}}
+                                {:resume {:from (random-uuid) :step 1}}
+                                {:speaker-source "(fn [_] :reviewed)"}]]
+            (is (not= base (args-of nil nil host-options)) (pr-str (keys host-options))))
+          (is (not= (args-of nil nil {:experiment-capabilities {:evaluators {{:verifier/id :a} (fn [& _])}}})
+                    (args-of nil nil {:experiment-capabilities {:evaluators {{:verifier/id :b} (fn [& _])}}})))
+          (is (= base (args-of nil nil {:id (random-uuid) :deadline-nanos (System/nanoTime)}))
+              "the Run's id and deadline belong to the call")))
+      (testing "a protocol counts by its ref, a world preparer by its name; unnamed ones are refused"
+        (is (not= (args-of nil {:ref {:protocol/id :p-a} :run identity} {})
+                  (args-of nil {:ref {:protocol/id :p-b} :run identity} {})))
+        (is (not= (args-of #'prepare-a nil {}) (args-of #'prepare-b nil {})))
+        (is (= [::operation/unidentified-fn :protocol]
+               ((juxt :type :argument) (refusal #(args-of nil {:run identity} {})))))
+        (is (= [::operation/unidentified-fn :prepare-world!]
+               ((juxt :type :argument) (refusal #(args-of (fn [_] nil) nil {}))))))
+      (finally (d/close-room! room)))))
+
 ;; ---------------------------------------------------------------------------
 ;; runner/run!: an experiment in a home
 
@@ -279,6 +333,9 @@
        :tool-calls [{:id (str "w" (random-uuid)) :name "write_file"
                      :input {:path "/out/competitors.md" :content "Wato\n"}}]}
       {:content "Done." :tool-calls nil :usage {:input-tokens 900 :output-tokens 5} :stop-reason :end-turn})))
+
+(defn- stratum-by-model [cell] (:model cell))
+(defn- stratum-by-case [cell] (:case cell))
 
 (deftest a-named-experiment-runs-once
   (with-home
@@ -318,7 +375,18 @@
               (is (not= (operation/args-hash (runner/operation-args opts))
                         (operation/args-hash (runner/operation-args
                                               (assoc-in opts [:capabilities :evaluator :ref] {:verifier/id :other}))))
-                  "capabilities count by their references"))))))))
+                  "capabilities count by their references"))
+            (testing "a preflight's stratum function counts by its name; an unnamed one is refused"
+              (let [with-stratum #(operation/args-hash
+                                   (runner/operation-args (assoc opts :preflight {:budget {:dollars 1.0} :stratum-fn %})))]
+                (is (not= (with-stratum #'stratum-by-model) (with-stratum #'stratum-by-case)))
+                (is (= (with-stratum #'stratum-by-model)
+                       (with-stratum (operation/named `stratum-by-model stratum-by-model))))
+                (let [e (try (runner/run! (assoc opts :op-id (random-uuid)
+                                                 :preflight {:budget {:dollars 1.0} :stratum-fn (fn [_] :any)}))
+                             nil (catch clojure.lang.ExceptionInfo e e))]
+                  (is (= [::operation/unidentified-fn :stratum-fn] ((juxt :type :argument) (ex-data e))) (pr-str e)))
+                (is (= 1 (count (attempts room))) "nothing started")))))))))
 
 ;; ---------------------------------------------------------------------------
 ;; An id names one operation of its room
@@ -350,7 +418,7 @@
       (finally (run! d/close-room! rooms)))))
 
 ;; ---------------------------------------------------------------------------
-;; A store decides an admission once
+;; One writer per home: a duplicate through another store over the connection
 
 (defn- datahike-conn []
   (let [cfg {:store {:backend :memory :id (random-uuid)} :keep-history? false :schema-flexibility :write}]
@@ -362,6 +430,49 @@
    :operation/args-hash (operation/args-hash {:a 1}) :operation/status :admitted
    ;; one instant for every caller: equal records but for their tokens
    :operation/admitted-at #inst "2026-12-19T00:00:00.000-00:00"})
+
+(deftest a-duplicate-through-a-second-store-over-the-connection-joins
+  ;; Two stores over one Datahike connection, as two rooms' views of one
+  ;; control store may be: the second caller is not answered (nor taken for
+  ;; orphaned) while the first runs, and gets the first caller's answer.
+  (let [conn (datahike-conn)
+        room (d/make-room {:id :op-ids-wrapper :ctx (rctx/world) :store (datahike-store/make conn)})
+        ;; a store that resolves to one over the connection when first used,
+        ;; as a fork's store does: equal to the first in nothing but that
+        other (assoc room :store (datahike-store/lazy #(datahike-store/make conn) nil))
+        op {:id (random-uuid) :kind :test/run-less :args {:a 1}}
+        started (promise)
+        release (promise)
+        starts (atom 0)
+        start! (fn [_] (swap! starts inc) (deliver started true) @release :the-value)]
+    (try
+      (is (not= (:store room) (:store other)))
+      (let [first-call (future (operation/admit! room op start! :share? true :settle (fn [v] {:value v})))]
+        (is (deref started wait-ms false))
+        (is (= :running (:status (operation/status other (:id op))))
+            "while the first caller runs it, the operation runs, also read through the second store")
+        (let [second-call (future (try (operation/admit! other op start! :share? true :settle (fn [v] {:value v}))
+                                       (catch Throwable t t)))]
+          (is (= ::waiting (deref second-call 300 ::waiting)) "the duplicate waits for the first caller")
+          (deliver release true)
+          (is (= :the-value (deref first-call wait-ms ::timeout)))
+          (is (= :the-value (deref second-call wait-ms ::timeout)) "and is answered with its value")
+          (is (= 1 @starts) "started once")
+          (is (= [:completed {:value :the-value}]
+                 ((juxt :status :result) (operation/status other (:id op)))))))
+      (testing "what no caller of this process runs and started nothing was left by a stopped process"
+        (let [left (assoc (admission (random-uuid)) :operation/kind :test/op)]
+          (store/-admit-operation! (:store other) (:id room) left)
+          (is (= [:failed :orphaned] ((juxt :status :reason) (operation/status room (:operation/id left)))))
+          (is (= ::operation/op-failed
+                 (:type (ex-data (try (operation/admit! room {:id (:operation/id left) :kind :test/op :args {:a 1}}
+                                                        (fn [_] (swap! starts inc)))
+                                      nil (catch clojure.lang.ExceptionInfo e e))))))
+          (is (= 1 @starts) "never started under its id")))
+      (finally (d/close-room! room) (dh/release conn)))))
+
+;; ---------------------------------------------------------------------------
+;; A store decides an admission once
 
 (deftest each-store-decides-an-admission-once
   ;; Directly on the stores, without the process's table of admissions.
@@ -478,25 +589,94 @@
           (is (= ::operation/op-conflict (:type (ex-data e))) (pr-str e))))
       (finally (d/close-room! room)))))
 
-(deftest op-status-shows-an-operation-only-to-who-may-read-its-job
+(defn- finish-a [_] nil)
+(defn- finish-b [_] nil)
+
+(deftest a-jobs-callbacks-count-by-their-names
+  (let [room (d/make-room {:id :op-ids-callbacks :ctx (rctx/world) :store (memory/make)})
+        opts {:kind :experiment :op-args {:work "callbacks"}}
+        args-of #(operation/args-hash (jobs/operation-args room opts %))]
+    (try
+      (is (not= (args-of [:finish #'finish-a]) (args-of [:finish #'finish-b])))
+      (is (not= (args-of [:reason-of #'finish-a]) (args-of [:finish #'finish-a])))
+      (is (not= (args-of [:reason-of (operation/named :reason/a finish-a)])
+                (args-of [:reason-of (operation/named :reason/b finish-a)])))
+      (doseq [k [:finish :reason-of :before-finish :settled]]
+        (let [e (try (jobs/start! room (assoc opts :op-id (random-uuid))
+                                  (fn [_] (throw (ex-info "must not start" {})))
+                                  k (fn [& _] nil))
+                     nil (catch clojure.lang.ExceptionInfo e e))]
+          (is (= [::operation/unidentified-fn k] ((juxt :type :argument) (ex-data e))) (pr-str e))))
+      (is (empty? (run/runs room {:limit 10})) "nothing started")
+      (finally (d/close-room! room)))))
+
+(defn- authorizing
+  "A daemon whose authorizer is `authorize` (`(fn [principal request])`)."
+  [room authorize]
+  {:execution-ctx (:ctx room) :config {:auth {:authorize authorize}}})
+
+(deftest op-status-shows-an-operation-only-to-who-may-read-it
   (let [room (d/make-room {:id :op-ids-authz :ctx (rctx/world) :store (memory/make)})
         alice {:principal/id "party/alice" :principal/kind :human :principal/scopes #{:dvergr/admin}}
-        dmn (fn [authorize] {:execution-ctx (:ctx room) :config {:auth {:authorize authorize}}})
-        job (random-uuid)
-        op-id (random-uuid)
-        at (java.util.Date.)]
+        at (java.util.Date.)
+        admit! (fn [record] (store/-admit-operation! (:store room) (:id room) record) (:operation/id record))
+        bobs-job (random-uuid)
+        alices-job (random-uuid)
+        ;; bob's job runs; alice's never started (its process stopped first)
+        bobs (admit! (assoc (admission (random-uuid)) :operation/kind :catalog/benchmark :operation/run bobs-job
+                            :operation/authz (operation/job-authz bobs-job (:id room) :party/bob)))
+        alices (admit! (assoc (admission (random-uuid)) :operation/kind :catalog/benchmark :operation/run alices-job
+                              :operation/authz (operation/job-authz alices-job (:id room) :party/alice)))
+        ;; a host operation without a Run (an experiment run in the home)
+        hosts (admit! (assoc (admission (random-uuid)) :operation/kind :experiment/run
+                             :operation/authz operation/host-authz))
+        read-op (fn [authorize id]
+                  (try (ops/invoke (authorizing room authorize) alice :op/status {:room "op-ids-authz" :op-id (str id)})
+                       (catch clojure.lang.ExceptionInfo e [(ops/error-status e) (ex-message e)])))
+        everything (constantly true)
+        rooms-only (fn [_ {:keys [resource]}] (= :room (first resource)))
+        own-jobs (fn [_ {:keys [resource resolved]}]
+                   (or (= :room (first resource))
+                       (and (= :job (first resource)) (= :party/alice (:owner resolved))
+                            (= "op-ids-authz" (:room resolved)))))
+        reads-all (fn [_ {:keys [action]}] (= :read action))]
     (try
       (store/-store-run! (:store room) (:id room)
-                         {:run/id job :run/kind :experiment :run/room (:id room) :run/actor :party/bob
+                         {:run/id bobs-job :run/kind :experiment :run/room (:id room) :run/actor :party/bob
                           :run/trigger (random-uuid) :run/status :running :run/created-at at
                           :run/started-at at :run/updated-at at})
-      (store/-admit-operation! (:store room) (:id room)
-                               (assoc (admission op-id) :operation/kind :catalog/benchmark :operation/run job))
-      (let [args {:room "op-ids-authz" :op-id (str op-id)}
-            rooms-only (fn [_ {:keys [resource]}] (= :room (first resource)))]
-        (is (= (str job) (:job (ops/invoke (dmn (constantly true)) alice :op/status args))))
-        (let [e (try (ops/invoke (dmn rooms-only) alice :op/status args) nil
-                     (catch clojure.lang.ExceptionInfo e e))]
-          (is (= 404 (ops/error-status e)) "may read the room, not the job: no such operation")
-          (is (= (str "No operation " op-id " in this room") (ex-message e)))))
+      (testing "an operation that started a job is read as its job"
+        (is (= (str bobs-job) (:job (read-op everything bobs))))
+        (is (= [404 (str "No operation " bobs " in this room")] (read-op rooms-only bobs))
+            "may read the room, not the job: no such operation")
+        (is (= 404 (first (read-op own-jobs bobs))) "bob's job is not alice's"))
+      (testing "by the owner and room its record names from admission, also when its job never started"
+        (is (nil? (store/-load-run (:store room) (:id room) alices-job)))
+        (is (= {:status "failed" :reason "orphaned" :job (str alices-job)}
+               (select-keys (read-op own-jobs alices) [:status :reason :job])))
+        (is (= 404 (first (read-op rooms-only alices)))))
+      (testing "a host operation without a Run: who administers the home"
+        (is (= 404 (first (read-op reads-all hosts))) "reading everything is not administering")
+        (is (= "failed" (:status (read-op everything hosts))))
+        (is (= 404 (first (read-op own-jobs hosts)))))
       (finally (d/close-room! room)))))
+
+;; ---------------------------------------------------------------------------
+;; Over MCP, a start without an op-id is answered with a warning
+
+(deftest an-mcp-start-without-an-op-id-is-warned
+  (let [started (atom [])
+        call (fn [tool arguments]
+               (with-redefs-fn {#'dvergr.mcp.server/current-daemon (constantly {})
+                                #'ops/invoke (fn [_ _ op args] (swap! started conj op) {:id "job-1" :op-id (:op-id args)})}
+                 #(-> ((get @mcp-server/tool-handlers tool) {:principal principal/local-principal} arguments)
+                      :structuredContent)))]
+    (doseq [tool ["catalog_benchmark" "catalog_start"]]
+      (testing tool
+        (is (= [ops/unnamed-start-warning] (get (call tool {"workflow" "wiki/v1"}) "warnings")))
+        (is (not (contains? (call tool {"workflow" "wiki/v1" "op-id" (str (random-uuid))}) "warnings")))))
+    (testing "an op that starts nothing is not warned"
+      (is (not (contains? (call "job_status" {"job" (str (random-uuid))}) "warnings"))))
+    (is (= ["catalog/benchmark" "catalog/benchmark" "catalog/start" "catalog/start" "job/status"]
+           (map #(subs (str %) 1) @started))
+        "each call ran once; the warning is added to its answer")))

@@ -359,9 +359,12 @@
 (defn operation-args
   "What identifies a `start!` under an operation id: the job's descriptor
    (its room, kind, owner, parent, native observation, whether it names the
-   world its task runs in, and which host callbacks it has) and `:op-args`,
-   the caller's description of the work, which a function cannot carry. The
-   caller's data adds to the descriptor and never replaces it."
+   world its task runs in, and its host callbacks, `:finish`, `:reason-of`,
+   `:before-finish` and `:settled`, each by its stable name,
+   `dvergr.room.operation/identify`: an unnamed one is refused) and
+   `:op-args`, the caller's description of the work, which a function
+   cannot carry. The caller's data adds to the descriptor and never
+   replaces it."
   [room opts options]
   {:job {:room (:id room)
          :kind (:kind opts)
@@ -369,7 +372,9 @@
          :parent (:parent opts)
          :observation (:observation opts)
          :world? (contains? opts :ctx)
-         :options (into (sorted-set) (keys (apply hash-map options)))}
+         :options (into (sorted-map)
+                        (map (fn [[k f]] [k (operation/identify k f)]))
+                        (apply hash-map options))}
    :work (:op-args opts)})
 
 (defn start!
@@ -380,7 +385,8 @@
    With `:op-id` (an operation id, `dvergr.room.operation`) the job is
    started once per id in `room`'s control room. `:op-args` (required with
    it) describes the work as data; with the job's descriptor it is the
-   operation's arguments (`operation-args`). A repeat with the same
+   operation's arguments (`operation-args`), its callbacks named (a var, or
+   `dvergr.room.operation/named`). A repeat with the same
    arguments returns the job the first call started (with `:op-id` and
    `:repeated? true`; a resumed job's last Run), never a second one; other
    arguments under the id are refused (`:dvergr.room.operation/op-conflict`)."
@@ -392,9 +398,11 @@
         (throw (ex-info "A job started under an operation id describes its work as :op-args"
                         {:type ::op-args-required :op-id op-id})))
       (operation/admit!
-       room {:id op-id :kind (keyword "job" (name (:kind opts)))
-             :args (operation-args room opts options)
-             :run? true}
+       room (let [run (random-uuid)]
+              {:id op-id :kind (keyword "job" (name (:kind opts)))
+               :args (operation-args room opts options)
+               :run? true :run run
+               :authz (operation/job-authz run (:id (evidence/control-room room)) (or (:actor opts) :dvergr))})
        (fn [{:operation/keys [id run]}]
          (assoc (start-admitted! room (assoc (dissoc opts :op-id :op-args) :id run) work options)
                 :op-id id))

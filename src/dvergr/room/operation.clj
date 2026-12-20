@@ -32,11 +32,20 @@
    `:orphaned`.
 
    Operations of one room are admitted by the process that writes its store
-   (one writer per room store); within the process, concurrent duplicates
-   are ordered by a table of the operations it is admitting, keyed as the
-   store keys them (control store, room, id). Local callers
-   may omit the id: the operation then runs without a record, as an
-   operation no one else can name."
+   (a home has one writer, its lock): an admitted operation runs in that
+   process or nowhere. Within the process, its callers are ordered by a
+   table of the operations it is admitting, keyed by what keeps the records
+   (`dvergr.room.store/-operation-scope`: the connection, also across two
+   stores over it), the room and the id; a record that is admitted, has
+   neither a Run nor an outcome and is not in the table was left by a
+   process that stopped: `:orphaned`.
+
+   Each record carries who may read it (`:operation/authz`, the
+   authorization request `op_status` decides), written at admission. A
+   caller's function that changes what the operation does is part of its
+   arguments by a stable name (`fn-identity`); an unnamed one is refused.
+   Local callers may omit the id: the operation then runs without a
+   record, as an operation no one else can name."
   (:require [dvergr.agent.run :as run]
             [dvergr.room.evidence :as evidence]
             [dvergr.room.registry :as rreg]
@@ -70,10 +79,50 @@
 (defonce ^:private running (atom #{}))
 
 (defn- table-key
-  "An operation's key in this process: its control store, room and id, as
-   the store keys its record."
+  "An operation's key in this process: what keeps its record (the store's
+   connection or state, the same for two stores over it), its room and id."
   [st room-id id]
-  [st room-id id])
+  [(store/-operation-scope st) room-id id])
+
+(defn fn-identity
+  "The stable name of a caller's function `f` that is part of an
+   operation's arguments: a var's symbol (`#'my.ns/f`), or the portable data
+   `f` carries as `:op/ref` metadata (`named`); nil for an unnamed function."
+  [f]
+  (cond
+    (var? f) (symbol f)
+    (some? (:op/ref (meta f))) (:op/ref (meta f))
+    :else nil))
+
+(defn named
+  "`f` named `ref` (portable data) for an operation's arguments
+   (`fn-identity`)."
+  [ref f]
+  (with-meta f {:op/ref ref}))
+
+(defn identify
+  "`(fn-identity f)` for argument `label` of a named call, nil for nil;
+   refuses an unnamed function (`::unidentified-fn`): two different
+   functions must not read as the same arguments."
+  [label f]
+  (when (some? f)
+    (or (fn-identity f)
+        (throw (ex-info (str "A call with an operation id names its function " label
+                             ": pass a var (#'ns/f) or (dvergr.room.operation/named ref f)")
+                        {:type ::unidentified-fn :argument label})))))
+
+(defn- room-str [id] (cond (keyword? id) (name id) (some? id) (str id) :else nil))
+
+(defn job-authz
+  "Who may read the record of an operation that starts Run `run` (owned by
+   `owner`, recorded in room `room-id`): who may read that job."
+  [run room-id owner]
+  {:action :read :resource [:job (str run)] :resolved {:room (room-str room-id) :owner owner}})
+
+(def host-authz
+  "Who may read the record of a host operation without a Run (an experiment
+   run in a home): who may administer the home."
+  {:action :admin :resource [:global]})
 
 (defn- operation-store [control]
   (let [st (evidence/store control)]
@@ -109,6 +158,7 @@
                         :kind (:operation/kind record)
                         :room (:operation/room record)
                         :admitted-at (:operation/admitted-at record)}
+                 (:operation/authz record) (assoc :authz (:operation/authz record))
                  (:operation/run record) (assoc :run (:operation/run record))
                  (:operation/run-room record) (assoc :run-room (:operation/run-room record))
                  (and r (not= (:run/id r) (:operation/run record))) (assoc :resumed-as (:run/id r)))]
@@ -138,7 +188,7 @@
 
 (defn status
   "Operation `id` of `room` (recorded in its control room) as plain data:
-   `{:id :kind :room :status :admitted-at}` with `:run` (the Run or job it
+   `{:id :kind :room :status :admitted-at :authz}` with `:run` (the Run or job it
    started), `:resumed-as` (the Run its resume chain ends in), `:settled-at`,
    `:reason`, `:error` and `:result` where they apply; `:status` is
    `:running`, `:completed`, `:failed` or `:cancelled`. nil for an unknown
@@ -209,12 +259,16 @@
    instead. A repeat of an operation that failed or was cancelled without a
    Run to show throws `::op-failed`.
 
+   `:authz` is who may read the record (`op_status`): an authorization
+   request `{:action :resource :resolved}`, default `job-authz` of its Run
+   (owner `:dvergr`), or `host-authz` without one.
+
    Options: `:observe` (default identity), `:share?`, `:settle` (a fn of
    `start!`'s value → the result recorded: for an operation without a Run,
    whose record says how it ended). Without an id, `start!` runs with a
    fresh one and nothing is recorded. Host only: a duplicate waits."
-  [room {:keys [id kind args run? run run-room]} start! & {:keys [observe share? settle]
-                                                           :or {observe identity}}]
+  [room {:keys [id kind args run? run run-room authz]} start! & {:keys [observe share? settle]
+                                                                 :or {observe identity}}]
   (host/refuse-in-body! "operation/admit!" {:op-id id})
   (if (nil? id)
     (start! (cond-> {:operation/id (random-uuid) :operation/kind kind}
@@ -252,6 +306,11 @@
                                 :operation/admitted-at (java.util.Date.)}
                          run? (assoc :operation/run (or run (random-uuid)))
                          (and run? run-room) (assoc :operation/run-room run-room))
+                record (assoc record :operation/authz
+                              (or authz
+                                  (if-let [r (:operation/run record)]
+                                    (job-authz r (or run-room room-id) :dvergr)
+                                    host-authz)))
                 {:keys [admitted existing]} (store/-admit-operation! st room-id record)]
             (if existing
               (do (check-same! id existing kind hash room-id)

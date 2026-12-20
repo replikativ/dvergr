@@ -128,10 +128,10 @@
       (fn [context arguments]
         (if-let [dmn (current-daemon)]
           (try
-            (surface/data-result (ops/invoke dmn (context-principal context) op
-                                             (cond->> (keywordize arguments)
-                                               (:room (some-> context :selection deref))
-                                               (surface/pinned-args @(:selection context)))))
+            (let [args (cond->> (keywordize arguments)
+                         (:room (some-> context :selection deref))
+                         (surface/pinned-args @(:selection context)))]
+              (surface/data-result (ops/warn-unnamed-start op args (ops/invoke dmn (context-principal context) op args))))
             (catch Throwable e
               (surface/error-result (str "Error: " (.getMessage e)))))
           (surface/error-result no-daemon)))})))

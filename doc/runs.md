@@ -167,10 +167,26 @@ no one else can name, and nothing is recorded for it.
   names one operation of its room; in another room it is another one.
 - **Arguments.** What identifies the call: a job's descriptor (room, kind,
   owner, parent, observation, callbacks) and its `:op-args`; a hire's agent,
-  AgentDef, task and options; an experiment run's ExperimentDef inputs, its
-  capabilities by reference and the settings that change how it runs (the
-  Claude Code CLI, its environment, by hash, and context note, the
-  preflight's budget, retries); an op's arguments and principal.
+  AgentDef, task and options and what the host gives it (experiment
+  capabilities by reference, delegation policy, operations, checkpoints or
+  bases, a resume, the reviewed speaker source, the protocol by its ref);
+  an experiment run's ExperimentDef inputs, its capabilities by reference
+  and the settings that change how it runs (the Claude Code CLI, its
+  environment, by hash, and context note, the preflight's budget and
+  stratum function, retries); an op's arguments and principal. A function
+  among them (a job's `:finish`, `:reason-of`, `:before-finish` or
+  `:settled`, a preflight's stratum function, a world preparer) counts by
+  a stable name: a var (`#'my.ns/f`) or `(dvergr.room.operation/named ref
+  f)`; an unnamed one is refused (`:dvergr.room.operation/unidentified-fn`),
+  since two functions must not read as the same call.
+- **One writer.** A home has one writer (its lock), so an admitted
+  operation runs in that process or nowhere. In the process, callers of
+  one operation are ordered by what keeps its record (the store's
+  connection: two store values over one connection, such as one that
+  resolves lazily and one that does not, order them as one). A record that is admitted,
+  has neither a Run nor an outcome, and that no caller of this process
+  runs, was left by a process that stopped: it reads `:failed`, reason
+  `:orphaned`.
 - **Repeat.** The same id with the same kind and arguments joins: while the
   first call is starting it, the repeat waits for it; then, and after the
   operation ended, it is answered from the record and never starts anything
@@ -187,6 +203,11 @@ no one else can name, and nothing is recorded for it.
   its id. An operation without a Run (`runner/run!`) records its outcome
   when it ends. `dvergr.room.operation/status` and the `op_status` op read
   it.
+- **Who reads it.** Each record keeps, from its admission, who may read it
+  (`:operation/authz`): an operation that starts a Run, who may read that
+  job (its owner and room, also before or without the job); a host
+  operation without a Run (`runner/run!`), who may administer the home.
+  `op_status` decides on that record.
 
 ## How a turn ends
 

@@ -335,11 +335,16 @@
    each operation a caller named by id, keyed by its room and id (an id
    names one operation of its room): `{:operation/id :operation/room
    :operation/admission :operation/kind :operation/args-hash
-   :operation/status :operation/admitted-at}` with the optional
-   `:operation/run`, `:operation/run-room`, `:operation/result`,
+   :operation/status :operation/admitted-at :operation/authz}` with the
+   optional `:operation/run`, `:operation/run-room`, `:operation/result`,
    `:operation/error` and `:operation/settled-at`. Admission and settlement
    are each decided by one write against the store's current value; a record
    is never removed."
+  (-operation-scope [this]
+    "What this store's records are kept in (its connection, its state):
+     identical for every store over the same records, so that a process
+     orders its callers of one operation also across two stores over one
+     connection.")
   (-admit-operation! [this room-id record]
     "Record `record` (status `:admitted`, `:operation/room` `room-id`)
      unless room `room-id` has a record with its id: `{:admitted stored}`

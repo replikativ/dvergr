@@ -373,7 +373,12 @@ around 40, and every definition costs context in every session.
   before its job started), and its `job`. `room` is the `room` the call named; a call without
   one (its job runs in a new room) is kept in the home's own room: leave `room` out of
   `op_status` too. An `op-id` names one operation of that room; a failed operation is not run
-  again under its id: retry with a new one.
+  again under its id: retry with a new one. `op_status` shows an operation only to who may read
+  its job (its owner and room, as recorded when it was admitted, also when the job never
+  started); to anyone else it answers 404, as for an unknown id. Without an `op-id` the call
+  works as before, but its answer carries `warnings: ["no op-id: a retry after a lost answer may
+  start this work again; …"]`: a client that retries should send one. (Local callers, in
+  process, are not warned.)
 - **A room's reads are live.** Every read op is also a resource (`room://{room}/messages`,
   `experiment://{room}/progress`, …). Subscribing to one about a room sends
   `notifications/resources/updated` after every durable change of that room (a message, a Run,

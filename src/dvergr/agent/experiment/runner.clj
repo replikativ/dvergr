@@ -719,13 +719,16 @@
    allowance, the preflight's budget, the Claude Code CLI, its environment
    (hashed: the values never enter a record) and context note, the usage
    waits. Display-only options (`:title`) and callbacks (`:on-room`) are
-   not part of it; a preflight's stratum function counts by presence."
+   not part of it; a preflight's stratum function counts by its stable name
+   (a var, or `dvergr.room.operation/named`), and an unnamed one is
+   refused (`:dvergr.room.operation/unidentified-fn`)."
   [{:keys [capabilities preflight claude-env] :as opts}]
   (cond-> (select-keys opts [:benchmark :experiment-id :environments :team :dataset :metadata :models
                              :repetitions :parallelism :fault-retries :allowance :claude-cli
                              :host-context-note :usage-pause-threshold :usage-retries])
     capabilities (assoc :capabilities (capability-refs capabilities))
-    preflight (assoc :preflight {:budget (:budget preflight) :stratum-fn? (some? (:stratum-fn preflight))})
+    preflight (assoc :preflight {:budget (:budget preflight)
+                                 :stratum-fn (operation/identify :stratum-fn (:stratum-fn preflight))})
     claude-env (assoc :claude-env (hasch/uuid (into (sorted-map) claude-env)))))
 
 (defn- operation-result

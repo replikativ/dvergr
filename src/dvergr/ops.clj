@@ -868,7 +868,12 @@
     (try
       (operation/admit!
        room {:id (operation/op-id id) :kind op :run? true :run run-id :run-room run-room
-             :args {:args args :principal (some-> *principal* :principal/id pr-str)}}
+             :args {:args args :principal (some-> *principal* :principal/id pr-str)}
+             ;; who may read the record: who may read its job, owned as
+             ;; `job-opts` owns it
+             :authz (operation/job-authz run-id (or run-room (:id room))
+                                         (let [p *principal*]
+                                           (if (and p (not (principal/local? p))) (principal/actor p) :dvergr)))}
        (fn [record]
          (binding [*operation* (assoc record :fixture-slug fixture-slug)]
            (assoc (impl daemon args) :op-id (str (:operation/id record)))))
@@ -883,6 +888,26 @@
         (if-let [status (operation-error-status (:type (ex-data e)))]
           (throw (ex-info (ex-message e) (assoc (ex-data e) ::status status) e))
           (throw e))))))
+
+(defn- readable-operation
+  "Operation view `v` when the calling principal may read it, as its record
+   says at admission (`:authz`, `dvergr.room.operation`): an operation that
+   started a job is read as the job is, by its recorded owner and room, also
+   before or without the job; a host operation without one by who may
+   administer the home. nil otherwise, and for a record that says nothing."
+  [daemon v]
+  (let [p *principal*
+        {:keys [resolved] :as authz} (:authz v)]
+    (cond
+      (or (nil? p) (principal/local? p)) v
+      (nil? authz) nil
+      :else
+      (let [room (when-let [x (:room resolved)]
+                   (some-> (try (resolve-room daemon x) (catch Exception _ nil)) :id id->str))]
+        (when (:allow? (principal/decide daemon p
+                                         (cond-> (assoc authz :op :op/status)
+                                           room (assoc-in [:resolved :room] room))))
+          v)))))
 
 (defn- workflow-result
   "A workflow's rows as the data every binding shows: the attempts with their
@@ -1302,18 +1327,12 @@
                 (throw (ex-info (str "No job " job) {:type ::no-job}))))}
 
    :op/status
-   {:authz {:filter (fn [visible? {:keys [job] :as result}]
-                      ;; the operation's job is read as the job is: a principal
-                      ;; that may not read it learns nothing of the operation
-                      (if (or (nil? job) (visible? [:job job]))
-                        result
-                        (op-error! (str "No operation " (:id result) " in this room") ::no-operation 404
-                                   {:op-id (:id result)})))}
-    :doc (str "An operation you started with an `op-id` (catalog_benchmark, catalog_start): its "
+   {:doc (str "An operation you started with an `op-id` (catalog_benchmark, catalog_start): its "
               "status (running, completed, failed or cancelled; failed with reason orphaned when "
               "the process stopped before it ended) and the job it started. Ask after a call whose "
               "answer you did not get, before calling again. `room` is the room the call named; "
-              "without one, the home's room that keeps the operations creating their room.")
+              "without one, the home's room that keeps the operations creating their room. Shown "
+              "only to who may read its job.")
     :kind :read
     :schema [:map [:room {:optional true} Room]
              [:op-id [:string {:description "the operation id the call carried"}]]]
@@ -1324,11 +1343,12 @@
                   id (try (operation/op-id op-id)
                           (catch clojure.lang.ExceptionInfo e
                             (op-error! (ex-message e) ::operation/invalid-op-id 400 {:op-id op-id})))]
-              (if-let [{:keys [run run-room resumed-as] :as v} (operation/status r id)]
+              (if-let [{:keys [run run-room resumed-as] :as v} (some->> (operation/status r id)
+                                                                        (readable-operation daemon))]
                 (cond-> (-> v
                             (assoc :id (str id) :kind (subs (str (:kind v)) 1) :status (name (:status v))
                                    :room (id->str (:room v)))
-                            (dissoc :run :run-room :resumed-as))
+                            (dissoc :run :run-room :resumed-as :authz))
                   run (assoc :job (str run))
                   run-room (assoc :job-room (id->str run-room))
                   resumed-as (assoc :resumed-as (str resumed-as))
@@ -2254,6 +2274,21 @@
                                       (= :room/merge op) (= :merge action))
                                  (assoc :via-room (get-in request [:resolved :room])))
                      :args args})))))))
+
+(def unnamed-start-warning
+  "What an MCP start without an `op-id` answers with (`warn-unnamed-start`)."
+  (str "no op-id: a retry after a lost answer may start this work again; pass an op-id "
+       "(a UUID you choose) to make a retry safe"))
+
+(defn warn-unnamed-start
+  "`result` of op `op` called over MCP with `args`: an op that starts work
+   and takes an `op-id` (its spec has `:operation`) called without one
+   answers with `unnamed-start-warning` in `:warnings`. Local calls do not
+   come here: they stay silent."
+  [op args result]
+  (if (and (map? result) (:operation (get (operations) op)) (nil? (:op-id args)))
+    (update result :warnings (fnil conj []) unnamed-start-warning)
+    result))
 
 (defn visible?
   "Whether `principal` may read `resource` (a listing's row) for `op`. A

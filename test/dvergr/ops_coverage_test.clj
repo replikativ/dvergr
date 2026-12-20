@@ -50,7 +50,8 @@
    ;; operation ids: admitted and settled by the ops that start work
    :-admit-operation!     {:written-by #{:catalog/benchmark :catalog/start}}
    :-load-operation       {:read-by #{:op/status}}
-   :-settle-operation!    :runtime})
+   :-settle-operation!    :runtime
+   :-operation-scope      :runtime})
 
 (def ^:private protocols
   [store/PRoomStore store/PResourceStore store/PResourceReadView store/PAttentionStore

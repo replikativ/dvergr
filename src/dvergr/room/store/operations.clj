@@ -29,6 +29,8 @@
    {:db/ident :operation/run-room :db/valueType :db.type/string :db/cardinality :db.cardinality/one
     :db/doc "The control room that records that Run when it is not the operation's room (pr-str of its id)"}
    {:db/ident :operation/status :db/valueType :db.type/keyword :db/cardinality :db.cardinality/one}
+   {:db/ident :operation/authz :db/valueType :db.type/string :db/cardinality :db.cardinality/one
+    :db/doc "EDN of who may read the record: the authorization request recorded at admission"}
    {:db/ident :operation/result :db/valueType :db.type/string :db/cardinality :db.cardinality/one
     :db/doc "EDN of the outcome a Run-less operation recorded at its settlement"}
    {:db/ident :operation/error :db/valueType :db.type/string :db/cardinality :db.cardinality/one}
@@ -54,13 +56,15 @@
     (cond-> (dissoc e :db/id)
       (:operation/room e) (update :operation/room read-id)
       (:operation/run-room e) (update :operation/run-room read-id)
-      (:operation/result e) (update :operation/result edn/read-string))))
+      (:operation/result e) (update :operation/result edn/read-string)
+      (:operation/authz e) (update :operation/authz edn/read-string))))
 
 (defn- record->entity [record]
   (cond-> (assoc record :operation/key (record-key (:operation/room record) (:operation/id record)))
     (contains? record :operation/room) (update :operation/room pr-str)
     (contains? record :operation/run-room) (update :operation/run-room pr-str)
-    (contains? record :operation/result) (update :operation/result pr-str)))
+    (contains? record :operation/result) (update :operation/result pr-str)
+    (contains? record :operation/authz) (update :operation/authz pr-str)))
 
 (defn load-record [db room-id op-id]
   (when-let [e (d/q '[:find ?e . :in $ ?k :where [?e :operation/key ?k]] db (record-key room-id op-id))]

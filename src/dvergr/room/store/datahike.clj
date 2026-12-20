@@ -2244,6 +2244,7 @@
 
 (extend-type DatahikeStore
   store/POperationStore
+  (-operation-scope [{:keys [conn]}] conn)
   (-admit-operation! [{:keys [conn]} room-id record]
     (operations/admit! conn (assoc record :operation/room room-id)))
   (-load-operation [{:keys [conn]} room-id op-id] (operations/load-record @conn room-id op-id))

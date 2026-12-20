@@ -457,6 +457,7 @@
 
 (extend-type MemoryStore
   store/POperationStore
+  (-operation-scope [{:keys [state]}] state)
   (-admit-operation! [{:keys [state]} room-id record]
     (when-not (uuid? (:operation/admission record))
       (throw (ex-info "An operation admission carries its unique token"

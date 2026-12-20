@@ -2135,6 +2135,39 @@
               (workspace/finished! active {:run/status :failed})
               (throw t))))))))
 
+(defn ^:no-doc hire-operation-args
+  "What identifies a hire under an operation id (`hire-prepared-in!`): the
+   agent, its AgentDef, the task and options, the room and world parent,
+   and what the host gives the Run, as portable descriptors: its
+   experiment capabilities by reference (and which kinds it offers), its
+   delegation policy (`dvergr.agent.authority/inputs`), its operations,
+   checkpoints or bases, a resume, the reviewed speaker source (by its
+   `speaker-id`), the protocol by its `:ref` and a world preparer by its
+   stable name (`dvergr.room.operation/identify`). A protocol without a ref
+   or an unnamed preparer is refused. The Run's id and deadline are not
+   part of it: they belong to the call, not to what it does."
+  [room world-parent roster agent-ref opts prepare-world! protocol host-options]
+  (let [caps (:experiment-capabilities host-options)
+        host (cond-> (with-experiment-inputs {} host-options)
+               (contains? host-options :experiment-capabilities)
+               (assoc :experiment-capability-kinds (into (sorted-set) (keys caps)))
+               (contains? host-options :operations) (assoc :operations (:operations host-options))
+               (contains? host-options :checkpoints) (assoc :checkpoints (:checkpoints host-options))
+               (contains? host-options :bases) (assoc :bases (:bases host-options))
+               (contains? host-options :resume) (assoc :resume (:resume host-options))
+               (:speaker-source host-options) (assoc :speaker (speaker-id (:speaker-source host-options))))]
+    (when-not (roster/data-value? host)
+      (throw (ex-info "A hire with an operation id takes host options that are portable data or named by reference"
+                      {:type ::non-portable-hire-options})))
+    {:agent agent-ref :agent-def (roster/agent roster agent-ref) :opts opts
+     :room (:id room) :world-parent (:id world-parent)
+     :protocol (when protocol
+                 (or (:ref protocol)
+                     (throw (ex-info "A hire with an operation id names its protocol by :ref"
+                                     {:type ::operation/unidentified-fn :argument :protocol}))))
+     :prepare-world (operation/identify :prepare-world! prepare-world!)
+     :host host}))
+
 (defn ^:no-doc hire-prepared-in!
   "HOST preparation boundary: acquire parent custody before creating a world.
    The Run is admitted in `room`, recorded in the control room of `room`
@@ -2148,8 +2181,9 @@
 
    With `:op-id` in `opts` (an operation id, `dvergr.room.operation`) the
    Run is hired once per id in `room`'s control room: the first call
-   returns its RunHandle; a repeat with the same agent, AgentDef, task and
-   options returns the operation's record (`dvergr.room.operation/status`,
+   returns its RunHandle; a repeat with the same arguments
+   (`hire-operation-args`: agent, AgentDef, task, options and host options)
+   returns the operation's record (`dvergr.room.operation/status`,
    with `:run/id`, the Run to `observe`), never a second Run; other
    arguments under the id are refused (`::operation/op-conflict`)."
   [room world-parent roster agent-ref opts prepare-world! & [protocol host-options]]
@@ -2157,8 +2191,8 @@
     (let [opts (dissoc opts :op-id)]
       (operation/admit!
        room {:id op-id :kind :run/hire :run? true :run (:id host-options)
-             :args {:agent agent-ref :agent-def (roster/agent roster agent-ref) :opts opts
-                    :room (:id room) :world-parent (:id world-parent)}}
+             :args (hire-operation-args room world-parent roster agent-ref opts prepare-world!
+                                        protocol host-options)}
        (fn [{:operation/keys [run]}]
          (hire-admitted-in! room world-parent roster agent-ref opts prepare-world! protocol
                             (assoc host-options :id run)))
