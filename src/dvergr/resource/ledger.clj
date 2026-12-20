@@ -22,6 +22,12 @@
    {:db/ident :dvergr.dispatch/payer :db/valueType :db.type/uuid
     :db/cardinality :db.cardinality/one :db/index true}
    {:db/ident :dvergr.dispatch/note :db/valueType :db.type/string
+    :db/cardinality :db.cardinality/one}
+   ;; a top-up (`top-up!`): who paid money into the ledger and why, on the
+   ;; mint itself
+   {:db/ident :dvergr.top-up/who :db/valueType :db.type/string
+    :db/cardinality :db.cardinality/one}
+   {:db/ident :dvergr.top-up/why :db/valueType :db.type/string
     :db/cardinality :db.cardinality/one}])
 
 (defn dispatch-notes
@@ -241,6 +247,71 @@
           (assoc (kontor/receipt conn id) :status :committed)
           (catch Throwable error
             (if (kontor/receipt conn id) (replay) (throw error))))))))
+
+;; ---------------------------------------------------------------------------
+;; Top-ups: the mints that say who paid in and why
+
+(defn- top-up-of
+  "The who and why recorded with transfer `id` in `db`, or nil when it is not
+   a top-up."
+  [db id]
+  (when-let [[who why] (d/q '[:find [?who ?why] :in $ ?id
+                              :where [?t :kontor.resource-transfer/id ?id]
+                              [?t :dvergr.top-up/who ?who] [?t :dvergr.top-up/why ?why]]
+                            db id)]
+    {:who who :why why}))
+
+(defn top-up!
+  "Commit `spec` (`:id :destination :resources :who :why`) as a `:mint` that
+   names who paid it in and why, in one transaction through the Kontor gate:
+   no top-up is on the ledger without them. A replay of the same top-up (id,
+   amount, who and why) returns `:status :duplicate`; an id committed as
+   anything else is an idempotency conflict."
+  [conn {:keys [id who why] :as spec}]
+  (let [transfer (-> (dissoc spec :who :why) (assoc :kind :mint :source kontor/source-account))
+        replay (fn []
+                 (when-not (= {:who who :why why} (top-up-of @conn id))
+                   (throw (ex-info "A top-up's id names a transfer that is not this top-up"
+                                   {:type ::kontor/idempotency-conflict :id id})))
+                 (kontor/transfer! conn transfer))]
+    (if (kontor/receipt conn id)
+      (replay)
+      (let [now (java.util.Date.)]
+        (try
+          (gate/transact-with-validation
+           conn (conj (kontor/transfer-tx-data (assoc transfer :tx-tempid "top-up" :effective-date now :posted-at now))
+                      {:db/id "top-up" :dvergr.top-up/who who :dvergr.top-up/why why}))
+          (assoc (kontor/receipt conn id) :status :committed)
+          (catch Throwable error
+            (if (kontor/receipt conn id) (replay) (throw error))))))))
+
+(defn top-ups
+  "The top-ups on ledger `db`, oldest first: `{:id :who :why :at :account
+   (the wallet paid into) :resources {unit amount}}`."
+  [db]
+  (->> (d/q '[:find ?id ?who ?why ?at ?account ?symbol ?amount
+              :where
+              [?t :dvergr.top-up/who ?who]
+              [?t :dvergr.top-up/why ?why]
+              [?t :kontor.resource-transfer/id ?id]
+              [?t :kontor.transaction/state :posted]
+              [?t :kontor.transaction/effective-date ?at]
+              [?t :kontor.resource-transfer/destination ?d]
+              [?d :kontor.resource-account/id ?account]
+              [?p :kontor.posting/transaction ?t]
+              [?p :kontor.posting/account ?d]
+              [?p :kontor.posting/commodity ?c]
+              [?c :kontor.commodity/symbol ?symbol]
+              [?p :kontor.posting/amount ?amount]]
+            db)
+       (reduce (fn [out [id who why at account symbol amount]]
+                 (-> out
+                     (update id #(or % {:id id :who who :why why :at at :account account :resources {}}))
+                     (update-in [id :resources symbol] (fnil + 0M) amount)))
+               {})
+       vals
+       (sort-by (juxt :at :id))
+       vec))
 
 (defn- add-vector [a b]
   (into {} (remove (comp zero? val)) (merge-with + a b)))

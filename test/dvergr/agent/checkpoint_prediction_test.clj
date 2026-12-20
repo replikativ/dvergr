@@ -1,5 +1,5 @@
 (ns dvergr.agent.checkpoint-prediction-test
-  (:require [dvergr.agent.experiment.funding :as funding]
+  (:require [dvergr.test-support :as ts]
             [clojure.string :as str]
             [clojure.test :refer [deftest is]]
             [datahike.api :as db]
@@ -44,7 +44,7 @@
               (let [ok? (= "answer" (:result evidence))]
                 {:checks {:answer? ok?} :reward (if ok? 1.0 0.0)}))}))
 
-(defn- fixture-experiment [capability]
+(defn- fixture-experiment [room capability]
   (let [team (roster/make-agent
               (roster/make-roster)
               {:id :candidate :tools #{:clojure_eval} :sandbox #{}
@@ -61,7 +61,7 @@
     {:team team :definition definition
      :options {:world-setups {(evaluation/world-setup-ref capability) capability}
                ;; the LLM candidate runs on a grant
-               :funding (funding/plan team definition {})
+               :funding (ts/funded-plan room team definition)
                :resume? true :complete-only? true}}))
 
 (deftest explicit-host-workspace-override-refuses-before-checkpoint-allocation
@@ -69,7 +69,7 @@
    (fn [room conn]
      (commit-files! conn "C1")
      (let [preparations (atom 0) capability (setup (checkpoint conn) preparations)
-           {:keys [team definition options]} (fixture-experiment capability)
+           {:keys [team definition options]} (fixture-experiment room capability)
            branches (db/branches conn)]
        (binding [workspace/*workspace-dir* "/not-the-selected-checkpoint"]
          (let [error (try (experiment/run room team definition {(evaluation/evaluator-ref scorer) scorer} options)
@@ -85,7 +85,7 @@
      (commit-files! conn "Checkpoint guide marker")
      (let [preparations (atom 0)
            capability (setup (checkpoint conn) preparations)
-           {:keys [team definition options]} (fixture-experiment capability)
+           {:keys [team definition options]} (fixture-experiment room capability)
            prompts (atom [])
            execute! #(spindel/value
                       (experiment/run room team definition

@@ -4,8 +4,7 @@
    model-step bound and the interpreter version that names it, and how an
    Attempt stopped by a limit is scored and certified (doc/room-workflows.md,
    doc/evaluation-model.md)."
-  (:require [dvergr.agent.experiment.funding :as funding]
-            [dvergr.test-support :as ts]
+  (:require [dvergr.test-support :as ts]
             [dvergr.agent.experiment.runner :as runner]
             [dvergr.agent.environment :as environment]
             [dvergr.agent.evaluation :as evaluation]
@@ -100,17 +99,23 @@
 
 (defn- run-experiment!
   "The runner's result for bundle `fs` in the home `dir`, its candidates
-   played by `model`, planned with `plan-opts` (`room-wf/experiment-plan`)."
-  [fs model plan-opts dir]
+   played by `model`, planned with `plan-opts` (`room-wf/experiment-plan`).
+   `funding`: `run!`'s funding options (default: paid into the experiment's
+   room by the test's operator, and named as its source)."
+  [fs model plan-opts dir & [funding]]
   (let [prev (paths/home)]
     (try
       (with-redefs [providers/ensure-initialized! (constantly nil)
                     chat-agent/messages->api-format (fn [messages _ _] messages)
                     model-chat/chat model]
-        (runner/run! (assoc (room-wf/experiment-plan (room-wf/bundle "competitors" fs)
-                                                     (merge {:models ["claude-haiku-4-5"] :timeout-ms 60000}
-                                                            plan-opts))
-                            :dir dir :repetitions 1 :parallelism 1 :experiment-id :run-limits)))
+        (runner/run! (merge (assoc (room-wf/experiment-plan (room-wf/bundle "competitors" fs)
+                                                            (merge {:models ["claude-haiku-4-5"] :timeout-ms 60000}
+                                                                   plan-opts))
+                                   :dir dir :repetitions 1 :parallelism 1 :experiment-id :run-limits)
+                            ;; D8: paid into the experiment's room by the
+                            ;; test's operator, and named as its source
+                            (or funding
+                                {:source :development :amount-dollars 1000.0 :top-up (:top-up (ts/funds))}))))
       (finally
         (paths/set-home! prev)
         (sdb/reset-conn!)))))
@@ -124,6 +129,50 @@
   "4000 input and 50 output tokens a call: $0.00425 at Haiku's price, so a $0.01 budget
    is spent after three calls."
   {:input-tokens 4000 :output-tokens 50})
+
+;; ---------------------------------------------------------------------------
+;; D8: run! takes its money from a source its caller names
+
+(deftest run-names-its-funding-source-and-leaves-unfunded-cells-for-a-top-up
+  (let [dir (home-dir)
+        model #(writer-model {:finish-after 1})
+        run (fn [funding] (run-experiment! files (model) {} dir funding))
+        ;; as `run-experiment!`: the process gets its home back
+        at-home (fn [f] (let [prev (paths/home)]
+                          (try (f) (finally (paths/set-home! prev) (sdb/reset-conn!)))))]
+    (testing "without a source and an amount nothing starts"
+      (is (= :dvergr.agent.experiment.funding/no-source
+             (try (run {:fault-retries 0}) nil (catch clojure.lang.ExceptionInfo e (:type (ex-data e)))))))
+    (testing "an empty development account funds nothing: the cell is unfunded and no Scorecard is persisted"
+      (let [r (run {:source :development :amount-dollars 50.0})]
+        (is (= 1 (get-in r [:unfunded :cells])))
+        (is (zero? (get-in r [:unfunded :available-dollars])))
+        (is (pos? (get-in r [:unfunded :short-dollars])))
+        (is (empty? (:receipts r)) "nothing ran on credit")
+        (is (nil? (get-in r [:scorecard :scorecard/content-id])))
+        (is (= "development" (get-in r [:funding :source])))
+        (is (= 50.0 (get-in r [:funding :amount-left-dollars])) "nothing was taken of the amount")))
+    (testing "after a top-up of the experiment's room the same call runs the cell"
+      (let [top (at-home #(runner/top-up! dir {:dollars 50.0 :who "operator" :why "the competitors pilot"}))
+            r (run {:source :development :amount-dollars 50.0})
+            left (get-in r [:funding :amount-left-dollars])]
+        (is (= 50.0 (get-in top [:development :dollars])))
+        (is (nil? (:unfunded r)))
+        (is (= 1 (count (:receipts r))))
+        (is (uuid? (get-in r [:scorecard :scorecard/content-id])))
+        (is (< 49.0 left 50.0) "the call took what its cell spent of the amount")))
+    (testing "run!'s :top-up pays in before the first cell, once per id"
+      (let [id (random-uuid)
+            top-up {:id id :dollars 5.0 :who "operator" :why "again"}
+            _ (run {:source :development :amount-dollars 50.0 :top-up top-up})
+            again (run {:source :development :amount-dollars 50.0 :top-up top-up})
+            {:keys [development]} (at-home
+                                   #(runner/with-home dir
+                                      (fn [daemon]
+                                        (ops/invoke daemon dvergr.principal/local-principal
+                                                    :room/wallet {:room (:room again)}))))]
+        (is (= [50.0 5.0] (mapv :dollars (:top-ups development))) "the same top-up twice paid in once")
+        (is (= ["the competitors pilot" "again"] (mapv :why (:top-ups development))))))))
 
 ;; ---------------------------------------------------------------------------
 ;; The default step bound and the interpreter version
@@ -374,7 +423,7 @@
                    (spindel/with-world (:ctx room)
                      @(experiment/run room team exp {(evaluation/evaluator-ref evaluator) evaluator}
                                       {:protocols {(evaluation/protocol-ref p) p} :resume? true
-                                       :funding (funding/plan team exp {})})))]
+                                       :funding (ts/funded-plan room team exp)})))]
     (try
       (let [v12 (with-redefs [program/interpreter-version 12] (run-exp))
             v14 (run-exp)
@@ -408,7 +457,7 @@
       (spindel/with-world (:ctx room)
         @(experiment/run room team exp {(evaluation/evaluator-ref protocol-evaluator) protocol-evaluator}
                          {:protocols {(evaluation/protocol-ref p) p} :resume? true
-                          :funding (funding/plan team exp {})})))))
+                          :funding (ts/funded-plan room team exp)})))))
 
 (deftest a-protocol-s-candidate-stops-at-its-step-bound
   (let [seen (atom nil)
@@ -490,6 +539,9 @@
                   chat-agent/messages->api-format (fn [messages _ _] messages)
                   model-chat/chat model]
       (spindel/value (runner/run-in room {:capabilities (:capabilities plan) :team (:team plan)
+                                          ;; D8: its total paid into the room by the test's
+                                          ;; operator, and named as its source
+                                          :funding (ts/funded-plan room (:team plan) exp)
                                           :experiment exp})))))
 
 (defn- as-249f41fe

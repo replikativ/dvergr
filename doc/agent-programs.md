@@ -457,20 +457,23 @@ a direct model call and the summarizer itself have separate admission needs.
 When the Room has a Datahike resource store, `hire!` may atomically split a
 positive resource vector from the current Run (or the Room root at top level):
 
-First, a trusted host provisions the Room root with an idempotent receipt ID;
-this API is deliberately absent from SCI:
+First, a trusted host pays money into the Room's development account (its root
+wallet) as a top-up that names who paid it in and why, with an idempotent
+receipt ID; this API is deliberately absent from SCI, and it is the one way
+money enters a Room's ledger:
 
 ```clojure
 (require '[dvergr.resource :as resource])
 
-(resource/mint! room
-                {:id #uuid "3f1e13e2-f5ca-4f88-a847-f45978599d40"
-                 :resources {"microUSD" 1000000}})
+(resource/pay-in! room
+                  {:id #uuid "3f1e13e2-f5ca-4f88-a847-f45978599d40"
+                   :microdollars 1000000
+                   :who "operator" :why "a pilot"})
 ```
 
-The stable `:id` is part of the effect protocol: retrying the same provisioning
-request cannot mint twice. An operator may instead install and fund other
-coordinates through the same trusted host boundary.
+The stable `:id` is part of the effect protocol: retrying the same top-up
+cannot pay in twice. An operator may instead install and provision other
+coordinates through the same trusted host boundary (`resource/mint!`).
 
 The room-bound SCI program can then inspect and split only its available
 authority:

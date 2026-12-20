@@ -94,7 +94,10 @@
                     chat-agent/messages->api-format (fn [messages _ _] messages)
                     model-chat/chat (scripted-model calls answer)]
         (room-wf/experiment! (room-wf/bundle "competitors" files)
-                             {:home dir :models ["claude-haiku-4-5"] :repetitions 2 :timeout-ms 60000}))
+                             ;; D8: the experiment's money is paid into its room by the
+                             ;; test's operator and named as its source
+                             (merge (test-support/funds)
+                                    {:home dir :models ["claude-haiku-4-5"] :repetitions 2 :timeout-ms 60000})))
       (finally
         (paths/set-home! prev)
         (sdb/reset-conn!)))))
@@ -270,8 +273,8 @@
                           chat-agent/messages->api-format (fn [messages _ _] messages)
                           model-chat/chat (fetching-model calls)]
               (let [{:keys [scorecard failed-cells]}
-                    (room-wf/experiment! frozen {:home (str (System/getProperty "java.io.tmpdir") "/dvergr-frozen-" (random-uuid))
-                                                 :models ["claude-haiku-4-5"] :timeout-ms 60000})]
+                    (room-wf/experiment! frozen (merge (test-support/funds) {:home (str (System/getProperty "java.io.tmpdir") "/dvergr-frozen-" (random-uuid))
+                                                                             :models ["claude-haiku-4-5"] :timeout-ms 60000}))]
                 (is (zero? failed-cells) (pr-str (:incomplete scorecard)))
                 (is (= 1.0 (:reward-mean (first (:scorecard/summary scorecard)))))))
             (finally (paths/set-home! prev) (sdb/reset-conn!))))))))

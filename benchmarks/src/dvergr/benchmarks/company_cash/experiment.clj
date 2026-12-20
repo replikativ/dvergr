@@ -97,6 +97,8 @@
     (when-not (:ok? calibration)
       (throw (ex-info "Company-cash checker calibration failed" {:problems (:problems calibration)})))
     (runner/run!
-     (merge (select-keys opts [:dir :daemon :repetitions :parallelism :experiment-id
-                               :fault-retries :preflight :allowance :claude-cli :claude-env])
-            (experiment-plan bundle opts)))))
+     (merge
+      ;; where the cells' money comes from, and how much of it
+      (select-keys opts runner/funding-option-keys) (select-keys opts [:dir :daemon :repetitions :parallelism :experiment-id
+                                                                       :fault-retries :preflight :allowance :claude-cli :claude-env])
+      (experiment-plan bundle opts)))))

@@ -175,6 +175,19 @@ before it starts, and a call the wallet does not cover does not start (the cell'
 verdict). A cell's grant is the budget its candidate names, else sized to its work (its bound on
 model calls times one worst-case call, at least $2); subscription models count at list price.
 
+- **Where the money comes from.** dvergr creates no money. An experiment whose cells are granted
+  some names its source and an amount: `run!`'s `:source` and `:amount-dollars`,
+  `catalog_benchmark`'s `source` and `amount-dollars`, `room-run --source development
+  --amount-dollars USD`. The source is an account of the ledger of the experiment's room:
+  `:development` (its development account) or a pool's id. Money enters a room only by a top-up
+  that names who paid it in and why: the `wallet_topup` op (host-wide admin rights; also as
+  `catalog_benchmark`'s `top-up`, paid into the room that keeps the experiment), `run!`'s
+  `:top-up {:dollars :who :why}` (paid in before the first cell), `room-run --top-up-dollars USD
+  --who NAME --why TEXT`, or `runner/top-up!` on a home whose experiment room exists. `room_wallet` shows the account
+  and its top-ups. Without a source and an amount nothing starts. The amount is the call's
+  ceiling: cells it, or what the source holds, does not cover do not run, the result carries
+  `:unfunded {:cells :short-dollars :available-dollars}`, and running again after a top-up (or
+  with a larger amount) runs them.
 - **Before it starts** the runner computes what the experiment may cost at most: `run!` logs it
   (`:experiment/funding`), calls `:on-funding` with it and returns it as `:funding`;
   `catalog_benchmark` returns it as the job's `funding`; `room-run` prints `Funding: at most
@@ -189,7 +202,10 @@ model calls times one worst-case call, at least $2); subscription models count a
   experiment's wallet, the judge's calls and every cell.
 - **The report's cost** is each Attempt's `:spend`, which for a granted cell is what the ledger
   charged it (settled answers and forfeited reservations).
-- What an experiment does not spend returns to the Room's root wallet when its job ends.
+- What an experiment does not spend returns to its source when its job ends.
+- `run!` keeps each ExperimentDef in a room of its own, so a new ExperimentDef (a changed
+  provider prompt, a grader version) has a development account of its own, empty until it is
+  topped up; what an earlier room holds stays there.
 
 ## Candidates
 

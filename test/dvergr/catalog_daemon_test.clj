@@ -5,6 +5,7 @@
    rooms matter here: a memory room has no workspace, and a fork's uncommitted
    files were silently lost on merge."
   (:require [dvergr.agent.experiment.funding :as funding]
+            [dvergr.test-support :as ts]
             [clojure.java.io :as io]
             [clojure.java.shell :as sh]
             [clojure.string :as str]
@@ -70,7 +71,10 @@
 (defn- run-job
   ([args] (run-job args dvergr.principal/local-principal))
   ([args principal]
-   (let [started (ops/invoke *daemon* principal :catalog/start args)]
+   (let [started (ops/invoke *daemon* principal :catalog/start
+                             ;; D8: the job's money is paid into its room by the
+                             ;; test's operator and named as its source
+                             (merge (ts/funds) args))]
      (loop [n 0]
        (let [st (ops/invoke *daemon* dvergr.principal/local-principal :job/status {:job (:id started) :wait-ms 20000})]
          (if (or (not= "running" (:status st)) (< 6 n))
@@ -164,7 +168,7 @@
                   chat-agent/messages->api-format (fn [messages _ _] messages)
                   model-chat/chat (wiki-writer calls)]
       (let [started (ops/invoke *daemon* dvergr.principal/local-principal :catalog/benchmark
-                                {:workflow "wiki/v1" :models ["claude-haiku-4-5"] :repetitions 2})
+                                (merge (ts/funds) {:workflow "wiki/v1" :models ["claude-haiku-4-5"] :repetitions 2}))
             done (loop [n 0]
                    (let [st (ops/invoke *daemon* dvergr.principal/local-principal :job/status {:job (:id started) :wait-ms 20000})]
                      (if (or (not= "running" (:status st)) (< 8 n)) st (recur (inc n)))))
@@ -176,13 +180,78 @@
         (is (pos? (:microdollars cand)))
         (is (empty? (:running progress)) "nothing left running")))))
 
+;; D8: dvergr creates no money. A benchmark names its funding source and an
+;; amount; money enters a room by a top-up that names who and why.
+(deftest a-benchmark-names-its-funding-source-or-does-not-start
+  (let [calls (atom 0)
+        local dvergr.principal/local-principal
+        rooms #(set (map :id (ops/invoke *daemon* local :room/list {})))
+        refusal (fn [args]
+                  (try (ops/invoke *daemon* local :catalog/benchmark
+                                   (merge {:workflow "wiki/v1" :models ["claude-haiku-4-5"]} args))
+                       nil
+                       (catch clojure.lang.ExceptionInfo e (:type (ex-data e)))))
+        await-job (fn [started]
+                    (loop [n 0]
+                      (let [st (ops/invoke *daemon* local :job/status {:job (:id started) :wait-ms 20000})]
+                        (if (or (not= "running" (:status st)) (< 8 n)) st (recur (inc n))))))]
+    (ops/invoke *daemon* local :room/create {:slug "paid-benchmarks"})
+    (with-redefs [providers/ensure-initialized! (constantly nil)
+                  chat-agent/messages->api-format (fn [messages _ _] messages)
+                  model-chat/chat (wiki-writer calls)]
+      (testing "without a source and an amount nothing starts: no job, no fixture room, no model call"
+        (let [before (rooms)]
+          (is (= ::ops/no-source (refusal {})))
+          (is (= ::ops/no-source (refusal {:source "development"})))
+          (is (= ::ops/no-source (refusal {:amount-dollars 50.0})))
+          (is (= ::ops/no-source (refusal {:room "paid-benchmarks"})))
+          (is (= ::ops/no-source (refusal {:source "development" :amount-dollars 50.0}))
+              "a new fixture room's ledger holds nothing: the call names `room` or pays into it")
+          (is (= ::ops/invalid-source (refusal {:room "paid-benchmarks" :source "elsewhere" :amount-dollars 50.0})))
+          (is (= before (rooms)))
+          (is (zero? @calls))))
+      (testing "a room whose development account holds nothing funds nothing: the cell is unfunded"
+        (let [done (await-job (ops/invoke *daemon* local :catalog/benchmark
+                                          {:workflow "wiki/v1" :models ["claude-haiku-4-5"] :room "paid-benchmarks"
+                                           :name "paid" :source "development" :amount-dollars 50.0}))]
+          (is (= "completed" (:status done)) (pr-str (dissoc done :result)))
+          (is (= "unfunded" (:reason done)))
+          (is (= 1 (get-in done [:result :unfunded :cells])))
+          (is (zero? @calls) "nothing ran on credit")))
+      (testing "a top-up names who pays in and why"
+        (is (thrown-with-msg? clojure.lang.ExceptionInfo #"who|why|missing|required|should"
+                              (ops/invoke *daemon* local :wallet/topup {:room "paid-benchmarks" :dollars 50.0}))))
+      (testing "after a top-up the same benchmark runs its cell, and what it did not spend is back in the account"
+        (let [top (ops/invoke *daemon* local :wallet/topup
+                              {:room "paid-benchmarks" :dollars 50.0 :who "operator" :why "the wiki benchmark"})
+              started (ops/invoke *daemon* local :catalog/benchmark
+                                  {:workflow "wiki/v1" :models ["claude-haiku-4-5"] :room "paid-benchmarks"
+                                   :name "paid" :source "development" :amount-dollars 50.0})
+              done (await-job started)
+              spend (ops/invoke *daemon* local :run/spend {:room "paid-benchmarks" :run (:id started)})
+              wallet (ops/invoke *daemon* local :room/wallet {:room "paid-benchmarks"})]
+          (is (= 50.0 (get-in top [:development :dollars])))
+          (is (= "committed" (get-in top [:top-up :status])))
+          (is (= {:source "development" :amount-dollars 50.0} (select-keys (:funding started) [:source :amount-dollars])))
+          (is (= "completed" (:status done)) (pr-str (dissoc done :result)))
+          (is (nil? (:reason done)))
+          (is (= 1.0 (get-in done [:result :summary 0 :reward-mean])))
+          (is (pos? @calls))
+          (testing "moved from the source = spent + returned"
+            (is (pos? (:granted spend)))
+            (is (< (Math/abs (- (:granted spend) (+ (:charged spend) (:returned spend)))) 1e-9)))
+          (is (< (Math/abs (- (get-in wallet [:development :dollars]) (- 50.0 (:charged spend)))) 1e-9)
+              "the account holds what was paid in less what was spent")
+          (is (= [{:dollars 50.0 :who "operator" :why "the wiki benchmark"}]
+                 (mapv #(select-keys % [:dollars :who :why]) (get-in wallet [:development :top-ups])))))))))
+
 (deftest a-benchmark-can-report-into-a-room-of-your-own
   ;; The fixture room is still new and clean (every cell forks it); the job,
   ;; its Attempts and the Scorecard are kept where the caller looks.
   (let [calls (atom 0)
         bench! (fn [room]
                  (let [started (ops/invoke *daemon* dvergr.principal/local-principal :catalog/benchmark
-                                           {:workflow "wiki/v1" :models ["claude-haiku-4-5"] :room room})]
+                                           (merge (ts/funds) {:workflow "wiki/v1" :models ["claude-haiku-4-5"] :room room}))]
                    [started (loop [n 0]
                               (let [st (ops/invoke *daemon* dvergr.principal/local-principal :job/status {:job (:id started) :wait-ms 20000})]
                                 (if (or (not= "running" (:status st)) (< 8 n)) st (recur (inc n)))))]))]
@@ -230,7 +299,9 @@
         ;; wallet, its cells are granted from it
         (let [job (jobs/start! room {:kind :experiment :ctx (:ctx world)}
                                #(runner/run-in room (assoc plan :experiment exp :parent-run %
-                                                           :funding (runner/funding-plan (:team plan) exp {})
+                                                           ;; its operator paid the total into the
+                                                           ;; room's development account (D8)
+                                                           :funding (ts/funded-plan room (:team plan) exp)
                                                            :world-parent world))
                                :before-finish (fn [id _ _] (funding/close! room id)))
               done (loop [n 0]
@@ -285,7 +356,7 @@
                   chat-agent/messages->api-format (fn [messages _ _] messages)
                   model-chat/chat (reference-writer calls)]
       (let [started (ops/invoke *daemon* dvergr.principal/local-principal :catalog/benchmark
-                                {:workflow "wiki/v3" :models ["claude-haiku-4-5"] :environments 2})
+                                (merge (ts/funds) {:workflow "wiki/v3" :models ["claude-haiku-4-5"] :environments 2}))
             done (loop [n 0]
                    (let [st (ops/invoke *daemon* dvergr.principal/local-principal :job/status {:job (:id started) :wait-ms 20000})]
                      (if (or (not= "running" (:status st)) (< 8 n)) st (recur (inc n)))))
@@ -303,7 +374,7 @@
                   chat-agent/messages->api-format (fn [messages _ _] messages)
                   model-chat/chat (reference-writer calls v4/reference-wiki)]
       (let [started (ops/invoke *daemon* dvergr.principal/local-principal :catalog/benchmark
-                                {:workflow "wiki/v4" :models ["claude-haiku-4-5"] :environments 2})
+                                (merge (ts/funds) {:workflow "wiki/v4" :models ["claude-haiku-4-5"] :environments 2}))
             done (loop [n 0]
                    (let [st (ops/invoke *daemon* dvergr.principal/local-principal :job/status {:job (:id started) :wait-ms 20000})]
                      (if (or (not= "running" (:status st)) (< 8 n)) st (recur (inc n)))))
@@ -394,17 +465,17 @@
     (testing "catalog_benchmark's `name`, and `experiment` as its deprecated alias"
       (is (thrown-with-msg? clojure.lang.ExceptionInfo #"lowercase letters"
                             (ops/invoke *daemon* dvergr.principal/local-principal :catalog/benchmark
-                                        {:workflow "marketing/competitors" :models ["claude-haiku-4-5"]
-                                         :name "Not A Name"})))
+                                        (merge (ts/funds) {:workflow "marketing/competitors" :models ["claude-haiku-4-5"]
+                                                           :name "Not A Name"}))))
       (is (thrown-with-msg? clojure.lang.ExceptionInfo #"lowercase letters"
                             (ops/invoke *daemon* dvergr.principal/local-principal :catalog/benchmark
-                                        {:workflow "marketing/competitors" :models ["claude-haiku-4-5"]
-                                         :experiment "Not A Name"}))
+                                        (merge (ts/funds) {:workflow "marketing/competitors" :models ["claude-haiku-4-5"]
+                                                           :experiment "Not A Name"})))
           "the alias is still read")
       (is (thrown-with-msg? clojure.lang.ExceptionInfo #"deprecated alias"
                             (ops/invoke *daemon* dvergr.principal/local-principal :catalog/benchmark
-                                        {:workflow "marketing/competitors" :models ["claude-haiku-4-5"]
-                                         :name "one" :experiment "two"}))))
+                                        (merge (ts/funds) {:workflow "marketing/competitors" :models ["claude-haiku-4-5"]
+                                                           :name "one" :experiment "two"})))))
     (testing "catalog_benchmark runs it as \"<room>/<name>\""
       (let [calls (atom 0)]
         (with-redefs [providers/ensure-initialized! (constantly nil)
@@ -418,7 +489,7 @@
                                           {:content "Done." :tool-calls nil
                                            :usage {:input-tokens 600 :output-tokens 5} :stop-reason :end-turn}))]
           (let [started (ops/invoke *daemon* dvergr.principal/local-principal :catalog/benchmark
-                                    {:workflow "marketing/competitors" :models ["claude-haiku-4-5"]})
+                                    (merge (ts/funds) {:workflow "marketing/competitors" :models ["claude-haiku-4-5"]}))
                 done (loop [n 0]
                        (let [st (ops/invoke *daemon* dvergr.principal/local-principal :job/status {:job (:id started) :wait-ms 20000})]
                          (if (or (not= "running" (:status st)) (< 8 n)) st (recur (inc n)))))]
@@ -469,7 +540,7 @@
                      {:id :test/broken-setup :version 1 :basis {}
                       :prepare (fn [_] (throw (ex-info "fixtures could not be installed" {})))}))]
       (let [started (ops/invoke *daemon* dvergr.principal/local-principal :catalog/benchmark
-                                {:workflow "setup-fails/broken-setup" :models ["claude-haiku-4-5"]})
+                                (merge (ts/funds) {:workflow "setup-fails/broken-setup" :models ["claude-haiku-4-5"]}))
             done (loop [n 0]
                    (let [st (ops/invoke *daemon* dvergr.principal/local-principal :job/status {:job (:id started) :wait-ms 20000})]
                      (if (or (not= "running" (:status st)) (< 8 n)) st (recur (inc n)))))
@@ -547,7 +618,7 @@
                                         {:content "Booked." :tool-calls nil
                                          :usage {:input-tokens 600 :output-tokens 5} :stop-reason :end-turn}))]
         (let [started (ops/invoke *daemon* dvergr.principal/local-principal :catalog/benchmark
-                                  {:workflow "ledger/coding" :models ["claude-haiku-4-5"] :room "ledger"})
+                                  (merge (ts/funds) {:workflow "ledger/coding" :models ["claude-haiku-4-5"] :room "ledger"}))
               done (loop [n 0]
                      (let [st (ops/invoke *daemon* dvergr.principal/local-principal :job/status {:job (:id started) :wait-ms 20000})]
                        (if (or (not= "running" (:status st)) (< 8 n)) st (recur (inc n)))))]
@@ -708,7 +779,7 @@
                               chat-agent/messages->api-format (fn [messages _ _] messages)
                               model-chat/chat ((or model announcer) calls)]
                   (let [started (ops/invoke *daemon* dvergr.principal/local-principal :catalog/benchmark
-                                            {:workflow (str "outputs/" wf) :models ["claude-haiku-4-5"]})
+                                            (merge (ts/funds) {:workflow (str "outputs/" wf) :models ["claude-haiku-4-5"]}))
                         done (loop [n 0]
                                (let [st (ops/invoke *daemon* dvergr.principal/local-principal :job/status
                                                     {:job (:id started) :wait-ms 20000})]

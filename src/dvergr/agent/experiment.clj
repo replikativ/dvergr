@@ -845,11 +845,17 @@
    started one at a time as `run-admitted` (at most `:parallelism` running)
    admits them. Options include ordinary evaluation
    `:from`/`:parent-run`/`:world-parent` plus host-owned `:funding` (a
-   `dvergr.agent.experiment.funding/plan`: what each cell is granted; the
-   job Run `:parent-run` becomes the experiment's wallet before the first
-   cell starts, `funding/open!`, and whoever started that Run closes it,
-   `funding/close!`; without one the grants are split from the Room's root,
-   which is authorized their sum), `:parallelism`,
+   `dvergr.agent.experiment.funding/plan`: what each cell is granted, the
+   funding source and the amount its caller grants from it; a plan that
+   grants money and names no source or amount is refused here,
+   `funding/require-source!`. The job Run `:parent-run` becomes the
+   experiment's wallet before the first cell starts, `funding/open!`: what
+   the cells it funds need moves into it from the source, and whoever
+   started that Run closes it, `funding/close!`, which returns the rest;
+   without one the grants are split from the Room's development account.
+   Cells the amount or the source does not cover do not run: the result's
+   `:unfunded` says how many and what they need, no Scorecard is persisted,
+   and a later run funds them), `:parallelism`,
    `:max-parallelism`, `:max-attempts`, an exact `:world-setups` capability
    map for environments that name setup references, and `:protocols` likewise
    for protocol references. Every cell is the task's child: cancelling the
@@ -950,8 +956,9 @@
                         :max-attempts max-attempts}))
          base-evaluation-opts (select-keys opts [:from :parent-run :world-parent :experiment-capabilities :delegation-policy])
          capabilities {:world-setups world-setups :protocols protocols}
-         ;; what each cell is granted (`funding/plan`), given by the host
-         funding-plan (:funding opts)
+         ;; what each cell is granted (`funding/plan`), given by the host:
+         ;; money it grants comes from a source its caller named
+         funding-plan (funding/require-source! (:funding opts))
          cell-funding (fn [candidate definition]
                         (when funding-plan
                           (funding/cell-funding funding-plan [(:candidate/id candidate)
@@ -983,22 +990,27 @@
                    ;; the experiment's wallet: its job Run's, holding what
                    ;; the cells that run are granted and may overdraw, and
                    ;; the judge's line
-                   (when funding-plan
-                     (let [total (funding/total-of funding-plan
-                                                   (->> all-jobs
-                                                        (remove #(contains? done (cell-key %)))
-                                                        (map #(subvec (cell-key %) 0 2))))]
-                       (if-let [job (:parent-run opts)]
-                         (funding/open! room job total)
-                         ;; no job Run: the cells' grants are split from
-                         ;; the Room's root
-                         (funding/provision! room total))))
-                   {:current current :done done :stale stale}))]
+                   (let [to-run (vec (remove #(contains? done (cell-key %)) all-jobs))
+                         ;; moved from the funding source into the job
+                         ;; Run's wallet (`:parent-run`); without a job Run
+                         ;; the grants are split from the development
+                         ;; account. Cells it does not cover do not run.
+                         funded (when funding-plan
+                                  (funding/open! room (:parent-run opts) funding-plan
+                                                 (mapv #(subvec (cell-key %) 0 2) to-run)))]
+                     (when (seq (:unfunded funded))
+                       (log/warn ::unfunded-cells "The funding source or the amount does not cover every cell: the others do not run"
+                                 {:experiment (:experiment/content-id experiment)
+                                  :cells (count (:unfunded funded))
+                                  :short-dollars (funding/dollars (:short-microdollars funded))
+                                  :available-dollars (funding/dollars (:available funded))}))
+                     {:current current :done done :stale stale :funded funded
+                      :unfunded (into #{} (map #(cell-key (nth to-run %))) (:unfunded funded))})))]
      ;; the cells' world-parent's runtime owns it on the host (F9)
      (d/owned-task
       (or (:world-parent opts) room)
       (fn [] (spindel/task
-              (let [{:keys [current done stale]} (host/blocking (plan!))
+              (let [{:keys [current done stale funded unfunded]} (host/blocking (plan!))
                     resumed (keep (fn [job]
                                     (when-let [a (get done (cell-key job))]
                                       {:attempt a :experiment/job (experiment-job job)
@@ -1014,8 +1026,15 @@
                                                  (boolean complete-only?) admit
                                                  (get current [(get-in job [:candidate :candidate/id])
                                                                (get-in job [:environment :environment/content-id])])))
-                                   (remove #(contains? done (cell-key %)) all-jobs))
-                    results (into (vec resumed)
+                                   (remove #(or (contains? done (cell-key %)) (contains? unfunded (cell-key %)))
+                                           all-jobs))
+                    ;; cells the funding does not cover: not run, never on
+                    ;; credit; a later run funds them
+                    not-funded (keep (fn [job]
+                                       (when (contains? unfunded (cell-key job))
+                                         {:experiment/job (experiment-job job) :unfunded true}))
+                                     all-jobs)
+                    results (into (into (vec resumed) not-funded)
                           ;; complete-only cells contain their failures, so
                           ;; every cell runs; a fail-fast experiment stops at
                           ;; the first cell that fails, cancelling the rest
@@ -1029,12 +1048,14 @@
               ;; Attempts made with other inputs than their cell's predicted
                       unpredicted (count (filter :unpredicted? results))
                       scorecard (if (or (and (or complete-only? (seq refused)) (pos? unfinished))
+                                        (seq unfunded)
                                         (pos? unpredicted))
                                   {:incomplete {:cells (count (filter #(or (:unpredicted? %)
                                                                            (not (and (:attempt %) (verdict? (:attempt %)))))
                                                                       results))
                                                 :unpredicted unpredicted
                                                 :refused (count refused)
+                                                :unfunded (count unfunded)
                                                 :errors (mapv (fn [{:keys [error] job :experiment/job}]
                                                                 {:candidate (get-in job [:candidate/id])
                                                                  :repetition (:repetition job)
@@ -1054,6 +1075,15 @@
                    :stale-cells (count stale)
                    :results results
                    :refused (first (map :refused refused))
+                   ;; cells the funding did not cover, and what they need
+                   :unfunded (when (seq unfunded)
+                               {:cells (count unfunded)
+                                :short-microdollars (:short-microdollars funded)
+                                :available-microdollars (:available funded)
+                                :source (:source funded)})
+                   ;; what was moved from the funding source for the cells
+                   ;; that ran
+                   :funded (when funded (select-keys funded [:source :microdollars :run]))
                    :attempts (mapv :attempt results)
                    :scorecard scorecard}))))))))
 

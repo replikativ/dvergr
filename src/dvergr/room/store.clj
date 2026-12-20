@@ -204,6 +204,17 @@
   (-dispatch-notes [this payer]
     "The notes of the dispatches wallet uuid `payer` paid, in no order."))
 
+(defprotocol PTopUps
+  "Money paid into the ledger from outside (`dvergr.resource/pay-in!`): a
+   mint that names who paid it in and why."
+  (-top-up! [this spec]
+    "Commit the top-up `spec` (`:id :destination :resources :who :why`): one
+     `:mint` with its who and why, in one transaction. A replay of the same
+     top-up changes nothing; returns the receipt.")
+  (-top-ups [this]
+    "The ledger's top-ups, oldest first: `{:id :who :why :at :account
+     :resources}`."))
+
 (defprotocol PFundingChain
   "Draws on demand into a closable wallet from the wallets of its funding
    chain (`dvergr.resource/allocate-run!` `:draw-from`). Implemented by a

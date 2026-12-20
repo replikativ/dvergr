@@ -275,7 +275,7 @@
     (fn [room]
       (let [candidates (team (looping 5 nil))
             ;; one cell with a large grant, to measure a call's reservation
-            _ (funding/provision! room 1000000M)
+            _ (resource/pay-in! room {:microdollars 1000000M :who "test" :why "a grant"})
             pilot (evaluate! room (team (looping 1 nil)) (env :law-omp/pilot)
                              {:grant {resource/microdollars 1000000M}})
             bound (first @entered)
@@ -284,7 +284,7 @@
             ;; the first call fits; after it settled the second still does;
             ;; the third does not
             grant (+ bound 300M)
-            _ (funding/provision! room grant)
+            _ (resource/pay-in! room {:microdollars grant :who "test" :why "a grant"})
             result (evaluate! room candidates (env :law-omp/verdict) {:grant {resource/microdollars grant}})
             receipt (:attempt-receipt result)
             metrics (:attempt/metrics receipt)]
@@ -384,15 +384,19 @@
                  (funding/summary plan)))
           (is (= ::funding/over-total
                  (refusal #(runner/funding-plan candidates definition {:max-total-dollars 0.09})))))
+        ;; D8: the job mints nothing. Its operator paid the total into the
+        ;; Room's development account, and the plan names it as its source
+        ;; (before, the job authorized its own total in the root).
+        (resource/pay-in! room {:microdollars 100000M :who "test" :why "the experiment's cells"})
         (let [result (runner/run-funded room {:capabilities {:evaluator scorer} :team candidates
                                               :experiment definition :benchmark :law-omp
-                                              :funding plan})
+                                              :funding (assoc plan :source :development :amount 100000M)})
               attempts (:attempts result)]
           (is (= 2 (count attempts)))
           (is (every? #(= :completed (get-in % [:attempt/receipt :attempt/status])) attempts))
           (is (= 4 (count @entered)) "every call went through the gateway, reserved")
           (is (every? pos? @entered))
-          (testing "the Room's root was authorized the total and got back what was not spent"
+          (testing "the source was debited the total and got back what was not spent"
             (is (= (- 100000M (* 4 call-cost)) (usd room))))
           (testing "each cell's Run was the job Run's child with a wallet of its own"
             (doseq [a attempts
@@ -450,7 +454,7 @@
 (deftest d2-an-evaluations-overdraft-draws-from-its-parent-runs-wallet
   (with-ledger-room :law-omp-cell-overdraft
     (fn [room]
-      (let [_ (funding/provision! room 1000000M)
+      (let [_ (resource/pay-in! room {:microdollars 1000000M :who "test" :why "a grant"})
             pilot (evaluate! room (team (looping 1 nil)) (env :law-omp/pilot) {:grant {resource/microdollars 1000000M}})
             bound (first @entered)
             _ (reset! entered [])
@@ -607,7 +611,7 @@
 (deftest d7-an-attempts-spend-is-what-the-ledger-charged
   (with-ledger-room :law-omp-spend
     (fn [room]
-      (funding/provision! room 200000M)
+      (resource/pay-in! room {:microdollars 200000M :who "test" :why "a grant"})
       (testing "the receipt's spend is the Run's statement"
         (let [r (evaluate! room (team (looping 2 nil)) (env :law-omp/spend) {:grant {resource/microdollars 100000M}})
               receipt (:attempt-receipt r)
@@ -658,9 +662,13 @@
                                    {:id :law-omp/resume-data
                                     :environments [(env :law-omp/resume-a) (env :law-omp/resume-b)]})
                          :candidates [(roster/agent candidates :candidate)]})
+            ;; D8: paid in once by the test's operator; each run names the
+            ;; development account as its source
+            _ (resource/pay-in! room {:microdollars 100000M :who "test" :why "the experiment's cells"})
             run! #(runner/run-funded room {:capabilities {:evaluator scorer} :team candidates
                                            :experiment definition :benchmark :law-omp :resume? true
-                                           :funding (runner/funding-plan candidates definition {})})
+                                           :funding (runner/funding-plan candidates definition
+                                                                         {:source :development :amount-dollars 0.1})})
             spends (fn [result] (set (map #(get-in % [:attempt/receipt :attempt/metrics :spend]) (:attempts result))))
             first-run (run!)
             balance (usd room)

@@ -370,7 +370,14 @@
    every attempt's Run is that Run's child (a job, `dvergr.jobs`), and that
    Run's wallet holds the attempts' grants (`dvergr.agent.experiment.funding`;
    whoever started it closes it, `funding/close!`); `:funding` is what they
-   may cost at most.
+   may cost at most. Attempts that are granted money take it from the
+   funding source the caller names (`:source`: `:development`, the Room's
+   development account, or a pool of its ledger; without a `:parent-run`
+   only the development account) up to `:amount-dollars`: without them
+   nothing starts (`funding/require-source!`), and when the amount or the
+   source does not cover every attempt none starts either
+   (`:dvergr.agent.experiment.funding/short`: an attempt is no resumable
+   cell).
    `:review` is a review spec; `:daemon` and `:principal` configure its model
    reviewer (or supply `:reviewer`). `:on-settlement` is a host callback of
    `{:room :world :run-id :result}`, called on a worker after commitment of a
@@ -397,23 +404,33 @@
                                          [id (:microdollars g)])))
                      ids)
         total (reduce + 0M (keep grants order))
-        parent (:parent-run opts)]
-    {:funding {:total-dollars (funding/dollars total)
-               :attempts (count order)}
-     :task (d/owned-task
-            room
-            #(spindel/task
-              (when (pos? total)
-                (host/blocking
-                 (if parent (funding/open! room parent total) (funding/provision! room total))))
-              (spindel/await
-               (experiment/run-batches
-                (mapv (fn [id] (fn [] (evaluation/evaluate room team id env evaluator
-                                                           (cond-> (select-keys opts [:parent-run :hold?])
-                                                             (grants id)
-                                                             (assoc :grant {resource/microdollars (grants id)})))))
-                      order)
-                (max 1 (or (:parallelism opts) 4))))))
+        parent (:parent-run opts)
+        ;; dvergr creates no money: the attempts' grants come from the
+        ;; source the caller names, up to its amount
+        plan (funding/require-source!
+              (cond-> {:cells (update-vals grants (fn [g] {:grant g})) :total total}
+                (some? (:source opts)) (assoc :source (:source opts))
+                (:amount-dollars opts) (assoc :amount (funding/microdollars (:amount-dollars opts)))))]
+    {:funding (cond-> {:total-dollars (funding/dollars total)
+                       :attempts (count order)}
+                (some? (:source plan)) (assoc :source (let [s (:source plan)] (if (keyword? s) (name s) (str s))))
+                (:amount plan) (assoc :amount-dollars (funding/dollars (:amount plan))))
+     ;; `:validate-only?`: what `start` would refuse is refused, nothing
+     ;; starts (a host that starts a job for it asks first)
+     :task (when-not (:validate-only? opts)
+             (d/owned-task
+              room
+              #(spindel/task
+                (when (pos? total)
+                  (host/blocking (funding/open! room parent plan order {:all? true})))
+                (spindel/await
+                 (experiment/run-batches
+                  (mapv (fn [id] (fn [] (evaluation/evaluate room team id env evaluator
+                                                             (cond-> (select-keys opts [:parent-run :hold?])
+                                                               (grants id)
+                                                               (assoc :grant {resource/microdollars (grants id)})))))
+                        order)
+                  (max 1 (or (:parallelism opts) 4)))))))
      :finish (fn [results]
                (do
                  ;; All completed attempts must survive a crash in the first review.

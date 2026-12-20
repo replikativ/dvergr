@@ -11,9 +11,18 @@
    its wallet may draw from the experiment's (`resource/allocate-run!`
    `:overdraft`).
 
-   The experiment's wallet is its job Run's (`open!`): it holds the cells'
-   grants, their overdraft limits and the judge's line, and every cell's
-   Run is the job Run's child. Subscription models are reserved and settled
+   dvergr creates no money. An experiment's caller names, when it creates
+   it, the funding source (an account of the Room's ledger: its development
+   account or a pool) and the amount it grants from it; money enters a
+   Room's ledger only by a top-up (`dvergr.resource/pay-in!`), which names
+   who paid it in and why.
+
+   The experiment's wallet is its job Run's (`open!`): what the cells it
+   funds need is moved into it from the source in one transfer, it holds the
+   cells' grants, their overdraft limits and the judge's line, every cell's
+   Run is the job Run's child, and what is left returns to the source when
+   it closes (`close!`). Cells the amount does not cover are unfunded: they
+   do not run until a later job funds them. Subscription models are reserved and settled
    at their list price (`:list-price?`), so a Claude Code or Codex
    candidate's spend is notional money, bounded and accounted as any other.
 
@@ -27,9 +36,9 @@
             [dvergr.resource :as resource]
             [dvergr.resource.dispatch :as dispatch]
             [dvergr.resource.lifecycle :as lifecycle]
+            [dvergr.resource.seal :as seal]
             [dvergr.room.evidence :as evidence]
-            [dvergr.room.store :as store])
-  (:import [java.util UUID]))
+            [dvergr.room.store :as store]))
 
 (def nominal-request-bytes
   "The request size a derived grant counts one worst-case model call at: 40
@@ -45,7 +54,9 @@
    model's registry entry names one (the providers' own default)."
   8192)
 
-(defn- microdollars [dollars]
+(defn microdollars
+  "`dollars` as microdollars, rounded up."
+  [dollars]
   (.setScale (* (bigdec dollars) 1000000M) 0 java.math.RoundingMode/CEILING))
 
 (defn dollars
@@ -137,15 +148,25 @@
              overdraft limits over every repetition, and the judge's line
              over every cell
      :total  their sum, in microdollars: what the experiment may cost at
-             most
-   Options: `:overdraft-dollars`, the overdraft every granted cell may draw
+             most, and what dvergr proposes its caller grants it
+     :source :amount  where its money comes from and how much of it the
+             experiment may take, when the caller named them (`open!`)
+   Options: `:source`, the funding source, an account of the Room's ledger
+   (`resource/source-wallet`: `:development` or a pool), and
+   `:amount-dollars`, what the caller grants the experiment from it: with
+   less than `:total`, the cells it does not cover are unfunded and do not
+   run (`open!`), and a plan that grants money and names neither starts
+   nothing (`require-source!`); `:overdraft-dollars`, the overdraft every granted cell may draw
    from the experiment's wallet (none by default: nothing exceeds a grant);
    `:judge`, the model calls an evaluator makes when it observes a cell,
    reserved from the experiment's wallet: `{:model id :requests n
    :max-output-tokens n}` (that many worst-case calls a cell; a fake judge
    costs nothing) or `{:dollars-per-cell n}`; `:max-total-dollars`: a plan
    above it throws `::over-total` and nothing starts."
-  [team experiment {:keys [overdraft-dollars judge max-total-dollars]}]
+  [team experiment {:keys [overdraft-dollars judge max-total-dollars source amount-dollars]}]
+  (when-not (or (nil? amount-dollars) (and (number? amount-dollars) (pos? amount-dollars)))
+    (throw (ex-info "An experiment's :amount-dollars is a positive amount"
+                    {:type ::invalid-amount :amount-dollars amount-dollars})))
   (let [overdraft (some-> overdraft-dollars microdollars)
         repetitions (:experiment/repetitions experiment 1)
         judge-per-cell (cond
@@ -178,24 +199,29 @@
                       {:type ::over-total :total-dollars (dollars total)
                        :max-total-dollars max-total-dollars
                        :lines (update-vals lines dollars)})))
-    {:cells cells :lines lines :total total :repetitions repetitions
-     :judge-per-cell judge-per-cell :cell-count cell-count}))
+    (cond-> {:cells cells :lines lines :total total :repetitions repetitions
+             :judge-per-cell judge-per-cell :cell-count cell-count}
+      (some? source) (assoc :source source)
+      amount-dollars (assoc :amount (microdollars amount-dollars)))))
 
 (defn summary
   "`plan` for a status or a log: dollars, and how the cells' grants were
    sized."
-  [{:keys [cells lines total repetitions cell-count]}]
-  {:total-dollars (dollars total)
-   :grants-dollars (dollars (:grants lines))
-   :overdraft-dollars (dollars (:overdraft lines))
-   :judge-dollars (dollars (:judge lines))
-   :cells cell-count
-   :cell-grants (->> (vals cells)
-                     (map (fn [{:keys [grant overdraft basis]}]
-                            (cond-> {:dollars (dollars grant) :basis basis}
-                              overdraft (assoc :overdraft-dollars (dollars overdraft)))))
-                     frequencies
-                     (mapv (fn [[grant n]] (assoc grant :cells (* (or repetitions 1) n)))))})
+  [{:keys [cells lines total repetitions cell-count source amount]}]
+  (cond-> {:total-dollars (dollars total)
+           :grants-dollars (dollars (:grants lines))
+           :overdraft-dollars (dollars (:overdraft lines))
+           :judge-dollars (dollars (:judge lines))
+           :cells cell-count
+           :cell-grants (->> (vals cells)
+                             (map (fn [{:keys [grant overdraft basis]}]
+                                    (cond-> {:dollars (dollars grant) :basis basis}
+                                      overdraft (assoc :overdraft-dollars (dollars overdraft)))))
+                             frequencies
+                             (mapv (fn [[grant n]] (assoc grant :cells (* (or repetitions 1) n)))))}
+    ;; where the money comes from and how much of it the caller granted
+    (some? source) (assoc :source (if (keyword? source) (name source) (str source)))
+    amount (assoc :amount-dollars (dollars amount))))
 
 (defn cell-funding
   "What `evaluation/evaluate` takes for the cell `[candidate-id
@@ -214,8 +240,6 @@
   (+ (reduce + 0M (mapcat (juxt :grant #(:overdraft % 0M)) (keep #(get-in plan [:cells %]) cells)))
      (* (count cells) (:judge-per-cell plan 0M))))
 
-(defn- mint-id [run-id] (UUID/nameUUIDFromBytes (.getBytes (pr-str [:dvergr/experiment-funding run-id]) "UTF-8")))
-
 (defn- ledger! [room]
   (let [st (evidence/store-of room)]
     (when-not (satisfies? store/PResourceStore st)
@@ -223,40 +247,115 @@
                       {:type ::no-ledger :room-id (:id room)})))
     st))
 
-(defn provision!
-  "HOST: mint `microdollars` into `room`'s root wallet under the stable id
-   `id` (a replay mints once): the host's authorization of what a grant made
-   from the root may cost at most (`evaluation/evaluate` `:grant` without a
-   parent Run). What the grant does not spend returns to the root. A Room
-   without a ledger funds nothing (`::no-ledger`)."
-  ([room microdollars] (provision! room microdollars (UUID/randomUUID)))
-  ([room microdollars id]
-   (when (pos? microdollars)
-     (ledger! room)
-     (resource/mint! room {:id id :resources {resource/microdollars microdollars}})
-     {:microdollars microdollars})))
+(defn require-source!
+  "Throw `::no-source` when `plan` grants money (its `:total` is positive)
+   and names no funding source or no amount: dvergr creates no money, so
+   work that costs names where its money comes from and how much of it it
+   may take, before anything starts. Returns `plan`."
+  [{:keys [total source amount] :as plan}]
+  (when (and plan (pos? (or total 0M)) (not (and (some? source) (some? amount))))
+    (throw (ex-info (str "The experiment's cells are granted up to $" (dollars total)
+                         " and it names no " (if (some? source) "amount" "funding source")
+                         ": name :source (:development, the Room's development account, or a pool of its"
+                         " ledger) and :amount-dollars. Money enters a Room's ledger only by a top-up"
+                         " (dvergr.resource/pay-in!, the wallet_topup op).")
+                    {:type ::no-source :total-dollars (dollars total)
+                     :source source :amount-dollars (some-> amount dollars)})))
+  plan)
+
+(defn- cell-need
+  "What one cell `[candidate-id environment-content-id]` of `plan` needs in
+   the experiment's wallet: its grant, its overdraft limit and the judge's
+   line of one cell (0M for a cell that is granted nothing and not judged)."
+  [plan cell]
+  (let [{:keys [grant overdraft]} (get-in plan [:cells cell])]
+    (+ (or grant 0M) (or overdraft 0M) (:judge-per-cell plan 0M))))
+
+(defn fund
+  "Which of `cells` (`[candidate-id environment-content-id]`, one per cell
+   to run, in the order they run) `available` microdollars fund: each cell
+   in turn whose need what is left covers (`cell-need`). `{:funded #{index}
+   :unfunded [index …] :microdollars (the funded cells' needs)
+   :short-microdollars (the unfunded cells' needs)}`, indexes into `cells`. A
+   cell that needs nothing is funded."
+  [plan cells available]
+  (reduce (fn [{:keys [microdollars] :as out} [i cell]]
+            (let [need (cell-need plan cell)]
+              (if (<= (+ microdollars need) available)
+                (-> out (update :funded conj i) (update :microdollars + need))
+                (-> out (update :unfunded conj i) (update :short-microdollars + need)))))
+          {:funded #{} :unfunded [] :microdollars 0M :short-microdollars 0M}
+          (map-indexed vector cells)))
 
 (defn open!
-  "HOST: make job Run `run-id` of control Room `room` the wallet of work
-   that needs `microdollars` (an experiment's cells, a workflow's attempts):
-   mint that much into the Room's root (the host's authorization of the
-   total, one mint per job Run) and allocate it to the Run, money-governed
-   and at list prices (`resource/allocate-run!`). What the job does not
-   spend returns to the root when its wallet closes (`close!`). Idempotent
-   per Run. Nothing when it needs nothing. A Room without a ledger funds
-   nothing (`::no-ledger`)."
-  [room run-id microdollars]
-  (when (pos? microdollars)
-    (provision! room microdollars (mint-id run-id))
-    (resource/allocate-run! room run-id nil {resource/microdollars microdollars}
-                            {:money-governed? true :list-price? true})
-    {:run run-id :microdollars microdollars}))
+  "HOST: fund the cells `cells` of `plan` (as `fund` takes them) from the
+   plan's funding source, in `room`'s ledger (`resource/source-wallet`).
+   The source's money is what its caller put there: dvergr mints none.
+   Cells are funded in order while the plan's `:amount` and what the source
+   holds cover them (`fund`); the others are unfunded: they do not run, and
+   a later job runs them once the source holds enough.
+
+   With job Run `run-id`, that Run becomes the experiment's wallet: what the
+   funded cells need is moved from the source into it in the Run's one
+   allocation (`resource/allocate-run!` `:from`, money-governed and at list
+   prices; a replay moves nothing more), and what the job does not spend
+   returns to the source when its wallet closes (`close!`). Without one
+   (`run-id` nil) nothing is moved: the cells' grants are split from the
+   Room's development account, the only source such work can name.
+
+   Returns `fund`'s result with `:source` (the wallet uuid), `:available`
+   (what the amount and the source covered) and, with a job Run, `:run`.
+   Nothing (nil) when the cells need nothing. A plan that names no source or
+   amount is refused (`require-source!`), as is a Room without a ledger
+   (`::no-ledger`). With `{:all? true}` (work whose parts cannot run later:
+   a workflow's attempts) nothing is moved unless every cell is funded
+   (`::short`)."
+  ([room run-id plan cells] (open! room run-id plan cells nil))
+  ([room run-id plan cells {:keys [all?]}]
+   (when (pos? (total-of plan cells))
+     (require-source! (assoc plan :total (total-of plan cells)))
+     (ledger! room)
+     (let [source (resource/source-wallet room (:source plan))
+           _ (when (and (nil? run-id) (not= source (resource/development-account room)))
+               (throw (ex-info "Without a job Run the cells' grants are split from the Room's development account"
+                               {:type ::source-needs-job :source source})))
+           receipt (when run-id
+                     (store/-resource-receipt (evidence/store-of room) (resource/allocation-id run-id)))
+          ;; a replay: what its allocation moved funds the same cells
+           available (if receipt
+                       (get (:resources receipt) resource/microdollars 0M)
+                       (min (:amount plan) (resource/account-microdollars room source)))
+           {:keys [microdollars] :as funded} (fund plan cells available)]
+       (when (and all? (seq (:unfunded funded)))
+         (throw (ex-info (str "The work needs $" (dollars (total-of plan cells)) " and its funding covers $"
+                              (dollars available) " (the amount named, and what the source holds): nothing starts."
+                              " Top up the source (wallet_topup) or name a larger amount.")
+                         {:type ::short :needed-dollars (dollars (total-of plan cells))
+                          :available-dollars (dollars available) :source source})))
+       (when (and run-id (pos? microdollars))
+         (resource/allocate-run! room run-id nil {resource/microdollars microdollars}
+                                 {:money-governed? true :list-price? true :from source}))
+       (cond-> (assoc funded :source source :available available)
+         run-id (assoc :run run-id))))))
+
+(def ^:dynamic *close-await-ms*
+  "How long `close!` waits for the experiment's wallet to return what is
+   left to its source."
+  30000)
 
 (defn close!
   "HOST: the experiment's job Run `run-id` ended: its wallet closes and what
-   is left returns to the Room's root (`lifecycle/close-wallet!`; a Run that
-   was never given one has none)."
+   is left returns to its funding source (`lifecycle/close-wallet!`), which
+   this waits for (`*close-await-ms*`), so a job that starts next finds it
+   there. `{:state :sealed|:pending :granted n :returned n}` in
+   microdollars, or nil for a Run that was never given a wallet."
   [room run-id]
-  (when (and (satisfies? store/PResourceStore (evidence/store-of room))
-             (store/-resource-receipt (evidence/store-of room) (resource/allocation-id run-id)))
-    (lifecycle/close-wallet! room (resource/run-wallet-id run-id))))
+  (let [st (evidence/store-of room)]
+    (when-let [receipt (and (satisfies? store/PResourceStore st)
+                            (store/-resource-receipt st (resource/allocation-id run-id)))]
+      (let [wallet (resource/run-wallet-id run-id)
+            _ (lifecycle/close-wallet! room wallet)
+            {:keys [state]} (lifecycle/await-closed! room wallet *close-await-ms*)]
+        {:state state
+         :granted (get (:resources receipt) resource/microdollars 0M)
+         :returned (get (:resources (store/-resource-receipt st (seal/return-id wallet))) resource/microdollars 0M)}))))

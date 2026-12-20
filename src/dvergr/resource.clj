@@ -5,7 +5,8 @@
    create or discard speculative application state, but they never copy or
    settle this authority: a child receives resources only through one governed
    Kontor transfer from its parent wallet."
-  (:require [dvergr.resource.lifecycle :as lifecycle]
+  (:require [clojure.string :as str]
+            [dvergr.resource.lifecycle :as lifecycle]
             [dvergr.room.evidence :as evidence]
             [dvergr.room.registry :as rreg]
             [dvergr.room.store :as store]
@@ -130,6 +131,55 @@
 (defn root?
   "Is `wallet` the Room root of `room`?"
   [room wallet] (= wallet (root-wallet room)))
+
+;; ---------------------------------------------------------------------------
+;; Money from outside: the development account and its top-ups
+
+(defn development-account
+  "The wallet uuid of `room`'s development account: the root wallet of its
+   control room's ledger. Money is paid into it from outside (`pay-in!`),
+   and work that names it as its source is funded from it."
+  [room]
+  (root-wallet room))
+
+(defn- top-up-store [room]
+  (let [st (resource-store! room)]
+    (when-not (satisfies? store/PTopUps st)
+      (throw (ex-info "The Room's ledger records no top-ups"
+                      {:type ::top-ups-unsupported :room-id (:id room)})))
+    st))
+
+(defn pay-in!
+  "Trusted host operation, and the one place money enters a Room's ledger:
+   pay `:microdollars` into `room`'s development account as one top-up, a
+   mint that names who paid it in (`:who`) and why (`:why`), both non-blank
+   text, in the same transaction. `:id` is the caller's stable uuid (default
+   a fresh one): a replay of the same top-up pays in once, an id used for
+   another is refused. A caller whose money is kept in another book (a
+   company's budget) posts its side there and passes that posting's id.
+   Never exposed inside SCI. Returns the receipt with `:who` and `:why`."
+  [room {:keys [id who why] amount :microdollars}]
+  (let [id (or id (UUID/randomUUID))
+        text? #(and (string? %) (not (str/blank? %)))]
+    (when-not (uuid? id)
+      (throw (ex-info "A top-up's :id is a uuid" {:type ::invalid-top-up :id id})))
+    (when-not (and (number? amount) (pos? amount))
+      (throw (ex-info "A top-up pays in a positive amount" {:type ::invalid-top-up :microdollars amount})))
+    (when-not (and (text? who) (text? why))
+      (throw (ex-info "A top-up names who pays in and why" {:type ::invalid-top-up :who who :why why})))
+    (-> (store/-top-up! (top-up-store room)
+                        {:id id
+                         :destination (kontor/account-ref (development-account room))
+                         :resources {microdollars (bigdec amount)}
+                         :who (str/trim who) :why (str/trim why)})
+        (assoc :who (str/trim who) :why (str/trim why)))))
+
+(defn top-ups
+  "The top-ups of `room`'s ledger, oldest first: `{:id :who :why :at
+   :account :resources}` (`pay-in!`); empty for a ledger that records none."
+  [room]
+  (let [st (evidence/store-of room)]
+    (if (satisfies? store/PTopUps st) (store/-top-ups st) [])))
 
 (defn- sealed-refusal
   "The refusal of `what` (a charge, an admission) against sealed `wallet`,
@@ -358,7 +408,7 @@
    none, a single-use CLI Run, spends no money). Throws on a policy that
    cannot hold."
   [room parent-run resources {:keys [money-governed? list-price? draw-from overdraft] :as opts}]
-  (when-let [unknown (seq (remove (conj (set dispatch-policy-keys) :draw-from :overdraft) (keys opts)))]
+  (when-let [unknown (seq (remove (conj (set dispatch-policy-keys) :draw-from :overdraft :from) (keys opts)))]
     (throw (ex-info "Unknown Run allocation option" {:type ::invalid-dispatch-policy :options unknown})))
   (when (and (some? overdraft)
              (not (and (some? draw-from) (number? overdraft) (pos? overdraft))))
@@ -415,6 +465,23 @@
         (refuse! :not-a-pool {:not-allowed (vec other)})))
     chain))
 
+(defn source-wallet
+  "The wallet uuid funding source `source` names in `room`'s ledger:
+   `:development` (or \"development\") the Room's development account
+   (`development-account`), a uuid (or its text) that account or an open
+   pool (`open-pool!`). Anything else is refused (`::invalid-source`): a
+   source is an account of this ledger its caller controls."
+  [room source]
+  (let [wallet (cond
+                 (contains? #{:development "development"} source) (development-account room)
+                 (uuid? source) source
+                 (string? source) (try (UUID/fromString source) (catch IllegalArgumentException _ nil)))]
+    (when-not (and wallet (or (= wallet (development-account room))
+                              (and (pool? room wallet) (not (pool-close-requested? room wallet)))))
+      (throw (ex-info "A funding source is :development or an open pool of the Room's ledger"
+                      {:type ::invalid-source :source source :room-id (:id room)})))
+    wallet))
+
 (defn allocate-run!
   "Atomically create `run-id`'s wallet and split `resources` from its immediate
    parent Run wallet, or for a top-level Run from the wallet its Room funds
@@ -448,6 +515,12 @@
                        `:money-governed?`; `resources` may then hold no
                        microdollars (zero amounts are dropped), and with
                        nothing left the wallet opens empty.
+     :from             a top-level Run only: the funding source its grant
+                       is split from and refunds to (`source-wallet`: the
+                       Room's development account or an open pool), in
+                       place of the wallet the Room funds Runs from. A
+                       replay naming another is refused by the committed
+                       transfer (an idempotency conflict).
      :overdraft        with `:draw-from`: the most the wallet may draw from
                        its chain in all, in microdollars, written with the
                        wallet and never changed. A reservation whose
@@ -464,13 +537,18 @@
    control room (`dvergr.room.evidence`), a fork's Runs included."
   ([room run-id parent-run resources]
    (allocate-run! room run-id parent-run resources nil))
-  ([room run-id parent-run resources {:keys [draw-from overdraft] :as opts}]
+  ([room run-id parent-run resources {:keys [draw-from overdraft from] :as opts}]
    (when (or (seq resources) (some? draw-from))
-     (let [resources (if (some? draw-from) (into {} (remove (comp zero? val)) resources) resources)
+     (when (and (some? from) parent-run)
+       (throw (ex-info "Only a top-level Run names its funding source: a child is granted from its parent"
+                       {:type ::invalid-source :run/id run-id :parent-run parent-run :source from})))
+     (let [opts (dissoc opts :from)
+           resources (if (some? draw-from) (into {} (remove (comp zero? val)) resources) resources)
            resource-store (resource-store! room)
-           parent-wallet (if parent-run
-                           (run-wallet-id parent-run)
-                           (funding-wallet room))
+           parent-wallet (cond
+                           parent-run (run-wallet-id parent-run)
+                           (some? from) (source-wallet room from)
+                           :else (funding-wallet room))
            run (store/-load-run resource-store (evidence/conversation-id room) run-id)
            started-at (:run/started-at run)
            _ (when-not started-at
@@ -657,6 +735,12 @@
   "What is left in `run-id`'s wallet, in microdollars."
   [room run-id]
   (get (run-balance room run-id) microdollars 0M))
+
+(defn account-microdollars
+  "What wallet uuid `wallet` of `room`'s ledger holds, in microdollars (0M
+   for an account that does not exist)."
+  [room wallet]
+  (get (account-balance room wallet) microdollars 0M))
 
 (def ^:private wallet-locks
   ;; a capped debit reads what is left and then transfers, so charges to one

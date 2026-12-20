@@ -493,15 +493,37 @@ same experiment under another grant is the same experiment.
   agent mode (MCP tools, many model turns) has no bound of its own: it reserves all its Run's
   wallet holds before the CLI starts and settles the usage the CLI reports at the end (nothing
   reported: the whole reservation is forfeited).
+- **Where the money comes from.** dvergr creates no money. Whoever creates an experiment names
+  its funding source and an amount (`:source`, `:amount-dollars`): an account of the Room's
+  ledger (`dvergr.resource/source-wallet`), which is the Room's development account
+  (`:development`, its root wallet) or a pool its caller opened (`resource/open-pool!`). Money
+  enters a Room's ledger in one way, a top-up (`dvergr.resource/pay-in!`, the `wallet_topup`
+  op): one mint into the development account, written with who paid it in and why
+  (`resource/top-ups`, `room_wallet`), under an id its caller chooses, so a repeated top-up pays
+  in once. A ledger transfer has both its accounts in one ledger: a caller whose money is in
+  another book (a company's budget) posts its side there and pays in here under the same id. An
+  experiment whose cells are granted money and that names no source or no amount starts nothing
+  (`:dvergr.agent.experiment.funding/no-source`).
 - **The experiment's wallet.** An experiment's funding (`funding/plan`, `runner/funding-plan`)
   is computed before anything starts: the cells' grants and overdraft limits over every
-  repetition, and the judge's line (cells x the judge's requests x one worst-case call). The job
-  Run that runs the experiment becomes its wallet (`funding/open!`: the total is minted into the
-  Room's root and allocated to the job Run), every cell is its child Run granted from it, a
-  judge's calls reserve from it, and what is left returns to the Room's root when the job ends
-  (`funding/close!`). `:max-total-dollars` refuses to start an experiment whose total is above it
+  repetition, and the judge's line (cells x the judge's requests x one worst-case call). Its
+  total is what the experiment may cost at most, and what dvergr proposes its caller grants it.
+  The job Run that runs the experiment becomes its wallet (`funding/open!`): what the cells it
+  funds need is moved from the source into it in the Run's one allocation (a replay moves
+  nothing more), every cell is its child Run granted from it, a judge's calls reserve from it,
+  and what is left returns to the source when the job ends (`funding/close!`, which waits for
+  it). `:max-total-dollars` refuses to start an experiment whose total is above it
   (`:dvergr.agent.experiment.funding/over-total`). `runner/run-in` derives the plan when its
   caller gives none; `experiment/run` takes it as `:funding`.
+- **Unfunded cells.** Cells are funded in the order they run while the amount, and what the
+  source holds, cover them (`funding/fund`). The others do not run, never on credit: the result
+  carries `:unfunded` (how many, what they need), the job's reason is `unfunded`, and no
+  Scorecard is persisted. Running the experiment again after a top-up, or with a larger amount,
+  runs them and keeps the rest. The amount is per job; `runner/run!` and `room-run`, which may
+  start more than one job in a call (a pilot, a retry of faulted cells), give a later job what
+  the earlier ones left of it. A workflow's attempts (`workflow_start`) are no resumable cells:
+  when the amount or the source does not cover all of them, none starts
+  (`:dvergr.agent.experiment.funding/short`).
 - **The statement.** `dvergr.resource.statement/statement` reads a Run's statement from the
   ledger: what it was granted, its overdraft (limit, drawn, each draw), and one entry per model
   call in order (model, tokens, price basis, reserved, settled, released, forfeited), with

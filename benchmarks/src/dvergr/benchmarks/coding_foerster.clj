@@ -143,11 +143,11 @@
           :world (cond-> {:isolation :ctx :settlement :discard}
                    setup (assoc :setup (evaluation/world-setup-ref setup)))})]
     (spindel/with-world (:ctx room)
-      (let [;; a candidate that calls models runs on a grant: the host
-            ;; authorizes it in the Room's root, and the Run's wallet is a
-            ;; hard ceiling (`dvergr.agent.experiment.funding`)
+      (let [;; a candidate that calls models runs on a grant, split from
+            ;; the Room's development account, which its host paid into
+            ;; (`dvergr.resource/pay-in!`); the Run's wallet is a hard
+            ;; ceiling (`dvergr.agent.experiment.funding`)
             grant (some-> (roster/agent team label) (funding/cell-grant definition) :microdollars)
-            _ (when grant (funding/provision! room grant))
             evaluation (evaluation/evaluate room team label definition evaluator
                                             (cond-> {:from :foerster
                                                      :hold? hold? :metrics metadata}

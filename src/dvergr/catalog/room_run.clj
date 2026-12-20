@@ -55,6 +55,15 @@
     :parse-fn #(Double/parseDouble %) :validate [#(and (pos? %) (Double/isFinite %)) "Must be positive"]]
    [nil "--max-total-dollars USD" "Do not start when the experiment may cost more than this (its grants, overdrafts and judge)"
     :parse-fn #(Double/parseDouble %) :validate [#(and (pos? %) (Double/isFinite %)) "Must be positive"]]
+   [nil "--source SOURCE" (str "Where the attempts' money comes from: development (the room's development account) or "
+                               "the id of a pool of its ledger. Needed, with --amount-dollars, when attempts are granted money")]
+   [nil "--amount-dollars USD" "What this run may take from the source in all; what it does not spend returns there"
+    :parse-fn #(Double/parseDouble %) :validate [#(and (pos? %) (Double/isFinite %)) "Must be positive"]]
+   [nil "--top-up-dollars USD" (str "First pay this much into the room's development account (wallet_topup): a ledger "
+                                    "entry, needs --who and --why. dvergr creates no money by itself")
+    :parse-fn #(Double/parseDouble %) :validate [#(and (pos? %) (Double/isFinite %)) "Must be positive"]]
+   [nil "--who NAME" "Who pays the top-up in"]
+   [nil "--why TEXT" "What the top-up is for"]
    [nil "--timeout-ms MS" "Per attempt" :parse-fn #(Integer/parseInt %)]
    [nil "--max-model-steps N" "Model steps per attempt (1-256; over workflow.edn's :max-model-steps, default 128)"
     :parse-fn #(Integer/parseInt %) :validate [#(<= 1 % 256) "Must be from 1 to 256"]]
@@ -159,10 +168,15 @@
    once more when cells faulted (`:fault-retries`, default 1), and the report
    from `experiment_report`. `:candidates` names the bundle's program
    candidates to run beside `:models` (alone when there are no models).
-   `:parallelism`, `:params`, `:prompt`, `:overdraft-dollars` and
-   `:max-total-dollars` go to `catalog_benchmark`; `:on-funding`, a fn, gets
-   what the experiment may cost at most (the job's `:funding`) before its
-   cells start; `:judge-fn` and `:tier` cannot cross an op and are
+   `:parallelism`, `:params`, `:prompt`, `:overdraft-dollars`,
+   `:max-total-dollars`, `:source` and `:amount-dollars` go to
+   `catalog_benchmark`: attempts that are granted money take it from the
+   source (`:development`, the room's development account, or a pool's id),
+   the call in all at most the amount (a retry gets what the first job left
+   of it), and without them nothing starts. `:top-up` (`{:dollars :who :why
+   :id?}`) first pays into the room's development account through
+   `wallet_topup`. `:on-funding`, a fn, gets what the experiment may cost
+   at most (the job's `:funding`) before its cells start; `:judge-fn` and `:tier` cannot cross an op and are
    refused. With `:check?`, only `catalog_calibrate`. `:on-progress`, a fn,
    gets the job's progress whenever it changes. `:fake-models? true` enables
    the fake models on the home once it holds it
@@ -172,7 +186,8 @@
    a cell result or its in-process summary expired. With `:check?`, returns `{:home :room :calibration}`."
   [{:keys [name files] :as b} {:keys [home models candidates repetitions budget-dollars timeout-ms max-model-steps cases check?
                                       fault-retries parallelism params prompt on-progress fake-models?
-                                      overdraft-dollars max-total-dollars on-funding]
+                                      overdraft-dollars max-total-dollars on-funding
+                                      source amount-dollars top-up]
                                :or {fault-retries 1} :as opts}]
   (when-not (re-matches #"[a-z0-9][a-z0-9-]*" (str name))
     (throw (ex-info (str "A bundle's name (its directory's) is lowercase letters, digits and dashes: " name)
@@ -198,8 +213,16 @@
         (let [c (ops/invoke daemon principal/local-principal :catalog/calibrate {:room name :name name})]
           (verify! b (:bundle c))
           {:home (str home) :room name :calibration c})
-        (let [args (cond-> {:workflow (str name "/" name) :models (vec models) :room name :name name
+        (let [;; an explicit top-up of the room's development account, the
+              ;; one way money enters
+              _ (when top-up
+                  (ops/invoke daemon principal/local-principal :wallet/topup
+                              (cond-> {:room name :dollars (double (:dollars top-up))
+                                       :who (:who top-up) :why (:why top-up)}
+                                (:id top-up) (assoc :id (str (:id top-up))))))
+              args (cond-> {:workflow (str name "/" name) :models (vec models) :room name :name name
                             :repetitions (or repetitions 1)}
+                     source (assoc :source (if (keyword? source) (clojure.core/name source) (str source)))
                      (seq candidates) (assoc :candidates (vec candidates))
                      budget-dollars (assoc :budget-dollars (double budget-dollars))
                      overdraft-dollars (assoc :overdraft-dollars (double overdraft-dollars))
@@ -216,9 +239,17 @@
                                       (cond-> {:room name :title (get-in b [:definition :title]) :experiment exp-id}
                                         (get-in job [:result :scorecard])
                                         (assoc :scorecard (get-in job [:result :scorecard])))))
+              ;; what a job took of the amount: what its wallet was granted
+              ;; less what it returned
+              taken (fn [job]
+                      (let [{:keys [granted returned]}
+                            (ops/invoke daemon principal/local-principal :run/spend {:room name :run (:id job)})]
+                        (max 0.0 (- (or granted 0.0) (or returned 0.0)))))
               [done exp-id report]
-              (loop [n 0]
-                (let [{exp-id :experiment :as job} (ops/invoke daemon principal/local-principal :catalog/benchmark args)
+              (loop [n 0 amount amount-dollars]
+                (let [{exp-id :experiment :as job}
+                      (ops/invoke daemon principal/local-principal :catalog/benchmark
+                                  (cond-> args amount (assoc :amount-dollars (double amount))))
                       ;; what it may cost at most, known before any cell starts
                       _ (when (and on-funding (zero? n)) (on-funding (:funding job)))
                       _ (try (verify! b (:bundle job))
@@ -231,11 +262,15 @@
                   ;; failure) run once more: the resume keeps the rest
                   ;; not when admission refused cells (an allowance): each
                   ;; call would grant a fresh share
-                  (if (and (= "completed" (:status st)) (not= "refused" (:reason st))
-                           (or (pos? (or (get-in st [:result :failed-cells]) 0))
-                               (not (:complete report))) (< n fault-retries))
-                    (recur (inc n))
-                    [st exp-id report])))
+                  ;; nor when its funding did not cover cells: a retry
+                  ;; gets what is left of the amount, and none without any
+                  (let [left (when amount (- amount (taken job)))]
+                    (if (and (= "completed" (:status st)) (not (contains? #{"refused" "unfunded"} (:reason st)))
+                             (or (pos? (or (get-in st [:result :failed-cells]) 0))
+                                 (not (:complete report))) (< n fault-retries)
+                             (or (nil? left) (pos? left)))
+                      (recur (inc n) left)
+                      [st exp-id report]))))
               ;; the job joined: its evaluations and their Runs have ended
               r (ops/resolve-room daemon name)
               failed-cells (get-in done [:result :failed-cells])
@@ -290,12 +325,19 @@
                                                                 (when (pos? (or faults 0)) (str ", " faults " faulted"))
                                                                 " (" phase ")")))}
                             true (assoc :on-funding
-                                        (fn [{:keys [total-dollars grants-dollars overdraft-dollars judge-dollars cells]}]
+                                        (fn [{:keys [total-dollars grants-dollars overdraft-dollars judge-dollars cells
+                                                     source amount-dollars]}]
                                           (println (format "Funding: at most $%.2f (%d cells: grants $%.2f, overdraft $%.2f, judge $%.2f)"
                                                            (double (or total-dollars 0)) (long (or cells 0))
                                                            (double (or grants-dollars 0)) (double (or overdraft-dollars 0))
-                                                           (double (or judge-dollars 0))))))
+                                                           (double (or judge-dollars 0))))
+                                          (when source
+                                            (println (format "Source: %s, up to $%.2f" source (double (or amount-dollars 0)))))))
                             (:budget-dollars options) (assoc :budget-dollars (:budget-dollars options))
+                            (:source options) (assoc :source (:source options))
+                            (:amount-dollars options) (assoc :amount-dollars (:amount-dollars options))
+                            (:top-up-dollars options) (assoc :top-up {:dollars (:top-up-dollars options)
+                                                                      :who (:who options) :why (:why options)})
                             (:overdraft-dollars options) (assoc :overdraft-dollars (:overdraft-dollars options))
                             (:max-total-dollars options) (assoc :max-total-dollars (:max-total-dollars options))
                             (:timeout-ms options) (assoc :timeout-ms (:timeout-ms options))
@@ -315,6 +357,12 @@
                                                   (get-in s [:spend :microdollars] 0))) 1e6))))
             (when (not= "completed" (:status job)) (println "The benchmark job" (:status job) (str (:error job))))
             (when (pos? (or failed-cells 0)) (println failed-cells "cells did not finish"))
+            ;; cells the funding did not cover: not run, never on credit
+            (when-let [{:keys [cells short-dollars available-dollars]} (get-in job [:result :unfunded])]
+              (println (format (str "%d cells were not funded and did not run: they need $%.2f more than the $%.2f the "
+                                    "source and the amount covered. Top up the room (--top-up-dollars, --who, --why) or "
+                                    "raise --amount-dollars, and run again.")
+                               (long cells) (double short-dollars) (double available-dollars))))
             ;; the report a pilot hands over: the room's, read through the op
             (if-let [f (:report options)]
               (do (io/make-parents (io/file f))

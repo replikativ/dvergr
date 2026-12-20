@@ -73,6 +73,19 @@ judge's line) and returns it as the job's `funding`; `max-total-dollars` (`room-
 --overdraft-dollars USD`) lets each attempt draw that much beyond its grant from the
 experiment's wallet. `run_spend {room, run: <job id>}` is the experiment's statement.
 
+dvergr creates no money: a benchmark whose attempts are granted some names where it comes from
+and how much of it it may take, `source` and `amount-dollars` (`room-run --source development
+--amount-dollars USD`). The source is an account of the ledger of the room that keeps the
+experiment: `development`, the room's development account, or a pool's id. Money enters a room
+by `wallet_topup {room, dollars, who, why}`, which needs host-wide admin rights (`room-run
+--top-up-dollars USD --who NAME --why TEXT` pays in before the benchmark; `room_wallet` shows
+the account and its top-ups). A `catalog_benchmark` without `room` keeps its experiment in a
+new room, whose ledger is empty: such a call pays in itself, `top-up {dollars, who, why}` with
+`source: "development"` (the same rights), or it is refused. Without a source and an amount
+nothing starts; attempts they do not cover do not run and are reported as
+`unfunded`, and benchmarking again after a top-up runs them. What the experiment does not spend
+returns to the source.
+
 `:outputs` names the files the answer must be in. An LLM candidate that ends its turn while
 one is missing is told so once and continues, instead of finishing with nothing to score (a
 model sometimes ends by announcing its next step, or writes a tool call as text).

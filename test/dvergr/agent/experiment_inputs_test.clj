@@ -3,8 +3,7 @@
    same inputs: the assembled system prompt, the tools offered, the resolved
    model (`program/run-inputs`)."
   (:refer-clojure :exclude [run!])
-  (:require [dvergr.agent.experiment.funding :as funding]
-            [dvergr.test-support :as ts]
+  (:require [dvergr.test-support :as ts]
             [clojure.string :as str]
             [clojure.test :refer [deftest is testing]]
             [dvergr.agent.environment :as environment-def]
@@ -98,7 +97,7 @@
     (spindel/value (experiment/run room team definition evaluators
                                    ;; the LLM candidates run on grants
                                    (merge {:resume? true :complete-only? true
-                                           :funding (funding/plan team definition {})}
+                                           :funding (ts/funded-plan room team definition)}
                                           opts)))))
 
 (defn- with-room [id f]

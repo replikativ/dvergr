@@ -200,7 +200,7 @@
   [room team environment]
   (let [grant (when-not (get-in environment [:environment/world :resources])
                 (some-> (funding/cell-grant (roster/agent team :candidate) environment) :microdollars))]
-    (when grant (funding/provision! room grant))
+    (when grant (resource/pay-in! room {:microdollars grant :who "test" :why "a grant"}))
     (spindel/with-world (:ctx room)
       (spindel/value (evaluation/evaluate room team :candidate environment scorer
                                           (cond-> {} grant (assoc :grant {resource/microdollars grant})))))))

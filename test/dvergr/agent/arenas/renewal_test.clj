@@ -1,5 +1,5 @@
 (ns dvergr.agent.arenas.renewal-test
-  (:require [dvergr.agent.experiment.funding :as funding]
+  (:require [dvergr.test-support :as ts]
             [clojure.edn :as edn]
             [clojure.java.io :as io]
             [clojure.string :as str]
@@ -306,7 +306,7 @@
                                     {renewal/verifier-ref (renewal/evaluator)}
                                     {:parallelism 1
                                      ;; the LLM candidate runs on a grant
-                                     :funding (funding/plan team definition {})
+                                     :funding (ts/funded-plan room team definition)
                                      :world-setups {renewal/setup-ref (renewal/world-setup)}}))
                     attempt (first attempts)
                     checks (get-in attempt [:attempt/receipt :attempt/checks])

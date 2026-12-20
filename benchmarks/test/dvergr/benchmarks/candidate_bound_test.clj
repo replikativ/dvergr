@@ -6,8 +6,7 @@
    `:on-limit :fault` is a fault a resume runs again; the protocol's own
    `:max-turns` stays an ordinary ending. No dataset, checkout or provider:
    the data each protocol reads and the AutomationBench service are fakes."
-  (:require [dvergr.agent.experiment.funding :as funding]
-            [dvergr.test-support :as ts]
+  (:require [dvergr.test-support :as ts]
             [clojure.java.io :as io]
             [clojure.test :refer [deftest is testing]]
             [dvergr.agent.evaluation :as evaluation]
@@ -47,7 +46,7 @@
         run! #(spindel/with-world (:ctx room)
                 @(experiment/run room team exp {(evaluation/evaluator-ref evaluator) evaluator}
                                  (cond-> {:protocols {(evaluation/protocol-ref protocol) protocol}
-                                          :funding (funding/plan team exp {})
+                                          :funding (ts/funded-plan room team exp)
                                           :resume? true}
                                    world-setup (assoc :world-setups {(evaluation/world-setup-ref world-setup)
                                                                      world-setup}))))]

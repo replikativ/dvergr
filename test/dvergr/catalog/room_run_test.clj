@@ -47,12 +47,17 @@
 
 (defn- broken [_ _] (throw (ex-info "Max retries exceeded" {:status 503})))
 
-(defn- bench! [model b home & {:as opts}]
+(defn- bench!
+  "D8: the benchmark's money is paid into its room by the test's operator
+   and named as its source (`dvergr.test-support/funds`), unless `:funding`
+   gives the funding options (`{}`: none)."
+  [model b home & {:as opts}]
   (with-redefs [providers/ensure-initialized! (constantly nil)
                 chat-agent/messages->api-format (fn [messages _ _] messages)
                 model-chat/chat model]
-    (room-run/benchmark! b (merge {:home home :models ["claude-haiku-4-5"] :repetitions 2 :timeout-ms 60000}
-                                  opts))))
+    (room-run/benchmark! b (merge (get opts :funding (dvergr.test-support/funds))
+                                  {:home home :models ["claude-haiku-4-5"] :repetitions 2 :timeout-ms 60000}
+                                  (dissoc opts :funding)))))
 
 (defn- loose-files
   "Files and directories under `dir` named like the old side channels."
@@ -295,7 +300,10 @@
         (let [r (with-redefs-fn
                   {#'providers/ensure-initialized! (fn [] (providers/register-claude-code! {}))
                    #'claude-code/cli-work-dir (constantly (.getParentFile ^java.io.File script))}
-                  #(room-run/benchmark! b {:home home :models ["claude-code-haiku"] :repetitions 1 :timeout-ms 120000}))]
+                  ;; D8: funded from the room's development account,
+                  ;; which the test's operator paid into
+                  #(room-run/benchmark! b (merge (dvergr.test-support/funds)
+                                                 {:home home :models ["claude-code-haiku"] :repetitions 1 :timeout-ms 120000})))]
           (is (zero? (:failed-cells r)) (pr-str (dissoc (:job r) :result)))
           (is (= 1.0 (get-in r [:scorecard :scorecard/summary 0 :reward-mean])) "it answered through the relay")
           (is (= before (listing)) "nothing new under the checkout's .dvergr")
@@ -336,6 +344,68 @@
     (is (seq @seen))
     (is (every? #(= 2 (:cells-total %)) @seen) (pr-str @seen))
     (is (= {:cells-done 2 :cells-total 2 :faults 0 :phase "done"} (last @seen)))))
+
+;; D8: dvergr creates no money. A benchmark names its source and amount; money
+;; enters the room by a top-up that names who and why.
+(deftest a-benchmark-is-funded-from-the-room-s-development-account
+  (let [b (room-wf/bundle "competitors" room-test/files)
+        home (tmp "dvergr-room-run-home-")
+        calls (atom 0)
+        answer "Wato\nPromptQL\nDust\nBuzz\n"
+        wallet #(runner/with-home home
+                  (fn [daemon] (ops/invoke daemon dvergr.principal/local-principal :room/wallet {:room "competitors"})))]
+    (testing "without a source and an amount no job starts"
+      (let [e (try (bench! (writer calls answer) b home :funding {}) nil
+                   (catch clojure.lang.ExceptionInfo e e))]
+        (is (= ::ops/no-source (:type (ex-data e))) (pr-str e))
+        (is (zero? @calls))))
+    (testing "an amount without money in the source funds nothing: both cells are reported unfunded"
+      (let [r (bench! (writer calls answer) b home :funding {:source :development :amount-dollars 1000.0})]
+        (is (zero? @calls) "nothing ran on credit")
+        (is (= "unfunded" (get-in r [:job :reason])))
+        (is (= 2 (get-in r [:job :result :unfunded :cells])))
+        (is (nil? (:scorecard r)))))
+    (let [funding (atom nil)
+          per-cell (fn [] (/ (:total-dollars @funding) (:cells @funding)))]
+      (testing "a top-up that covers one cell: one runs, the other waits"
+        (let [r (bench! (writer calls answer) b home
+                        :on-funding #(reset! funding %)
+                        :funding {:source :development :amount-dollars 1000.0
+                                  :top-up {:dollars 11.0 :who "operator" :why "one cell"}})]
+          (is (< 10.0 (per-cell) 11.0) "a derived grant: one fits into the top-up")
+          (is (= {:source "development" :amount-dollars 1000.0} (select-keys @funding [:source :amount-dollars])))
+          (is (= 2 @calls) "the funded cell's two calls")
+          (is (= "unfunded" (get-in r [:job :reason])))
+          (is (= 1 (get-in r [:job :result :unfunded :cells])))
+          (is (nil? (:scorecard r)) "no Scorecard while a cell has not run")))
+      (testing "after another top-up, running again runs the unfunded cell and keeps the other"
+        (let [r (bench! (writer calls answer) b home
+                        :funding {:source :development :amount-dollars 1000.0
+                                  :top-up {:dollars 11.0 :who "operator" :why "the other cell"}})]
+          (is (= 4 @calls))
+          (is (zero? (:failed-cells r)) (pr-str (dissoc (:job r) :result)))
+          (is (nil? (get-in r [:job :result :unfunded])))
+          (is (= 1.0 (get-in r [:scorecard :scorecard/summary 0 :reward-mean])))))
+      (testing "the room's wallet shows the account and who paid what into it, and why"
+        (let [{:keys [development]} (wallet)]
+          (is (:available development))
+          (is (= [{:dollars 11.0 :who "operator" :why "one cell"}
+                  {:dollars 11.0 :who "operator" :why "the other cell"}]
+                 (mapv #(select-keys % [:dollars :who :why]) (:top-ups development))))
+          (is (< 0.0 (:dollars development) 22.0) "what was paid in less what the cells spent"))))))
+
+(deftest the-funding-flags-reach-benchmark
+  (let [seen (atom nil)]
+    (with-redefs [log/to-file! (constantly nil)
+                  room-run/benchmark! (fn [_ opts] (reset! seen opts) (throw (ex-info "stop here" {})))]
+      (is (thrown-with-msg? clojure.lang.ExceptionInfo #"stop here"
+                            (room-run/-main (bundle-dir) "--models" "claude-haiku-4-5"
+                                            "--source" "development" "--amount-dollars" "20"
+                                            "--top-up-dollars" "50" "--who" "operator" "--why" "a pilot"
+                                            "--home" (tmp "dvergr-room-run-home-")))))
+    (is (= {:source "development" :amount-dollars 20.0
+            :top-up {:dollars 50.0 :who "operator" :why "a pilot"}}
+           (select-keys @seen [:source :amount-dollars :top-up])))))
 
 (deftest the-default-home-is-under-dvergr-home
   (is (str/ends-with? (room-run/default-home "vat-codes") "workflow-runs/vat-codes")))

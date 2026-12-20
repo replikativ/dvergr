@@ -11,7 +11,8 @@
             [dvergr.orchestration.daemon :as daemon]
             [dvergr.principal :as principal]
             [dvergr.substrate.paths :as paths]
-            [dvergr.system.db :as sdb]))
+            [dvergr.system.db :as sdb]
+            [dvergr.test-support]))
 
 (def ^:dynamic *daemon* nil)
 
@@ -62,7 +63,10 @@
                   chat-agent/messages->api-format (fn [messages _ _] messages)
                   model-chat/chat (scripted results)]
       (let [started (ops/invoke *daemon* principal/local-principal :catalog/start
-                                {:workflow "wiki/v1" :attempts 1 :models ["claude-haiku-4-5"]})
+                                ;; D8: its money is paid into the new room by the
+                                ;; test's operator and named as its source
+                                (merge (dvergr.test-support/funds)
+                                       {:workflow "wiki/v1" :attempts 1 :models ["claude-haiku-4-5"]}))
             done (loop [n 0]
                    (let [st (ops/invoke *daemon* principal/local-principal :job/status
                                         {:job (:id started) :wait-ms 20000})]
