@@ -21,7 +21,8 @@
             [dvergr.substrate.datahike :as sdh]
             [dvergr.substrate.config :as config]
             [dvergr.security.allowlist :as allowlist]
-            [dvergr.test-registries :as test-registries])
+            [dvergr.test-registries :as test-registries]
+            [dvergr.test-support :as ts])
   (:import [java.util.concurrent Semaphore]))
 
 (defn- tmp-db-path []
@@ -214,7 +215,7 @@
   (let [room (registry/lookup (rstore/slug->room-id slug))
         run-id (random-uuid)
         trigger (d/message :test :_runs "live writer" nil {:role :user})]
-    (resource/mint! room {:id (random-uuid) :resources {resource/microdollars 1000M}})
+    (ts/mint! room {:id (random-uuid) :resources {resource/microdollars 1000M}})
     (d/post! room trigger)
     (agent-run/start! room :test trigger nil {:id run-id})
     (resource/allocate-run! room run-id nil {resource/microdollars 100M})

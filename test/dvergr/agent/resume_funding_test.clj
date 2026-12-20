@@ -26,6 +26,7 @@
             [dvergr.room.store :as room-store]
             [dvergr.room.store.datahike :as datahike-store]
             [dvergr.runtime.ctx :as rctx]
+            [dvergr.test-support :as ts]
             [kontor.governance :as kontor-governance]
             [kontor.resource :as kontor]
             [org.replikativ.spindel.core :as spindel]
@@ -108,7 +109,7 @@
 (deftest a-an-orphaned-run-sealed-by-recovery-is-resumed-with-its-return-leg
   (let [[room conn] (room-with-ledger :fund-orphan)]
     (try
-      (resource/mint! room {:id (random-uuid) :resources (md 1000M)})
+      (ts/mint! room {:id (random-uuid) :resources (md 1000M)})
       (let [t (random-uuid)
             trigger (d/message :test :_runs "orphan" nil {:role :user})
             agent (roster/agent team :worker)
@@ -148,7 +149,7 @@
 (deftest b-an-allocation-whose-acknowledgement-was-lost-is-returned-and-its-seal-is-next
   (let [[room conn] (room-with-ledger :fund-lost-ack)]
     (try
-      (resource/mint! room {:id (random-uuid) :resources (md 1000M)})
+      (ts/mint! room {:id (random-uuid) :resources (md 1000M)})
       (let [t (stopped-run! room (md 400M) #(resource/consume! room % {:id (random-uuid) :resources (md 100M)}))
             _ (sealed! room t)
             allocate! resource/allocate-run!
@@ -177,7 +178,7 @@
         gate (promise)
         held (atom nil)]
     (try
-      (resource/mint! room {:id (random-uuid) :resources (md 1000M)})
+      (ts/mint! room {:id (random-uuid) :resources (md 1000M)})
       (with-redefs [lifecycle/*close-await-ms* 300
                     lifecycle/attempt-seal! (fn [ledger wallet]
                                               (when (= wallet @held) (await! gate 60000 "the test's release of the seal"))
@@ -203,7 +204,7 @@
 (deftest d-a-seal-without-a-return-leg-leaves-nothing-to-request
   (let [[room conn] (room-with-ledger :fund-zero)]
     (try
-      (resource/mint! room {:id (random-uuid) :resources (md 1000M)})
+      (ts/mint! room {:id (random-uuid) :resources (md 1000M)})
       (let [t (stopped-run! room (md 400M) #(resource/consume! room % {:id (random-uuid) :resources (md 400M)}))]
         (sealed! room t)
         (is (nil? (room-store/-resource-receipt (:store room) (seal/return-id t))) "a zero seal has no return leg")
@@ -217,7 +218,7 @@
 (deftest e-a-source-that-spent-the-return-fails-the-successor-until-a-refill
   (let [[room conn] (room-with-ledger :fund-spent)]
     (try
-      (resource/mint! room {:id (random-uuid) :resources (md 400M)})
+      (ts/mint! room {:id (random-uuid) :resources (md 400M)})
       (let [t (stopped-run! room (md 400M))
             _ (sealed! room t)
             x (random-uuid)
@@ -235,7 +236,7 @@
           (is (= :resource-allocation-failed (:run/reason (run/run room s))))
           (is (some? (checkpoint/run-record (run/run room s))) "the successor holds the checkpoint")
           (is (= {:root {} :sink (md 400M)} (update (totals room) :root #(into {} (filter (comp pos? val)) %))))
-          (resource/mint! room {:id (random-uuid) :resources (md 400M)})
+          (ts/mint! room {:id (random-uuid) :resources (md 400M)})
           (let [[s2 wallet] (resumed! room t)]
             (is (= s (:run/resumes (run/run room s2))))
             (is (= (md 400M) wallet) "after a refill: the request walked back to the allocated predecessor"))))

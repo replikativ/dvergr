@@ -20,6 +20,7 @@
             [dvergr.room.store :as store]
             [dvergr.room.store.datahike :as datahike-store]
             [dvergr.runtime.ctx :as rctx]
+            [dvergr.test-support :as ts]
             [kontor.gate :as gate]
             [kontor.resource.identity :as kontor])
   (:import [java.io IOException]
@@ -44,7 +45,7 @@
       (let [room (d/make-room {:id id :ctx (rctx/world) :store (datahike-store/make conn)})
             runs (atom [])]
         (try
-          (resource/mint! room {:id (random-uuid) :resources {resource/microdollars minted}})
+          (ts/mint! room {:id (random-uuid) :resources {resource/microdollars minted}})
           (f room conn runs)
           (finally
             ;; children first, pools last (opened first)

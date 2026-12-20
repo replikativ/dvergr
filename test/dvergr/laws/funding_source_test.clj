@@ -28,11 +28,13 @@
             [dvergr.model.providers :as providers]
             [dvergr.model.registry :as registry]
             [dvergr.resource :as resource]
+            [dvergr.resource.ledger :as resource-ledger]
             [dvergr.resource.statement :as statement]
             [dvergr.room.registry :as rreg]
             [dvergr.room.store :as room-store]
             [dvergr.room.store.datahike :as datahike-store]
             [dvergr.runtime.ctx :as rctx]
+            [dvergr.test-support :as ts]
             [kontor.governance :as kontor-governance]
             [kontor.resource.identity :as kontor]
             [org.replikativ.spindel.core :as spindel])
@@ -327,6 +329,28 @@
         (is (= ::resource/invalid-top-up (refusal #(resource/pay-in! room {:microdollars 1M :who " " :why "x"}))))
         (is (= ::resource/invalid-top-up (refusal #(resource/pay-in! room {:microdollars 0M :who "o" :why "x"}))))
         (is (empty? (mints room)) "a refused top-up created nothing")
+        (testing "the ledger itself refuses money minted without them: no caller of its gate creates money unseen"
+          (let [unlogged (fn [resources]
+                           {:id (random-uuid) :kind :mint :source kontor/source-account
+                            :destination (kontor/account-ref (resource/development-account room))
+                            :resources resources})
+                gate-refusal (fn [resources]
+                               (try (room-store/-transfer-resources! (:store room) (unlogged resources)) nil
+                                    (catch Throwable t
+                                      (some #(:type (ex-data %)) (take-while some? (iterate ex-cause t))))))]
+            (resource/install-unit! room {:symbol resource/model-dispatches :name "Dispatches" :precision 0})
+            (is (= ::resource-ledger/unlogged-money
+                   (refusal #(resource/mint! room {:id (random-uuid) :resources {resource/microdollars 5M}}))))
+            (is (= ::resource-ledger/unlogged-money (gate-refusal {resource/microdollars 5M})))
+            (is (= ::resource-ledger/unlogged-money
+                   (gate-refusal {resource/microdollars 5M resource/model-dispatches 1M}))
+                "nor beside another unit")
+            (is (empty? (mints room)))
+            (is (zero? (source-left room)))
+            (is (nil? (gate-refusal {resource/model-dispatches 2M}))
+                "a unit that is not money is minted as before")
+            (is (= 2M (get (resource/balance room (kontor/account-ref (resource/development-account room)))
+                           resource/model-dispatches)))))
         (let [id (random-uuid)
               first-time (resource/pay-in! room {:id id :microdollars 200000M :who "operator" :why "a pilot"})
               replay (resource/pay-in! room {:id id :microdollars 200000M :who "operator" :why "a pilot"})]

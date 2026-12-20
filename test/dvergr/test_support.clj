@@ -144,6 +144,24 @@
   ([room microdollars why]
    (resource/pay-in! room {:microdollars microdollars :who "test" :why why})))
 
+(defn mint!
+  "Provision `room`'s root wallet as a test's host would. Money
+   (`resource/microdollars`) is paid in (`resource/pay-in!`, the one way it
+   enters a ledger, under the spec's `:id`); every other unit is minted
+   (`resource/mint!`, under an id derived from the spec's when the spec also
+   names money). Returns the money's receipt, else the mint's."
+  [room {:keys [id resources] :as spec}]
+  (let [money (get resources resource/microdollars)
+        others (dissoc resources resource/microdollars)
+        paid (when money
+               (resource/pay-in! room {:id id :microdollars money :who "test" :why "a test's provisioning"}))
+        minted (when (seq others)
+                 (resource/mint! room (assoc spec :resources others
+                                             :id (if money
+                                                   (java.util.UUID/nameUUIDFromBytes (.getBytes (str "dvergr.test/mint|" id)))
+                                                   id))))]
+    (or paid minted)))
+
 (def real-chat
   "`dvergr.model.chat/chat` as it is, for a test whose fixture redefines it
    and that wants the real money path all the same (`reserving-provider`)."

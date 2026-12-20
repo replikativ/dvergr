@@ -652,7 +652,7 @@
                       :principal/delegation-scope {:paths ["wiki/"]})
         make-reviewer review/model-reviewer]
     (catalog/seed! r (gen/documents (gen/world 1)))
-    (resource/mint! r {:id (random-uuid) :resources {resource/microdollars 2000000M}})
+    (ts/mint! r {:id (random-uuid) :resources {resource/microdollars 2000000M}})
     (with-redefs [catalog/workflows (assoc-in catalog/workflows [:wiki/v4 :review] spec)
                   providers/ensure-initialized! (constantly nil)
                   chat-agent/messages->api-format (fn [messages _ _] messages)

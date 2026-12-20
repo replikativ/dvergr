@@ -34,6 +34,7 @@
             [dvergr.runtime.ctx :as rctx]
             [dvergr.substrate.systems :as systems]
             [dvergr.system.forks :as forks]
+            [dvergr.test-support :as ts]
             [dvergr.tools :as tools]
             [kontor.governance :as kontor-governance]
             [kontor.resource :as kontor]
@@ -154,7 +155,7 @@
       (resource/install-connection! conn id chat-id)
       (let [room (d/make-room {:id id :ctx (rctx/world) :store (datahike-store/make conn)})]
         (spindel/with-world (:ctx room) (registry/register! room))
-        (resource/mint! room {:id (random-uuid) :resources {usd ledger-minted}})
+        (ts/mint! room {:id (random-uuid) :resources {usd ledger-minted}})
         [room conn]))))
 
 (defn- sci-evaluator

@@ -13,6 +13,7 @@
             [dvergr.resource :as resource]
             [dvergr.room.store :as room-store]
             [dvergr.room.store.datahike :as datahike-store]
+            [dvergr.test-support :as ts]
             [kontor.governance :as kontor-governance]
             [kontor.resource :as kontor]
             [org.replikativ.spindel.core :as spindel]
@@ -65,7 +66,7 @@
         team (roster/make-agent (roster/make-roster {:id :spend-test})
                                 {:id :candidate :program {:kind :echo}})]
     (try
-      (resource/mint! room {:id (random-uuid) :resources {resource/microdollars 100000M}})
+      (ts/mint! room {:id (random-uuid) :resources {resource/microdollars 100000M}})
       ;; $1 per 1M input tokens, $2 per 1M output: a call costs 200 microdollars
       (with-redefs [registry/pricing-of (fn [_] {:input 1 :output 2})]
         (let [result (spindel/with-world (:ctx room)

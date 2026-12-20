@@ -22,6 +22,7 @@
             [dvergr.model.registry :as registry]
             [dvergr.resource :as resource]
             [dvergr.resource.statement :as statement]
+            [dvergr.test-support :as ts]
             [jsonista.core :as json]))
 
 (def ^:private cli-model "claude-code-haiku")
@@ -96,8 +97,8 @@
   (laws/with-ledger-room :law-fpc-l12-governed
     (fn [room]
       (resource/install-unit! room {:symbol resource/model-dispatches :name "Admission" :precision 0})
-      (resource/mint! room {:id (random-uuid) :resources {resource/microdollars 1000000M
-                                                          resource/model-dispatches 8M}})
+      (ts/mint! room {:id (random-uuid) :resources {resource/microdollars 1000000M
+                                                    resource/model-dispatches 8M}})
       (with-cli
         (fn [{:keys [seen starts]}]
           ;; the Run is granted one dispatch and its program makes two calls
@@ -126,9 +127,9 @@
     (fn [room]
       (resource/install-unit! room {:symbol resource/cli-run-admissions :name "CLI Run admissions" :precision 0})
       (resource/install-unit! room {:symbol resource/model-dispatches :name "Admission" :precision 0})
-      (resource/mint! room {:id (random-uuid) :resources {resource/microdollars 1000000M
-                                                          resource/cli-run-admissions 2M
-                                                          resource/model-dispatches 1M}})
+      (ts/mint! room {:id (random-uuid) :resources {resource/microdollars 1000000M
+                                                    resource/cli-run-admissions 2M
+                                                    resource/model-dispatches 1M}})
       (let [team (roster/make-agent
                   (roster/make-roster)
                   {:id :candidate :tools #{} :model-policy {:provider :claude-code :model cli-model}

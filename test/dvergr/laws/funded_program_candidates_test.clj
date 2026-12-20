@@ -259,7 +259,7 @@
 (deftest l3-granted-calls-are-metered-and-charged
   (with-ledger-room :law-fpc-l3
     (fn [room]
-      (resource/mint! room {:id (random-uuid) :resources {resource/microdollars 100000M}})
+      (ts/mint! room {:id (random-uuid) :resources {resource/microdollars 100000M}})
       (let [code (sci (call-source granted-model 2) {:models #{granted-model}})
             result (evaluate! room (team code)
                               (env :law-fpc/l3 {:world {:resources {resource/microdollars 10000M}}}))
@@ -365,7 +365,7 @@
     (with-ledger-room :law-fpc-l4-wallet
       (fn [room]
         (reset! *calls* [])
-        (resource/mint! room {:id (random-uuid) :resources {resource/microdollars 100000M}})
+        (ts/mint! room {:id (random-uuid) :resources {resource/microdollars 100000M}})
         (let [;; the default budget is $0.50; the Run is granted 300 microdollars
               code (sci (call-source granted-model 5) {:models #{granted-model}})
               result (evaluate! room (team code)
@@ -491,8 +491,8 @@
   (with-ledger-room :law-fpc-l6-funded
     (fn [room]
       (resource/install-unit! room {:symbol resource/model-dispatches :name "Admission" :precision 0})
-      (resource/mint! room {:id (random-uuid) :resources {resource/microdollars 100000M
-                                                          resource/model-dispatches 16M}})
+      (ts/mint! room {:id (random-uuid) :resources {resource/microdollars 100000M
+                                                    resource/model-dispatches 16M}})
       (let [child {:id :granted :tools #{} :sandbox #{}
                    :program (sci (str "(defn main [_] (:text (llm/call \"p\" \"c\" {:model " (pr-str granted-model) "})))")
                                  {:models #{granted-model}})}

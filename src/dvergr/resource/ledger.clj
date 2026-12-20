@@ -95,8 +95,38 @@
                         {:type ::invalid-purpose :account eid}))))
     report))
 
+(def money
+  "The commodity symbol of money on the ledger (`dvergr.resource/microdollars`)."
+  "microUSD")
+
+(defn validate-money-mint!
+  "No money is created unseen: a `:mint` that posts `money` is a top-up, the
+   transfer itself naming who paid it in and why (`top-up!`), in the same
+   transaction (`::unlogged-money` otherwise). Other units (a dispatch
+   allowance, a review unit) are minted as before."
+  [{:keys [db-after tx-data] :as report}]
+  (let [kind-eid (:db/id (d/entity db-after :kontor.resource-transfer/kind))
+        mints (->> tx-data
+                   (filter #(and (:added %) (= :mint (:v %))
+                                 (or (= :kontor.resource-transfer/kind (:a %)) (= kind-eid (:a %)))))
+                   (map :e)
+                   distinct)]
+    (doseq [t mints
+            :when (d/q '[:find ?p . :in $ ?t ?money
+                         :where [?p :kontor.posting/transaction ?t]
+                         [?p :kontor.posting/commodity ?c]
+                         [?c :kontor.commodity/symbol ?money]]
+                       db-after t money)
+            :let [{:dvergr.top-up/keys [who why]} (d/pull db-after [:dvergr.top-up/who :dvergr.top-up/why] t)]]
+      (when-not (and (string? who) (seq who) (string? why) (seq why))
+        (throw (ex-info "Money enters the ledger only as a top-up that names who paid it in and why"
+                        {:type ::unlogged-money
+                         :transfer (:kontor.resource-transfer/id (d/pull db-after [:kontor.resource-transfer/id] t))}))))
+    report))
+
 (defn govern! [conn]
   (governance/compose! conn ::purpose validate-report!)
+  (governance/compose! conn ::money validate-money-mint!)
   (governance/compose! conn ::seal seal/validate-report!))
 
 (defn- encode-chain

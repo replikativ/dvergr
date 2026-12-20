@@ -114,9 +114,16 @@
         (throw e)))))
 
 (defn mint!
-  "Trusted host provisioning operation. `spec` requires a stable UUID `:id`
-   plus a positive `:resources` vector; minting is never exposed inside SCI."
+  "Trusted host provisioning operation for units that are not money (a
+   dispatch allowance, a review unit). `spec` requires a stable UUID `:id`
+   plus a positive `:resources` vector; minting is never exposed inside SCI.
+   Money (`microdollars`) is not minted here: it enters by `pay-in!`, which
+   names who paid it in and why, and the ledger refuses a mint of it without
+   them (`:dvergr.resource.ledger/unlogged-money`)."
   [room {:keys [id resources effective-date posted-at actor]}]
+  (when (contains? resources microdollars)
+    (throw (ex-info "Money enters the ledger only as a top-up that names who paid it in and why (pay-in!)"
+                    {:type :dvergr.resource.ledger/unlogged-money :transfer id})))
   (store/-transfer-resources!
    (resource-store! room)
    (cond-> {:id id

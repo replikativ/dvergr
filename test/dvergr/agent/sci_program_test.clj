@@ -18,6 +18,7 @@
             [dvergr.sandbox :as sandbox]
             [dvergr.substrate.git :as git]
             [dvergr.runtime.ctx :as rctx]
+            [dvergr.test-support :as ts]
             [org.replikativ.spindel.core :as spindel]
             [sci.core :as sci]))
 
@@ -211,7 +212,7 @@
       (spindel/with-world (:ctx room)
         (registry/register! room)
         (resource/install-unit! room {:symbol "model-dispatch" :name "Dispatches" :precision 0})
-        (resource/mint! room {:id (random-uuid) :resources resources})
+        (ts/mint! room {:id (random-uuid) :resources resources})
         (let [h (program/hire-in! room room (team code) :coordinator
                                   {:task :work :resources resources :settlement :discard}
                                   {:delegation-policy policy
@@ -285,7 +286,7 @@
       (spindel/with-world (:ctx room)
         (registry/register! room)
         (resource/install-unit! room {:symbol "model-dispatch" :name "Dispatches" :precision 0})
-        (resource/mint! room {:id (random-uuid) :resources resources})
+        (ts/mint! room {:id (random-uuid) :resources resources})
         (with-redefs [source/execute!
                       (fn [_ _ _ check!]
                         (deliver entered true)

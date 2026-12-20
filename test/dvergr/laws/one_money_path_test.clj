@@ -35,6 +35,7 @@
             [dvergr.room.store :as room-store]
             [dvergr.room.store.datahike :as datahike-store]
             [dvergr.runtime.ctx :as rctx]
+            [dvergr.test-support :as ts]
             [dvergr.tools.llm-call :as llm-call]
             [kontor.governance :as kontor-governance]
             [org.replikativ.spindel.core :as spindel])
@@ -141,7 +142,7 @@
 (defn- call-bound
   "What one `call!` reserves: measured on a Run of its own."
   [room]
-  (resource/mint! room {:id (random-uuid) :resources {resource/microdollars 1000000M}})
+  (ts/mint! room {:id (random-uuid) :resources {resource/microdollars 1000000M}})
   (let [run-id (start-run! room nil 1000000M governed)]
     (reset! entered [])
     (is (= :answered (call! room run-id)))
@@ -360,7 +361,7 @@
                      (spindel/with-world (:ctx room)
                        (spindel/value (evaluation/evaluate room unpaid :candidate environment judged
                                                            {:parent-run job}))))]
-        (resource/mint! room {:id (random-uuid) :resources {resource/microdollars 1000000M}})
+        (ts/mint! room {:id (random-uuid) :resources {resource/microdollars 1000000M}})
         (testing "an experiment's wallet pays the judge, each call reserved before it starts"
           (let [job (start-run! room nil 100000M governed)
                 result (judge! job)]
@@ -389,7 +390,7 @@
             (d/post! room trigger)
             (run/start! room :test trigger nil {:id job})
             (resource/install-unit! room {:symbol resource/model-dispatches :name "Admission" :precision 0})
-            (resource/mint! room {:id (random-uuid) :resources {resource/model-dispatches 1M}})
+            (ts/mint! room {:id (random-uuid) :resources {resource/model-dispatches 1M}})
             (resource/allocate-run! room job nil {resource/model-dispatches 1M} nil)
             (is (= {:admission? true :money-governed? false}
                    (select-keys (resource/model-scope room job) [:admission? :money-governed?])))
@@ -471,7 +472,7 @@
   (with-ledger-room :law-omp-overdraft
     (fn [room]
       (let [bound (call-bound room)
-            _ (resource/mint! room {:id (random-uuid) :resources {resource/microdollars 1000000M}})
+            _ (ts/mint! room {:id (random-uuid) :resources {resource/microdollars 1000000M}})
             job (start-run! room nil 500000M governed)
             ;; the first call fits the grant; the second lacks 100, the third 300
             grant (+ bound 100M)
@@ -516,7 +517,7 @@
             pilot (evaluate! room (team (looping 1 nil)) (env :law-omp/pilot) {:grant {resource/microdollars 1000000M}})
             bound (first @entered)
             _ (reset! entered [])
-            _ (resource/mint! room {:id (random-uuid) :resources {resource/microdollars 500000M}})
+            _ (ts/mint! room {:id (random-uuid) :resources {resource/microdollars 500000M}})
             job (start-run! room nil 500000M governed)
             grant (+ bound 300M)]
         (is (= 1.0 (get-in pilot [:attempt-receipt :attempt/reward])))

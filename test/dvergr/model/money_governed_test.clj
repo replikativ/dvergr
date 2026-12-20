@@ -28,6 +28,7 @@
             [dvergr.room.store :as store]
             [dvergr.room.store.datahike :as datahike-store]
             [dvergr.runtime.ctx :as rctx]
+            [dvergr.test-support :as ts]
             [jsonista.core :as json])
   (:import [java.io ByteArrayInputStream IOException]
            [java.util.concurrent CountDownLatch TimeUnit]))
@@ -61,7 +62,7 @@
          (try
            (resource/install-unit! room {:symbol resource/model-dispatches
                                          :name "Native model dispatch admission" :precision 0})
-           (resource/mint! room {:id (random-uuid) :resources resources})
+           (ts/mint! room {:id (random-uuid) :resources resources})
            (d/post! room trigger)
            (run/start! room :test trigger nil {:id run-id})
            (resource/allocate-run! room run-id nil resources opts)

@@ -27,6 +27,7 @@
             [dvergr.room.store.datahike :as datahike-store]
             [dvergr.sandbox :as sandbox]
             [dvergr.sandbox.ns.agent :as agent-ns]
+            [dvergr.test-support :as ts]
             [dvergr.tools :as tools]
             [kontor.gate :as kontor-gate]
             [kontor.governance :as kontor-governance]
@@ -134,7 +135,7 @@
         team (roster/make-agent (roster/make-roster)
                                 {:id :candidate :program {:kind :scripted :reply "must not run"}})]
     (try
-      (resource/mint! room {:id (random-uuid) :resources {resource/microdollars 100M}})
+      (ts/mint! room {:id (random-uuid) :resources {resource/microdollars 100M}})
       (spindel/with-world (:ctx room)
         (with-redefs [resource/allocate-run!
                       (fn [& args] (deliver entered true) @release (apply allocate args))]
@@ -164,7 +165,7 @@
         id (random-uuid)]
     (try
       (resource/install-unit! room {:symbol resource/cli-run-admissions :name "CLI Run admissions" :precision 0})
-      (resource/mint! room {:id (random-uuid) :resources {resource/cli-run-admissions 1M}})
+      (ts/mint! room {:id (random-uuid) :resources {resource/cli-run-admissions 1M}})
       (run/start! room :test (d/post! room (d/message :test :_runs "CLI admission fixture" nil {:role :user})) nil {:id id})
       (resource/allocate-run! room id nil {resource/cli-run-admissions 1M})
       (let [enter #(try (resource/consume! room id {:id (random-uuid) :resources {resource/cli-run-admissions 1M}})
@@ -262,8 +263,8 @@
               {:id :worker
                :program {:kind :scripted :delay-ms 250 :reply :done}})]
     (try
-      (resource/mint! room {:id (random-uuid)
-                            :resources {resource/microdollars 10M}})
+      (ts/mint! room {:id (random-uuid)
+                      :resources {resource/microdollars 10M}})
       (let [handle (spindel/with-world (:ctx room)
                      (program/hire! room team :worker
                                     {:task :work
@@ -290,10 +291,10 @@
         trigger (d/message :test :_runs "retry resources" nil {:role :user})
         same-receipt? #(= (dissoc %1 :status) (dissoc %2 :status))]
     (try
-      (let [mint-a (resource/mint! room {:id mint-id
-                                         :resources {resource/microdollars 10M}})
-            mint-b (resource/mint! room {:id mint-id
-                                         :resources {resource/microdollars 10M}})]
+      (let [mint-a (ts/mint! room {:id mint-id
+                                   :resources {resource/microdollars 10M}})
+            mint-b (ts/mint! room {:id mint-id
+                                   :resources {resource/microdollars 10M}})]
         (is (same-receipt? mint-a mint-b)
             "mint retry returns the original durable receipt")
         (is (= :duplicate (:status mint-b))))
@@ -343,8 +344,8 @@
         run-id (random-uuid)
         trigger (d/message :test :_runs "late allocation" nil {:role :user})]
     (try
-      (resource/mint! room {:id (random-uuid)
-                            :resources {resource/microdollars 10M}})
+      (ts/mint! room {:id (random-uuid)
+                      :resources {resource/microdollars 10M}})
       (d/post! room trigger)
       (run/start! room :resource-test trigger nil {:id run-id})
       (run/finish! run-id :completed)
@@ -366,8 +367,8 @@
         original-transact kontor-gate/transact-with-validation
         terminalized? (atom false)]
     (try
-      (resource/mint! room {:id (random-uuid)
-                            :resources {resource/microdollars 10M}})
+      (ts/mint! room {:id (random-uuid)
+                      :resources {resource/microdollars 10M}})
       (d/post! room trigger)
       (run/start! room :resource-test trigger nil {:id run-id})
       ;; Force terminal persistence after allocate-run!'s optimistic Run read,
@@ -412,8 +413,8 @@
              (spindel/sleep 2500)
              {status-key :completed value-key :child-done})))]
     (try
-      (resource/mint! room {:id (random-uuid)
-                            :resources {resource/microdollars 10M}})
+      (ts/mint! room {:id (random-uuid)
+                      :resources {resource/microdollars 10M}})
       (with-redefs-fn
         {#'program/execute-program execute-program}
         (fn []
@@ -476,8 +477,8 @@
              (spindel/sleep 1000)
              {status-key :completed value-key :child-done})))]
     (try
-      (resource/mint! room {:id (random-uuid)
-                            :resources {resource/microdollars 10M}})
+      (ts/mint! room {:id (random-uuid)
+                      :resources {resource/microdollars 10M}})
       (with-redefs-fn
         {#'program/execute-program execute-program}
         (fn []
@@ -530,8 +531,8 @@
   (let [[room conn] (resource-test-room :program-resource-refusal)
         team (test-roster)]
     (try
-      (resource/mint! room {:id (random-uuid)
-                            :resources {resource/microdollars 3M}})
+      (ts/mint! room {:id (random-uuid)
+                      :resources {resource/microdollars 3M}})
       (is (thrown? Throwable
                    (spindel/with-world (:ctx room)
                      (program/hire! room team :analyst
@@ -559,8 +560,8 @@
         team (test-roster)
         allocate! resource/allocate-run!]
     (try
-      (resource/mint! room {:id (random-uuid)
-                            :resources {resource/microdollars 3M}})
+      (ts/mint! room {:id (random-uuid)
+                      :resources {resource/microdollars 3M}})
       (is (thrown-with-msg?
            clojure.lang.ExceptionInfo #"lost allocation acknowledgement"
            (with-redefs
@@ -819,7 +820,7 @@
     (try
       (resource/install-unit! room {:symbol resource/model-dispatches
                                     :name "Dispatch admission" :precision 0})
-      (resource/mint! room {:id (random-uuid) :resources {resource/model-dispatches 5M}})
+      (ts/mint! room {:id (random-uuid) :resources {resource/model-dispatches 5M}})
       (testing "with a wallet, both calls are admitted against it"
         (let [result (run! {:resources {resource/model-dispatches 3M}})]
           (is (= :completed (:run/status result)) (pr-str result))
@@ -1485,7 +1486,7 @@
                    (resource/consume! room run-id {:id (random-uuid)
                                                    :resources {resource/microdollars amount}}))]
     (try
-      (resource/mint! room {:id (random-uuid) :resources {resource/microdollars 1000M}})
+      (ts/mint! room {:id (random-uuid) :resources {resource/microdollars 1000M}})
       (with-redefs-fn
         {#'program/execute-program execute-program}
         (fn []
@@ -1551,7 +1552,7 @@
         runs run/runs
         returned? (atom false)]
     (try
-      (resource/mint! room {:id (random-uuid) :resources (md 100M)})
+      (ts/mint! room {:id (random-uuid) :resources (md 100M)})
       (ledger-runs! room [{:id r} {:id c :parent r :role :judge}])
       (resource/allocate-run! room r nil (md 100M))
       (resource/allocate-run! room c r (md 80M))
@@ -1577,7 +1578,7 @@
         [r c] (repeatedly 2 random-uuid)
         md #(hash-map resource/microdollars %)]
     (try
-      (resource/mint! room {:id (random-uuid) :resources (md 100M)})
+      (ts/mint! room {:id (random-uuid) :resources (md 100M)})
       (ledger-runs! room [{:id r} {:id c :parent r :role :judge}])
       (resource/allocate-run! room r nil (md 100M))
       (resource/allocate-run! room c r (md 80M))
@@ -1599,7 +1600,7 @@
         [r p s] (repeatedly 3 random-uuid)
         md #(hash-map resource/microdollars %)]
     (try
-      (resource/mint! room {:id (random-uuid) :resources (md 100M)})
+      (ts/mint! room {:id (random-uuid) :resources (md 100M)})
       (ledger-runs! room [{:id r} {:id p :parent r :role :candidate}])
       (resource/allocate-run! room r nil (md 100M))
       (resource/allocate-run! room p r (md 100M))
@@ -1637,7 +1638,7 @@
                          :max-model-steps 2 :auto-compact? false}})]
     (try
       (resource/install-unit! room {:symbol resource/cli-run-admissions :name "CLI Run admissions" :precision 0})
-      (resource/mint! room {:id (random-uuid) :resources {resource/cli-run-admissions 1M}})
+      (ts/mint! room {:id (random-uuid) :resources {resource/cli-run-admissions 1M}})
       (with-redefs [providers/ensure-initialized! (constantly nil)
                     providers/get-provider! (constantly (claude-code/create {}))
                     claude-code/execution-policy (constantly {:version 1 :mode :text :cli-version "test"})
@@ -2084,7 +2085,7 @@
       (try
         (resource/install-unit! room {:symbol resource/model-dispatches
                                       :name "Dispatch admission" :precision 0})
-        (resource/mint! room {:id (random-uuid) :resources {resource/model-dispatches 3M}})
+        (ts/mint! room {:id (random-uuid) :resources {resource/model-dispatches 3M}})
         (with-redefs [providers/ensure-initialized! (constantly nil)
                       chat-agent/run-agent-turn!
                       (fn [chat-ctx _]
@@ -2141,7 +2142,7 @@
                                               :credentials (gateway/static-credentials :test {} #{"https://model.test"})})))}]
     (try
       (resource/install-unit! room {:symbol resource/model-dispatches :name "Admission" :precision 0})
-      (resource/mint! room {:id (random-uuid) :resources {resource/model-dispatches 2M}})
+      (ts/mint! room {:id (random-uuid) :resources {resource/model-dispatches 2M}})
       (with-redefs-fn {(ns-resolve 'dvergr.resource 'resource-store!) (constantly wrapped)}
         (fn []
           (let [handle (spindel/with-world (:ctx room)
@@ -2479,8 +2480,8 @@
     (try
       (resource/install-unit! room {:symbol resource/model-dispatches
                                     :name "Native model dispatch admission" :precision 0})
-      (resource/mint! room {:id (random-uuid) :resources {resource/microdollars 1000000M
-                                                          resource/model-dispatches 10M}})
+      (ts/mint! room {:id (random-uuid) :resources {resource/microdollars 1000000M
+                                                    resource/model-dispatches 10M}})
       (with-redefs-fn
         {#'program/execute-program execute-program
          #'providers/ensure-initialized! (constantly nil)
@@ -2593,8 +2594,8 @@
     (try
       (resource/install-unit! room {:symbol resource/model-dispatches
                                     :name "Native model dispatch admission" :precision 0})
-      (resource/mint! room {:id (random-uuid) :resources {resource/microdollars 1000000M
-                                                          resource/model-dispatches 10M}})
+      (ts/mint! room {:id (random-uuid) :resources {resource/microdollars 1000000M
+                                                    resource/model-dispatches 10M}})
       (with-redefs-fn
         {#'program/execute-program execute-program
          #'providers/ensure-initialized! (constantly nil)
@@ -2664,7 +2665,7 @@
                    (spindel/with-world (:ctx room)
                      (sandbox/eval-code sci-ctx (str "(require '[dvergr.agent :as agent]) " code)))))]
     (try
-      (resource/mint! room {:id (random-uuid) :resources (md 100M)})
+      (ts/mint! room {:id (random-uuid) :resources (md 100M)})
       (ledger-runs! room [{:id r} {:id a :parent r :role :candidate} {:id b :parent r :role :judge}])
       (resource/allocate-run! room r nil (md 100M))
       (resource/allocate-run! room a r (md 40M))
@@ -2744,7 +2745,7 @@
             claim! resource/claim-cli-entry!]
         (try
           (resource/install-unit! room {:symbol resource/cli-run-admissions :name "CLI Run admissions" :precision 0})
-          (resource/mint! room {:id (random-uuid) :resources {resource/cli-run-admissions 1M}})
+          (ts/mint! room {:id (random-uuid) :resources {resource/cli-run-admissions 1M}})
           (with-redefs [providers/ensure-initialized! (constantly nil)
                         providers/get-provider! (constantly (claude-code/create {}))
                         claude-code/execution-policy (constantly {:version 1 :mode :text :cli-version "test"})
