@@ -99,6 +99,8 @@
            ;; LIFO; closed once the host finish runs them
            :cleanups (atom {:open? true :stack []})}
     deadline-nanos (assoc :deadline-nanos deadline-nanos)
+    (:on-text host-options) (assoc :on-text (:on-text host-options))
+    (:take-guidance! host-options) (assoc :take-guidance! (:take-guidance! host-options))
     (:speaker-source host-options) (assoc :speaker-source (:speaker-source host-options))
     (contains? host-options :experiment-capabilities)
     (assoc :experiment-capabilities (:experiment-capabilities host-options))
@@ -1131,7 +1133,20 @@
               resource/*model-scope* (run-model-scope control-room run-id rc)]
       (let [outcome (with-model-entry-checked rc run-id inputs specs
                       (enter-candidate! rc)
-                      (chat-agent/run-agent-turn! chat-ctx (assoc opts :turn-number model-step)))]
+                      ;; The host can steer only at a step boundary. Treat
+                      ;; its input as a user message under normal admission.
+                      (when-let [take! (and (pos? model-step) (:take-guidance! rc))]
+                        (when-let [text (take! model-step)]
+                          (when-not (and (string? text) (<= 1 (count text) 4000))
+                            (throw (ex-info "Invalid guidance" {:type ::invalid-guidance})))
+                          (chat-context/add-message! chat-ctx {:role :user :content text})))
+                      (chat-agent/run-agent-turn!
+                       chat-ctx (cond-> (assoc opts :turn-number model-step)
+                                  (:on-text rc)
+                                  (assoc :on-text (fn [delta]
+                                                    ;; A failed display must not retry a paid call.
+                                                    (try ((:on-text rc) model-step delta)
+                                                         (catch Exception _ nil)))))))]
         (if-let [note (when (and (= :complete outcome) required-outputs
                                  (not (:outputs-nudged? @activity)))
                         (missing-outputs-note (:tool-ctx opts) required-outputs))]
@@ -2516,6 +2531,8 @@
         host (cond-> (with-experiment-inputs {} host-options)
                (contains? host-options :experiment-capabilities)
                (assoc :experiment-capability-kinds (into (sorted-set) (keys caps)))
+               (:on-text host-options) (assoc :on-text (operation/identify :on-text (:on-text host-options)))
+               (:take-guidance! host-options) (assoc :take-guidance! (operation/identify :take-guidance! (:take-guidance! host-options)))
                (contains? host-options :allocation) (assoc :allocation (:allocation host-options))
                (contains? host-options :operations) (assoc :operations (:operations host-options))
                (contains? host-options :checkpoints) (assoc :checkpoints (:checkpoints host-options))
@@ -2544,6 +2561,11 @@
    Run's world forks the workspace, under the owner's authority intersected
    with the caller's (`workspace-authority`); a hire that is not admitted
    releases it.
+
+   Optional process-local host callbacks: `:on-text` takes a zero-based step
+   and a provider text delta, `:take-guidance!` takes the next step number
+   after a tool exchange and returns nil or user text. Neither is inherited
+   by a child. Name both with operation/named for journaled hires.
 
    With `:op-id` in `opts` (an operation id, `dvergr.room.operation`) the
    Run is hired once per id in `room`'s control room: the first call
