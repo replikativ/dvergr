@@ -32,7 +32,7 @@
    :room/merge :worlds, :room/discard :worlds,
    :room/import :worlds, :room/export :worlds
 
-   :workflow/start :attempts, :job/status :attempts, :job/list :attempts, :op/status :attempts,
+   :workflow/start :attempts, :job/status :attempts, :job/list :attempts,
    :job/cancel :attempts, :attempt/list :attempts, :attempt/detail :attempts,
    :attempt/export :bench,
    :scorecard/list :attempts, :scorecard/detail :attempts
@@ -43,7 +43,7 @@
 
    :catalog/benchmark :bench, :catalog/check :bench, :catalog/calibrate :bench,
    :catalog/export :bench, :catalog/import :bench, :catalog/cases :bench, :catalog/deploy :bench, :catalog/freeze :bench, :experiment/progress :bench,
-   :experiment/report :bench
+   :experiment/report :bench, :op/status :bench
 
    :room/wallet :wallets, :models/list :wallets
 

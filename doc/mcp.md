@@ -295,7 +295,7 @@ neither listed nor callable.
 | Profile | Toolsets | Tools |
 | --- | --- | --- |
 | `offload` (default) | rooms, worlds, attempts, catalog, wallets, repl | 26 |
-| `bench` | rooms, files, attempts, catalog, bench, wallets | 32 |
+| `bench` | rooms, files, attempts, catalog, bench, wallets | 33 |
 | `code` | repl, describe (its REPL calls the ops of rooms, files, worlds, reviews, attempts, catalog, bench, wallets) | 2 |
 | `readonly` | every read op | read-only only |
 | `admin` | everything | all |
@@ -305,11 +305,11 @@ neither listed nor callable.
 | `rooms` | create, list, detail, delete (archives: history kept), messages, post |
 | `files` | `room_files`, `room_read`, `room_write`: the room's workspace files (in `bench`; add with `--toolsets files`) |
 | `worlds` | fork, review, diff, merge, discard |
-| `attempts` | `workflow_start` and the job tools (`job_status`, `job_list`, `job_cancel`, `op_status`); Attempts, Scorecards |
+| `attempts` | `workflow_start` and the job tools; Attempts, Scorecards |
 | `runs` | the blocking `workflow_attempt`; Runs |
 | `reviews` | `review_list`: reviews of retained worlds (checks, verdict, decision); `decision: escalated` is what waits for a person |
 | `catalog` | `catalog_list`, `catalog_start`: workflows with their own checker |
-| `bench` | `catalog_benchmark`, `catalog_check`, `catalog_calibrate`, `catalog_cases`, `catalog_freeze`, `catalog_deploy`, `catalog_export`, `catalog_import`, `experiment_progress`, `experiment_report`, `attempt_export` |
+| `bench` | `catalog_benchmark`, `catalog_check`, `catalog_calibrate`, `catalog_cases`, `catalog_freeze`, `catalog_deploy`, `catalog_export`, `catalog_import`, `experiment_progress`, `experiment_report`, `attempt_export`, `op_status` |
 | `wallets` | `room_wallet`, `models_list` |
 | `repl` | `clojure_eval` in the room's SCI sandbox |
 | `describe` | `repl_describe`: the REPL's API (dvergr namespaces, functions, signatures, docs), filtered by a query |
@@ -367,12 +367,13 @@ around 40, and every definition costs context in every session.
   same principal), while the job runs or after it ended, answers with that job as `job_status`
   does, marked `repeated: true`, and never starts a second one. The same `op-id` with other
   arguments is refused (409). After a call whose answer was lost (a timeout, a dropped
-  connection, a daemon restart), `op_status {room, op-id}` says whether it was admitted and how
-  it went: `status` `running`, `completed`, `failed` or `cancelled` (`failed` with `reason`
-  `orphaned` when the daemon stopped while it ran, or before its job started), and its `job`.
-  `room` is the `room` the call named; a call without one (its job runs in a new room) is kept
-  in the home's own room: leave `room` out of `op_status` too. An `op-id` names one operation of
-  that room; a failed operation is not run again under its id: retry with a new one.
+  connection, a daemon restart), `op_status {room, op-id}` (in the `bench` toolset) says
+  whether it was admitted and how it went: `status` `running`, `completed`, `failed` or
+  `cancelled` (`failed` with `reason` `orphaned` when the daemon stopped while it ran, or
+  before its job started), and its `job`. `room` is the `room` the call named; a call without
+  one (its job runs in a new room) is kept in the home's own room: leave `room` out of
+  `op_status` too. An `op-id` names one operation of that room; a failed operation is not run
+  again under its id: retry with a new one.
 - **A room's reads are live.** Every read op is also a resource (`room://{room}/messages`,
   `experiment://{room}/progress`, …). Subscribing to one about a room sends
   `notifications/resources/updated` after every durable change of that room (a message, a Run,
