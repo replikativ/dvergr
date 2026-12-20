@@ -48,6 +48,7 @@
             [dvergr.agent.experiment.stats :as xstats]
             [dvergr.agent.spend :as spend]
             [dvergr.jobs :as jobs]
+            [dvergr.room.operation :as operation]
             [dvergr.resource :as resource]
             [dvergr.agent.fields :as fields]
             [dvergr.rooms :as rooms]
@@ -80,12 +81,22 @@
    it, a job records it as its owner."
   nil)
 
+(def ^:dynamic *operation*
+  "The operation record (`dvergr.room.operation`) the current op runs under
+   when its caller named it by `op-id`, bound by `invoke`: the op starts its
+   one job as the record's Run (`job-opts`), and a new room it creates for
+   the job is named `:fixture-slug`."
+  nil)
+
 (defn- job-opts
   "`jobs/start!` options `m`, owned by the calling principal unless it is the
-   local one (whose jobs stay the process's, `:dvergr`)."
+   local one (whose jobs stay the process's, `:dvergr`); under an operation
+   id, the job is the operation's Run."
   [m]
   (let [p *principal*]
-    (cond-> m (and p (not (principal/local? p))) (assoc :actor (principal/actor p)))))
+    (cond-> m
+      (and p (not (principal/local? p))) (assoc :actor (principal/actor p))
+      (:operation/run *operation*) (assoc :id (:operation/run *operation*)))))
 
 (declare op-error!)
 
@@ -612,6 +623,10 @@
 ;; ============================================================================
 
 (def ^:private Room    [:string {:description "room id or slug"}])
+(def ^:private OpId
+  [:string {:description (str "an operation id (a UUID) you choose: the same call again with the same id "
+                              "and arguments returns the job the first call started, never a second one "
+                              "(op_status {room, op-id} reads it)")}])
 (def ^:private Fork    [:string {:description "fork room id/slug"}])
 
 (defn- positive-dollars?
@@ -817,6 +832,54 @@
                      :finish #(@finish %))
         (->> (job-data daemon))
         (assoc :op op :task (:task opts) :poll-after-ms 10000))))
+
+;; ---- operation ids: an op that starts a job, named by its caller ----
+
+(defn- global-room
+  "The home's own room: it keeps the operations that create their room."
+  [daemon]
+  (resolve-room daemon (or (:global-room-slug (:config daemon)) "boardroom")))
+
+(defn- fixture-operation
+  "Where an op that creates the room its job runs in records its operation:
+   the home's room, the job in the new room, named after the job's Run
+   `run-id` so that the record names it before it exists."
+  [daemon workflow run-id]
+  (let [slug (str "bench-" (slugify workflow) "-" (subs (str run-id) 0 8))]
+    {:room (global-room daemon) :run-room (keyword slug) :fixture-slug slug}))
+
+(def ^:private operation-error-status
+  {::operation/op-conflict 409 ::operation/op-failed 409 ::operation/invalid-op-id 400
+   ::operation/operations-unsupported 400})
+
+(defn- run-operation
+  "Op `op` under its caller's operation id (`dvergr.room.operation`): its
+   impl runs once per id, in the room `operation-of` names (`{:room
+   :run-room :fixture-slug}`, given the args and the job's Run id); a repeat
+   answers with the job the first call started (`:repeated true`), as
+   job_status does."
+  [daemon op operation-of args impl]
+  (let [run-id (random-uuid)
+        id (:op-id args)
+        args (dissoc args :op-id)
+        {:keys [room run-room fixture-slug]} (operation-of daemon args run-id)]
+    (when-not room
+      (op-error! "No room keeps this operation's record" ::no-room 404 {:op op}))
+    (try
+      (operation/admit!
+       room {:id (operation/op-id id) :kind op :run? true :run run-id :run-room run-room
+             :args {:args args :principal (some-> *principal* :principal/id pr-str)}}
+       (fn [record]
+         (binding [*operation* (assoc record :fixture-slug fixture-slug)]
+           (assoc (impl daemon args) :op-id (str (:operation/id record)))))
+       :observe (fn [{:keys [id run] :as v}]
+                  (assoc (or (some->> (jobs/status run) (job-data daemon))
+                             {:id (str run) :status (name (:status v))})
+                         :op (subs (str op) 1) :op-id (str id) :repeated true)))
+      (catch clojure.lang.ExceptionInfo e
+        (if-let [status (operation-error-status (:type (ex-data e)))]
+          (throw (ex-info (ex-message e) (assoc (ex-data e) ::status status) e))
+          (throw e))))))
 
 (defn- workflow-result
   "A workflow's rows as the data every binding shows: the attempts with their
@@ -1235,6 +1298,33 @@
                             (cond-> (job-data daemon % true) p (assoc :progress p)))))
                 (throw (ex-info (str "No job " job) {:type ::no-job}))))}
 
+   :op/status
+   {:doc (str "An operation you started with an `op-id` (catalog_benchmark, catalog_start): its "
+              "status (running, completed, failed or cancelled; failed with reason orphaned when "
+              "the process stopped before it ended) and the job it started. Ask after a call whose "
+              "answer you did not get, before calling again. `room` is the room the call named; "
+              "without one, the home's room that keeps the operations creating their room.")
+    :kind :read
+    :schema [:map [:room {:optional true} Room]
+             [:op-id [:string {:description "the operation id the call carried"}]]]
+    :impl (fn [daemon {:keys [room op-id]}]
+            (let [r (if room
+                      (or (resolve-room daemon room) (op-error! (str "No room " room) ::no-room 404 {:room room}))
+                      (global-room daemon))
+                  id (try (operation/op-id op-id)
+                          (catch clojure.lang.ExceptionInfo e
+                            (op-error! (ex-message e) ::operation/invalid-op-id 400 {:op-id op-id})))]
+              (if-let [{:keys [run run-room resumed-as] :as v} (operation/status r id)]
+                (cond-> (-> v
+                            (assoc :id (str id) :kind (subs (str (:kind v)) 1) :status (name (:status v))
+                                   :room (id->str (:room v)))
+                            (dissoc :run :run-room :resumed-as))
+                  run (assoc :job (str run))
+                  run-room (assoc :job-room (id->str run-room))
+                  resumed-as (assoc :resumed-as (str resumed-as))
+                  (:reason v) (assoc :reason (name (:reason v))))
+                (op-error! (str "No operation " op-id " in this room") ::no-operation 404 {:op-id op-id}))))}
+
    :job/list
    {:doc "Jobs, newest first (running and recently finished), optionally of one room; results omitted."
     :authz {:action :read :filter (visible :job :id)}
@@ -1599,7 +1689,15 @@
              [:models {:optional true} [:vector {:description "model ids or aliases (default: the configured default)"} :string]]
              [:budget-dollars {:optional true} (budget-dollars "budget per attempt in USD (default a room workflow's workflow.edn :budget-dollars, else 0.50)")]
              [:timeout-ms {:optional true} [:int {:description "per attempt (default 10 minutes)"}]]
-             [:parallelism {:optional true} [:int {:min 1 :max 8 :description "attempts running at once (default 4)"}]]]
+             [:parallelism {:optional true} [:int {:min 1 :max 8 :description "attempts running at once (default 4)"}]]
+             [:op-id {:optional true} OpId]]
+    :operation (fn [daemon {:keys [workflow room]} run-id]
+                 (let [[_ source] (when-not (get catalog/workflows (keyword workflow))
+                                    (re-find #"^([^/]+)/([^/]+)$" workflow))]
+                   (cond room {:room (resolve-room daemon room)}
+                         ;; a room workflow's job runs in the room that defines it
+                         source {:room (global-room daemon) :run-room (:id (resolve-room daemon source))}
+                         :else (fixture-operation daemon workflow run-id))))
     :impl (fn [daemon {:keys [workflow room] :as args}]
             (let [wf (get catalog/workflows (keyword workflow))
                   [_ source name] (when-not wf (re-find #"^([^/]+)/([^/]+)$" workflow))
@@ -1610,8 +1708,9 @@
                   benchmark? (and (nil? room) (nil? bundle))
                   r (if (or room bundle)
                       (if room (resolve-room daemon room) source-room)
-                      (let [slug (str "bench-" (slugify (subs (str (:id wf)) 1)) "-"
-                                      (subs (str (random-uuid)) 0 8))]
+                      (let [slug (or (:fixture-slug *operation*)
+                                     (str "bench-" (slugify (subs (str (:id wf)) 1)) "-"
+                                          (subs (str (random-uuid)) 0 8)))]
                         (do (rooms/create-room! {:title (str (:title wf) " (benchmark)") :slug slug})
                             (let [r (rreg/lookup (keyword slug))]
                               (created! daemon [:room (id->str (:id r))])
@@ -1659,7 +1758,13 @@
              [:prompt {:optional true} [:string {:description "the candidates' system prompt (default the workflow's)"}]]
              [:budget-dollars {:optional true} (budget-dollars "budget per attempt in USD (default a room workflow's workflow.edn :budget-dollars, else 0.50)")]
              [:timeout-ms {:optional true} [:int {:description "per attempt (default 10 minutes)"}]]
-             [:max-model-steps {:optional true} [:int {:min 1 :max 256 :description "model steps per attempt, the candidates' bound (default a room workflow's workflow.edn :max-model-steps, else 128)"}]]]
+             [:max-model-steps {:optional true} [:int {:min 1 :max 256 :description "model steps per attempt, the candidates' bound (default a room workflow's workflow.edn :max-model-steps, else 128)"}]]
+             [:op-id {:optional true} OpId]]
+    :operation (fn [daemon {:keys [workflow room]} run-id]
+                 (if room
+                   {:room (or (resolve-room daemon room)
+                              (throw (ex-info (str "No room " room) {:type ::no-room :room room})))}
+                   (fixture-operation daemon workflow run-id)))
     :impl (fn [daemon {:keys [workflow models repetitions room] :as args}]
             (let [wf (or (get catalog/workflows (keyword workflow))
                          ;; a workflow defined in a room: "<room>/<name>"
@@ -1691,7 +1796,8 @@
                                   (:scale args) (assoc :scale (:scale args))
                                   (:prose args) (assoc :prose (:prose args))
                                   (:noise args) (assoc :noise (:noise args))))
-                  slug (str "bench-" (slugify (subs (str (:id wf)) 1)) "-" (subs (str (random-uuid)) 0 8))
+                  slug (or (:fixture-slug *operation*)
+                           (str "bench-" (slugify (subs (str (:id wf)) 1)) "-" (subs (str (random-uuid)) 0 8)))
                   r (do (rooms/create-room! {:title (str (:title wf) " (benchmark)") :slug slug})
                         (doto (rreg/lookup (keyword slug))
                           (#(created! daemon [:room (id->str (:id %))]))))
@@ -2173,7 +2279,10 @@
                           (let [args (or args {})]
                             (refuse-invalid-arguments! op args)
                             (authorize! daemon principal op args)
-                            (let [result (binding [*principal* principal] (impl daemon args))
+                            (let [result (binding [*principal* principal]
+                                           (if-let [operation-of (and (some? (:op-id args)) (:operation (get (operations) op)))]
+                                             (run-operation daemon op operation-of args impl)
+                                             (impl daemon args)))
                                   filt (:filter (authz-decl op))]
                               (if (and filt (not (principal/local? principal)))
                                 (filt #(visible? daemon principal op %) result)

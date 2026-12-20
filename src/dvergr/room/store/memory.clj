@@ -455,6 +455,32 @@
     (remove-watch (:state this) key)
     nil))
 
+(extend-type MemoryStore
+  store/POperationStore
+  (-admit-operation! [{:keys [state]} _ record]
+    (let [id (:operation/id record)
+          [before after] (swap-vals! state (fn [s] (if (get-in s [:operations id])
+                                                     s
+                                                     (assoc-in s [:operations id] record))))]
+      (if (get-in before [:operations id])
+        {:existing (get-in after [:operations id])}
+        {:admitted (get-in after [:operations id])})))
+  (-load-operation [{:keys [state]} _ op-id]
+    (get-in @state [:operations op-id]))
+  (-settle-operation! [{:keys [state]} _ op-id {:operation/keys [status result error]}]
+    (when-not (contains? (disj store/operation-statuses :admitted) status)
+      (throw (ex-info "An operation settles :completed, :failed or :cancelled"
+                      {:type :room-store/invalid-operation-status :status status})))
+    (-> (swap! state (fn [s]
+                       (if (= :admitted (get-in s [:operations op-id :operation/status]))
+                         (update-in s [:operations op-id]
+                                    #(cond-> (assoc % :operation/status status
+                                                    :operation/settled-at (java.util.Date.))
+                                       (some? result) (assoc :operation/result result)
+                                       error (assoc :operation/error error)))
+                         s)))
+        (get-in [:operations op-id]))))
+
 (defn make
   "Create a fresh in-memory store."
   []

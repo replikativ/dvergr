@@ -47,6 +47,7 @@
             [dvergr.model.api.claude-code :as cc]
             [dvergr.model.registry :as registry]
             [dvergr.model.subscription :as subscription]
+            [dvergr.room.operation :as operation]
             [dvergr.room.store :as store]
             [dvergr.substrate.paths :as paths]
             [dvergr.system.db :as sdb]
@@ -700,6 +701,33 @@
     (try (run-on* daemon opts)
          (finally (cc/restore-settings! cc-before)))))
 
+(defn operation-args
+  "What identifies a `run!` call as an operation: its experiment (what the
+   ExperimentDef is made of) and how it is run; capabilities, callbacks and
+   the host's settings are not part of it."
+  [opts]
+  (select-keys opts [:benchmark :experiment-id :environments :team :dataset :metadata :models
+                     :repetitions :parallelism :fault-retries :allowance]))
+
+(defn- operation-result
+  "What the record of a `run!` operation keeps of its result."
+  [{:keys [experiment scorecard refused] :as result}]
+  (cond-> (select-keys result [:room :experiment-room :results :failed-cells :stale-cells :stopped])
+    experiment (assoc :experiment (str (:experiment/content-id experiment)))
+    (:scorecard/content-id scorecard) (assoc :scorecard (str (:scorecard/content-id scorecard)))
+    refused (assoc :refused? true)))
+
+(defn- run-operation [daemon {:keys [op-id] :as opts}]
+  (let [global (or (live-room daemon (or (:global-room-slug (:config daemon)) "boardroom"))
+                   (throw (ex-info "The home has no global room to keep the operation in"
+                                   {:type ::no-global-room})))]
+    (operation/admit!
+     global {:id op-id :kind :experiment/run :args (operation-args opts)}
+     (fn [{:operation/keys [id]}] (assoc (run-on daemon (dissoc opts :op-id)) :op-id id))
+     :share? true
+     :settle operation-result
+     :observe (fn [{:keys [id result]}] (assoc result :op-id id :repeated? true)))))
+
 (defn run!
   "Run (or resume) an experiment. Returns `{:dir :room :experiment-room
    :experiment :results :failed-cells :stale-cells :scorecard :receipts :refused
@@ -755,8 +783,21 @@
 
    With `:dir`, `run!` is `open-home!` + the run + `close-home!`: the process's
    home is `dir` for the call's length (a dedicated JVM or REPL; a process
-   with a daemon passes `:daemon`)."
-  [{:keys [dir daemon] :as opts}]
-  (if daemon
-    (run-on daemon opts)
-    (with-home dir #(run-on % opts))))
+   with a daemon passes `:daemon`).
+
+   `:op-id` (an operation id, `dvergr.room.operation`) runs the experiment
+   once per id in the home: the call that admits it runs it (its result
+   carries `:op-id`); a concurrent repeat with the same arguments
+   (`operation-args`) waits for that run and returns its result; a repeat
+   after it ended returns what its record kept (`{:room :experiment-room
+   :experiment :scorecard :results :failed-cells :stale-cells :refused?
+   :stopped}`, `:op-id`, `:repeated? true`), or throws
+   `:dvergr.room.operation/op-failed` when it failed or its process
+   stopped while it ran. Other arguments under the id are refused
+   (`:dvergr.room.operation/op-conflict`). The record is kept in the home's
+   global room."
+  [{:keys [dir daemon op-id] :as opts}]
+  (let [run #(if op-id (run-operation % opts) (run-on % opts))]
+    (if daemon
+      (run daemon)
+      (with-home dir run))))

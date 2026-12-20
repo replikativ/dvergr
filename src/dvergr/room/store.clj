@@ -330,6 +330,29 @@
     "Return an exact certified Scorecard in one Room, or nil. Validate limits at
      this boundary too, and bound relations before child or payload reads."))
 
+(defprotocol POperationStore
+  "Operation ids (`dvergr.room.operation`): the control store's record of
+   each operation a caller named by id, `{:operation/id :operation/room
+   :operation/kind :operation/args-hash :operation/status
+   :operation/admitted-at}` with the optional `:operation/run`,
+   `:operation/run-room`, `:operation/result`, `:operation/error` and
+   `:operation/settled-at`. Admission and settlement are each decided by one
+   write against the store's current value; a record is never removed."
+  (-admit-operation! [this room-id record]
+    "Record `record` (status `:admitted`) unless a record with its id exists:
+     `{:admitted stored}` when this call wrote it, else `{:existing stored}`.")
+  (-load-operation [this room-id op-id]
+    "The record of operation `op-id`, or nil. Records are keyed by their id
+     alone: a record of another room is returned as it is, for the caller to
+     refuse.")
+  (-settle-operation! [this room-id op-id outcome]
+    "Move operation `op-id` from `:admitted` to `(:operation/status outcome)`
+     (`:completed`, `:failed` or `:cancelled`), with its `:operation/result`
+     or `:operation/error`. Only the first settlement is written. Returns the
+     stored record."))
+
+(def operation-statuses #{:admitted :completed :failed :cancelled})
+
 ;; =============================================================================
 ;; Helpers
 ;; =============================================================================

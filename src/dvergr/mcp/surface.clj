@@ -32,7 +32,7 @@
    :room/merge :worlds, :room/discard :worlds,
    :room/import :worlds, :room/export :worlds
 
-   :workflow/start :attempts, :job/status :attempts, :job/list :attempts,
+   :workflow/start :attempts, :job/status :attempts, :job/list :attempts, :op/status :attempts,
    :job/cancel :attempts, :attempt/list :attempts, :attempt/detail :attempts,
    :attempt/export :bench,
    :scorecard/list :attempts, :scorecard/detail :attempts

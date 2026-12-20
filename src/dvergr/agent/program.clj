@@ -49,6 +49,7 @@
             [dvergr.resource.seal :as seal]
             [dvergr.room.effect :as room-effect]
             [dvergr.room.evidence :as evidence]
+            [dvergr.room.operation :as operation]
             [dvergr.room.store :as room-store]
             [dvergr.runtime.host :as host]
             [dvergr.runtime.host-scope :as host-scope]
@@ -2112,17 +2113,8 @@
                        :workspace/room (:workspace/room ws) :room-id (:id control-room)})))
     (workspace/reserve! ws actor id)))
 
-(defn ^:no-doc hire-prepared-in!
-  "HOST preparation boundary: acquire parent custody before creating a world.
-   The Run is admitted in `room`, recorded in the control room of `room`
-   (`dvergr.room.evidence/control-room`: `room` itself, or the room a fork's
-   chain started from) and funded from what `room` funds its Runs from
-   (`dvergr.resource/funding-wallet`), or its parent Run's wallet.
-   A hire with `:workspace` reserves a workspace of `room` first (W3): its
-   Run's world forks the workspace, under the owner's authority intersected
-   with the caller's (`workspace-authority`); a hire that is not admitted
-   releases it."
-  [room world-parent roster agent-ref opts prepare-world! & [protocol host-options]]
+(defn- hire-admitted-in!
+  [room world-parent roster agent-ref opts prepare-world! protocol host-options]
   (let [id (or (:id host-options) (random-uuid))
         control-room (evidence/control-room room)
         host-options (assoc host-options ::hire-room room)
@@ -2142,6 +2134,36 @@
             (catch Throwable t
               (workspace/finished! active {:run/status :failed})
               (throw t))))))))
+
+(defn ^:no-doc hire-prepared-in!
+  "HOST preparation boundary: acquire parent custody before creating a world.
+   The Run is admitted in `room`, recorded in the control room of `room`
+   (`dvergr.room.evidence/control-room`: `room` itself, or the room a fork's
+   chain started from) and funded from what `room` funds its Runs from
+   (`dvergr.resource/funding-wallet`), or its parent Run's wallet.
+   A hire with `:workspace` reserves a workspace of `room` first (W3): its
+   Run's world forks the workspace, under the owner's authority intersected
+   with the caller's (`workspace-authority`); a hire that is not admitted
+   releases it.
+
+   With `:op-id` in `opts` (an operation id, `dvergr.room.operation`) the
+   Run is hired once per id in `room`'s control room: the first call
+   returns its RunHandle; a repeat with the same agent, AgentDef, task and
+   options returns the operation's record (`dvergr.room.operation/status`,
+   with `:run/id`, the Run to `observe`), never a second Run; other
+   arguments under the id are refused (`::operation/op-conflict`)."
+  [room world-parent roster agent-ref opts prepare-world! & [protocol host-options]]
+  (if-let [op-id (:op-id opts)]
+    (let [opts (dissoc opts :op-id)]
+      (operation/admit!
+       room {:id op-id :kind :run/hire :run? true :run (:id host-options)
+             :args {:agent agent-ref :agent-def (roster/agent roster agent-ref) :opts opts
+                    :room (:id room) :world-parent (:id world-parent)}}
+       (fn [{:operation/keys [run]}]
+         (hire-admitted-in! room world-parent roster agent-ref opts prepare-world! protocol
+                            (assoc host-options :id run)))
+       :observe (fn [v] (assoc v :run/id (or (:resumed-as v) (:run v))))))
+    (hire-admitted-in! room world-parent roster agent-ref opts prepare-world! protocol host-options)))
 
 (defn- chain-tail
   "The last Run of the resume chain of Run `run-id` of `room` (§3.2 step 1):
@@ -2310,6 +2332,9 @@
                    host options (`:experiment-capabilities`,
                    `:delegation-policy`, and `:operations`: a set of
                    operation keys narrowing the table the owner derives).
+   - `:op-id`      an operation id (uuid): the Run is hired once per id; a
+                   repeat returns the operation's record, with `:run/id`
+                   (`hire-prepared-in!`, `dvergr.room.operation`)
    Built-in program kinds are deterministic `:scripted` / `:echo`, pinned
    `:sci` source entrypoints and the bounded `:llm` model/tool loop. (No simulation or replay
    interpreter exists; one would implement the same boundary.)"

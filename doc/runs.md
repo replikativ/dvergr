@@ -149,6 +149,36 @@ with it; `:run/room` is the room it was hired and admitted in.
   when its control room opens again, a fork's Runs included, and recorded
   `:discarded`: its world did not survive the stop.
 
+## Operation ids
+
+An operation that starts work may be named by an id its caller chooses, so
+that repeating it is safe (`dvergr.room.operation`): `jobs/start!` and
+`program/hire!`/`hire-in!` take `:op-id`, `runner/run!` takes `:op-id`, and
+the `catalog_benchmark` and `catalog_start` ops take `op-id`
+([mcp.md](mcp.md)). Without one, nothing changes: the operation runs as one
+no one else can name, and nothing is recorded for it.
+
+- **Record.** The control room of the room the operation names keeps
+  `op-id → {kind, args hash, status, the Run it starts}`, admitted by one
+  write that succeeds only while the id is absent. The caller whose write
+  admitted the id runs the operation. An id names one operation of its room.
+- **Repeat.** The same id with the same kind and arguments joins: while the
+  first call is starting it, the repeat waits for it; then, and after the
+  operation ended, it is answered from the record and never starts anything
+  (a job: the same job; a hire: the record, whose `:run/id` is the Run; an
+  experiment run: the first call's result while it runs, then what the
+  record kept). The same id with other arguments is refused
+  (`:dvergr.room.operation/op-conflict`).
+- **Outcome.** An operation that starts a Run records the Run's id at
+  admission, before the Run starts, and its status is the Run's (at the end
+  of its resume chain). So a restart's reconciliation is the operation's
+  outcome: a Run the stopped process left running is failed `:orphaned`
+  (Restart, above), and so is the operation; one admitted whose Run never
+  started reads `:failed`, reason `:orphaned`, and is not run again under
+  its id. An operation without a Run (`runner/run!`) records its outcome
+  when it ends. `dvergr.room.operation/status` and the `op_status` op read
+  it.
+
 ## How a turn ends
 
 Cancellation and failed exchanges suppress intermediate assistant text
