@@ -716,20 +716,33 @@
                         (map (fn [[k v]] [(str k) (if (number? v) (double v) v)]))
                         bal)})))
 
-(defn- top-up-data [t]
-  {:id (str (:id t)) :who (:who t) :why (:why t) :at (:at t)
-   :dollars (some-> (get (:resources t) resource/microdollars) (/ 1000000M) double)})
+(defn- source-account-data
+  "A funding source of `room` (`statement/account`: `:development`, or a
+   pool's id) as plain data, amounts in dollars: what it holds, the top-ups
+   that paid into it, and what each Run funded from it took and gave back."
+  [room source]
+  (let [usd #(double (/ % 1000000M))]
+    (if-let [s (statement/account room source)]
+      {:available true
+       :account (str (:account s))
+       :source (name (:source s))
+       :dollars (usd (:balance s))
+       :paid-in (usd (:paid-in s))
+       :granted (usd (:granted s))
+       :returned (usd (:returned s))
+       :other (update-vals (:other s) usd)
+       :top-ups (mapv (fn [t] {:id (str (:id t)) :who (:who t) :why (:why t) :at (:at t)
+                               :dollars (usd (:microdollars t))})
+                      (:top-ups s))
+       :runs (mapv (fn [r] {:run (str (:run r)) :granted (usd (:granted r)) :returned (usd (:returned r))})
+                   (:runs s))}
+      {:available false :reason "The room's store keeps no ledger"})))
 
 (defn- development-account-data
-  "A room's development account: what it holds and the top-ups that paid
-   into its ledger."
+  "A room's development account (`source-account-data`)."
   [room]
-  (try
-    {:available true
-     :account (str (resource/development-account room))
-     :dollars (double (/ (resource/account-microdollars room (resource/development-account room)) 1000000M))
-     :top-ups (mapv top-up-data (resource/top-ups room))}
-    (catch Throwable e {:available false :reason (ex-message e)})))
+  (try (source-account-data room :development)
+       (catch Throwable e {:available false :reason (ex-message e)})))
 
 (defn- top-up!
   "Pay `top-up` (`{:dollars :who :why :id?}`) into room `r`'s development
@@ -1125,16 +1138,23 @@
 
    :room/wallet
    {:doc (str "Conserved resources of a room's wallet, or of one Run's wallet: what is left to spend. For a "
-              "room also its `development` account: what it holds in dollars (the source \"development\" "
-              "of a job funds from it) and the top-ups that paid money into the room's ledger, each with "
-              "who paid it in and why.")
+              "room also its `development` account, the statement of the funding source \"development\": "
+              "what it holds in dollars, the top-ups that paid money into the room's ledger (each with who "
+              "paid it in and why), and per Run funded from it what the Run took (`granted`) and gave back "
+              "(`returned`); run_spend of that Run says what it did with the rest. `source` (a pool's id) "
+              "adds the same statement of that pool as `source-account`.")
     :kind :read
+    :authz {:action :read} ; `source` is an account of `room`'s ledger only
     :schema [:map [:room Room]
-             [:run {:optional true} [:string {:description "a run id: that Run's wallet"}]]]
-    :impl (fn [daemon {:keys [room run]}]
+             [:run {:optional true} [:string {:description "a run id: that Run's wallet"}]]
+             [:source {:optional true} [:string {:description "a funding source: \"development\" or a pool's id"}]]]
+    :impl (fn [daemon {:keys [room run source]}]
             (when-let [r (resolve-room daemon room)]
               (cond-> (wallet-data r (some-> run uuid-arg))
-                (nil? run) (assoc :development (development-account-data r)))))}
+                (nil? run) (assoc :development (development-account-data r))
+                source (assoc :source-account
+                              (try (source-account-data r source)
+                                   (catch clojure.lang.ExceptionInfo e (funding-error! e)))))))}
 
    :wallet/topup
    {:doc (str "Pay money into a room's development account: the one way money enters a room's ledger. "

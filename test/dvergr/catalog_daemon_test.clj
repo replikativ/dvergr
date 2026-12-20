@@ -243,7 +243,17 @@
           (is (< (Math/abs (- (get-in wallet [:development :dollars]) (- 50.0 (:charged spend)))) 1e-9)
               "the account holds what was paid in less what was spent")
           (is (= [{:dollars 50.0 :who "operator" :why "the wiki benchmark"}]
-                 (mapv #(select-keys % [:dollars :who :why]) (get-in wallet [:development :top-ups])))))))))
+                 (mapv #(select-keys % [:dollars :who :why]) (get-in wallet [:development :top-ups]))))
+          (testing "the source's statement names the job Run and what it took and gave back"
+            (is (= [{:run (:id started) :granted (:granted spend) :returned (:returned spend)}]
+                   (filterv #(= (:id started) (:run %)) (get-in wallet [:development :runs]))))
+            (is (= 50.0 (get-in wallet [:development :paid-in])))
+            (is (= (get-in wallet [:development])
+                   (:source-account (ops/invoke *daemon* local :room/wallet
+                                                {:room "paid-benchmarks" :source "development"}))))
+            (is (thrown-with-msg? clojure.lang.ExceptionInfo #"funding source"
+                                  (ops/invoke *daemon* local :room/wallet
+                                              {:room "paid-benchmarks" :source "elsewhere"})))))))))
 
 (deftest a-benchmark-can-report-into-a-room-of-your-own
   ;; The fixture room is still new and clean (every cell forks it); the job,

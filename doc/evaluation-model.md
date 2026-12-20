@@ -529,7 +529,11 @@ same experiment under another grant is the same experiment.
   call in order (model, tokens, price basis, reserved, settled, released, forfeited), with
   totals; `statement/subtree` adds the Runs under it and the spend by role
   (`dvergr.agent.budget/spend-by-role`). The `run_spend {room, run}` op returns it; for an
-  experiment's job Run it shows the experiment's wallet and its cells.
+  experiment's job Run it shows the experiment's wallet and its cells. `statement/account` is
+  the funding source's side: what the account holds, what was paid into it (its top-ups, with
+  who and why), and per Run funded from it what the Run took and gave back; its balance is
+  paid-in + returned - granted (and what moved between it and a pool). `room_wallet` returns it
+  as `development`, and for a pool with `source`.
 - **An Attempt's spend is the ledger's.** For a Run that ran on a grant the receipt's `:spend`
   carries what its wallet (and the wallets of the Runs under it) was charged as `:microdollars`,
   and the Run's totals as `:ledger` (`statement/reconcile`); the report's cost columns read it.

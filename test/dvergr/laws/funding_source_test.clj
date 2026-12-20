@@ -221,7 +221,18 @@
           (is (= {:state :sealed :granted (* 2 grant) :returned (- (* 2 grant) spent)} (:settlement result))
               "the job's settlement says so, once its wallet is sealed")
           (is (= (- 300000M spent) (source-left room)) "the source lost what was spent, nothing else")
-          (is (zero? (get-in s [:left] 0M)) "and the job's wallet holds nothing")))
+          (is (zero? (get-in s [:left] 0M)) "and the job's wallet holds nothing"))
+        (testing "the source's statement says the same from its side: what each Run took and gave back"
+          (let [a (statement/account room :development)]
+            (is (= :development (:source a)))
+            (is (= 300000M (:paid-in a)))
+            (is (= [{:who "operator" :why "the experiment's cells" :microdollars 300000M}]
+                   (mapv #(select-keys % [:who :why :microdollars]) (:top-ups a))))
+            (is (= [{:run job :granted (* 2 grant) :returned (- (* 2 grant) spent)}] (:runs a)))
+            (is (= (:granted s) (:granted a)))
+            (is (= (:returned s) (:returned a)))
+            (is (= {:in 0M :out 0M} (:other a)))
+            (is (= (source-left room) (:balance a) (- (+ (:paid-in a) (:returned a)) (:granted a)))))))
       (testing "a pool is a source too: the job is funded from it and returns to it"
         (let [definition (experiment-of :law-fs/pool)
               pool (random-uuid)
@@ -231,7 +242,22 @@
               result (run-funded! room definition {:source pool :amount-dollars 0.12})]
           (is (= 2 (count (filter some? (:attempts result)))))
           (is (= (- 120000M (* 4 call-cost)) (resource/account-microdollars room pool)))
-          (is (= root-before (source-left room)) "the development account was not touched"))))))
+          (is (= root-before (source-left room)) "the development account was not touched")
+          (testing "each account's statement balances"
+            (let [p (statement/account room pool)
+                  d (statement/account room :development)
+                  balances? (fn [a] (= (:balance a)
+                                       (- (+ (:paid-in a) (:returned a) (get-in a [:other :in]))
+                                          (:granted a) (get-in a [:other :out]))))]
+              (is (= :pool (:source p)))
+              (is (= [] (:top-ups p)) "a top-up pays into the development account")
+              (is (= {:in 120000M :out 0M} (:other p)) "it was funded from the development account")
+              (is (= [{:run (:run (:funded result)) :granted (* 2 grant) :returned (- (* 2 grant) (* 4 call-cost))}]
+                     (:runs p)))
+              (is (= 120000M (get-in d [:other :out])))
+              (is (= 1 (count (:runs d))) "the pool's job is no Run of the development account")
+              (is (balances? p))
+              (is (balances? d)))))))))
 
 ;; ---------------------------------------------------------------------------
 ;; A short amount: unfunded cells, never on credit, funded after a top-up

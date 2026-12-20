@@ -183,11 +183,12 @@ model calls times one worst-case call, at least $2); subscription models count a
   that names who paid it in and why: the `wallet_topup` op (host-wide admin rights; also as
   `catalog_benchmark`'s `top-up`, paid into the room that keeps the experiment), `run!`'s
   `:top-up {:dollars :who :why}` (paid in before the first cell), `room-run --top-up-dollars USD
-  --who NAME --why TEXT`, or `runner/top-up!` on a home whose experiment room exists. `room_wallet` shows the account
-  and its top-ups. Without a source and an amount nothing starts. The amount is the call's
-  ceiling: cells it, or what the source holds, does not cover do not run, the result carries
-  `:unfunded {:cells :short-dollars :available-dollars}`, and running again after a top-up (or
-  with a larger amount) runs them.
+  --who NAME --why TEXT`, or `runner/top-up!` on a home whose experiment room exists.
+  `room_wallet` shows the account, its top-ups and what each job took from it and gave back.
+  Without a source and an amount nothing starts. The amount is the call's ceiling: cells it, or
+  what the source holds, does not cover do not run, the result carries `:unfunded {:cells
+  :short-dollars :available-dollars}`, and running again after a top-up (or with a larger
+  amount) runs them.
 - **Before it starts** the runner computes what the experiment may cost at most: `run!` logs it
   (`:experiment/funding`), calls `:on-funding` with it and returns it as `:funding`;
   `catalog_benchmark` returns it as the job's `funding`; `room-run` prints `Funding: at most

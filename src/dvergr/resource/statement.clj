@@ -163,6 +163,53 @@
                     (catch clojure.lang.ExceptionInfo e
                       {:by-role-error (ex-message e)})))))))
 
+(defn account
+  "The statement of a funding source of `room` (`source`: `:development` or
+   a pool's uuid, `resource/source-wallet`), in microdollars: the side of
+   the books a caller that funds work from it reads. Nil when the Room's
+   store keeps no ledger.
+     :account   its wallet
+     :source    `:development` or `:pool`
+     :paid-in   what was paid into it from outside (its mints)
+     :top-ups   those payments: `{:id :who :why :at :microdollars}`
+     :runs      one entry per Run funded from it: `{:run id :granted n
+                :returned n}`, what the Run's wallet took and gave back
+                (`statement` of that Run says what it did with the rest)
+     :granted   what its Runs took, `:returned` what they gave back
+     :other     `{:in n :out n}`: what else moved (a pool funded from the
+                development account and emptied into it)
+     :balance   what it holds: paid-in + returned + other in - granted -
+                other out"
+  [room source]
+  (when-let [{:keys [accounts transfers]} (view room)]
+    (let [wallet (resource/source-wallet room source)
+          money #(get-in % [:resources unit] 0M)
+          in (filter #(and (= wallet (:destination %)) (pos? (money %))) transfers)
+          out (filter #(and (= wallet (:source %)) (pos? (money %))) transfers)
+          mint? #(= :mint (:kind %))
+          run-of #(get-in accounts [% :run-id])
+          to-run (filter #(run-of (:destination %)) out)
+          from-run (filter #(run-of (:source %)) in)
+          runs (->> (concat (map (fn [t] [(run-of (:destination t)) :granted (money t)]) to-run)
+                            (map (fn [t] [(run-of (:source t)) :returned (money t)]) from-run))
+                    (reduce (fn [m [run k n]] (update-in m [run k] (fnil + 0M) n)) {})
+                    (map (fn [[run m]] (merge {:run run :granted 0M :returned 0M} m)))
+                    (sort-by (comp str :run))
+                    vec)]
+      {:account wallet
+       :source (if (= wallet (resource/development-account room)) :development :pool)
+       :paid-in (amount (filter mint? in))
+       :top-ups (->> (resource/top-ups room)
+                     (filter #(= wallet (:account %)))
+                     (mapv (fn [t] {:id (:id t) :who (:who t) :why (:why t) :at (:at t)
+                                    :microdollars (get-in t [:resources unit] 0M)})))
+       :runs runs
+       :granted (amount to-run)
+       :returned (amount from-run)
+       :other {:in (amount (remove #(or (mint? %) (run-of (:source %))) in))
+               :out (amount (remove #(run-of (:destination %)) out))}
+       :balance (get-in accounts [wallet :balance unit] 0M)})))
+
 (defn plain
   "Statement amounts as portable numbers: a whole amount a long, else a
    double; maps and vectors walked."
