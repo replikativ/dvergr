@@ -5,6 +5,7 @@
    merge with the room. Also holds the agent-facing text that teaches it: the
    system-prompt pointer and the `(sandbox/overview)`/`(sandbox/doc …)` guide."
   (:require [clojure.walk :as walk]
+            [dvergr.sandbox.mounts :as mounts]
             [dvergr.sandbox.ns.malli :as ns-malli]
             [sci.core :as sci]
             [sci.ctx-store :as sci-ctx-store]
@@ -1370,8 +1371,10 @@
                         :filesystem-resolver
                         (when workspace
                           #(when-let [workspace (workspace-resolver)]
-                             (geschichte/filesystem
-                              workspace)))
+                             ;; the file tools' and the shell's view: the
+                             ;; workspace with the host's mounts
+                             (mounts/filesystem (:world workspace) workspace
+                                                {:room-id room-id})))
                         ;; An explicit physical directory belongs to the world
                         ;; where the host installed it.
                         :check-physical-access!
