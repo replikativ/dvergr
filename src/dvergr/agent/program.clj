@@ -991,12 +991,15 @@
   "The budget of a Run in dollars: the least of what its program names
    (`own`, nil when it names none), the environment's `:budget-dollars`
    (`limits`) and, when the Run spends a wallet (`spend-wallet`), what that
-   wallet holds. A program that names no budget has
-   `default` without a wallet; with one its grant is its budget (a grant is
-   sized to the work, `dvergr.agent.experiment.funding`)."
+   wallet holds for a fixed grant. A draw-only wallet starts empty and
+   its chain is checked on each reservation. The default applies when
+   neither a fixed grant nor an explicit program budget supplies a limit."
   [control-room run-id own default limits spend-wallet]
   (let [wallet (when spend-wallet
-                 (/ (double (resource/wallet-microdollars control-room run-id)) 1e6))]
+                 (let [amount (resource/wallet-microdollars control-room run-id)]
+                   (when-not (and (zero? amount)
+                                  (seq (resource/wallet-funding-chain control-room (:wallet spend-wallet))))
+                     (/ (double amount) 1e6))))]
     (apply min (map double (remove nil? [(or own (when-not wallet default))
                                          (:budget-dollars limits)
                                          wallet])))))
@@ -1891,6 +1894,19 @@
      :finish-opts (cond-> {:settlement-status status}
                     reason (assoc :settlement-reason reason))}))
 
+(defn- allocate-wallet!
+  "Both admission paths own a requested wallet until physical settlement,
+   including one that opens empty and draws from a funding chain."
+  [state room id parent resources policy]
+  (when (= :not-started @state)
+    (reset! state :attempting)
+    (try
+      (resource/allocate-run! room id parent resources policy)
+      (reset! state :allocated)
+      (catch Throwable t
+        (reset! state :uncertain)
+        (throw t)))))
+
 (defn- wallet-requested?
   "Was a wallet asked for this Run (whether or not it came to exist)?"
   [allocation-state]
@@ -1969,19 +1985,12 @@
                            t))))
        ;; Durable resource admission can block on Datahike: host work of the
        ;; Run's task, under the same cancellation and deadline as setup.
-       (when (seq resources)
+       (when (= :not-started @allocation-state)
          (reset! phase :resource-allocation)
          (try
            (host/blocking
-            (reset! allocation-state :attempting)
-            (try
-              (let [allocation (resource/allocate-run! (::hire-room rc control-room) id parent-run resources
-                                                       (::allocation rc))]
-                (reset! allocation-state :allocated)
-                allocation)
-              (catch Throwable t
-                (reset! allocation-state :uncertain)
-                (throw t))))
+            (allocate-wallet! allocation-state (::hire-room rc control-room) id parent-run resources
+                              (::allocation rc)))
            (catch Throwable t
              (rethrow-cancelled t)
              (throw (ex-info "Run resource allocation failed"
@@ -2305,7 +2314,8 @@
                                  (catch Throwable cleanup-error (.addSuppressed t cleanup-error))))
                           (throw t)))
         allocation-state
-        (atom (if (seq resources) :not-started :not-requested))
+        (atom (if (or (seq resources) (some? (get-in host-options [:allocation :draw-from])))
+                :not-started :not-requested))
         ;; Private Run facts are still Room messages, but never addressed to an
         ;; installed Participant: direct interpretation and participant routing
         ;; must not execute the same task twice.
@@ -2373,17 +2383,14 @@
     ;; Without a trusted setup the allocation is part of admission and fails
     ;; it synchronously; with one it runs in the Run's task, behind the setup.
     (when-not prepare-world!
-      (when (seq resources) (reset! allocation-state :attempting))
       (try
-        (resource/allocate-run! (::hire-room host-options control-room) id parent-run resources
-                                (:allocation host-options))
-        (when (seq resources) (reset! allocation-state :allocated))
+        (allocate-wallet! allocation-state (::hire-room host-options control-room) id parent-run resources
+                          (:allocation host-options))
         (catch Throwable t
           ;; The durable transfer may have committed even when its caller saw an
           ;; exception. Reconcile its stable receipt and return any authority
           ;; before publishing the failed Run; hire! retains its synchronous
           ;; admission-failure contract without leaking a committed grant.
-          (when (seq resources) (reset! allocation-state :uncertain))
           (try
             (close-run-wallet! control-room id allocation-state)
             (await-run-wallet! control-room id allocation-state)

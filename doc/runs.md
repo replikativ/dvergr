@@ -142,6 +142,13 @@ with it; `:run/room` is the room it was hired and admitted in.
   of its own funds no Run (`:dvergr.resource/unfunded-world`). A child is
   funded from its parent Run's wallet as everywhere. The wallet is on the
   control room's ledger and returns there when the Run ends.
+  A host using `program/hire-prepared-in!` can instead pass
+  `:allocation {:money-governed? true :draw-from [(resource/funding-wallet room)]}`
+  in host options and omit initial resources. Both direct and setup hires
+  then own an initially empty wallet. Each reservation checks the funding
+  chain before dispatch. The program or default budget still applies.
+  Settlement returns the unused money and seals the wallet. A fixed grant
+  alone already bounds spending, so callers need no matching program budget.
 - **Settlement.** A fork's merge refuses a delta that carries Run records or
   any other evidence (A4), so merging a fork neither brings nor reverts a Run
   record.

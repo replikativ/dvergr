@@ -857,6 +857,30 @@
         (testing "a Run without a wallet has no statement"
           (is (nil? (statement/statement room (random-uuid)))))))))
 
+(deftest a-hire-can-draw-its-first-call-and-returns-the-rest
+  (with-ledger-room :law-draw-hire
+    (fn [room]
+      (resource/pay-in! room {:microdollars 1000000M :who "test" :why "host draws"})
+      (let [agents (roster/make-agent (roster/make-roster)
+                                      {:id :candidate :tools #{} :sandbox #{}
+                                       :model-policy {:provider provider-key :model model}
+                                       :program {:kind :llm :max-model-steps 2 :budget-dollars 1.0
+                                                 :max-output-tokens 512 :auto-compact? false}})
+            chain [(resource/funding-wallet room)]]
+        (doseq [setup [nil (constantly nil)]]
+          (let [before (usd room)
+                handle (program/hire-prepared-in! room room agents :candidate {:task "hi"}
+                                                  setup nil {:allocation (assoc governed :draw-from chain)})
+                result @handle
+                id (:run/id result)
+                s (statement/statement room id)]
+            (is (= :completed (:run/status result)) (pr-str (select-keys result [:run/status :run/error :run/reason])))
+            (is (some? (lifecycle/wallet-seal room (resource/run-wallet-id id))))
+            (is (= 0M (:granted s)))
+            (is (= call-cost (get-in s [:totals :charged])))
+            (is (= (:drawn s) (+ call-cost (:returned s))))
+            (is (= call-cost (- before (usd room))))))))))
+
 (deftest d7-a-statement-shows-host-funding-chain-draws-and-child-runs
   (with-ledger-room :law-omp-statement-tree
     (fn [room]
