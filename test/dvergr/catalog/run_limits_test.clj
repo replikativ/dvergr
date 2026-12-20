@@ -4,7 +4,8 @@
    model-step bound and the interpreter version that names it, and how an
    Attempt stopped by a limit is scored and certified (doc/room-workflows.md,
    doc/evaluation-model.md)."
-  (:require [dvergr.agent.experiment.runner :as runner]
+  (:require [dvergr.test-support :as ts]
+            [dvergr.agent.experiment.runner :as runner]
             [dvergr.agent.environment :as environment]
             [dvergr.agent.evaluation :as evaluation]
             [dvergr.agent.experiment :as experiment]
@@ -98,17 +99,23 @@
 
 (defn- run-experiment!
   "The runner's result for bundle `fs` in the home `dir`, its candidates
-   played by `model`, planned with `plan-opts` (`room-wf/experiment-plan`)."
-  [fs model plan-opts dir]
+   played by `model`, planned with `plan-opts` (`room-wf/experiment-plan`).
+   `funding`: `run!`'s funding options (default: paid into the experiment's
+   room by the test's operator, and named as its source)."
+  [fs model plan-opts dir & [funding]]
   (let [prev (paths/home)]
     (try
       (with-redefs [providers/ensure-initialized! (constantly nil)
                     chat-agent/messages->api-format (fn [messages _ _] messages)
                     model-chat/chat model]
-        (runner/run! (assoc (room-wf/experiment-plan (room-wf/bundle "competitors" fs)
-                                                     (merge {:models ["claude-haiku-4-5"] :timeout-ms 60000}
-                                                            plan-opts))
-                            :dir dir :repetitions 1 :parallelism 1 :experiment-id :run-limits)))
+        (runner/run! (merge (assoc (room-wf/experiment-plan (room-wf/bundle "competitors" fs)
+                                                            (merge {:models ["claude-haiku-4-5"] :timeout-ms 60000}
+                                                                   plan-opts))
+                                   :dir dir :repetitions 1 :parallelism 1 :experiment-id :run-limits)
+                            ;; D8: paid into the experiment's room by the
+                            ;; test's operator, and named as its source
+                            (or funding
+                                {:source :development :amount-dollars 1000.0 :top-up (:top-up (ts/funds))}))))
       (finally
         (paths/set-home! prev)
         (sdb/reset-conn!)))))
@@ -122,6 +129,81 @@
   "4000 input and 50 output tokens a call: $0.00425 at Haiku's price, so a $0.01 budget
    is spent after three calls."
   {:input-tokens 4000 :output-tokens 50})
+
+;; ---------------------------------------------------------------------------
+;; D8: run! takes its money from a source its caller names
+
+(deftest run-names-its-funding-source-and-leaves-unfunded-cells-for-a-top-up
+  (let [dir (home-dir)
+        model #(writer-model {:finish-after 1})
+        run (fn [funding] (run-experiment! files (model) {} dir funding))
+        ;; as `run-experiment!`: the process gets its home back
+        at-home (fn [f] (let [prev (paths/home)]
+                          (try (f) (finally (paths/set-home! prev) (sdb/reset-conn!)))))]
+    (testing "without a source and an amount nothing starts"
+      (is (= :dvergr.agent.experiment.funding/no-source
+             (try (run {:fault-retries 0}) nil (catch clojure.lang.ExceptionInfo e (:type (ex-data e)))))))
+    (testing "an empty development account funds nothing: the cell is unfunded and no Scorecard is persisted"
+      (let [r (run {:source :development :amount-dollars 50.0})]
+        (is (= 1 (get-in r [:unfunded :cells])))
+        (is (zero? (get-in r [:unfunded :available-dollars])))
+        (is (pos? (get-in r [:unfunded :short-dollars])))
+        (is (empty? (:receipts r)) "nothing ran on credit")
+        (is (nil? (get-in r [:scorecard :scorecard/content-id])))
+        (is (= "development" (get-in r [:funding :source])))
+        (is (= 50.0 (get-in r [:funding :amount-left-dollars])) "nothing was taken of the amount")))
+    (testing "after a top-up of the experiment's room the same call runs the cell"
+      (let [top (at-home #(runner/top-up! dir {:dollars 50.0 :who "operator" :why "the competitors pilot"}))
+            r (run {:source :development :amount-dollars 50.0})
+            left (get-in r [:funding :amount-left-dollars])]
+        (is (= 50.0 (get-in top [:development :dollars])))
+        (is (nil? (:unfunded r)))
+        (is (= 1 (count (:receipts r))))
+        (is (uuid? (get-in r [:scorecard :scorecard/content-id])))
+        (is (< 49.0 left 50.0) "the call took what its cell spent of the amount")))
+    (testing "run!'s :top-up pays in before the first cell, once per id"
+      (let [id (random-uuid)
+            top-up {:id id :dollars 5.0 :who "operator" :why "again"}
+            _ (run {:source :development :amount-dollars 50.0 :top-up top-up})
+            again (run {:source :development :amount-dollars 50.0 :top-up top-up})
+            {:keys [development]} (at-home
+                                   #(runner/with-home dir
+                                      (fn [daemon]
+                                        (ops/invoke daemon dvergr.principal/local-principal
+                                                    :room/wallet {:room (:room again)}))))]
+        (is (= [50.0 5.0] (mapv :dollars (:top-ups development))) "the same top-up twice paid in once")
+        (is (= ["the competitors pilot" "again"] (mapv :why (:top-ups development))))))))
+
+;; Review 2, finding 4: `:max-total-dollars` bounds the whole call. A retry
+;; of faulted cells is a job of its own, funded again; it gets what the
+;; earlier jobs left of the ceiling, not the ceiling again.
+(deftest max-total-dollars-bounds-the-call-across-its-fault-retries
+  (let [calls (atom 0)
+        ;; answers once, at $0.00425, then loses its connection: a fault
+        model (fn [messages _opts]
+                (model-provider/before-dispatch!)
+                (if (zero? (tool-results messages))
+                  (do (swap! calls inc)
+                      {:content "" :usage heavy :stop-reason :tool-use
+                       :tool-calls [{:id (str "w" (random-uuid)) :name "write_file"
+                                     :input {:path "/out/competitors.md" :content answer}}]})
+                  (throw (java.io.IOException. "connection reset by peer"))))
+        run (fn [max-total]
+              (reset! calls 0)
+              (run-experiment! files model {:budget-dollars 0.01} (home-dir)
+                               {:source :development :amount-dollars 1000.0 :max-total-dollars max-total
+                                :top-up (:top-up (ts/funds))}))]
+    (testing "a ceiling that covers the cell twice: the faulted cell runs again"
+      (let [r (run 0.02)]
+        (is (= 2 @calls) "the first job's cell and its retry")
+        (is (nil? (:unfunded r)))))
+    (testing "a ceiling the first job's spend leaves too little of: the retry's cell is not funded"
+      ;; the cell is granted $0.01 and spends $0.00425 before it faults:
+      ;; $0.00775 of the $0.012 are left, less than its grant
+      (let [r (run 0.012)]
+        (is (= 1 @calls) "the retry started no cell: the call took $0.00425 in all, not $0.0085")
+        (is (= 1 (get-in r [:unfunded :cells])))
+        (is (< 0.0077 (get-in r [:funding :amount-left-dollars]) 0.0078))))))
 
 ;; ---------------------------------------------------------------------------
 ;; The default step bound and the interpreter version
@@ -201,14 +283,16 @@
     (paths/set-home! (home-dir))
     (sdb/reset-conn!)
     (let [id (keyword "run-limits" (str "eval-" (random-uuid)))
-          room (d/make-room {:id id :ctx (rctx/world) :store (if store (store id) (memory/make))})]
+          ;; a store with a ledger: a candidate that calls models runs on a grant
+          room (d/make-room {:id id :ctx (rctx/world) :store (if store (store id) (ts/ledger-store id))})]
       (try
         (when setup (setup room))
         (with-redefs [providers/ensure-initialized! (constantly nil)
                       chat-agent/messages->api-format (fn [messages _ _] messages)
                       model-chat/chat model]
           (spindel/with-world (:ctx room)
-            (spindel/value (evaluation/evaluate room team :candidate env evaluator (or opts {})))))
+            (spindel/value (evaluation/evaluate room team :candidate env evaluator
+                                                (ts/granted room team :candidate env (or opts {}))))))
         (finally
           (d/close-room! room)
           (sdb/reset-conn!)
@@ -364,11 +448,13 @@
               :repetitions 1})
         prev (paths/home)
         room (do (paths/set-home! (home-dir)) (sdb/reset-conn!)
-                 (d/make-room {:id :run-limits/protocol-versions :ctx (rctx/world) :store (memory/make)}))
+                 (d/make-room {:id :run-limits/protocol-versions :ctx (rctx/world)
+                               :store (ts/ledger-store :run-limits/protocol-versions)}))
         run-exp #(with-redefs [providers/ensure-initialized! (constantly nil)]
                    (spindel/with-world (:ctx room)
                      @(experiment/run room team exp {(evaluation/evaluator-ref evaluator) evaluator}
-                                      {:protocols {(evaluation/protocol-ref p) p} :resume? true})))]
+                                      {:protocols {(evaluation/protocol-ref p) p} :resume? true
+                                       :funding (ts/funded-plan room team exp)})))]
     (try
       (let [v12 (with-redefs [program/interpreter-version 12] (run-exp))
             v13 (run-exp)
@@ -401,7 +487,8 @@
     (with-redefs [providers/ensure-initialized! (constantly nil)]
       (spindel/with-world (:ctx room)
         @(experiment/run room team exp {(evaluation/evaluator-ref protocol-evaluator) protocol-evaluator}
-                         {:protocols {(evaluation/protocol-ref p) p} :resume? true})))))
+                         {:protocols {(evaluation/protocol-ref p) p} :resume? true
+                          :funding (ts/funded-plan room team exp)})))))
 
 (deftest a-protocol-s-candidate-stops-at-its-step-bound
   (let [seen (atom nil)
@@ -426,7 +513,8 @@
     (testing "under :on-limit :fault it is a fault, and a resume runs its cell again"
       (let [prev (paths/home)
             room (do (paths/set-home! (home-dir)) (sdb/reset-conn!)
-                     (d/make-room {:id :run-limits/protocol-stop :ctx (rctx/world) :store (memory/make)}))]
+                     (d/make-room {:id :run-limits/protocol-stop :ctx (rctx/world)
+                                   :store (ts/ledger-store :run-limits/protocol-stop)}))]
         (try
           (let [first-run (protocol-experiment! room team p {:timeout-ms 60000 :on-limit :fault})
                 again (protocol-experiment! room team p {:timeout-ms 60000 :on-limit :fault})]
@@ -482,6 +570,9 @@
                   chat-agent/messages->api-format (fn [messages _ _] messages)
                   model-chat/chat model]
       (spindel/value (runner/run-in room {:capabilities (:capabilities plan) :team (:team plan)
+                                          ;; D8: its total paid into the room by the test's
+                                          ;; operator, and named as its source
+                                          :funding (ts/funded-plan room (:team plan) exp)
                                           :experiment exp})))))
 
 (defn- as-249f41fe
@@ -545,14 +636,27 @@
 (deftest a-compaction-summary-is-counted-before-the-candidate-is-called-again
   (let [candidate-calls (atom 0)
         candidate (counting-model {:usage heavy})
-        ;; the summarizer is asked without tools; 7,000 tokens at $1/M: its
-        ;; call alone takes the $0.01 budget past what is left
+        ;; the summarizer is asked without tools; 7,000 tokens at $1/M
         model (fn [messages opts]
                 (if (= (:id summarizer) (:model opts))
                   {:content "summary" :usage {:input-tokens 7000 :output-tokens 0} :stop-reason :end-turn}
                   (do (swap! candidate-calls inc) (candidate messages opts))))
+        ;; Review 2, finding 14: the calls go down the real money path
+        ;; (`ts/reserving-provider`): each reserves its bound before it is
+        ;; answered. A candidate call reserves (4000 + 4096) x $1 + 50 x $5
+        ;; per million = 8346 microdollars and costs 4250; the summary
+        ;; reserves 7000 + 4096 + 1 = 11097 and costs 7000. The $0.016
+        ;; grant covers the candidate's first call (11750 left) and the
+        ;; summary (4750 left), not the candidate's next call: had the
+        ;; summary not been counted, 11750 would have covered it.
+        provider (ts/reserving-provider
+                  model
+                  (fn [_ opts] (if (= (:id summarizer) (:model opts))
+                                 {:body-bytes 7000 :max-output 1}
+                                 {:body-bytes 4000 :max-output 50})))
         r (try
-            (with-redefs [compaction/maybe-compact!
+            (with-redefs [providers/get-provider! (constantly provider)
+                          compaction/maybe-compact!
                           ;; compaction is due once the conversation holds a
                           ;; tool result: the summary of it
                           (fn [chat-ctx & {:keys [model provider on-response]}]
@@ -560,15 +664,20 @@
                               (compaction/summarize-messages [] {:model model :provider provider
                                                                  :on-response on-response})))]
               (:attempt-receipt
-               (evaluate! (candidate-team {:budget-dollars 0.01 :auto-compact? true
+               (evaluate! (candidate-team {:budget-dollars 0.016 :auto-compact? true
                                            :compaction-model (:id summarizer)})
-                          (stop-env {:timeout-ms 60000}) stop-evaluator model nil
+                          (stop-env {:timeout-ms 60000}) stop-evaluator ts/real-chat nil
                           (fn [_] (registry/ensure-models-loaded!) (registry/register-model! summarizer)))))
             (finally (registry/unregister-model! (:id summarizer))))
         m (:attempt/metrics r)]
     (is (= :budget (:stopped-by m)) (pr-str (:failure m)))
     (is (= 1 @candidate-calls) "the summary spent what was left: the candidate was not called again")
-    (is (= (+ 4250 7000) (get-in m [:spend :microdollars])) "the candidate's call and the summary, billed once")
+    ;; the exact spend, as before the ledger's spend (it pinned the whole
+    ;; grant plus an unpaid rest while the model double reserved nothing)
+    (is (= (+ 4250 7000) (get-in m [:spend :microdollars]))
+        "the candidate's call and the summary, billed once")
+    (is (not (contains? (:spend m) :unpaid-microdollars)) "nothing was spent beyond the grant")
+    (is (= 1 (get-in m [:spend :ledger :refused])) "the candidate's next call, which the grant did not cover")
     (is (= {"claude-haiku-4-5" 4250 (:id summarizer) 7000}
            (update-vals (get-in m [:spend :by-model]) :microdollars))
         "each under its own model")

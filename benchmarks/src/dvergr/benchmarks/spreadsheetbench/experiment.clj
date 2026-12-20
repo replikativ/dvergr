@@ -101,6 +101,8 @@
                                       search (assoc :run-episode (search-episode search export))))]
     (runner/run!
      (merge
+      ;; where the cells' money comes from, and how much of it
+      (select-keys opts runner/funding-option-keys)
       (select-keys opts [:dir :daemon :repetitions :parallelism :experiment-id :fault-retries :preflight :allowance
                          :usage-pause-threshold :usage-retries])
       {:benchmark :spreadsheetbench

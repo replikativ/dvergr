@@ -53,14 +53,16 @@
         env (provider/environment-def (get tasks task-id) caps {:timeout-ms 60000})]
     (spindel/with-world (:ctx room)
       (spindel/value (evaluation/evaluate room (team) :scripted env (:evaluator caps)
-                                          {:world-setup (:world-setup caps)
-                                           :protocol (:protocol caps)})))))
+                                          (support/granted room (team) :scripted env
+                                                           {:world-setup (:world-setup caps)
+                                                            :protocol (:protocol caps)}))))))
 
 (deftest a-task-through-evaluate
   (if-not checkout?
     (support/skip! "a-task-through-evaluate: no ../gorilla checkout")
     (let [tasks (provider/tasks ["parallel" "irrelevance"])
-          room (d/make-room {:id :bfcl/provider-test :ctx (ctx/world) :store (memory/make)})
+          ;; a store with a ledger: the candidate names a model, so its cells run on grants
+          room (d/make-room {:id :bfcl/provider-test :ctx (ctx/world) :store (support/ledger-store :bfcl/provider-test)})
           seen (atom nil)]
       (try
         (testing "the gold answer, as a model would emit it"
@@ -108,6 +110,9 @@
                     "bfcl-exp" (make-array java.nio.file.attribute.FileAttribute 0)))
           calls (atom 0)
           opts {:dir dir
+                ;; where the cells' grants come from: paid in by the test, as its operator
+                :source :development :amount-dollars 100.0
+                :top-up {:dollars 100.0 :who "test" :why "a test's attempts"}
                 :categories ["simple_python" "irrelevance"] :sample 3
                 :candidates [{:id :scripted :model scripted-model}]
                 :host-context-note nil
@@ -160,8 +165,8 @@
                 team (provider/candidate-roster [{:id :dv :harness :dvergr :action-space action-space
                                                   :parallel-tool-calls true
                                                   :model scripted-model}])
-                room (d/make-room {:id (keyword "bfcl" (str "dv-" (name action-space)))
-                                   :ctx (ctx/world) :store (memory/make)})
+                room-id (keyword "bfcl" (str "dv-" (name action-space)))
+                room (d/make-room {:id room-id :ctx (ctx/world) :store (support/ledger-store room-id)})
                 steps (atom 0)]
             (try
               (with-redefs [model-chat/chat (fn [messages opts]
@@ -171,8 +176,9 @@
                                               (get responses action-space))]
                 (spindel/with-world (:ctx room)
                   (let [result (spindel/value (evaluation/evaluate room team :dv env (:evaluator caps)
-                                                                   {:world-setup (:world-setup caps)
-                                                                    :protocol (:protocol caps)}))
+                                                                   (support/granted room team :dv env
+                                                                                    {:world-setup (:world-setup caps)
+                                                                                     :protocol (:protocol caps)})))
                         receipt (:attempt-receipt result)
                         attempt (first (attempts/attempts room {:limit 10}))]
                     (is (= :completed (:attempt/status receipt)) (pr-str (:run/result result)))
@@ -219,13 +225,15 @@
         env (provider/environment-def irrelevance-task caps {:timeout-ms 60000})
         team (provider/candidate-roster [{:id :dv :harness :dvergr :model scripted-model}])
         calls (atom 0)
-        room (d/make-room {:id :bfcl/dv-outage :ctx (ctx/world) :store (memory/make)})]
+        ;; a store with a ledger: the dvergr candidate runs on a grant
+        room (d/make-room {:id :bfcl/dv-outage :ctx (ctx/world) :store (support/ledger-store :bfcl/dv-outage)})]
     (try
       (with-redefs [model-chat/chat (fn [_ _] (swap! calls inc) (throw (ex-info "HTTP 503 unavailable" {})))]
         (spindel/with-world (:ctx room)
           (let [result (spindel/value (evaluation/evaluate room team :dv env (:evaluator caps)
-                                                           {:world-setup (:world-setup caps)
-                                                            :protocol (:protocol caps)}))
+                                                           (support/granted room team :dv env
+                                                                            {:world-setup (:world-setup caps)
+                                                                             :protocol (:protocol caps)})))
                 attempt (first (attempts/attempts room {:limit 10}))]
             (is (pos? @calls) "the scripted provider outage was reached")
             (is (= :failed (get-in attempt [:attempt/receipt :attempt/status])))

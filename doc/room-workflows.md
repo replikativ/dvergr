@@ -25,7 +25,8 @@ A directory in the room's repository, `workflows/<name>/`:
 
 | File | What |
 |---|---|
-| `workflow.edn` | `{:title :doc :params {…defaults} :task "template with {param}" :profile :capture ["/out"] :outputs ["/out/answer.edn"] :timeout-ms :score-on-limit :max-model-steps :budget-dollars}` |
+| `workflow.edn` | `{:title :doc :params {…defaults} :task "template with {param}" :profile :capture ["/out"] :outputs ["/out/answer.edn"] :timeout-ms :score-on-limit :max-model-steps :budget-dollars :candidates {…}}` |
+| `candidates/<name>.clj` | optional: the source of a program candidate that `:candidates` names ([Program candidates](#program-candidates)) |
 | `checker.clj` | a namespace with `(check {:files … :params … :gold …}) → {:checks {k bool} :reward 0..1}`, over the files the Attempt left under the captured directories (receipts later) |
 | `gold.edn`, `fixtures/` | the reference facts and the documents a benchmark world starts from, or |
 | `generator.clj` | `(world seed opts) → {:docs … :gold …}`, for generated benchmark sets with splits |
@@ -36,7 +37,8 @@ A directory in the room's repository, `workflows/<name>/`:
 It is ordinary room content: versioned, forked and merged with the room, reviewable as a diff.
 
 An Attempt stopped by a limit (it runs past `:timeout-ms`, reaches its model-step bound
-`:max-model-steps`, exhausts its budget, or a SCI program's own timer stops it) scores 0,
+`:max-model-steps` or, a program candidate, its `:max-model-calls`, exhausts its budget, or a
+SCI program's own timer stops it) scores 0,
 whatever it wrote. With `:score-on-limit
 true` it is scored on the files it left instead, its `:completed?` check false: for tasks whose
 answer is a file the agent keeps current while it works. Either way its receipt says which limit
@@ -56,17 +58,90 @@ are two experiments, never pooled. The default is not in the AgentDef; a changed
 with a new interpreter version (`dvergr.agent.program/interpreter-version`), which is part of
 every LLM Attempt's inputs id, so a resume runs the cells made under the old default again.
 
-`:budget-dollars` (a positive number of USD) is each candidate's budget in one Attempt; without
-it $0.50. A bundle whose task needs more declares it. A caller's value overrides the bundle's,
-as for `:max-model-steps`: `catalog_benchmark`'s and `catalog_start`'s `budget-dollars`
-argument, `room-run --budget-dollars USD`. The budget is the candidate's AgentDef's
-`:budget-dollars`, so a different budget is a different ExperimentDef, never pooled. It
-counts what the candidate's calls are billed, so it does not bound a subscription candidate,
-whose calls bill nothing.
+`:budget-dollars` (a positive number of USD) is each candidate's budget in one Attempt: its
+grant, which it cannot exceed. Without it the grant is sized to the work: the candidate's bound
+on model calls times one worst-case call of its model, at least $2
+(`dvergr.agent.experiment.funding/cell-grant`; doc/evaluation-model.md, "Funding"). A caller's
+value overrides the bundle's, as for `:max-model-steps`: `catalog_benchmark`'s and
+`catalog_start`'s `budget-dollars` argument, `room-run --budget-dollars USD`. A named budget is
+the candidate's AgentDef's `:budget-dollars`, so a different budget is a different
+ExperimentDef, never pooled; a derived grant is not part of it. A subscription candidate's calls
+count at the list price of the model their tokens are worth. `catalog_benchmark` computes what
+the experiment may cost at most before it starts (the cells' grants and the judge's line) and returns it as the job's `funding`; `max-total-dollars` (`room-run
+--max-total-dollars USD`) refuses to start above it (and bounds what a `room-run` call takes
+over its fault retries). Each attempt has a fixed grant. `run_spend {room, run: <job id>}` is the experiment's statement.
+
+dvergr creates no money: a benchmark whose attempts are granted some names where it comes from
+and how much of it it may take, `source` and `amount-dollars` (`room-run --source development
+--amount-dollars USD`). The source is an account of the ledger of the room that keeps the
+experiment: `development`, the room's development account, or a pool's id. Money enters a room
+by `wallet_topup {room, dollars, who, why}`, which needs host-wide admin rights (`room-run
+--top-up-dollars USD --who NAME --why TEXT` pays in before the benchmark; `room_wallet` shows
+the account and its top-ups). A `catalog_benchmark` without `room` keeps its experiment in a
+new room, whose ledger is empty: such a call pays in itself, `top-up {dollars, who, why}` with
+`source: "development"` (the same rights), or it is refused. Without a source and an amount
+nothing starts; attempts they do not cover do not run and are reported as
+`unfunded`, and benchmarking again after a top-up runs them. What the experiment does not spend
+returns to the source.
 
 `:outputs` names the files the answer must be in. An LLM candidate that ends its turn while
 one is missing is told so once and continues, instead of finishing with nothing to score (a
 model sometimes ends by announcing its next step, or writes a tool call as text).
+
+### Program candidates
+
+A candidate need not be a model. A bundle may define programs that do the task in code and
+call a model only where code cannot decide:
+
+```clojure
+;; workflow.edn
+:candidates {"hybrid" {:source "candidates/hybrid.clj"
+                       :entrypoint candidate.hybrid/run
+                       :models ["claude-haiku-4-5"]
+                       :budget-dollars 0.25
+                       :timeout-ms 300000}
+             "rules"  {:source "candidates/rules.clj"
+                       :entrypoint candidate.rules/run}}
+```
+
+```clojure
+;; candidates/hybrid.clj
+(ns candidate.hybrid)
+(require '[llm] '[clojure.string :as str])
+
+(defn run [task]
+  (let [invoice (slurp "/docs/invoice.txt")
+        answer (:text (llm/call task invoice {:model "claude-haiku-4-5"}))]
+    (spit "/out/total.txt" (str/trim answer))))
+```
+
+Each named candidate is a pinned SCI program
+([agent-programs.md](agent-programs.md#pinned-sci-programs)) whose source is that bundle file:
+the candidate `:candidate/<name>` of the experiment. Its entrypoint is called with the task
+text (and `:args`, a vector, after it), in the Attempt's world: it reads the case's files and
+writes its answer with the sandbox's file functions, and the checker reads the captured
+directories as for any candidate. A checker never runs candidate source. `:timeout-ms` is the
+program's own timer (at most, and by default, ten minutes), beside the Attempt's.
+
+`:models` are the models the program may call
+([Programs that call models](agent-programs.md#programs-that-call-models)): it names one in
+each call, makes one call at a time, and its calls are metered and bounded as an LLM
+candidate's are. Its budget is
+the caller's `budget-dollars`, else the candidate's `:budget-dollars`, else the bundle's, else
+its derived grant. `:max-model-calls` (a positive integer, default 50) is how many model calls one Attempt
+may make: the bound that holds for a subscription model, which is priced at zero; reaching
+it stops the Attempt as `:stopped-by :model-steps`. A candidate without `:models` calls no
+model and has neither. The source, the models, the budget and the call bound are in the
+candidate's AgentDef, so a changed program is another candidate of another ExperimentDef.
+
+A model call that fails on the way to the model (an outage, a provider limit) faults the
+cell, whatever the program does with the error it is returned: the cell runs again on
+resume, as an LLM candidate's does.
+
+`catalog_benchmark`'s `candidates` and `room-run --candidates hybrid,rules` name the ones to
+run, beside the models; with no model named they run alone (no default model joins them).
+`catalog_check` reports a candidate whose source is not a bundle file or whose program is not
+a valid SCI program.
 
 ## Lifecycle
 
@@ -157,7 +232,10 @@ clojure -M -m dvergr.catalog.room-run examples/workflows/fake-memo \
 **Roles and separation.** `fake/replay` is only a candidate (or reviewer) and `fake/judge` only
 a judge. A bundle runs fakes only with fakes: its candidates are all fake or all real, and
 `fake/judge`, whose recorded answers say nothing of a real model's work, judges only fake
-candidates (`catalog_benchmark` and `catalog_start` refuse otherwise). A fake model runs only
+candidates (`catalog_benchmark` and `catalog_start` refuse otherwise). A
+[program candidate](#program-candidates) counts by the models it calls: `fake/replay` answers
+each of its calls with the first turn of the case's script (its text), and a program that calls no model
+is real work. A fake model runs only
 on the `:fake` provider, which registration cannot replace; only that pair is exempt from the
 dispatch governance of a governed Run, since it sends nothing.
 
@@ -165,7 +243,8 @@ dispatch governance of a governed Run, since it sends nothing.
 verifier's basis, so a fake score never shares a Scorecard with a real one. The report says
 when fake models ran on the Attempts it shows (`**Fake models:** fake/judge, fake/replay ran
 here …`, `dvergr.catalog.report/fake-note`), and every Attempt and export line names
-`fake/replay` as its model.
+`fake/replay` as its model; a program candidate's Attempt names `sci`, and the report's note
+names the fake models its calls reached.
 
 **Determinism.** The same bundle, cases and scripts give the same Attempts and
 `attempt_export` lines, except for these volatile fields: an Attempt's `:id`, `:run-id`,
@@ -246,7 +325,8 @@ from the shell, without a daemon of your own:
 
 ```
 clojure -M -m dvergr.catalog.room-run path/to/competitors --check
-clojure -M -m dvergr.catalog.room-run path/to/competitors --models claude-haiku-4-5,codex-subscription-luna --repetitions 2 --home runs/competitors
+clojure -M -m dvergr.catalog.room-run path/to/competitors --models claude-haiku-4-5,codex-subscription-luna --repetitions 2 --home runs/competitors \
+  --source development --amount-dollars 10 --budget-dollars 2
 ```
 
 `room-run` is a client of the room path, the one an MCP client takes: it calls the same ops in
@@ -278,7 +358,7 @@ list price of the API model a subscription model corresponds to (its registry en
 (`dvergr.agent.spend`); the report uses it.
 
 **In a daemon**, `catalog_benchmark` runs the experiment in a room (`runner/run-in`) as a
-job (budget per attempt: $0.50 unless given; `cases` takes the first N cases, as above).
+job (budget per attempt: its grant, sized to the work unless given; `cases` takes the first N cases, as above).
 With `name` (`experiment` is its deprecated alias) the experiment keeps its identity: benchmarking again with the
 same name, workflow and models into the same `room` resumes it (cells with a verdict made with
 the current inputs are kept). Without `room` the results stay in the new fixture room, and

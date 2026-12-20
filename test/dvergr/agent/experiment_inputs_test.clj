@@ -3,7 +3,8 @@
    same inputs: the assembled system prompt, the tools offered, the resolved
    model (`program/run-inputs`)."
   (:refer-clojure :exclude [run!])
-  (:require [clojure.string :as str]
+  (:require [dvergr.test-support :as ts]
+            [clojure.string :as str]
             [clojure.test :refer [deftest is testing]]
             [dvergr.agent.environment :as environment-def]
             [dvergr.agent.evaluation :as evaluation]
@@ -94,14 +95,22 @@
 (defn- run! [room team definition & [opts]]
   (spindel/with-world (:ctx room)
     (spindel/value (experiment/run room team definition evaluators
-                                   (merge {:resume? true :complete-only? true} opts)))))
+                                   ;; the LLM candidates run on grants
+                                   (merge {:resume? true :complete-only? true
+                                           :funding (ts/funded-plan room team definition)}
+                                          opts)))))
 
 (defn- with-room [id f]
-  (let [room (d/make-room {:id id :ctx (rctx/world) :store (memory/make)})
+  (let [room (d/make-room {:id id :ctx (rctx/world) :store (ts/ledger-store id)})
         alias-before (get @registry/aliases model-alias)]
     (try
       (registry/register-alias! model-alias "inputs-test-model-a")
-      (f room)
+      ;; a candidate that is granted money names a model a granted Run can
+      ;; call (`funding/require-boundable!`): one the registry prices
+      (with-redefs-fn {#'registry/registry (atom @registry/registry)}
+        (fn []
+          (registry/register-model! {:id "inputs-test-model-a" :provider :test :pricing {:input 1.0 :output 2.0}})
+          (f room)))
       (finally
         (if alias-before
           (registry/register-alias! model-alias alias-before)

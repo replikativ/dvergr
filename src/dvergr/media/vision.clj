@@ -18,6 +18,7 @@
    descriptions → knowledge bases)."
   (:require [dvergr.model.provider-errors :as provider-errors]
             [dvergr.model.chat :as chat]
+            [dvergr.resource.dispatch :as dispatch]
             [dvergr.model.registry :as registry]
             [dvergr.model.providers :as providers]
             [clojure.string :as str]
@@ -91,11 +92,29 @@
    sandbox's vision/doc wrappers charge the calling agent's budget with it."
   nil)
 
+(def ^:dynamic *call*
+  "When bound, what every model call made here takes from its caller, a map:
+   `:opts`, merged over the call's own (a Run's cancellation check `:cancel?`
+   and `:room-id`, a Claude Code call's execution mode); `:before`, called
+   with no arguments when a call is about to enter the provider path;
+   `:failed`, called with the (sanitized) error of a call that failed there
+   and whether it was refused before it started because the Run's wallet did
+   not cover it (`dvergr.resource.dispatch/insufficient-funds?`). The
+   sandbox's vision wrappers bind it for a program's model grant
+   (`dvergr.sandbox.model-grant`): each call counts, and a failed one is
+   known although `extract` goes on without it."
+  nil)
+
 (defn- call-model [messages opts]
   (let [mid (registry/resolve-alias (:model opts))
         _ (registry/assert-capability! mid :vision)
-        r (try (chat/chat messages (assoc opts :model mid))
-               (catch Exception e (throw (safe-error e mid))))]
+        {:keys [before failed] call-opts :opts} *call*
+        _ (when before (before))
+        r (try (chat/chat messages (merge (assoc opts :model mid) call-opts))
+               (catch Exception e
+                 (let [safe (safe-error e mid)]
+                   (when failed (failed safe (dispatch/insufficient-funds? e)))
+                   (throw safe))))]
     (when *on-response* (*on-response* r))
     r))
 

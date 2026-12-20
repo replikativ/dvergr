@@ -31,6 +31,7 @@
             [dvergr.runtime.ctx :as rctx]
             [dvergr.system.forks :as forks]
             [dvergr.resource.lifecycle-support :as support]
+            [dvergr.test-support :as ts]
             [kontor.governance :as kontor-governance]
             [kontor.resource :as kontor]
             [org.replikativ.spindel.core :as spindel]))
@@ -96,7 +97,7 @@
   (let [[room conn] (ledger-room)
         room-wallet (kontor/account-ref (resource/room-wallet-id (:id room)))]
     (try
-      (resource/mint! room {:id (random-uuid) :resources {resource/microdollars 10M}})
+      (ts/mint! room {:id (random-uuid) :resources {resource/microdollars 10M}})
       (let [funded (d/fork-room room {:isolation :ctx :fork-opts {:grant {resource/microdollars 4M}}})
             account (forks/world-wallet room (:ctx funded))
             child (d/fork-room funded {:isolation :ctx})]
@@ -119,7 +120,7 @@
   ;; SCI fork), inherits the wallet by value and does not own it
   (let [[room conn] (ledger-room)]
     (try
-      (resource/mint! room {:id (random-uuid) :resources {resource/microdollars 10M}})
+      (ts/mint! room {:id (random-uuid) :resources {resource/microdollars 10M}})
       (let [funded (d/fork-room room {:isolation :ctx :fork-opts {:grant {resource/microdollars 3M}}})
             copies (repeatedly 3 #(spindel/fork! (:ctx funded)))]
         (doseq [c copies]
@@ -137,7 +138,7 @@
   (let [[room conn] (ledger-room)
         room-wallet (kontor/account-ref (resource/room-wallet-id (:id room)))]
     (try
-      (resource/mint! room {:id (random-uuid) :resources {resource/microdollars 10M}})
+      (ts/mint! room {:id (random-uuid) :resources {resource/microdollars 10M}})
       (let [child (d/fork-room room {:isolation :ctx :fork-opts {:grant {resource/microdollars 3M}}})
             child-wallet (forks/world-wallet room (:ctx child))]
         (testing "a grant moves budget from the source's wallet into the child's"
@@ -171,7 +172,7 @@
         granted (atom nil)
         lost (atom 0)]
     (try
-      (resource/mint! room {:id (random-uuid) :resources {resource/microdollars 10M}})
+      (ts/mint! room {:id (random-uuid) :resources {resource/microdollars 10M}})
       (with-redefs [forks/grant! (fn [r fork-id & args] (reset! granted fork-id) (apply grant r fork-id args))
                     kontor/transfer!
                     (fn [st spec]
@@ -194,7 +195,7 @@
   (let [[room conn] (ledger-room)
         room-wallet (kontor/account-ref (resource/room-wallet-id (:id room)))]
     (try
-      (resource/mint! room {:id (random-uuid) :resources {resource/microdollars 10M}})
+      (ts/mint! room {:id (random-uuid) :resources {resource/microdollars 10M}})
       (let [child (d/fork-room room {:isolation :ctx :fork-opts {:grant {resource/microdollars 3M}}})
             child-wallet (forks/world-wallet room (:ctx child))
             payer (resource/room-spend-wallet room)]
@@ -267,7 +268,7 @@
         usd' resource/microdollars]
     (try
       (resource/install-unit! room {:symbol dispatches :name "admission" :precision 0})
-      (resource/mint! room {:id (random-uuid) :resources {usd' 20M dispatches 10M}})
+      (ts/mint! room {:id (random-uuid) :resources {usd' 20M dispatches 10M}})
       (let [parent (d/fork-room room {:isolation :ctx :clone-participants? false
                                       :fork-opts {:grant {usd' 5M dispatches 2M}}})
             parent-account (forks/world-wallet room (:ctx parent))]
@@ -299,7 +300,7 @@
         dispatches resource/model-dispatches]
     (try
       (resource/install-unit! room {:symbol dispatches :name "admission" :precision 0})
-      (resource/mint! room {:id (random-uuid) :resources {dispatches 3M}})
+      (ts/mint! room {:id (random-uuid) :resources {dispatches 3M}})
       (start-run! room parent {dispatches 2M})
       (start-run! room child {dispatches 1M})
       (let [world (run-world/open! room child :discard)]
@@ -335,7 +336,7 @@
         id (random-uuid)
         called (atom 0)]
     (try
-      (resource/mint! room {:id (random-uuid) :resources {resource/microdollars 10M}})
+      (ts/mint! room {:id (random-uuid) :resources {resource/microdollars 10M}})
       (start-run! room id {resource/microdollars 10M})
       (let [world (run-world/open! room id :discard)]
         (try
@@ -364,7 +365,7 @@
         id (random-uuid)
         called (atom 0)]
     (try
-      (resource/mint! room {:id (random-uuid) :resources {resource/microdollars 10M}})
+      (ts/mint! room {:id (random-uuid) :resources {resource/microdollars 10M}})
       (start-run! room id {resource/microdollars 10M} {:money-governed? true})
       (let [world (run-world/open! room id :discard)]
         (try
@@ -406,7 +407,7 @@
                                  :program {:kind :llm :max-model-steps 2 :auto-compact? false}})
         seen (promise)]
     (try
-      (resource/mint! room {:id (random-uuid) :resources {resource/microdollars 10M}})
+      (ts/mint! room {:id (random-uuid) :resources {resource/microdollars 10M}})
       (with-redefs [providers/ensure-initialized! (constantly nil)
                     chat-agent/run-agent-turn!
                     (fn [chat-ctx opts]
@@ -458,7 +459,7 @@
         costs (atom [400000 700000])
         wallets (atom [])]
     (try
-      (resource/mint! room {:id (random-uuid) :resources {resource/microdollars 10000000M}})
+      (ts/mint! room {:id (random-uuid) :resources {resource/microdollars 10000000M}})
       (with-redefs [providers/ensure-initialized! (constantly nil)
                     ;; a model call costs what it is accounted as, here in microdollars
                     accounting/calculate-cost (fn [_type amount & _] amount)
@@ -483,7 +484,7 @@
   (let [[room conn] (ledger-room)
         left #(get (resource/balance room) resource/microdollars 0M)]
     (try
-      (resource/mint! room {:id (random-uuid) :resources {resource/microdollars 1000M}})
+      (ts/mint! room {:id (random-uuid) :resources {resource/microdollars 1000M}})
       (let [payer (resource/room-spend-wallet room)
             step! (fn [scope costs]
                     (binding [resource/*spend-wallet* (resource/spending payer scope)]
@@ -534,7 +535,7 @@
         transfer kontor/transfer!
         raced (atom false)]
     (try
-      (resource/mint! room {:id (random-uuid) :resources {resource/microdollars 100M}})
+      (ts/mint! room {:id (random-uuid) :resources {resource/microdollars 100M}})
       ;; between the charge's read and its debit, a grant elsewhere takes 60
       (with-redefs [kontor/transfer!
                     (fn [st spec]

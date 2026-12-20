@@ -12,6 +12,7 @@
             [dvergr.agent.environment :as environment]
             [dvergr.discourse :as d]
             [dvergr.agent.evaluation :as evaluation]
+            [dvergr.agent.experiment.funding :as funding]
             [dvergr.agent.program :as program]
             [dvergr.agent.roster :as roster]
             [dvergr.agent.spend :as spend]
@@ -321,6 +322,22 @@
   [attempt]
   (get-in attempt [:attempt/receipt :attempt/metrics :inputs-id]))
 
+(defn charging-id
+  "The charging id an Attempt recorded (`dvergr.agent.program/run-charging-id`):
+   what its models were charged as when not at their own rates (a
+   subscription model at its list price). Nil for an Attempt whose models
+   bill their own rates, and for one certified before list prices were
+   charged: such an Attempt says nothing about charging, and is compared by
+   its inputs id alone."
+  [attempt]
+  (get-in attempt [:attempt/receipt :attempt/metrics :charging-id]))
+
+(defn- same-charging?
+  "Whether `attempt` was charged as `current` (a charging id, or nil) says:
+   an Attempt that recorded no charging id says nothing about it."
+  [attempt current]
+  (or (nil? (charging-id attempt)) (= current (charging-id attempt))))
+
 (defn inputs-drifted?
   "Whether `attempt`'s Run dropped its inputs id because its model's
    registry entry changed while it ran: its calls were not shaped alike, so
@@ -337,7 +354,7 @@
    `experiment-job` describes it) is asked when the cell is about to start: a
    refused cell does not run and becomes a `:refused` result (a governor's
    decision, e.g. a subscription allowance; resuming runs it later)."
-  [room team evaluators capabilities opts experiment job on-result contain? admit predicted]
+  [room team evaluators capabilities opts experiment job on-result contain? admit predicted expected-charging]
   (let [definition (:environment job)
         candidate (:candidate job)]
     (spindel/task
@@ -359,18 +376,22 @@
              ;; The Run records what it presented; a resume keeps a cell only
              ;; when that is what it predicts, and a Scorecard takes a cell
              ;; only then too, so kept and new cells never differ in their
-             ;; inputs. A difference (a world setup that rewrites the
+             ;; inputs or charging terms. A difference (a world setup that rewrites the
              ;; workspace's skills or AGENTS.md, which the prompt reads) leaves
              ;; the cell without a usable verdict.
              a (:attempt result)
              result (cond-> result
-                      (and a (not= predicted (inputs-id a)))
+                      (and a (or (not= predicted (inputs-id a))
+                                 (not= expected-charging (charging-id a))))
                       (assoc :unpredicted? true))]
          (when (:unpredicted? result)
-           (log/warn ::inputs-not-predicted "A cell's Run recorded other inputs than predicted: it enters no Scorecard" {:experiment (:experiment/content-id experiment)
-                                                                                                                         :candidate (:candidate/id candidate)
-                                                                                                                         :environment (:environment/content-id definition)
-                                                                                                                         :predicted predicted :recorded (inputs-id a)}))
+           (log/warn ::inputs-not-predicted
+                     "A cell's inputs or charging terms differed from the plan: it enters no Scorecard"
+                     {:experiment (:experiment/content-id experiment)
+                      :candidate (:candidate/id candidate)
+                      :environment (:environment/content-id definition)
+                      :predicted predicted :recorded (inputs-id a)
+                      :expected-charging expected-charging :recorded-charging (charging-id a)}))
          (when on-result
            (host/blocking (try (on-result result) (catch Throwable _ nil))))
          result)))))
@@ -422,6 +443,18 @@
             [[(:candidate/id candidate) (:environment/content-id definition)]
              (by candidate (protocol! protocols definition) checkpoints)]))))
 
+(defn- current-charging-ids
+  "What each candidate/environment's models would be charged as now
+   (`program/run-charging-id`), for the cells where that is not the models'
+   own rates: `{[candidate-id environment-content-id] charging-id}`."
+  [team experiment protocols]
+  (into {}
+        (for [candidate (:experiment/candidates experiment)
+              definition (get-in experiment [:experiment/dataset :dataset/environments])
+              :let [id (program/run-charging-id (exact-agent! team candidate) (protocol! protocols definition))]
+              :when id]
+          [[(:candidate/id candidate) (:environment/content-id definition)] id])))
+
 (defn- completed-cells
   "What this exact ExperimentDef already has in `room`, for a resume:
    `:done`, `{[candidate-id environment-content-id repetition] Attempt}` of
@@ -430,11 +463,15 @@
    Attempt of a cell), and `:stale`, the cells with a verdict made with other
    inputs only: they run again. An Attempt certified before inputs ids were
    recorded has none, so it is stale unless its cell's current inputs id is
-   nil too (a deterministic program)."
-  [room experiment current]
+   nil too (a deterministic program). An Attempt that recorded what its
+   models were charged as (`charging-id`) is kept only while they would be
+   charged the same now (`charging`, as `current-charging-ids` gives it): a
+   subscription model's changed list price runs its cells again."
+  [room experiment current charging]
   (let [verdicts (filter verdict? (experiment-attempts room (:experiment/content-id experiment)))
         valid? (fn [a] (let [[c e] (attempt-cell a)]
-                         (= (get current [c e]) (inputs-id a))))
+                         (and (= (get current [c e]) (inputs-id a))
+                              (same-charging? a (get charging [c e])))))
         ;; newest first: the first Attempt of a cell is its newest
         done (reduce (fn [m a] (let [k (attempt-cell a)]
                                  (if (contains? m k) m (assoc m k a))))
@@ -455,7 +492,11 @@
    says nothing about the current inputs: the newest Attempt with one
    decides, and only a candidate none of whose Attempts has one (a
    deterministic program, or an experiment from before) has nil. An Attempt
-   whose Run's inputs drifted (`inputs-drifted?`) is current for nothing."
+   whose Run's inputs drifted (`inputs-drifted?`) is current for nothing.
+   Among the Attempts with the current inputs id, those that recorded what
+   their models were charged as (`charging-id`) are current only with the
+   one the most recently certified of them recorded; one that recorded none
+   says nothing about charging and stays current."
   [attempts]
   (let [attempts (remove inputs-drifted? attempts)
         k (fn [a] [(first (attempt-cell a)) (get-in a [:attempt/environment :environment/world :protocol])])
@@ -466,8 +507,16 @@
                            (if (and (contains? m (k a)) (>= (compare (first (get m (k a))) rank) 0))
                              m
                              (assoc m (k a) [rank (inputs-id a)]))))
-                       {} attempts)]
-    (filterv #(= (second (get newest (k %))) (inputs-id %)) attempts)))
+                       {} attempts)
+        current? #(= (second (get newest (k %))) (inputs-id %))
+        charging (reduce (fn [m a]
+                           (let [t (or (:attempt/certified-at a) 0)]
+                             (if (or (nil? (charging-id a)) (not (current? a))
+                                     (and (contains? m (k a)) (>= (compare (first (get m (k a))) t) 0)))
+                               m
+                               (assoc m (k a) [t (charging-id a)]))))
+                         {} attempts)]
+    (filterv #(and (current? %) (same-charging? % (second (get charging (k %))))) attempts)))
 
 (defn inputs-changes
   "How the inputs of one ExperimentDef's `attempts` changed over its runs:
@@ -843,7 +892,18 @@
    admission ceilings are preflighted before the task is created. Cells are
    started one at a time as `run-admitted` (at most `:parallelism` running)
    admits them. Options include ordinary evaluation
-   `:from`/`:parent-run`/`:world-parent` plus host-owned `:parallelism`,
+   `:from`/`:parent-run`/`:world-parent` plus host-owned `:funding` (a
+   `dvergr.agent.experiment.funding/plan`: what each cell is granted, the
+   funding source and the amount its caller grants from it; a plan that
+   grants money and names no source or amount is refused here,
+   `funding/require-source!`. The job Run `:parent-run` becomes the
+   experiment's wallet before the first cell starts, `funding/open!`: what
+   the cells it funds need moves into it from the source, and whoever
+   started that Run closes it, `funding/close!`, which returns the rest;
+   without one the grants are split from the Room's development account.
+   Cells the amount or the source does not cover do not run: the result's
+   `:unfunded` says how many and what they need, no Scorecard is persisted,
+   and a later run funds them), `:parallelism`,
    `:max-parallelism`, `:max-attempts`, an exact `:world-setups` capability
    map for environments that name setup references, and `:protocols` likewise
    for protocol references. Every cell is the task's child: cancelling the
@@ -919,7 +979,8 @@
    (when-let [unknown (seq (remove #{:from :parent-run :world-parent :parallelism
                                      :max-parallelism :max-attempts
                                      :world-setups :protocols
-                                     :resume? :complete-only? :on-result :admit :experiment-capabilities :delegation-policy}
+                                     :resume? :complete-only? :on-result :admit :experiment-capabilities :delegation-policy
+                                     :funding}
                                    (keys opts)))]
      (invalid! "Experiment contains unknown run options"
                ::unknown-run-options {:unknown (set unknown)}))
@@ -943,6 +1004,21 @@
                         :max-attempts max-attempts}))
          base-evaluation-opts (select-keys opts [:from :parent-run :world-parent :experiment-capabilities :delegation-policy])
          capabilities {:world-setups world-setups :protocols protocols}
+         ;; what each cell is granted (`funding/plan`), given by the host:
+         ;; money it grants comes from a source its caller named
+         ;; (`require-source!`). Money an environment names is its cell's
+         ;; grant too: a paid candidate's is refused the same way unless a
+         ;; host's plan covers it or a job holds it (`:parent-run`: a child
+         ;; experiment admitted with it from its parent's grant)
+         funding-plan (:funding opts)
+         _ (funding/require-source! (or funding-plan
+                                        (when-not (:parent-run opts)
+                                          (funding/environment-plan team experiment))))
+         cell-funding (fn [candidate definition]
+                        (when funding-plan
+                          (funding/cell-funding funding-plan [(:candidate/id candidate)
+                                                              (:environment/content-id definition)])))
+
          ;; Validate every distinct candidate/environment pairing once before
          ;; execution. Repetitions are constructed lazily per bounded batch.
          _ (doseq [candidate (:experiment/candidates experiment)
@@ -952,7 +1028,7 @@
              (evaluation/validate-evaluation
               room team (:candidate/agent candidate)
               definition (evaluator! evaluators definition)
-              (cell-evaluation-opts capabilities base-evaluation-opts
+              (cell-evaluation-opts capabilities (merge base-evaluation-opts (cell-funding candidate definition))
                                     definition)))
          cell-key (fn [job] [(get-in job [:candidate :candidate/id])
                              (get-in job [:environment :environment/content-id])
@@ -963,15 +1039,36 @@
          ;; that, and so must a new one), and for a resume the cells done
          plan! (fn []
                  (let [current (current-inputs-ids room team experiment protocols world-setups opts)
-                       {:keys [done stale]} (if resume? (completed-cells room experiment current) {:done {} :stale #{}})]
+                       charging (current-charging-ids team experiment protocols)
+                       {:keys [done stale]} (if resume?
+                                              (completed-cells room experiment current charging)
+                                              {:done {} :stale #{}})]
                    (when (seq stale)
                      (log/info ::inputs-changed "Cells made with other inputs run again" {:experiment (:experiment/content-id experiment) :cells (count stale)}))
-                   {:current current :done done :stale stale}))]
+                   ;; the experiment's wallet: its job Run's, holding what
+                   ;; the cells that run are granted and may overdraw, and
+                   ;; the judge's line
+                   (let [to-run (vec (remove #(contains? done (cell-key %)) all-jobs))
+                         ;; moved from the funding source into the job
+                         ;; Run's wallet (`:parent-run`); without a job Run
+                         ;; the grants are split from the development
+                         ;; account. Cells it does not cover do not run.
+                         funded (when funding-plan
+                                  (funding/open! room (:parent-run opts) funding-plan
+                                                 (mapv #(subvec (cell-key %) 0 2) to-run)))]
+                     (when (seq (:unfunded funded))
+                       (log/warn ::unfunded-cells "The funding source or the amount does not cover every cell: the others do not run"
+                                 {:experiment (:experiment/content-id experiment)
+                                  :cells (count (:unfunded funded))
+                                  :short-dollars (funding/dollars (:short-microdollars funded))
+                                  :available-dollars (funding/dollars (:available funded))}))
+                     {:current current :charging charging :done done :stale stale :funded funded
+                      :unfunded (into #{} (map #(cell-key (nth to-run %))) (:unfunded funded))})))]
      ;; the cells' world-parent's runtime owns it on the host (F9)
      (d/owned-task
       (or (:world-parent opts) room)
       (fn [] (spindel/task
-              (let [{:keys [current done stale]} (host/blocking (plan!))
+              (let [{:keys [current charging done stale funded unfunded]} (host/blocking (plan!))
                     resumed (keep (fn [job]
                                     (when-let [a (get done (cell-key job))]
                                       {:attempt a :experiment/job (experiment-job job)
@@ -981,12 +1078,21 @@
             ;; `run-admitted` starts it
                     cell-fns (mapv (fn [job]
                                      #(cell-task room team evaluators capabilities
-                                                 base-evaluation-opts experiment job on-result
+                                                 (merge base-evaluation-opts
+                                                        (cell-funding (:candidate job) (:environment job)))
+                                                 experiment job on-result
                                                  (boolean complete-only?) admit
-                                                 (get current [(get-in job [:candidate :candidate/id])
-                                                               (get-in job [:environment :environment/content-id])])))
-                                   (remove #(contains? done (cell-key %)) all-jobs))
-                    results (into (vec resumed)
+                                                 (get current (subvec (cell-key job) 0 2))
+                                                 (get charging (subvec (cell-key job) 0 2))))
+                                   (remove #(or (contains? done (cell-key %)) (contains? unfunded (cell-key %)))
+                                           all-jobs))
+                    ;; cells the funding does not cover: not run, never on
+                    ;; credit; a later run funds them
+                    not-funded (keep (fn [job]
+                                       (when (contains? unfunded (cell-key job))
+                                         {:experiment/job (experiment-job job) :unfunded true}))
+                                     all-jobs)
+                    results (into (into (vec resumed) not-funded)
                           ;; complete-only cells contain their failures, so
                           ;; every cell runs; a fail-fast experiment stops at
                           ;; the first cell that fails, cancelling the rest
@@ -1000,12 +1106,14 @@
               ;; Attempts made with other inputs than their cell's predicted
                       unpredicted (count (filter :unpredicted? results))
                       scorecard (if (or (and (or complete-only? (seq refused)) (pos? unfinished))
+                                        (seq unfunded)
                                         (pos? unpredicted))
                                   {:incomplete {:cells (count (filter #(or (:unpredicted? %)
                                                                            (not (and (:attempt %) (verdict? (:attempt %)))))
                                                                       results))
                                                 :unpredicted unpredicted
                                                 :refused (count refused)
+                                                :unfunded (count unfunded)
                                                 :errors (mapv (fn [{:keys [error] job :experiment/job}]
                                                                 {:candidate (get-in job [:candidate/id])
                                                                  :repetition (:repetition job)
@@ -1025,6 +1133,15 @@
                    :stale-cells (count stale)
                    :results results
                    :refused (first (map :refused refused))
+                   ;; cells the funding did not cover, and what they need
+                   :unfunded (when (seq unfunded)
+                               {:cells (count unfunded)
+                                :short-microdollars (:short-microdollars funded)
+                                :available-microdollars (:available funded)
+                                :source (:source funded)})
+                   ;; what was moved from the funding source for the cells
+                   ;; that ran
+                   :funded (when funded (select-keys funded [:source :microdollars :run]))
                    :attempts (mapv :attempt results)
                    :scorecard scorecard}))))))))
 

@@ -51,6 +51,52 @@
         (is (nil? (:judge-notional-total row)))
         (is (str/includes? md "| **judge, all** | – | – | |"))))))
 
+;; Review 2, finding 9: the report shows what the attempts' wallets say:
+;; granted, charged, paid, returned, forfeited, the calls refused, the
+;; attempts stopped by their budget and what stayed unpaid.
+(deftest the-report-shows-the-attempts-grants-from-the-ledger
+  (let [spend (fn [m] (merge {:priced? true :tokens {:input 900 :output 100}} m))
+        result {:scorecard {:scorecard/entries
+                            [;; a subscription's attempt: charged at list price, nothing paid
+                             {:attempt/id :a :candidate/id :cc :passed? true :reward 1.0
+                              :spend (spend {:microdollars 0 :notional-microdollars 400000
+                                             :ledger {:calls 1 :refused 0 :granted 2000000 :charged 400000
+                                                      :returned 1600000 :forfeited 0}})}
+                             ;; one that overran its ceiling: the grant is gone, the rest unpaid
+                             {:attempt/id :b :candidate/id :cc :passed? false :reward 0.0
+                              :spend (spend {:microdollars 0 :notional-microdollars 2000000 :unpaid-microdollars 700000
+                                             :ledger {:calls 1 :refused 1 :granted 2000000 :charged 2000000
+                                                      :returned 0 :forfeited 0}})}
+                             ;; a billed attempt with a forfeited reservation
+                             {:attempt/id :c :candidate/id :api :passed? true :reward 1.0
+                              :spend (spend {:microdollars 50000
+                                             :ledger {:calls 3 :refused 0 :granted 500000 :charged 50000
+                                                      :returned 450000 :forfeited 30000}})}
+                             ;; an attempt without a grant
+                             {:attempt/id :d :candidate/id :free :passed? true :reward 1.0
+                              :spend (spend {:microdollars 0})}]}
+                :receipts [{:attempt/id :a} {:attempt/id :b :attempt/metrics {:stopped-by :budget}}
+                           {:attempt/id :c} {:attempt/id :d}]}
+        rows (into {} (map (juxt :candidate identity)) (report/rows result))
+        md (report/markdown {:title "Grants" :result result})]
+    (is (= {:attempts 2 :granted 4000000 :charged 2400000 :paid 0 :returned 1600000 :forfeited 0
+            :refused-calls 1 :budget-stops 1 :unpaid 700000}
+           (:ledger (rows :cc))))
+    (is (= {:attempts 1 :granted 500000 :charged 50000 :paid 50000 :returned 450000 :forfeited 30000
+            :refused-calls 0 :budget-stops 0 :unpaid 0}
+           (:ledger (rows :api))))
+    (is (nil? (:ledger (rows :free))) "no grant, no ledger line")
+    (is (str/includes? md "## Grants"))
+    (is (str/includes? md "| cc | 2 | $4.0000 | $2.4000 | $0.0000 | $1.6000 | $0.0000 | 1 | 1 | $0.7000 |"))
+    (is (str/includes? md "| api | 1 | $0.5000 | $0.0500 | $0.0500 | $0.4500 | $0.0300 | 0 | 0 | $0.0000 |"))
+    (is (not (str/includes? (subs md (str/index-of md "## Grants")) "| free |"))
+        "an attempt without a grant has no line there")
+    (testing "a report of attempts without grants has no such section"
+      (is (not (str/includes? (report/markdown {:result {:scorecard {:scorecard/entries
+                                                                     [{:attempt/id :d :candidate/id :free :passed? true
+                                                                       :spend (spend {:microdollars 0})}]}}})
+                              "## Grants"))))))
+
 (deftest the-frontier-and-where-answers-fail
   (let [rs (into {} (map (juxt :candidate identity)) (report/rows result))]
     (is (= [4 3] ((juxt :n :passes) (rs :luna))))

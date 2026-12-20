@@ -13,7 +13,8 @@
             [dvergr.model.registry :as registry]
             [dvergr.resource :as resource]
             [dvergr.room.store :as store]
-            [dvergr.room.store.datahike :as datahike-store])
+            [dvergr.room.store.datahike :as datahike-store]
+            [dvergr.test-support :as ts])
   (:import [java.io ByteArrayInputStream IOException]
            [java.util.concurrent CancellationException CountDownLatch TimeUnit]))
 
@@ -33,7 +34,7 @@
         (try
           (resource/install-unit! room {:symbol resource/model-dispatches
                                         :name "Native model dispatch admission" :precision 0})
-          (resource/mint! room {:id (random-uuid) :resources {resource/model-dispatches units}})
+          (ts/mint! room {:id (random-uuid) :resources {resource/model-dispatches units}})
           (d/post! room trigger)
           (run/start! room :test trigger nil {:id run-id})
           (resource/allocate-run! room run-id nil {resource/model-dispatches units})

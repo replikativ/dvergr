@@ -37,6 +37,9 @@
    :-mark!                :runtime
    :-marked?              :internal
    :-resource-read-view   :internal
+   ;; money paid into a ledger from outside: an op of its own, and listed
+   :-top-up!              {:written-by #{:wallet/topup}}
+   :-top-ups              {:read-by #{:room/wallet}}
    ;; attention (routing state, not a user-facing record)
    :-store-attention!     :runtime
    :-list-attention       :internal
@@ -49,7 +52,7 @@
    :-list-scorecards      {:read-by #{:scorecard/list}}})
 
 (def ^:private protocols
-  [store/PRoomStore store/PResourceStore store/PResourceReadView store/PAttentionStore
+  [store/PRoomStore store/PResourceStore store/PResourceReadView store/PTopUps store/PAttentionStore
    store/PAttemptStore store/PScorecardStore])
 
 (defn- methods-of [protocol]

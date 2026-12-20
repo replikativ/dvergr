@@ -19,6 +19,7 @@
             [dvergr.runtime.host-scope :as host-scope]
             [dvergr.runtime.ctx :as rctx]
             [dvergr.substrate.systems :as systems]
+            [dvergr.test-support :as ts]
             [org.replikativ.spindel.core :as spindel]
             [org.replikativ.spindel.yggdrasil :as ygg]))
 
@@ -218,7 +219,7 @@
       (spindel/with-world (:ctx room)
         (registry/register! room)
         (resource/install-unit! room {:symbol "model-dispatch" :name "Dispatches" :precision 0})
-        (resource/mint! room {:id (random-uuid) :resources grant})
+        (ts/mint! room {:id (random-uuid) :resources grant})
         (with-redefs-fn {#'program/execute-program
                          (fn [& _] (swap! executed inc) (throw (AssertionError. "No candidate execution")))}
           (fn []

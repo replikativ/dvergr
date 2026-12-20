@@ -12,6 +12,7 @@
             [dvergr.room.store.datahike :as datahike-store]
             [dvergr.system.forks :as forks]
             [dvergr.resource.lifecycle-support :as support]
+            [dvergr.test-support :as ts]
             [kontor.governance :as governance]
             [dvergr.runtime.ctx :as rctx]
             [kontor.resource :as kontor]
@@ -39,7 +40,7 @@
         id (random-uuid)
         run-world (atom nil)]
     (try
-      (resource/mint! room {:id (random-uuid) :resources {resource/microdollars 100M}})
+      (ts/mint! room {:id (random-uuid) :resources {resource/microdollars 100M}})
       (run/start! room :worker (d/message :test :_runs "budget" nil) nil {:id id})
       (resource/allocate-run! room id nil {resource/microdollars 100M})
       (reset! run-world (world/open! room id :discard))
@@ -74,8 +75,8 @@
     (try
       (do
         (resource/install-unit! room {:symbol resource/model-dispatches :precision 0})
-        (resource/mint! room {:id (random-uuid) :resources {resource/microdollars 100M
-                                                            resource/model-dispatches 10M}})
+        (ts/mint! room {:id (random-uuid) :resources {resource/microdollars 100M
+                                                      resource/model-dispatches 10M}})
         (run/start! room :worker (d/message :test :_runs "reserve" nil) nil {:id id})
         (resource/allocate-run! room id nil {resource/microdollars 100M resource/model-dispatches 10M})
         (reset! run-world (world/open! room id :discard))
@@ -130,7 +131,7 @@
       (resource/install-connection! conn other-id other-chat)
       (reset! other (d/make-room {:id other-id :ctx (rctx/world) :store (datahike-store/make conn)}))
       (do
-        (resource/mint! @other {:id (random-uuid) :resources {resource/microdollars 100M}})
+        (ts/mint! @other {:id (random-uuid) :resources {resource/microdollars 100M}})
         (run/start! @other :worker (d/message :test :_runs "other room" nil) nil {:id id})
         (resource/allocate-run! @other id nil {resource/microdollars 100M})
         (store/-transfer-resources! (:store @other)

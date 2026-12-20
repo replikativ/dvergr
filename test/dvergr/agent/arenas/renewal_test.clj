@@ -1,8 +1,10 @@
 (ns dvergr.agent.arenas.renewal-test
-  (:require [clojure.edn :as edn]
+  (:require [dvergr.test-support :as ts]
+            [dvergr.test-model :as test-model]
+            [clojure.edn :as edn]
             [clojure.java.io :as io]
             [clojure.string :as str]
-            [clojure.test :refer [deftest is testing]]
+            [clojure.test :refer [deftest is testing use-fixtures]]
             [datahike.api :as dh]
             [dvergr.agent.arenas.renewal :as renewal]
             [dvergr.agent.experiment :as experiment]
@@ -55,6 +57,8 @@
   ((:prepare setup) {:room work-room
                      :run/id run-id
                      :environment (renewal/environment-def)}))
+
+(use-fixtures :each test-model/with-scripted-model)
 
 (deftest portable-task-exposes-recursion-and-verifier-requires-child-results
   (let [task (:environment/task (renewal/environment-def))
@@ -255,7 +259,7 @@
                          (roster/make-agent
                           {:id :simulated-model
                            :tools #{:clojure-eval :renewal-plan}
-                           :model-policy {:provider :test :model "deterministic"}
+                           :model-policy {:provider :test-scripted :model test-model/scripted-model}
                            :program {:kind :llm :max-model-steps 3
                                      :budget-dollars 2.0 :auto-compact? false}}))
                 definition
@@ -304,6 +308,8 @@
                                     room team definition
                                     {renewal/verifier-ref (renewal/evaluator)}
                                     {:parallelism 1
+                                     ;; the LLM candidate runs on a grant
+                                     :funding (ts/funded-plan room team definition)
                                      :world-setups {renewal/setup-ref (renewal/world-setup)}}))
                     attempt (first attempts)
                     checks (get-in attempt [:attempt/receipt :attempt/checks])
@@ -337,8 +343,13 @@
                 (is (every? #(nil? (registry/lookup (:run/world %))) durable-runs))
                 (is (nil? (dh/q '[:find ?id . :where [?e :arena/id ?id]]
                                 @parent-conn)))
-                (is (= {} (resource/balance room))
-                    "the review unit is consumed even though speculative state is discarded"))))
+                ;; the root also holds the grant its host authorized for
+                ;; the LLM candidate (it was `{}` before candidates ran on
+                ;; grants): the model here is unpriced, so it returned whole
+                (is (= {} (dissoc (resource/balance room) resource/microdollars))
+                    "the review unit is consumed even though speculative state is discarded")
+                (is (= 2000000M (get (resource/balance room) resource/microdollars))
+                    "the candidate's grant returned to the Room"))))
           (finally
             (if previous-tool
               (tools/register! previous-tool)

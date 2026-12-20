@@ -205,8 +205,10 @@
      whose parts are inspected (images, remote content), `n` an upper bound
      of its text input in bytes, `m` the output limit the transport
      enforces, `opts'` the options the call must be made with to enforce
-     it. Throws `ex-info` when the call cannot be bounded (an agent loop
-     of several model turns)."))
+     it. A call that has no bound of its own (an agent loop of several
+     model turns) is `{:whole-grant? true :opts opts'}`: it reserves all its
+     Run's wallet holds and settles the usage it reports at the end
+     (`dvergr.resource.dispatch/whole-wallet-bound`)."))
 
 ;; ============================================================================
 ;; Helpers for Protocol Implementation

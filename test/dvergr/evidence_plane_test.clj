@@ -17,6 +17,7 @@
             [dvergr.substrate.paths :as paths]
             [dvergr.system.db :as sdb]
             [dvergr.system.forks :as forks]
+            [dvergr.test-support :as ts]
             [org.replikativ.spindel.core :as spindel]))
 
 (def ^:dynamic *daemon* nil)
@@ -39,7 +40,7 @@
 (defn- room! [slug funds]
   (ops/invoke *daemon* principal/local-principal :room/create {:title slug :slug slug})
   (let [room (ops/resolve-room *daemon* slug)]
-    (when funds (resource/mint! room {:id (random-uuid) :resources {usd funds}}))
+    (when funds (ts/mint! room {:id (random-uuid) :resources {usd funds}}))
     room))
 
 (def team

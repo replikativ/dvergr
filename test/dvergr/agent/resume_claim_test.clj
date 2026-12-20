@@ -21,6 +21,7 @@
             [dvergr.room.store :as room-store]
             [dvergr.room.store.datahike :as datahike-store]
             [dvergr.runtime.ctx :as rctx]
+            [dvergr.test-support :as ts]
             [kontor.governance :as kontor-governance]
             [org.replikativ.spindel.core :as spindel]
             [dvergr.agent.wait-support :refer [await! await-latch!]]))
@@ -81,7 +82,7 @@
 (deftest resuming-the-first-run-resumes-the-chain-tail-which-loads-the-producers-record
   (let [[room conn] (room-with-ledger :resume-chain)]
     (try
-      (resource/mint! room {:id (random-uuid) :resources (md 1000M)})
+      (ts/mint! room {:id (random-uuid) :resources (md 1000M)})
       (let [a (stopped-run! room {:resources (md 100M)})
             _ (lifecycle/await-closed! room (resource/run-wallet-id a) 10000)
             record (checkpoint/run-record (run/run room a))

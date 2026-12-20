@@ -47,7 +47,7 @@
       (resource/install-connection! conn id chat-id)
       (let [room (d/make-room {:id id :ctx (rctx/world) :store (datahike-store/make conn)})]
         (test-support/register-datahike! (:ctx room) "room-kb-ledger")
-        (resource/mint! room {:id (random-uuid) :resources {usd (bigdec minted)}})
+        (test-support/mint! room {:id (random-uuid) :resources {usd (bigdec minted)}})
         {:room room :conn conn}))))
 
 (defn- close-ledger! [{:keys [room conn]}]

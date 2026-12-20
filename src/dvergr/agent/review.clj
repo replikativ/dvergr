@@ -241,6 +241,8 @@
       (throw (ex-info "Reviewer Run timed out" {:run/id (program/run-id handle)})))
     result))
 
+(declare model-reviewer*)
+
 (defn model-reviewer
   "A one-review callback for `review!`: `(model-reviewer daemon room world spec caller)`.
    `world` is the retained fork id. A reviewer principal requires the caller's
@@ -251,10 +253,23 @@
    receives an EDN evidence snapshot and no callable tools. Its own hired Run
    settles :discard. A parent-funded Run is owned by the payer's supervisor.
    Callback metadata supplies review!'s ops invocation and
-   token cleanup, including when checks fail before the model is asked."
-  [daemon room world spec caller]
+   token cleanup, including when checks fail before the model is asked.
+
+   The reviewer's Run is paid work on a grant: its budget (the spec's
+   `:budget-dollars`, bounded by the caller's cap and what its payer holds,
+   `workflow/bounded-reviewer-spec`) is split from `payer`'s wallet (a live
+   Run: a workflow's job, whose funding holds the reviews' line; default the
+   caller's `:principal/run`), else from the Room's development account,
+   and it is a hard ceiling: every call reserves a bound of its cost from
+   it before it starts, a subscription model at its list price."
+  ([daemon room world spec caller] (model-reviewer daemon room world spec caller nil))
+  ([daemon room world spec caller payer]
+   (model-reviewer* daemon room world spec caller (or payer (:principal/run caller)))))
+
+(defn- model-reviewer*
+  [daemon room world spec caller payer]
   (let [spec (workflow/bounded-reviewer-spec
-              room {:daemon daemon :principal caller} spec)
+              room {:daemon daemon :principal caller :parent-run payer} spec)
         invoke (load/resolve! 'dvergr.ops/invoke)
         resolve-room (load/resolve! 'dvergr.ops/resolve-room)
         fork (or (resolve-room daemon (room-arg world))
@@ -309,15 +324,17 @@
                                                     (throw e))))]))))
                 task (pr-str (assoc input :review/instructions instructions
                                     :review/fork-diff diff :review/fork-review rev :review/files contents))
-                parent-run (:principal/run caller)
+                parent-run payer
                 admit! #(program/hire-prepared-in!
                          room room team :reviewer
                          (cond-> {:task task :from :reviewer :settlement :discard
                                   :resources {resource/microdollars (* 1000000M (bigdec (or (get-in spec [:review/reviewer :budget-dollars]) 0.50)))}}
                            parent-run (assoc :parent-run parent-run))
                          nil nil
-                         ;; the review's one deadline is its Run's (K5)
-                         {:deadline-nanos (+ (System/nanoTime) (* 1000000 (long timeout-ms)))})
+                         ;; the review's one deadline is its Run's (K5); its
+                         ;; grant is a hard ceiling it reserves from
+                         {:deadline-nanos (+ (System/nanoTime) (* 1000000 (long timeout-ms)))
+                          :allocation {:money-governed? true :list-price? true}})
                 handle (if parent-run (run/with-owned-child! room parent-run admit!) (admit!))
                 result (await-reviewer! room handle)]
             (when-not (and (= :completed (:run/status result)) (= :discarded (:run/settlement-status result)))

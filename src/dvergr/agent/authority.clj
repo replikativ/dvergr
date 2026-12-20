@@ -4,6 +4,8 @@
             [clojure.string :as str]
             [dvergr.agent.run :as run]
             [dvergr.agent.invocations :as invocations]
+            [dvergr.agent.roster :as roster]
+            [dvergr.model.registry :as registry]
             [dvergr.sandbox.extensions :as extensions]))
 
 (def host-option-keys [:experiment-capabilities :delegation-policy])
@@ -51,9 +53,28 @@
 
 (defn- tool-name [k] (str/replace (name k) "-" "_"))
 
+(defn agent-providers
+  "The providers a Run of `agent` calls on its own account: its model
+   policy's for an `:llm` program, each granted model's for a `:sci` program
+   that declares models (by the registry, the alias resolved; nil for a
+   model the registry does not know); none for any other program."
+  [agent]
+  (cond
+    (= :llm (get-in agent [:agent/program :kind]))
+    [(get-in agent [:agent/model-policy :provider])]
+
+    (roster/granted-models agent)
+    (mapv #(:provider (registry/get-model (registry/resolve-alias %)))
+          (sort (roster/granted-models agent)))
+
+    :else []))
+
 (defn check-agent!
   "Check before any Run, world or wallet admission. Missing policy preserves
-   trusted legacy callers; an explicit policy must enumerate all three grants."
+   trusted legacy callers; an explicit policy must enumerate all three grants.
+   The policy's `:providers` bound every provider the agent calls
+   (`agent-providers`): an `:llm` program's, and each model a `:sci` program is
+   granted."
   [agent host-options]
   (when (contains? host-options :experiment-capabilities)
     (invocations/refs (:experiment-capabilities host-options)))
@@ -65,8 +86,7 @@
                      (contains? sandboxes (set (:agent/sandbox agent)))
                      (contains? (get policy :program-kinds #{:echo :scripted :llm})
                                 (get-in agent [:agent/program :kind]))
-                     (or (not= :llm (get-in agent [:agent/program :kind]))
-                         (contains? providers (get-in agent [:agent/model-policy :provider]))))
+                     (every? #(contains? providers %) (agent-providers agent)))
         (throw (ex-info "Agent exceeds the host delegation policy"
                         {:type ::exceeds-policy :agent/id (:agent/id agent)})))))
   agent)

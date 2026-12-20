@@ -67,6 +67,8 @@
         caps (provider/capabilities {:sidecar sidecar :agent-generate agent-generate})]
     (runner/run!
      (merge
+      ;; where the cells' money comes from, and how much of it
+      (select-keys opts runner/funding-option-keys)
       (select-keys opts [:dir :daemon :repetitions :parallelism :experiment-id :fault-retries :claude-cli :claude-env
                          :host-context-note :usage-pause-threshold :usage-retries
                          :preflight :allowance])

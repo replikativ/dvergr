@@ -120,7 +120,7 @@
         (try
           (ops/invoke dmn principal/local-principal :room/create {:title "laws" :slug "laws"})
           (let [base (ops/resolve-room dmn "laws")]
-            (resource/mint! base {:id (random-uuid) :resources {lp/usd base-funds}})
+            (test-support/mint! base {:id (random-uuid) :resources {lp/usd base-funds}})
             (binding [*env* {:daemon dmn :base base}] (f)))
           (finally
             (try (daemon/stop! dmn) (catch Exception _))

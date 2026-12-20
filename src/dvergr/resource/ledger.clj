@@ -15,7 +15,37 @@
   [{:db/ident :dvergr.resource-account/purpose
     :db/valueType :db.type/keyword :db/cardinality :db.cardinality/one}
    {:db/ident :dvergr.ledger-marker/id :db/valueType :db.type/uuid
-    :db/cardinality :db.cardinality/one :db/unique :db.unique/value}])
+    :db/cardinality :db.cardinality/one :db/unique :db.unique/value}
+   ;; a settled model dispatch's note (`note-dispatch!`)
+   {:db/ident :dvergr.dispatch/id :db/valueType :db.type/uuid
+    :db/cardinality :db.cardinality/one :db/unique :db.unique/identity}
+   {:db/ident :dvergr.dispatch/payer :db/valueType :db.type/uuid
+    :db/cardinality :db.cardinality/one :db/index true}
+   {:db/ident :dvergr.dispatch/note :db/valueType :db.type/string
+    :db/cardinality :db.cardinality/one}
+   ;; a top-up (`top-up!`): who paid money into the ledger and why, on the
+   ;; mint itself
+   {:db/ident :dvergr.top-up/who :db/valueType :db.type/string
+    :db/cardinality :db.cardinality/one}
+   {:db/ident :dvergr.top-up/why :db/valueType :db.type/string
+    :db/cardinality :db.cardinality/one}])
+
+(defn dispatch-notes
+  "The notes of the dispatches wallet uuid `payer` paid, from `db`."
+  [db payer]
+  (mapv edn/read-string
+        (d/q '[:find [?n ...] :in $ ?payer
+               :where [?e :dvergr.dispatch/payer ?payer] [?e :dvergr.dispatch/note ?n]]
+             db payer)))
+
+(defn note-dispatch!
+  "Record `note` of dispatch `(:dispatch note)` paid by wallet `(:payer
+   note)` in ledger `conn`, once: the first note of a dispatch stays."
+  [conn {:keys [dispatch payer] :as note}]
+  (when-not (d/q '[:find ?e . :in $ ?id :where [?e :dvergr.dispatch/id ?id]] @conn dispatch)
+    (d/transact conn [{:dvergr.dispatch/id dispatch :dvergr.dispatch/payer payer
+                       :dvergr.dispatch/note (pr-str note)}]))
+  :noted)
 
 (defn ensure-schema! [conn]
   (doseq [attr schema :when (not (d/entity @conn (:db/ident attr)))]
@@ -65,8 +95,38 @@
                         {:type ::invalid-purpose :account eid}))))
     report))
 
+(def money
+  "The commodity symbol of money on the ledger (`dvergr.resource/microdollars`)."
+  "microUSD")
+
+(defn validate-money-mint!
+  "No money is created unseen: a `:mint` that posts `money` is a top-up, the
+   transfer itself naming who paid it in and why (`top-up!`), in the same
+   transaction (`::unlogged-money` otherwise). Other units (a dispatch
+   allowance, a review unit) are minted as before."
+  [{:keys [db-after tx-data] :as report}]
+  (let [kind-eid (:db/id (d/entity db-after :kontor.resource-transfer/kind))
+        mints (->> tx-data
+                   (filter #(and (:added %) (= :mint (:v %))
+                                 (or (= :kontor.resource-transfer/kind (:a %)) (= kind-eid (:a %)))))
+                   (map :e)
+                   distinct)]
+    (doseq [t mints
+            :when (d/q '[:find ?p . :in $ ?t ?money
+                         :where [?p :kontor.posting/transaction ?t]
+                         [?p :kontor.posting/commodity ?c]
+                         [?c :kontor.commodity/symbol ?money]]
+                       db-after t money)
+            :let [{:dvergr.top-up/keys [who why]} (d/pull db-after [:dvergr.top-up/who :dvergr.top-up/why] t)]]
+      (when-not (and (string? who) (seq who) (string? why) (seq why))
+        (throw (ex-info "Money enters the ledger only as a top-up that names who paid it in and why"
+                        {:type ::unlogged-money
+                         :transfer (:kontor.resource-transfer/id (d/pull db-after [:kontor.resource-transfer/id] t))}))))
+    report))
+
 (defn govern! [conn]
   (governance/compose! conn ::purpose validate-report!)
+  (governance/compose! conn ::money validate-money-mint!)
   (governance/compose! conn ::seal seal/validate-report!))
 
 (defn- encode-chain [chain] (pr-str (vec chain)))
@@ -174,6 +234,71 @@
           (catch Throwable error
             (if (kontor/receipt conn id) (replay) (throw error))))))))
 
+;; ---------------------------------------------------------------------------
+;; Top-ups: the mints that say who paid in and why
+
+(defn- top-up-of
+  "The who and why recorded with transfer `id` in `db`, or nil when it is not
+   a top-up."
+  [db id]
+  (when-let [[who why] (d/q '[:find [?who ?why] :in $ ?id
+                              :where [?t :kontor.resource-transfer/id ?id]
+                              [?t :dvergr.top-up/who ?who] [?t :dvergr.top-up/why ?why]]
+                            db id)]
+    {:who who :why why}))
+
+(defn top-up!
+  "Commit `spec` (`:id :destination :resources :who :why`) as a `:mint` that
+   names who paid it in and why, in one transaction through the Kontor gate:
+   no top-up is on the ledger without them. A replay of the same top-up (id,
+   amount, who and why) returns `:status :duplicate`; an id committed as
+   anything else is an idempotency conflict."
+  [conn {:keys [id who why] :as spec}]
+  (let [transfer (-> (dissoc spec :who :why) (assoc :kind :mint :source kontor/source-account))
+        replay (fn []
+                 (when-not (= {:who who :why why} (top-up-of @conn id))
+                   (throw (ex-info "A top-up's id names a transfer that is not this top-up"
+                                   {:type ::kontor/idempotency-conflict :id id})))
+                 (kontor/transfer! conn transfer))]
+    (if (kontor/receipt conn id)
+      (replay)
+      (let [now (java.util.Date.)]
+        (try
+          (gate/transact-with-validation
+           conn (conj (kontor/transfer-tx-data (assoc transfer :tx-tempid "top-up" :effective-date now :posted-at now))
+                      {:db/id "top-up" :dvergr.top-up/who who :dvergr.top-up/why why}))
+          (assoc (kontor/receipt conn id) :status :committed)
+          (catch Throwable error
+            (if (kontor/receipt conn id) (replay) (throw error))))))))
+
+(defn top-ups
+  "The top-ups on ledger `db`, oldest first: `{:id :who :why :at :account
+   (the wallet paid into) :resources {unit amount}}`."
+  [db]
+  (->> (d/q '[:find ?id ?who ?why ?at ?account ?symbol ?amount
+              :where
+              [?t :dvergr.top-up/who ?who]
+              [?t :dvergr.top-up/why ?why]
+              [?t :kontor.resource-transfer/id ?id]
+              [?t :kontor.transaction/state :posted]
+              [?t :kontor.transaction/effective-date ?at]
+              [?t :kontor.resource-transfer/destination ?d]
+              [?d :kontor.resource-account/id ?account]
+              [?p :kontor.posting/transaction ?t]
+              [?p :kontor.posting/account ?d]
+              [?p :kontor.posting/commodity ?c]
+              [?c :kontor.commodity/symbol ?symbol]
+              [?p :kontor.posting/amount ?amount]]
+            db)
+       (reduce (fn [out [id who why at account symbol amount]]
+                 (-> out
+                     (update id #(or % {:id id :who who :why why :at at :account account :resources {}}))
+                     (update-in [id :resources symbol] (fnil + 0M) amount)))
+               {})
+       vals
+       (sort-by (juxt :at :id))
+       vec))
+
 (defn- add-vector [a b]
   (into {} (remove (comp zero? val)) (merge-with + a b)))
 
@@ -210,10 +335,15 @@
                     [?p :kontor.posting/commodity ?commodity]
                     [?commodity :kontor.commodity/symbol ?symbol]
                     [?p :kontor.posting/amount ?amount]] db)
+        ;; a draw on a funding chain (`draw!`)
+        draws (set (d/q '[:find [?id ...]
+                          :where [?t :dvergr.resource-transfer/draw true] [?t :kontor.resource-transfer/id ?id]] db))
         transfers (vals (reduce (fn [out [id kind source destination _ symbol amount]]
                                   (-> out
-                                      (update id #(merge {:id id :kind kind :source source
-                                                          :destination destination :resources {}} %))
+                                      (update id #(merge (cond-> {:id id :kind kind :source source
+                                                                  :destination destination :resources {}}
+                                                           (draws id) (assoc :draw? true))
+                                                         %))
                                       (update-in [id :resources symbol] (fnil + 0M) amount)))
                                 {} rows))
         accounts (reduce (fn [out {:keys [source destination resources]}]

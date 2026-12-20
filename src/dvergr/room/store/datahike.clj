@@ -2231,6 +2231,14 @@
   store/PResourceReadView
   (-resource-read-view [{:keys [conn]}] (resource-ledger/read-view conn))
 
+  store/PDispatchNotes
+  (-note-dispatch! [{:keys [conn]} note] (resource-ledger/note-dispatch! conn note))
+  (-dispatch-notes [{:keys [conn]} payer] (resource-ledger/dispatch-notes @conn payer))
+
+  store/PTopUps
+  (-top-up! [{:keys [conn]} spec] (resource-ledger/top-up! conn spec))
+  (-top-ups [{:keys [conn]}] (resource-ledger/top-ups @conn))
+
   store/PFundingChain
   (-draw-resources! [{:keys [conn]} spec] (resource-ledger/draw! conn spec))
   (-funding-chain [{:keys [conn]} wallet] (resource-ledger/funding-chain @conn wallet))

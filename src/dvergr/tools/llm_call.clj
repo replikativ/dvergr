@@ -10,12 +10,17 @@
    Also exports `cheap-llm-call` for use from SCI (the 'llm namespace).
 
    Budget: tokens are accounted to the calling agent's chat-ctx when
-   :chat-ctx is present in the tool execution context."
+   :chat-ctx is present in the tool execution context. Under a Run's grant
+   the call reserves its bound from the Run's wallet as every model call
+   does; one the wallet does not cover is refused before it starts, and the
+   tool's result carries `:budget-refused? true`: the Run's budget is spent,
+   and the turn that called the tool ends on it."
   (:require [dvergr.model.chat :as model-chat]
             [dvergr.model.registry :as registry]
             [dvergr.chat.context :as chat-ctx]
             [dvergr.tools :as tools]
-            [dvergr.model.provider :as provider]))
+            [dvergr.model.provider :as provider]
+            [dvergr.resource.dispatch :as dispatch]))
 
 (def ^:private default-model
   "Default cheap model for llm_call. Override with LLM_CALL_MODEL env var."
@@ -25,12 +30,23 @@
 (defn cheap-llm-call
   "Make a cheap one-shot LLM call synchronously.
    Returns {:text :usage :model} on success (with `:usage-settled` when its
-   settlement already paid it on the ledger), {:error} on failure.
+   settlement already paid it on the ledger), {:error} on failure (with
+   `:budget-refused? true` when the call was refused before it started
+   because the Run's wallet did not cover it,
+   `dvergr.resource.dispatch/insufficient-funds?`).
 
    opts:
    - :model      — model ID override (default: minimax-m3)
    - :max-tokens — max output tokens (default: 500)
-   - :system     — optional system prompt string"
+   - :system     — optional system prompt string
+   - :cancel?    — optional 0-arity predicate: the call is not dispatched,
+                   and its stream is closed, once it holds (a Run's
+                   cancellation check, R8)
+   - :room-id    — optional id of the room the calling Run works in, named
+                   to the provider as an LLM Run's model calls name it
+   - :execution-mode, :expected-provider-policy — optional, a Claude Code
+                   call's explicit text mode and the policy it is held to
+                   (`dvergr.model.api.claude-code/execution-policy`)"
   [prompt content opts]
   (let [uncertain? (volatile! false)]
     (try
@@ -43,7 +59,12 @@
             result     (model-chat/tracked-chat [{:role "user" :content full-prompt}]
                                                 (cond-> {:model model :max-tokens max-tokens
                                                          :model-config-key (if (:model opts) :model "LLM_CALL_MODEL")}
-                                                  system (assoc :system system))
+                                                  system (assoc :system system)
+                                                  (:cancel? opts) (assoc :cancel? (:cancel? opts))
+                                                  (:room-id opts) (assoc :room-id (:room-id opts))
+                                                  (:execution-mode opts) (assoc :execution-mode (:execution-mode opts))
+                                                  (:expected-provider-policy opts)
+                                                  (assoc :expected-provider-policy (:expected-provider-policy opts)))
                                                 #(vreset! uncertain? true))]
         (cond-> {:text  (or (:content result) "")
                  :usage (:usage result)
@@ -52,7 +73,9 @@
           (:priced result) (assoc :priced (:priced result))
           (:usage-settled result) (assoc :usage-settled true)))
       (catch Exception e
-        (cond-> {:error (.getMessage e)} @uncertain? (assoc :usage-incomplete? true))))))
+        (cond-> {:error (.getMessage e)}
+          @uncertain? (assoc :usage-incomplete? true)
+          (dispatch/insufficient-funds? e) (assoc :budget-refused? true))))))
 
 (defn account-response!
   "Record tool usage through the same accounting path as a chat exchange.
@@ -94,5 +117,11 @@
                                 :max-tokens (min (or max_tokens 500) 2000)})]
                    (account-response! chat-ctx result)
                    (if (:error result)
-                     {:type :error :error (:error result)}
+                     ;; a call the Run's wallet did not cover was refused
+                     ;; before it started: the tool result says so
+                     ;; (`:budget-refused?`), and the turn that called the
+                     ;; tool ends on its budget (`dvergr.chat.agent`), as it
+                     ;; does when its own model call is refused
+                     (cond-> {:type :error :error (:error result)}
+                       (:budget-refused? result) (assoc :budget-refused? true))
                      {:type :success :content (:text result)})))})

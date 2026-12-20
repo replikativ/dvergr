@@ -1,5 +1,6 @@
 (ns dvergr.benchmarks.permutation-test
-  (:require [clojure.test :refer [deftest is]]
+  (:require [dvergr.test-support :as ts]
+            [clojure.test :refer [deftest is]]
             [clojure.string :as str]
             [dvergr.agent.evaluation :as evaluation]
             [dvergr.agent.roster :as roster]
@@ -93,7 +94,8 @@
 
 (deftest coding-fixture-through-real-tool-and-world-lifecycle
   (doseq [fail? [false true]]
-    (let [room (d/make-room {:ctx (ctx/world) :id :coding-fixture-run :store (memory/make)})
+    ;; a store with a ledger: the coder runs on a grant
+    (let [room (d/make-room {:ctx (ctx/world) :id :coding-fixture-run :store (ts/ledger-store :coding-fixture-run)})
           team (roster/make-agent (roster/make-roster)
                                   {:id :coder :tools #{:clojure_eval}
                                    :model-policy {:provider :test :model "stub"}
@@ -128,7 +130,8 @@
                                 {:content "Saved repair and tests." :tool-calls nil
                                  :usage {:input-tokens 0 :output-tokens 0} :stop-reason :end-turn}))))]
             (let [computation (evaluation/evaluate room team :coder (p/definition) (p/evaluator)
-                                                   {:world-setup (p/world-setup)})
+                                                   (ts/granted room team :coder (p/definition)
+                                                               {:world-setup (p/world-setup)}))
                   result (spindel/value computation)]
               (let [receipt (:attempt-receipt result)
                     persisted (first (store/-list-attempts (:store room) (:id room) {}))]

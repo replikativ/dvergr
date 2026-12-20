@@ -45,7 +45,7 @@
    :catalog/export :bench, :catalog/import :bench, :catalog/cases :bench, :catalog/deploy :bench, :catalog/freeze :bench, :experiment/progress :bench,
    :experiment/report :bench
 
-   :room/wallet :wallets, :models/list :wallets
+   :room/wallet :wallets, :run/spend :wallets, :wallet/topup :wallets, :models/list :wallets
 
    :agent/list :agents, :agent/config :agents, :agent/create :agents,
    :agent/update :agents, :agent/open :agents, :agent/delete :agents,
@@ -70,7 +70,7 @@
    :reviews  "Reviews of retained worlds: checks, verdict, decision; what waits for a person"
    :catalog  "Workflows with their own checker and benchmark set"
    :bench    "Benchmark models on a workflow's benchmark set; experiment progress and reports"
-   :wallets  "Budgets and model prices"
+   :wallets  "Budgets, a room's development account and its top-ups, a Run's statement, model prices"
    :repl     "The room's Clojure REPL (SCI sandbox) with dvergr's programming model"
    :describe "repl_describe: the REPL's API (dvergr namespaces, functions, docs), for REPL-first clients"
    :agents   "Agent administration"
@@ -244,6 +244,8 @@
    :catalog/benchmark {:destructiveHint false :idempotentHint false :openWorldHint true}
    :catalog/promote  {:destructiveHint false :idempotentHint true  :openWorldHint false}
    :run/resume       {:destructiveHint false :idempotentHint false :openWorldHint true}
+   ;; pays money into a room's ledger; with an `id` the same call pays in once
+   :wallet/topup    {:destructiveHint false :idempotentHint false :openWorldHint false}
    :catalog/import   {:destructiveHint true  :idempotentHint true  :openWorldHint false}
    :catalog/cases    {:destructiveHint true  :idempotentHint true  :openWorldHint false}
    :catalog/deploy   {:destructiveHint false :idempotentHint false :openWorldHint true}
@@ -375,6 +377,12 @@
     "- Catalog: `catalog_list` shows workflows with their own checker; `catalog_start` runs one on its"
     "  benchmark set (no room: compare models) or on your room's files, scored per attempt."
     "- Money: every model call is billed to the room's wallet (`room_wallet`); a spent wallet refuses work."
+    "  A candidate that calls models runs on a grant and cannot exceed it: each call reserves its worst case"
+    "  first, and a call the grant does not cover does not start. `run_spend` is a Run's statement: its grant,"
+    "  its funding chain draws, each call (model, tokens, reserved, settled, released, forfeited) and the Runs under it."
+    "  dvergr creates no money: a job whose attempts are granted some names its `source` (\"development\", the room's"
+    "  development account) and `amount-dollars`; what it does not spend returns there, and attempts the source does"
+    "  not cover do not run (`unfunded`). Money enters a room only by `wallet_topup` (who, why; admin)."
     "- REPL: `clojure_eval` evaluates Clojure in the room's sandbox (SCI). State persists per room. Its `dvergr.ops` namespace holds every op this connection may call, as functions (`(dir dvergr.ops)`, `(doc dvergr.ops/job-status)`): one program instead of a chain of tool calls."
     "- Results are JSON. Large results are cut; ask for less (limits, detail ops) rather than more."
     ""

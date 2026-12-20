@@ -34,6 +34,7 @@
             [dvergr.runtime.ctx :as rctx]
             [dvergr.substrate.systems :as systems]
             [dvergr.system.forks :as forks]
+            [dvergr.test-support :as ts]
             [dvergr.tools :as tools]
             [kontor.governance :as kontor-governance]
             [kontor.resource :as kontor]
@@ -154,7 +155,7 @@
       (resource/install-connection! conn id chat-id)
       (let [room (d/make-room {:id id :ctx (rctx/world) :store (datahike-store/make conn)})]
         (spindel/with-world (:ctx room) (registry/register! room))
-        (resource/mint! room {:id (random-uuid) :resources {usd ledger-minted}})
+        (ts/mint! room {:id (random-uuid) :resources {usd ledger-minted}})
         [room conn]))))
 
 (defn- sci-evaluator
@@ -661,7 +662,7 @@
             settle (if forged? :discard settle)
             settled (bounded answer-ms #(if (= :merge settle) (d/merge-room room fork) (d/discard fork)))
             s (-> (assoc inner :room room :eval (:eval s) :depth (:depth s) :funding (:funding s))
-                  (update :forks conj {:settle settle :grant grant :fork (:id fork) :forged? forged?}))]
+                  (update :forks conj {:settle settle :grant grant :fork (:id fork) :forged? forged? :refusal-expected? (boolean refused)}))]
         (cond
           (:timeout settled) (violation s {:law :L-answer :what "settling the fork did not return" :settle settle})
           (:error settled) (violation s {:law :L-answer :what "settling the fork failed" :settle settle
@@ -969,7 +970,12 @@
         (assoc :program prog
                :runs (mapv #(select-keys % [:id :kind :settlement :via :depth :fund :cancelled? :concurrent]) (:runs obs)))
         (update :violations into (map (fn [e] {:law :L-quiet :what "an unintended error was logged" :log e})
-                                      (unintended-errors errors))))))
+                                      (let [refusals (into #{} (keep #(when (:refusal-expected? %) (:fork %))) (:forks obs))]
+                                        ;; A4 deliberately asks for a merge that must be refused.
+                                        (remove #(and (= :dvergr/merge-failed (:id %))
+                                                      (contains? refusals (get-in % [:data :fork]))
+                                                      (str/includes? (str (get-in % [:data :error])) "carries evidence"))
+                                                (unintended-errors errors))))))))
 
 ;; ---------------------------------------------------------------------------
 ;; Ask programs: requests to participants, some of whose handlers throw
