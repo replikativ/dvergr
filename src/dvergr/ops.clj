@@ -1328,7 +1328,7 @@
 
    :op/status
    {:doc (str "An operation you started with an `op-id` (catalog_benchmark, catalog_start): its "
-              "status (running, completed, failed or cancelled; failed with reason orphaned when "
+              "status (running, waiting, completed, failed or cancelled; failed with reason orphaned when "
               "the process stopped before it ended) and the job it started. Ask after a call whose "
               "answer you did not get, before calling again. `room` is the room the call named; "
               "without one, the home's room that keeps the operations creating their room. Shown "

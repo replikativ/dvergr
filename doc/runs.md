@@ -196,7 +196,9 @@ no one else can name, and nothing is recorded for it.
   (`:dvergr.room.operation/op-conflict`).
 - **Outcome.** An operation that starts a Run records the Run's id at
   admission, before the Run starts, and its status is the Run's (at the end
-  of its resume chain). So a restart's reconciliation is the operation's
+  of its resume chain): `:running`, `:waiting` with the Run's reason (a
+  budget or attention boundary; a restart leaves it waiting), or how it
+  ended. So a restart's reconciliation is the operation's
   outcome: a Run the stopped process left running is failed `:orphaned`
   (Restart, above), and so is the operation; one admitted whose Run never
   started reads `:failed`, reason `:orphaned`, and is not run again under

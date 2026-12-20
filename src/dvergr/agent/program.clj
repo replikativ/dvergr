@@ -1914,7 +1914,9 @@
   (when-not (or (nil? deadline-nanos) (integer? deadline-nanos))
     (throw (ex-info "Run deadline must be an absolute monotonic timestamp"
                     {:type ::invalid-deadline})))
-  (when-not (or (nil? prepare-world!) (fn? prepare-world!))
+  (when-not (or (nil? prepare-world!) (fn? prepare-world!)
+                ;; named for an operation id (`dvergr.room.operation/identify`)
+                (and (var? prepare-world!) (fn? @prepare-world!)))
     (throw (ex-info "Run world preparer must be a function"
                     {:type ::invalid-world-preparer})))
   (when-not (or (nil? protocol) (fn? (:run protocol)))
@@ -2188,11 +2190,16 @@
    arguments under the id are refused (`::operation/op-conflict`)."
   [room world-parent roster agent-ref opts prepare-world! & [protocol host-options]]
   (if-let [op-id (:op-id opts)]
-    (let [opts (dissoc opts :op-id)]
+    (let [opts (dissoc opts :op-id)
+          run (or (:id host-options) (random-uuid))]
       (operation/admit!
-       room {:id op-id :kind :run/hire :run? true :run (:id host-options)
+       room {:id op-id :kind :run/hire :run? true :run run
              :args (hire-operation-args room world-parent roster agent-ref opts prepare-world!
-                                        protocol host-options)}
+                                        protocol host-options)
+             ;; read as the Run is: its actor is the hired agent, its record
+             ;; the control room's
+             :authz (operation/job-authz run (:id (evidence/control-room room))
+                                         (:agent/id (roster/agent roster agent-ref)))}
        (fn [{:operation/keys [run]}]
          (hire-admitted-in! room world-parent roster agent-ref opts prepare-world! protocol
                             (assoc host-options :id run)))

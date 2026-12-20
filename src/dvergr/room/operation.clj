@@ -147,7 +147,8 @@
 
 (defn- view
   "Operation `record` of `control` as plain data: its status is the one it
-   recorded, else its Run's, else `:running` while this process runs it,
+   recorded, else its Run's (`:waiting` with its reason, too), else
+   `:running` while this process runs it,
    else `:failed` (`:orphaned`)."
   [control record]
   (when record
@@ -175,7 +176,9 @@
             (:run/ended-at r) (assoc :settled-at (:run/ended-at r))
             (:run/reason r) (assoc :reason (:run/reason r))
             (:run/error r) (assoc :error (:run/error r)))
-          (assoc base :status :running))
+          ;; `:running`, or `:waiting` at a resumable boundary, with its reason
+          (cond-> (assoc base :status (if (= :waiting (:run/status r)) :waiting :running))
+            (and (= :waiting (:run/status r)) (:run/reason r)) (assoc :reason (:run/reason r))))
 
         (contains? @running (table-key (operation-store control) (:operation/room record) id))
         (assoc base :status :running)
@@ -191,7 +194,8 @@
    `{:id :kind :room :status :admitted-at :authz}` with `:run` (the Run or job it
    started), `:resumed-as` (the Run its resume chain ends in), `:settled-at`,
    `:reason`, `:error` and `:result` where they apply; `:status` is
-   `:running`, `:completed`, `:failed` or `:cancelled`. nil for an unknown
+   `:running`, `:waiting` (its Run stopped at a resumable boundary,
+   `:reason` says which), `:completed`, `:failed` or `:cancelled`. nil for an unknown
    id."
   [room id]
   (let [control (evidence/control-room room)]

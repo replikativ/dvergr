@@ -368,8 +368,8 @@ around 40, and every definition costs context in every session.
   does, marked `repeated: true`, and never starts a second one. The same `op-id` with other
   arguments is refused (409). After a call whose answer was lost (a timeout, a dropped
   connection, a daemon restart), `op_status {room, op-id}` (in the `bench` toolset) says
-  whether it was admitted and how it went: `status` `running`, `completed`, `failed` or
-  `cancelled` (`failed` with `reason` `orphaned` when the daemon stopped while it ran, or
+  whether it was admitted and how it went: `status` `running`, `waiting` (stopped at a
+  resumable boundary, `reason` says which), `completed`, `failed` or `cancelled` (`failed` with `reason` `orphaned` when the daemon stopped while it ran, or
   before its job started), and its `job`. `room` is the `room` the call named; a call without
   one (its job runs in a new room) is kept in the home's own room: leave `room` out of
   `op_status` too. An `op-id` names one operation of that room; a failed operation is not run

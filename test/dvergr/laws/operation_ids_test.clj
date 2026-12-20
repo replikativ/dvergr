@@ -17,8 +17,8 @@
    - A duplicate through a second store over the same connection joins the
      first caller (one writer per home: what no caller of this process runs
      and started nothing is orphaned).
-   - A repeat answers with the Run its resume chain ends in, as `op_status`
-     reads it; `op_status` shows an operation only to who may read it, as
+   - A repeat answers with the Run its resume chain ends in (a waiting Run:
+     waiting, with its reason), as `op_status` reads it; `op_status` shows an operation only to who may read it, as
      its record says from admission on (its job's owner and room; a host
      operation: who administers the home).
    - What the host gives a hire, and a caller's functions (a job's
@@ -113,6 +113,11 @@
 
 (defn- attempts [room]
   (store/-list-attempts (:store room) (store/conversation-id room) {:limit 1000}))
+
+(defn- authorizing
+  "A daemon whose authorizer is `authorize` (`(fn [principal request])`)."
+  [room authorize]
+  {:execution-ctx (:ctx room) :config {:auth {:authorize authorize}}})
 
 (defn- concurrently
   "Call `f` from `n` threads at once; each answer, or what it threw."
@@ -309,6 +314,29 @@
                ((juxt :type :argument) (refusal #(args-of nil {:run identity} {})))))
         (is (= [::operation/unidentified-fn :prepare-world!]
                ((juxt :type :argument) (refusal #(args-of (fn [_] nil) nil {}))))))
+      (testing "a hire named with a var preparer runs, once, and op_status reads it as its Run's"
+        (let [op-id (random-uuid)
+              named-hire #(spindel/with-world (:ctx room)
+                            (program/hire-prepared-in! room room team :worker {:task "prepared" :op-id op-id}
+                                                       #'prepare-a))
+              first-hire (named-hire)
+              again (named-hire)
+              read-op (fn [authorize]
+                        (try (ops/invoke (authorizing room authorize)
+                                         {:principal/id "party/alice" :principal/kind :human}
+                                         :op/status {:room "op-ids-hire-host" :op-id (str op-id)})
+                             (catch clojure.lang.ExceptionInfo e (ops/error-status e))))
+              owner-may (fn [owner] (fn [_ {:keys [resource resolved]}]
+                                      (or (= :room (first resource))
+                                          (and (= :job (first resource)) (= owner (:owner resolved))
+                                               (= "op-ids-hire-host" (:room resolved))))))]
+          (is (not (map? first-hire)) (pr-str first-hire))
+          (is (= :completed (:run/status (spindel/with-world (:ctx room) @first-hire))))
+          (is (= (program/run-id first-hire) (:run/id again)) "the repeat is answered with the Run")
+          (is (= :worker (:run/actor (run/run room (program/run-id first-hire)))))
+          (is (= "completed" (:status (read-op (owner-may :worker)))) "who may read the hired agent's Runs reads it")
+          (is (= 404 (read-op (owner-may :dvergr))) "who may read only the process's jobs does not")
+          (is (= 2 (count (run/runs room {:limit 100}))) "one Run per named hire")))
       (finally (d/close-room! room)))))
 
 ;; ---------------------------------------------------------------------------
@@ -610,11 +638,6 @@
       (is (empty? (run/runs room {:limit 10})) "nothing started")
       (finally (d/close-room! room)))))
 
-(defn- authorizing
-  "A daemon whose authorizer is `authorize` (`(fn [principal request])`)."
-  [room authorize]
-  {:execution-ctx (:ctx room) :config {:auth {:authorize authorize}}})
-
 (deftest op-status-shows-an-operation-only-to-who-may-read-it
   (let [room (d/make-room {:id :op-ids-authz :ctx (rctx/world) :store (memory/make)})
         alice {:principal/id "party/alice" :principal/kind :human :principal/scopes #{:dvergr/admin}}
@@ -680,3 +703,22 @@
     (is (= ["catalog/benchmark" "catalog/benchmark" "catalog/start" "catalog/start" "job/status"]
            (map #(subs (str %) 1) @started))
         "each call ran once; the warning is added to its answer")))
+
+(deftest a-waiting-run-leaves-its-operation-waiting
+  (let [room (d/make-room {:id :op-ids-waiting :ctx (rctx/world) :store (memory/make)})
+        r (random-uuid)
+        at (java.util.Date.)
+        op-id (random-uuid)
+        opts {:kind :experiment :op-id op-id :op-args {:work "waits"}}]
+    (try
+      (store/-store-run! (:store room) (:id room)
+                         {:run/id r :run/kind :experiment :run/room (:id room) :run/actor :dvergr
+                          :run/trigger (random-uuid) :run/status :waiting :run/reason :budget-exhausted
+                          :run/created-at at :run/started-at at :run/updated-at at})
+      (store/-admit-operation! (:store room) (:id room)
+                               (assoc (admission op-id) :operation/kind :job/experiment :operation/run r
+                                      :operation/args-hash (operation/args-hash (jobs/operation-args room opts nil))))
+      (is (= [:waiting :budget-exhausted] ((juxt :status :reason) (operation/status room op-id))))
+      (let [again (jobs/start! room opts (fn [_] (throw (ex-info "a repeat must not start" {}))))]
+        (is (= [r :waiting true] [(:id again) (:op-status again) (:repeated? again)])))
+      (finally (d/close-room! room)))))
