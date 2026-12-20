@@ -2476,7 +2476,7 @@
    agent, its AgentDef, the task and options, the room and world parent,
    and what the host gives the Run, as portable descriptors: its
    experiment capabilities by reference (and which kinds it offers), its
-   delegation policy (`dvergr.agent.authority/inputs`), its operations,
+   delegation policy (`dvergr.agent.authority/inputs`), its operations, allocation,
    checkpoints or bases, a resume, the reviewed speaker source (by its
    `speaker-id`), the protocol by its `:ref` and a world preparer by its
    stable name (`dvergr.room.operation/identify`). A protocol without a ref
@@ -2487,6 +2487,7 @@
         host (cond-> (with-experiment-inputs {} host-options)
                (contains? host-options :experiment-capabilities)
                (assoc :experiment-capability-kinds (into (sorted-set) (keys caps)))
+               (contains? host-options :allocation) (assoc :allocation (:allocation host-options))
                (contains? host-options :operations) (assoc :operations (:operations host-options))
                (contains? host-options :checkpoints) (assoc :checkpoints (:checkpoints host-options))
                (contains? host-options :bases) (assoc :bases (:bases host-options))

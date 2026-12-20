@@ -299,6 +299,7 @@
         (let [base (args-of nil nil {})]
           (doseq [host-options [{:experiment-capabilities {:evaluators {{:verifier/id :a} (fn [& _])}}}
                                 {:operations #{:room/messages}}
+                                {:allocation {:money-governed? true :list-price? true}}
                                 {:checkpoints {:sid-a (random-uuid)}}
                                 {:resume {:from (random-uuid) :step 1}}
                                 {:speaker-source "(fn [_] :reviewed)"}]]
@@ -392,10 +393,12 @@
                 (is (true? (:repeated? again)))
                 (is (= (str (get-in (first answers) [:scorecard :scorecard/content-id])) (:scorecard again)))
                 (is (= (:room (first answers)) (:room again)))
+                (is (= (:funding (first answers)) (:funding again)))
                 (is (= 1 (count (attempts room))))
                 (is (= 2 @calls))))
             (testing "the same id with other arguments is refused"
               (doseq [changed [(assoc opts :parallelism 2)
+                               (assoc opts :judge {:dollars-per-cell 1.0})
                                ;; the CLI's environment changes the ExperimentDef's host metadata
                                (assoc opts :claude-env {"ANTHROPIC_BASE_URL" "http://elsewhere"})
                                (assoc opts :host-context-note "another note")
@@ -407,6 +410,15 @@
                         (operation/args-hash (runner/operation-args
                                               (assoc-in opts [:capabilities :evaluator :ref] {:verifier/id :other}))))
                   "capabilities count by their references"))
+            (testing "a repeat still explains why a cell did not run"
+              (let [short (assoc opts :op-id (random-uuid) :experiment-id :op-short :amount-dollars 0.000001)
+                    initial (runner/run! short)
+                    again (runner/run! short)]
+                (is (= 1 (get-in initial [:unfunded :cells])))
+                (is (:repeated? again))
+                (is (= (select-keys initial [:funding :unfunded])
+                       (select-keys again [:funding :unfunded])))
+                (is (= 2 @calls))))
             (testing "a preflight's stratum function counts by its name; an unnamed one is refused"
               (let [with-stratum #(operation/args-hash
                                    (runner/operation-args (assoc opts :preflight {:budget {:dollars 1.0} :stratum-fn %})))]
@@ -525,6 +537,30 @@
             "the same id in another room of the store is another operation")
         (is (= :room-b (:operation/room (store/-load-operation st :room-b op-id))))))))
 
+(deftest an-admission-is-live-even-before-the-write-returns
+  (let [st (memory/make)
+        room (d/make-room {:id :op-ids-window :ctx (rctx/world) :store st})
+        id (random-uuid)
+        entered (promise)
+        gate (promise)]
+    (try
+      (add-watch (:state st) ::pause
+                 (fn [_ _ before after]
+                   (when (and (empty? (:operations before)) (seq (:operations after)))
+                     (deliver entered true)
+                     (deref gate wait-ms ::timeout))))
+      (let [work (future (operation/admit! room {:id id :kind :test/op :args {}}
+                                           (constantly :ok) :settle identity))]
+        (try
+          (is (true? (deref entered wait-ms false)))
+          (is (= :running (:status (operation/status room id))))
+          (finally (deliver gate true)))
+        (is (= :ok (deref work wait-ms ::timeout)))
+        (is (= :completed (:status (operation/status room id)))))
+      (finally
+        (remove-watch (:state st) ::pause)
+        (d/close-room! room)))))
+
 (deftest an-unacknowledged-admission-is-decided-by-its-token
   (let [conn (datahike-conn)
         st (datahike-store/make conn)
@@ -544,27 +580,35 @@
           (is (= (:operation/admission first-r)
                  (:operation/admission (:existing (store/-admit-operation! st :room-a second-r))))))))))
 
-(defn- run-crash-probe
-  "Admit an operation in a fresh JVM on the Datahike file store `cfg` and
-   halt it the moment the admission is acknowledged; what it printed."
-  [cfg op-id]
+(defn halt-after-admission!
+  "Child JVM entry point. Die before the daemon can start the admitted job."
+  [dir args]
+  (with-home dir
+    (fn [dm]
+      (op dm :room/create {:slug (:room args)})
+      (let [admit store-operations/admit!]
+        (with-redefs [store-operations/admit!
+                      (fn [conn record]
+                        (let [answer (admit conn record)]
+                          (when (and (:admitted answer) (= (str (:operation/id record)) (:op-id args)))
+                            (println "PROBE-RESULT" (pr-str {:admitted (:operation/admission record)}))
+                            (flush)
+                            (.halt (Runtime/getRuntime) 0))
+                          answer))
+                      jobs/start! (fn [& _] (throw (ex-info "Missed the admission" {})))]
+          (op dm :catalog/benchmark args))))))
+
+(defn- run-crash-probe [dir args]
   (let [java (str (System/getProperty "java.home") "/bin/java")
-        code (str "(require '[datahike.api :as d] '[dvergr.room.store.operations :as o])"
-                  "(let [conn (o/ensure-schema! (d/connect " (pr-str cfg) "))"
-                  "      a (o/admit! conn {:operation/id " (pr-str op-id) " :operation/room :room-a"
-                  "                        :operation/admission (random-uuid) :operation/kind :test/op"
-                  "                        :operation/args-hash (random-uuid) :operation/status :admitted"
-                  "                        :operation/admitted-at (java.util.Date.)})]"
-                  "  (println \"PROBE-RESULT\" (pr-str {:admitted (some-> (:admitted a) :operation/admission)}))"
-                  "  (flush)"
-                  ;; no close, no shutdown hooks: the process dies here
-                  "  (.halt (Runtime/getRuntime) 0))")
+        code (str "(require 'dvergr.laws.operation-ids-test) "
+                  "(dvergr.laws.operation-ids-test/halt-after-admission! "
+                  (pr-str dir) " " (pr-str args) ")")
         p (.start (doto (ProcessBuilder. ^java.util.List
-                         [java "-Xmx512m" (str "-Djava.io.tmpdir=" (System/getProperty "java.io.tmpdir"))
+                         [java "-Xmx1400m" "-XX:ActiveProcessorCount=3" (str "-Djava.io.tmpdir=" (System/getProperty "java.io.tmpdir"))
                           "-cp" (System/getProperty "java.class.path") "clojure.main" "-e" code])
                     (.redirectErrorStream true)))
         out (future (slurp (.getInputStream p)))]
-    (if (.waitFor p 180000 java.util.concurrent.TimeUnit/MILLISECONDS)
+    (if (.waitFor p 240000 java.util.concurrent.TimeUnit/MILLISECONDS)
       (or (some->> (str/split-lines (deref out 10000 ""))
                    (some #(when (str/starts-with? % "PROBE-RESULT ") (subs % 13)))
                    edn/read-string)
@@ -576,18 +620,23 @@
   ;; soon as its admission is acknowledged; a new process finds the record
   ;; and answers a repeat with it.
   (let [dir (str (System/getProperty "java.io.tmpdir") "/dvergr-op-crash-" (random-uuid))
-        cfg {:store {:backend :file :path dir :id (random-uuid)} :keep-history? false
-             :schema-flexibility :write}
-        op-id (random-uuid)]
-    (dh/create-database cfg)
-    (let [{:keys [admitted] :as result} (run-crash-probe cfg op-id)]
-      (is (uuid? admitted) (pr-str result))
-      (let [conn (dh/connect cfg)
-            st (datahike-store/make conn)]
-        (try
-          (is (= admitted (:operation/admission (store/-load-operation st :room-a op-id))))
-          (is (= admitted (:operation/admission (:existing (store/-admit-operation! st :room-a (admission op-id))))))
-          (finally (dh/release conn)))))))
+        id (random-uuid)
+        args (merge (ts/funds) {:workflow "wiki/v1" :models ["claude-haiku-4-5"]
+                                :room "op-crash" :op-id (str id)})
+        {:keys [admitted] :as result} (run-crash-probe dir args)]
+    (is (uuid? admitted) (pr-str result))
+    (when admitted
+      (with-home dir
+        (fn [dm]
+          (let [room (ops/resolve-room dm (:room args))
+                load! #(store/-load-operation (:store room) (store/conversation-id room) id)]
+            (is (= admitted (:operation/admission (load!))))
+            (is (= {:status "failed" :reason "orphaned"}
+                   (select-keys (op dm :op/status (select-keys args [:room :op-id])) [:status :reason])))
+            (let [e (try (op dm :catalog/benchmark args) nil (catch clojure.lang.ExceptionInfo e e))]
+              (is (= ::operation/op-failed (:type (ex-data e))) (pr-str e)))
+            (is (= admitted (:operation/admission (load!))))
+            (is (empty? (experiment-runs room)))))))))
 
 ;; ---------------------------------------------------------------------------
 ;; A repeat follows the resume chain; op_status reads as the job is read

@@ -168,12 +168,12 @@ no one else can name, and nothing is recorded for it.
 - **Arguments.** What identifies the call: a job's descriptor (room, kind,
   owner, parent, observation, callbacks) and its `:op-args`; a hire's agent,
   AgentDef, task and options and what the host gives it (experiment
-  capabilities by reference, delegation policy, operations, checkpoints or
+  capabilities by reference, delegation policy, operations, allocation, checkpoints or
   bases, a resume, the reviewed speaker source, the protocol by its ref);
   an experiment run's ExperimentDef inputs, its capabilities by reference
   and the settings that change how it runs (the Claude Code CLI, its
   environment, by hash, and context note, the preflight's budget and
-  stratum function, retries); an op's arguments and principal. A function
+  stratum function, retries, funding including the judge allowance); an op's arguments and principal. A function
   among them (a job's `:finish`, `:reason-of`, `:before-finish` or
   `:settled`, a preflight's stratum function, a world preparer) counts by
   a stable name: a var (`#'my.ns/f`) or `(dvergr.room.operation/named ref
@@ -183,7 +183,10 @@ no one else can name, and nothing is recorded for it.
   operation runs in that process or nowhere. In the process, callers of
   one operation are ordered by what keeps its record (the store's
   connection: two store values over one connection, such as one that
-  resolves lazily and one that does not, order them as one). A record that is admitted,
+  resolves lazily and one that does not, order them as one). The caller
+  registers its token before writing. As soon as the admission is visible,
+  a matching live token identifies the start in progress. A retry has a
+  fresh token and cannot revive an abandoned start. A record that is admitted,
   has neither a Run nor an outcome, and that no caller of this process
   runs, was left by a process that stopped: it reads `:failed`, reason
   `:orphaned`.
@@ -192,7 +195,8 @@ no one else can name, and nothing is recorded for it.
   operation ended, it is answered from the record and never starts anything
   (a job: the same job, or the Run its resume chain ends in; a hire: the record, whose `:run/id` is the Run; an
   experiment run: the first call's result while it runs, then what the
-  record kept). The same id with other arguments is refused
+  record kept, including the funding summary and any unfunded cells).
+  The same id with other arguments is refused
   (`:dvergr.room.operation/op-conflict`).
 - **Outcome.** An operation that starts a Run records the Run's id at
   admission, before the Run starts, and its status is the Run's (at the end

@@ -74,10 +74,6 @@
 ;; the first caller's entry, which concurrent duplicates join.
 (defonce ^:private admitting (atom {}))
 
-;; The keys of the operations whose start this process runs, from their
-;; admission until their start returned.
-(defonce ^:private running (atom #{}))
-
 (defn- table-key
   "An operation's key in this process: what keeps its record (the store's
    connection or state, the same for two stores over it), its room and id."
@@ -153,7 +149,18 @@
   [control record]
   (when record
     (let [id (:operation/id record)
+          ;; A retry also enters the table. Only the original token owns the start.
+          active? (and (= :admitted (:operation/status record))
+                       (some? (:operation/admission record))
+                       (= (:operation/admission record)
+                          (:admission (get @admitting (table-key (operation-store control)
+                                                                 (:operation/room record) id)))))
           r (run-of record control)
+          ;; The caller may have settled without a Run between our read and
+          ;; leaving the table. Confirm the outcome before declaring an orphan.
+          record (if (and (= :admitted (:operation/status record)) (not active?) (nil? r))
+                   (or (load-record control id) record)
+                   record)
           recorded (:operation/status record)
           base (cond-> {:id id
                         :kind (:operation/kind record)
@@ -180,7 +187,7 @@
           (cond-> (assoc base :status (if (= :waiting (:run/status r)) :waiting :running))
             (and (= :waiting (:run/status r)) (:run/reason r)) (assoc :reason (:run/reason r))))
 
-        (contains? @running (table-key (operation-store control) (:operation/room record) id))
+        active?
         (assoc base :status :running)
 
         :else
@@ -283,7 +290,7 @@
           room-id (store/conversation-id control)
           hash (args-hash args)
           k (table-key st room-id id)
-          mine {:room room-id :kind kind :hash hash :done (promise)}
+          mine {:admission (random-uuid) :room room-id :kind kind :hash hash :done (promise)}
           [before _] (swap-vals! admitting (fn [m] (if (contains? m k) m (assoc m k mine))))
           first-caller (get before k)]
       (if first-caller
@@ -305,7 +312,7 @@
                             (repeat-answer control id observe))))))
         (try
           (let [record (cond-> {:operation/id id :operation/room room-id :operation/kind kind
-                                :operation/admission (random-uuid)
+                                :operation/admission (:admission mine)
                                 :operation/args-hash hash :operation/status :admitted
                                 :operation/admitted-at (java.util.Date.)}
                          run? (assoc :operation/run (or run (random-uuid)))
@@ -321,17 +328,15 @@
                   (let [answer (repeat-answer control id observe)]
                     (deliver (:done mine) {:value answer})
                     answer))
-              (let [value (try (swap! running conj k)
-                               (let [value (start! admitted)]
-                                 (when settle
-                                   (store/-settle-operation! st room-id id {:operation/status :completed
-                                                                            :operation/result (settle value)}))
-                                 value)
-                               (catch Throwable t
-                                 (start-failed! control admitted t)
-                                 (deliver (:done mine) {:error t})
-                                 (throw t))
-                               (finally (swap! running disj k)))]
+              (let [value (try
+                            (let [value (start! admitted)]
+                              (when settle
+                                (store/-settle-operation! st room-id id {:operation/status :completed
+                                                                         :operation/result (settle value)}))
+                              value)
+                            (catch Throwable t
+                              (start-failed! control admitted t)
+                              (throw t)))]
                 (deliver (:done mine) {:value value})
                 value)))
           (catch Throwable t

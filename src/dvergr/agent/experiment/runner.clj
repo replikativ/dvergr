@@ -865,8 +865,8 @@
                              :repetitions :parallelism :fault-retries :allowance :claude-cli
                              :host-context-note :usage-pause-threshold :usage-retries
                              ;; its funding: another source, amount, ceiling
-                             ;; or top-up is another operation
-                             :source :amount-dollars :max-total-dollars :top-up])
+                             ;; judge allowance or top-up is another operation
+                             :source :amount-dollars :max-total-dollars :judge :top-up])
     capabilities (assoc :capabilities (capability-refs capabilities))
     preflight (assoc :preflight {:budget (:budget preflight)
                                  :stratum-fn (operation/identify :stratum-fn (:stratum-fn preflight))})
@@ -875,7 +875,7 @@
 (defn- operation-result
   "What the record of a `run!` operation keeps of its result."
   [{:keys [experiment scorecard refused] :as result}]
-  (cond-> (select-keys result [:room :experiment-room :results :failed-cells :stale-cells :stopped])
+  (cond-> (select-keys result [:room :experiment-room :results :failed-cells :stale-cells :stopped :funding :unfunded])
     experiment (assoc :experiment (str (:experiment/content-id experiment)))
     (:scorecard/content-id scorecard) (assoc :scorecard (str (:scorecard/content-id scorecard)))
     refused (assoc :refused? true)))
@@ -973,7 +973,7 @@
    (`operation-args`) waits for that run and returns its result; a repeat
    after it ended returns what its record kept (`{:room :experiment-room
    :experiment :scorecard :results :failed-cells :stale-cells :refused?
-   :stopped}`, `:op-id`, `:repeated? true`), or throws
+   :stopped :funding :unfunded}`, `:op-id`, `:repeated? true`), or throws
    `:dvergr.room.operation/op-failed` when it failed or its process
    stopped while it ran. Other arguments under the id are refused
    (`:dvergr.room.operation/op-conflict`). The record is kept in the home's
