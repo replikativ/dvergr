@@ -232,22 +232,46 @@
          (when (and (pos-int? max-output) (pos-int? body-bytes) (not (unbounded-content? body)))
            (let [in-tokens (+ body-bytes dispatch-overhead-tokens (* image-tokens (image-count body)))
                  long (get model-def :long-context)
+                 ;; as `pricing/rates` bills a rate a band does not list: a
+                 ;; write at the band's input rate, an hour's at twice it.
+                 ;; Each band is completed by itself: the long band is
+                 ;; billed alone, so a rate it does not list is its own
+                 ;; default, not the base band's listed one
+                 complete (fn [band]
+                            (let [in (:input band)]
+                              (if (number? in)
+                                (merge {:cache-read in :cache-write in :cache-write-1h (* 2 in)} band)
+                                band)))
                  ;; the long band bills the whole request, input and output
-                 {:keys [input output] :as rates}
+                 {:keys [input output] :as rate-of}
                  (if (and long (> in-tokens (:above long)))
-                   (merge-with max (:pricing model-def) (:pricing long))
-                   (:pricing model-def))
+                   (merge-with max (complete (:pricing model-def)) (complete (:pricing long)))
+                   (complete (:pricing model-def)))
                  writes (or cache-writes
                             (incurred-cache-writes (or provider (:provider model-def)) body))
-                 ;; as `pricing/rates` bills a rate the registry does not
-                 ;; list: a write at the input rate, an hour's at twice it
-                 rate-of {:cache-read (:cache-read rates input)
-                          :cache-write (:cache-write rates input)
-                          :cache-write-1h (:cache-write-1h rates (* 2 input))}
                  in-price (apply max input (map rate-of (conj (set writes) :cache-read)))
                  cost (+ (* in-tokens in-price) (* max-output output))]
              (.setScale (bigdec (if (priority-tier? body) (* 2 cost) cost))
                         0 java.math.RoundingMode/CEILING))))))))
+
+(declare dispatch-record)
+
+(defn- note-refused!
+  "Record that a dispatch of `payer` (`id`, or one that never got a record)
+   was refused before anything was reserved or sent, because no wallet
+   covered its bound `amount` (`store/PDispatchNotes`): a refusal is no
+   transfer, so only its note lets the Run's statement list it. `facts`:
+   the model it would have called (default: the record's). Best effort: the
+   refusal stands without it."
+  ([id payer amount] (note-refused! id payer amount (:facts (dispatch-record id))))
+  ([id {:keys [room wallet run-id]} amount facts]
+   (try
+     (let [st (resource/resource-store! room)]
+       (when (satisfies? store/PDispatchNotes st)
+         (store/-note-dispatch! st (merge {:dispatch id :payer wallet :run run-id :bound amount
+                                           :at (java.util.Date.) :outcome :refused}
+                                          facts))))
+     (catch Throwable _ nil))))
 
 (defn whole-wallet-bound
   "The bound of a call that has none of its own (a Claude Code CLI agent
@@ -255,18 +279,21 @@
    holds, so the call's cost, settled when it reports its usage, cannot
    exceed the grant. Only a money-governed Run may make such a call
    (`::unbounded-dispatch`); an empty wallet refuses it
-   (`::insufficient-funds`)."
-  []
-  (let [{:keys [room run-id money-governed?]} resource/*model-scope*]
-    (when-not (and money-governed? room run-id)
-      (throw (ex-info "A model call without a cost bound of its own needs a money-governed Run: it reserves the Run's whole grant"
-                      {:type ::unbounded-dispatch})))
-    (let [left (resource/wallet-microdollars room run-id)]
-      (when-not (pos? left)
-        (throw (ex-info "The Run's wallet is empty: nothing covers a call that reserves the whole grant"
-                        {:type ::insufficient-funds :bound nil :wallet (resource/run-wallet-id run-id)
-                         :run/id run-id :left left})))
-      left)))
+   (`::insufficient-funds`, noted with `facts`, the model it would have
+   called, so the Run's statement lists the refusal)."
+  ([] (whole-wallet-bound nil))
+  ([facts]
+   (let [{:keys [room run-id money-governed?]} resource/*model-scope*]
+     (when-not (and money-governed? room run-id)
+       (throw (ex-info "A model call without a cost bound of its own needs a money-governed Run: it reserves the Run's whole grant"
+                       {:type ::unbounded-dispatch})))
+     (let [left (resource/wallet-microdollars room run-id)]
+       (when-not (pos? left)
+         (note-refused! (UUID/randomUUID) {:room room :wallet (resource/run-wallet-id run-id) :run-id run-id} nil facts)
+         (throw (ex-info "The Run's wallet is empty: nothing covers a call that reserves the whole grant"
+                         {:type ::insufficient-funds :bound nil :wallet (resource/run-wallet-id run-id)
+                          :run/id run-id :left left})))
+       left))))
 
 (def ^:dynamic *dispatch-id* nil)
 
@@ -371,6 +398,7 @@
   [id {:keys [room wallet run-id] :as payer} amount chain]
   (let [refuse! (fn [cause]
                   (update-dispatch! id assoc :reserve-command-state :refused)
+                  (note-refused! id payer amount)
                   (throw (ex-info "No wallet of the Run's funding chain covers the dispatch's bound"
                                   {:type ::insufficient-funds :bound amount :draw-from chain
                                    :wallet wallet :run/id run-id
@@ -411,6 +439,8 @@
       ;; only those the grant covers start
       (try (submit-dispatch-command! id :reserve-command payer)
            (catch clojure.lang.ExceptionInfo e
+             (when (= :refused (:reserve-command-state (dispatch-record id)))
+               (note-refused! id payer amount))
              (if (= :refused (:reserve-command-state (dispatch-record id)))
                (throw (ex-info "The Run's wallet does not cover the dispatch's bound"
                                {:type ::insufficient-funds :bound amount :wallet wallet
@@ -526,7 +556,10 @@
                               :outcome (:kind settlement)}
                              facts)
                 (:usage settlement) (assoc :usage (:usage settlement))
-                (pos? (or (:excess settlement) 0M)) (assoc :excess (:excess settlement))))
+                (pos? (or (:excess settlement) 0M)) (assoc :excess (:excess settlement))
+                ;; what of the excess the wallet could not pay
+                (pos? (or (:excess settlement) 0M))
+                (assoc :unpaid (max 0M (- (:excess settlement) (or (:excess-paid r) 0M))))))
           (update-dispatch! id assoc :note-state :acknowledged)
           (catch Throwable error
             (throw (ex-info "Model dispatch accounting requires reconciliation"
@@ -553,9 +586,10 @@
           (when (and (:wallet payer) (pos? excess)
                      (not= :acknowledged (:excess-state (dispatch-record id))))
             (try
-              (locking (resource/wallet-lock (:wallet payer))
-                (resource/debit-capped! payer (stable-id [:dvergr/settle-excess id]) excess))
-              (update-dispatch! id assoc :excess-state :acknowledged)
+              (let [debit (locking (resource/wallet-lock (:wallet payer))
+                            (resource/debit-capped! payer (stable-id [:dvergr/settle-excess id]) excess))]
+                (update-dispatch! id assoc :excess-state :acknowledged
+                                  :excess-paid (or (:charged debit) 0M)))
               (catch Throwable error
                 (throw (ex-info "Model dispatch accounting requires reconciliation"
                                 {:type ::dispatch-accounting-failed :dispatch id :phase :excess} error)))))))

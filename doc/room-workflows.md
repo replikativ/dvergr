@@ -69,7 +69,8 @@ ExperimentDef, never pooled; a derived grant is not part of it. A subscription c
 count at the list price of the model their tokens are worth. `catalog_benchmark` computes what
 the experiment may cost at most before it starts (the cells' grants, their overdraft limits, the
 judge's line) and returns it as the job's `funding`; `max-total-dollars` (`room-run
---max-total-dollars USD`) refuses to start above it, and `overdraft-dollars` (`room-run
+--max-total-dollars USD`) refuses to start above it (and bounds what a `room-run` call takes
+over its fault retries), and `overdraft-dollars` (`room-run
 --overdraft-dollars USD`) lets each attempt draw that much beyond its grant from the
 experiment's wallet. `run_spend {room, run: <job id>}` is the experiment's statement.
 

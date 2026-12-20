@@ -39,29 +39,36 @@
         (pos? written) (assoc :cache-write written)))))
 
 (defn- view
-  "The ledger of `room` at one point in time, or nil when its store keeps
-   none."
+  "The ledger of `room` at one point in time, its transfers indexed by the
+   account they leave (`:from`) and reach (`:to`), or nil when its store
+   keeps none."
   [room]
   (let [st (evidence/store-of room)]
     (when (satisfies? store/PResourceReadView st)
-      (store/-resource-read-view st))))
+      (let [{:keys [transfers] :as book} (store/-resource-read-view st)]
+        (assoc book :from (group-by :source transfers) :to (group-by :destination transfers))))))
 
 (defn- statement*
-  [room {:keys [accounts transfers]} run-id]
+  [room {:keys [accounts from to]} run-id]
   (let [wallet (resource/run-wallet-id run-id)]
     (when (= :run (:purpose (accounts wallet)))
       (let [st (evidence/store-of room)
-            notes (if (satisfies? store/PDispatchNotes st)
-                    (into {} (map (juxt :reservation identity)) (store/-dispatch-notes st wallet))
-                    {})
-            in (filter #(= wallet (:destination %)) transfers)
-            out (filter #(= wallet (:source %)) transfers)
+            all-notes (when (satisfies? store/PDispatchNotes st) (store/-dispatch-notes st wallet))
+            notes (into {} (keep (fn [n] (when (:reservation n) [(:reservation n) n]))) all-notes)
+            ;; calls the wallet did not cover: refused before anything was
+            ;; reserved or sent, so they are no transfer
+            refused (->> all-notes
+                         (filter #(= :refused (:outcome %)))
+                         (sort-by #(or (some-> ^java.util.Date (:at %) .getTime) Long/MAX_VALUE))
+                         (mapv #(select-keys % [:dispatch :at :model :charged-model :basis :bound])))
+            in (to wallet)
+            out (from wallet)
             reservation? #(= :reservation (:purpose (accounts %)))
             reservations (distinct (filter reservation? (map :destination out)))
             calls (->> reservations
                        (map (fn [r]
                               (let [note (notes r)
-                                    moved (filter #(= r (:source %)) transfers)
+                                    moved (from r)
                                     consumed (amount (filter #(= :consume (:kind %)) moved))
                                     released (amount (filter #(= :return (:kind %)) moved))
                                     outcome (or (:outcome note) :unknown)]
@@ -72,12 +79,16 @@
                                          :basis (:basis note)
                                          :outcome outcome
                                          :tokens (tokens (:usage note))
-                                         :reserved (amount (filter #(= r (:destination %)) transfers))
+                                         :reserved (amount (to r))
                                          :settled (if (= :forfeit outcome) 0M consumed)
                                          :released released
                                          :forfeited (if (= :forfeit outcome) consumed 0M)
                                          :outstanding (get-in accounts [r :balance unit] 0M)}
-                                  (:excess note) (assoc :excess (:excess note))))))
+                                  (:excess note) (assoc :excess (:excess note))
+                                  ;; the part of the excess the wallet could
+                                  ;; not pay: the call cost more than the Run
+                                  ;; was granted
+                                  (some-> (:unpaid note) pos?) (assoc :unpaid (:unpaid note))))))
                        (sort-by (juxt #(or (some-> ^java.util.Date (:at %) .getTime) Long/MAX_VALUE)
                                       #(str (:dispatch %))))
                        (map-indexed (fn [i call] (assoc call :ordinal (inc i))))
@@ -86,7 +97,12 @@
             ;; consumed straight from the wallet: a cost beyond a call's
             ;; reservation, a charge that reserved nothing
             direct (amount (filter #(= :consume (:kind %)) out))
-            total (fn [k] (reduce + 0M (map k calls)))
+            total (fn [k] (reduce + 0M (map #(or (k %) 0M) calls)))
+            ;; what was charged at list price (a subscription's calls): their
+            ;; reservations, and what of their excess the wallet paid
+            list-charged (reduce + 0M (for [c calls :when (= :list (:basis c))]
+                                        (+ (:settled c) (:forfeited c) (:outstanding c)
+                                           (- (or (:excess c) 0M) (or (:unpaid c) 0M)))))
             limit (when (satisfies? store/PFundingChain st) (store/-funding-limit st wallet unit))]
         {:run run-id
          :granted (amount (filter #(and (= :grant (:kind %)) (not (:draw? %))) in))
@@ -95,7 +111,9 @@
                        :drawn (amount draws)
                        :draws (mapv (fn [d] {:from (:source d) :microdollars (get-in d [:resources unit] 0M)}) draws)})
          :calls calls
+         :refused refused
          :totals {:calls (count calls)
+                  :refused (count refused)
                   :reserved (total :reserved)
                   :settled (total :settled)
                   :released (total :released)
@@ -106,6 +124,11 @@
                   ;; what was consumed straight from its wallet, and, as
                   ;; `budget/spend-of` counts, reservations still outstanding
                   :charged (+ (total :settled) (total :forfeited) direct (total :outstanding))
+                  ;; the part of it charged at list price: notional money
+                  :charged-list list-charged
+                  ;; cost its wallet could not pay: the calls cost more
+                  ;; than the Run was granted
+                  :unpaid (total :unpaid)
                   :tokens (apply merge-with + {:input 0 :output 0}
                                  (map #(select-keys (:tokens %) [:input :output]) calls))}
          :returned (amount (filter #(= :return (:kind %)) out))
@@ -122,9 +145,15 @@
                  the model's own prices, `:list` a subscription's list
                  price) `:tokens` (`:input` including cached, `:output`)
                  `:outcome` (`:settle :release :forfeit`, `:unknown` without
-                 a note) `:reserved :settled :released :forfeited`
-     :totals     their sums, `:direct` (consumed straight from the wallet)
-                 and `:charged` (settled + forfeited + direct + outstanding)
+                 a note) `:reserved :settled :released :forfeited`, `:excess`
+                 (its cost beyond its reservation) and `:unpaid` (the part
+                 of that the wallet could not pay)
+     :refused    the calls its wallet did not cover, refused before they
+                 were sent: `:model :bound :at`
+     :totals     their sums, `:direct` (consumed straight from the wallet),
+                 `:charged` (settled + forfeited + direct + outstanding),
+                 `:charged-list` (the part of it charged at list price: a
+                 subscription's calls) and `:unpaid`
      :returned   what its wallet returned to where its grant came from
      :left       what its wallet holds"
   [room run-id]
@@ -136,8 +165,10 @@
    Run's `:run :role :status`, its statement's `:granted :totals :left` and
    its own `:children`), `:by-role` (`budget/spend-by-role`: the spend of
    the whole subtree by the role each Run plays; `:by-role-error` when the
-   ledger's funding does not attribute) and `:subtree-charged`, what the
-   Run and every Run under it cost."
+   ledger's funding does not attribute), `:subtree-charged`, what the
+   Run and every Run under it cost, `:subtree-charged-list`, the part of it
+   charged at list price, and `:subtree-unpaid`, what their wallets could
+   not pay."
   [room run-id]
   (when-let [book (view room)]
     (let [runs (run/runs room {:root-run-id run-id :limit Integer/MAX_VALUE})
@@ -149,7 +180,11 @@
                     (cond-> {:run id :role (:run/role r) :status (:run/status r)
                              :granted (:granted s) :totals (:totals s) :left (:left s)
                              :charged (+ (get-in s [:totals :charged] 0M)
-                                         (reduce + 0M (map :charged children)))}
+                                         (reduce + 0M (map :charged children)))
+                             :charged-list (+ (get-in s [:totals :charged-list] 0M)
+                                              (reduce + 0M (map :charged-list children)))
+                             :unpaid (+ (get-in s [:totals :unpaid] 0M)
+                                        (reduce + 0M (map :unpaid children)))}
                       (seq children) (assoc :children children))))
           own (statement* room book run-id)
           children (mapv child (by-parent run-id))]
@@ -158,7 +193,11 @@
                {:run run-id
                 :children children
                 :subtree-charged (+ (get-in own [:totals :charged] 0M)
-                                    (reduce + 0M (map :charged children)))}
+                                    (reduce + 0M (map :charged children)))
+                :subtree-charged-list (+ (get-in own [:totals :charged-list] 0M)
+                                         (reduce + 0M (map :charged-list children)))
+                :subtree-unpaid (+ (get-in own [:totals :unpaid] 0M)
+                                   (reduce + 0M (map :unpaid children)))}
                (try {:by-role (budget/spend-by-role room run-id)}
                     (catch clojure.lang.ExceptionInfo e
                       {:by-role-error (ex-message e)})))))))
@@ -225,11 +264,14 @@
    reported) beside the statement `s` of its Run (`subtree`, nil for a Run
    without a wallet): `{:spend spend' :mismatch m}`.
 
-   With a statement the spend's cost is the ledger's: `:microdollars` is
-   what the Run and the Runs under it were charged (`:subtree-charged`:
-   settled answers, forfeited reservations), `:notional-microdollars` too
-   when every call was charged at list price, and `:ledger` keeps the Run's
-   own totals. The tokens stay the usage's.
+   With a statement the spend's cost is the ledger's, and keeps the spend
+   contract (`dvergr.agent.spend`): `:microdollars` is what was paid, the
+   charges of the Run and the Runs under it at the calls' own prices
+   (`:subtree-charged` less `:subtree-charged-list`);
+   `:notional-microdollars`, when a call was charged at list price (a
+   subscription's) or the usage carried one, is all their charges, each at
+   list price; `:ledger` keeps the Run's own totals. The tokens stay the
+   usage's.
 
    `m` is non-nil when the usage the Run reported costs more than its wallet
    was charged although the wallet had money left: a model call that did not
@@ -239,14 +281,17 @@
    it reported, none). Nor is usage beyond an exhausted wallet: a charge
    made after its call (usage that reserved nothing) is capped at what the
    wallet holds, and the spend says what stayed unpaid
-   (`:unpaid-microdollars`)."
+   (`:unpaid-microdollars`: also the cost of a call beyond the whole grant
+   it reserved, `:subtree-unpaid`). `:provisional-microdollars` is the part
+   of the cost that is reservations not settled yet, counted at their bound
+   (a settlement handed to the resolver): when they settle, the ledger's
+   charge can only be lower than this spend."
   [spend s]
   (if-not (and s (pos? (+ (or (:granted s) 0M) (or (get-in s [:overdraft :drawn]) 0M))))
     ;; no microdollars on the ledger: the spend is what the usage says
     {:spend spend}
     (let [charged (:subtree-charged s)
           bases (set (keep :basis (:calls s)))
-          list? (= #{:list} bases)
           reported (when (:priced? spend)
                      (if (contains? bases :list)
                        (or (:notional-microdollars spend) (:microdollars spend))
@@ -257,12 +302,25 @@
           over? (and over (> over tolerance))
           ;; what the wallet was given and did not spend
           unspent (- (+ (or (:granted s) 0M) (or (get-in s [:overdraft :drawn]) 0M)) charged)
+          list-charged (or (:subtree-charged-list s) 0M)
+          unpaid (max (or (:subtree-unpaid s) 0M) (if over? over 0M))
+          ;; reservations of the Run or a Run under it that are not settled
+          ;; yet: counted at their bound
+          outstanding ((fn sum [n] (+ (or (get-in n [:totals :outstanding]) 0M)
+                                      (reduce + 0M (map sum (:children n)))))
+                       s)
           spend' (cond-> (assoc spend
-                                :microdollars (plain charged)
-                                :ledger (plain (select-keys (:totals s) [:calls :reserved :settled :released :forfeited :direct])))
-                   (or list? (contains? spend :notional-microdollars))
-                   (assoc :notional-microdollars (if list? (plain charged) (:notional-microdollars spend)))
-                   over? (assoc :unpaid-microdollars (plain over)))]
+                                ;; what was paid: not what a subscription's
+                                ;; calls are worth at list price
+                                :microdollars (plain (- charged list-charged))
+                                :ledger (plain (merge (select-keys (:totals s) [:calls :refused :reserved :settled :released
+                                                                                :forfeited :direct])
+                                                      {:granted (:granted s) :returned (:returned s)
+                                                       :charged charged})))
+                   (or (pos? list-charged) (contains? spend :notional-microdollars))
+                   (assoc :notional-microdollars (plain charged))
+                   (pos? unpaid) (assoc :unpaid-microdollars (plain unpaid))
+                   (pos? outstanding) (assoc :provisional-microdollars (plain outstanding)))]
       {:spend spend'
        :mismatch (when (and over? (> unspent tolerance))
                    {:reported (plain (bigdec reported)) :charged (plain charged) :unspent (plain unspent)})})))

@@ -61,6 +61,7 @@
             [dvergr.room.store.memory :as memory]
             [dvergr.runtime.ctx :as rctx]
             [dvergr.sandbox.model-grant :as model-grant]
+            [dvergr.test-support :as ts]
             [hasch.core :as hasch]
             [kontor.governance :as kontor-governance]
             [kontor.resource :as kontor]
@@ -291,50 +292,75 @@
 ;; ---------------------------------------------------------------------------
 ;; L4
 
+(defn- reserving
+  "Run `f` with model calls on the real money path (review 2, finding 14):
+   each call reserves its bound, 4197 microdollars ((1 + 4096) input tokens
+   at $1 and 50 output tokens at $2 per million), before the double answers
+   it with `usage`, and settles what that costs; a call the wallet does not
+   cover is refused before the double is asked. The fixture's double redefines `chat` and
+   reserves nothing, so it accepted spend beyond the grant as unpaid."
+  [f]
+  (let [calls *calls*
+        provider (ts/reserving-provider
+                  (fn [_messages opts]
+                    (swap! calls conj (:model opts))
+                    {:content "an answer" :usage usage :model (:model opts)})
+                  (fn [_messages _opts] {:body-bytes 1 :max-output 50}))]
+    (with-redefs [providers/ensure-initialized! (constantly nil)
+                  providers/get-provider! (constantly provider)
+                  model-chat/chat ts/real-chat]
+      (f))))
+
 (deftest l4-an-exhausted-budget-is-a-verdict
-  (with-ledger-room :law-fpc-l4
-    (fn [room]
-      (let [;; the budget covers one call and part of the next: the second
-            ;; call exhausts it, the third is refused. The program swallows
-            ;; every refusal and goes on; the Run stops all the same.
-            code (sci (str "(defn main [_]"
-                           " (mapv (fn [i] (try (:text (llm/call \"extract\" (str i) {:model " (pr-str granted-model) "}))"
-                           "                    (catch Throwable _ :caught)))"
-                           "       (range 5)))")
-                      {:models #{granted-model} :budget-dollars 0.0003})
-            result (evaluate! room (team code) (env :law-fpc/l4 {}))
-            receipt (:attempt-receipt result)
-            metrics (:attempt/metrics receipt)]
-        (is (= [granted-model granted-model] @*calls*) "no call after the budget was exhausted")
-        (is (= :failed (:attempt/status receipt)))
-        (is (= :budget (:stopped-by metrics)))
-        (is (= {:kind :model :limit :budget-dollars}
-               (select-keys (:failure metrics) [:kind :limit])))
-        (is (true? (experiment/verdict? (:attempt result))) "a verdict, not a fault")
-        (is (= :budget (get-in result [:evidence :stopped-by])) "the evaluator is told what stopped it")
-        (testing "what it spent before the stop is the Attempt's"
-          (is (= 2 (:model-calls metrics)))
-          ;; It was `(= (* 2 call-microdollars) (:microdollars spend))`: an
-          ;; Attempt's spend is now what the ledger charged its wallet. The
-          ;; model here is a double that reserves nothing, so its second
-          ;; call is charged after it returned, capped at what the wallet
-          ;; held (a real call reserves its bound first and would not have
-          ;; started); what the usage cost beyond the grant stays unpaid.
-          (is (= 300 (get-in metrics [:spend :microdollars])) "what its wallet was charged: its whole grant")
-          (is (= (* 2 call-microdollars)
-                 (+ (get-in metrics [:spend :microdollars]) (get-in metrics [:spend :unpaid-microdollars])))
-              "with what stayed unpaid, what the usage cost")))))
-  (testing "the environment's budget limit lowers the program's"
-    (with-ledger-room :law-fpc-l4-limit
-      (fn [room]
-        (reset! *calls* [])
-        (let [code (sci (call-source granted-model 5) {:models #{granted-model}})
-              result (evaluate! room (team code)
-                                (env :law-fpc/l4-limit {:limits {:budget-dollars 0.0003}}))
-              metrics (get-in result [:attempt-receipt :attempt/metrics])]
-          (is (= 2 (count @*calls*)))
-          (is (= :budget (:stopped-by metrics)))
-          (is (= {:budget-dollars 0.0003} (:limits metrics)))))))
+  ;; A budget of $0.0045 covers two calls and not a third: a call reserves
+  ;; 4197 microdollars and costs 200, so 4300 are left before the second and
+  ;; 4100 before the third.
+  (reserving
+   (fn []
+     (with-ledger-room :law-fpc-l4
+       (fn [room]
+         (let [;; the third call is refused. The program swallows every
+               ;; refusal and goes on; the Run stops all the same.
+               code (sci (str "(defn main [_]"
+                              " (mapv (fn [i] (try (:text (llm/call \"extract\" (str i) {:model " (pr-str granted-model) "}))"
+                              "                    (catch Throwable _ :caught)))"
+                              "       (range 5)))")
+                         {:models #{granted-model} :budget-dollars 0.0045})
+               result (evaluate! room (team code) (env :law-fpc/l4 {}))
+               receipt (:attempt-receipt result)
+               metrics (:attempt/metrics receipt)]
+           (is (= [granted-model granted-model] @*calls*) "no call after the budget was exhausted")
+           (is (= :failed (:attempt/status receipt)))
+           (is (= :budget (:stopped-by metrics)))
+           (is (= {:kind :model :limit :budget-dollars}
+                  (select-keys (:failure metrics) [:kind :limit])))
+           (is (true? (experiment/verdict? (:attempt result))) "a verdict, not a fault")
+           (is (= :budget (get-in result [:evidence :stopped-by])) "the evaluator is told what stopped it")
+           (testing "what it spent before the stop is the Attempt's, and within its grant"
+             (is (= 2 (:model-calls metrics)))
+             ;; the exact spend, as before the ledger's spend (it pinned
+             ;; the whole grant plus an unpaid rest while the double
+             ;; reserved nothing): the refused call cost nothing
+             (is (= (* 2 call-microdollars) (get-in metrics [:spend :microdollars])))
+             (is (not (contains? (:spend metrics) :unpaid-microdollars)) "nothing was spent beyond the grant")
+             (is (= 1 (get-in metrics [:spend :ledger :refused])) "the call the grant did not cover")
+             (is (= (- 4500 (* 2 call-microdollars)) (get-in metrics [:spend :ledger :returned]))
+                 "the rest of the grant went back")))))
+     (testing "the environment's budget limit lowers the program's"
+       (with-ledger-room :law-fpc-l4-limit
+         (fn [room]
+           (reset! *calls* [])
+           (let [code (sci (call-source granted-model 5) {:models #{granted-model}})
+                 result (evaluate! room (team code)
+                                   (env :law-fpc/l4-limit {:limits {:budget-dollars 0.0045}}))
+                 metrics (get-in result [:attempt-receipt :attempt/metrics])]
+             (is (= 2 (count @*calls*)))
+             (is (= :budget (:stopped-by metrics)))
+             (is (= {:budget-dollars 0.0045} (:limits metrics)))))))))
+  ;; A cell whose environment names its microdollars is not on a host grant:
+  ;; its calls reserve nothing and are charged when they return, capped at
+  ;; what the wallet holds (review 2, finding 6, open: such a cell is not
+  ;; money-governed). Kept as it was, on the fixture's double.
   (testing "a wallet smaller than the program's budget is the budget"
     (with-ledger-room :law-fpc-l4-wallet
       (fn [room]

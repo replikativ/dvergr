@@ -5,6 +5,8 @@
             [dvergr.agent.experiment.funding :as funding]
             [dvergr.agent.roster :as roster]
             [dvergr.chat.schema :as chat-schema]
+            [dvergr.model.chat :as model-chat]
+            [dvergr.model.provider :as model-provider]
             [dvergr.resource :as resource]
             [dvergr.room.store :as room-store]
             [dvergr.room.store.datahike :as datahike-store]
@@ -141,6 +143,39 @@
   ([room microdollars] (pay-in! room microdollars "a test"))
   ([room microdollars why]
    (resource/pay-in! room {:microdollars microdollars :who "test" :why why})))
+
+(def real-chat
+  "`dvergr.model.chat/chat` as it is, for a test whose fixture redefines it
+   and that wants the real money path all the same (`reserving-provider`)."
+  model-chat/chat)
+
+(defn reserving-provider
+  "A model double that reserves (review 2, finding 14): a provider whose
+   every call is one bounded dispatch (`model-provider/BoundedDirectChat`),
+   so `dvergr.model.chat/chat` takes it down the real money path. A Run on a
+   grant reserves the call's bound before `(model messages opts)` answers it
+   and settles the usage the answer reports; a call the wallet does not
+   cover is refused and `model` is never called. A double that redefines
+   `chat` itself reserves nothing: its usage is charged after the call.
+
+   `(extent messages opts)` is the call's size, `{:body-bytes n :max-output
+   n}`: its bound is `(n + 4096)` input tokens and the output limit at the
+   model's prices (`dvergr.resource.dispatch/dispatch-bound`). Use it as
+   `(with-redefs [providers/get-provider! (constantly (ts/reserving-provider
+   model extent)) model-chat/chat ts/real-chat] ...)`."
+  [model extent]
+  (reify
+    model-provider/LLMProvider
+    (provider-id [_] :test-reserving)
+    (api-type [_] :test)
+    model-provider/DirectChat
+    (direct-chat [_ messages opts]
+      ;; the handoff to the transport, as a provider's send makes it
+      (model-provider/before-dispatch!)
+      (model messages opts))
+    model-provider/BoundedDirectChat
+    (dispatch-extent [_ messages opts]
+      (merge {:body {:messages []} :opts opts} (extent messages opts)))))
 
 (defn funded
   "Options that fund an experiment of `room` from its development account,

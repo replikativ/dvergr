@@ -19,6 +19,7 @@
             [dvergr.model.registry :as registry]
             [dvergr.principal]
             [dvergr.ops :as ops]
+            [dvergr.room.store :as store]
             [dvergr.substrate.log :as log]
             [dvergr.substrate.paths :as paths]
             [dvergr.test-support]))
@@ -146,6 +147,36 @@
       (is (= (:experiment failed) (:experiment done)) "the same experiment, resumed")
       (is (= 2 @calls) "only the faulted cell ran")
       (is (= 1.0 (get-in done [:scorecard :scorecard/summary 0 :reward-mean]))))))
+
+;; Review 2, finding 4: `max-total-dollars` bounds the whole call. A retry of
+;; faulted cells is a job of its own; it gets what the earlier jobs left of
+;; the ceiling, not the ceiling again.
+(deftest max-total-dollars-bounds-the-benchmark-across-its-fault-retries
+  (let [b (room-wf/bundle "competitors" room-test/files)
+        calls (atom 0)
+        ;; answers once, at $0.00105, then loses its connection: a fault
+        model (fn [messages _]
+                (if (not-any? #(= :tool-result (or (:role %) (:message/role %))) messages)
+                  (do (swap! calls inc)
+                      {:content "" :tool-calls [{:id (str "w" (random-uuid)) :name "write_file"
+                                                 :input {:path "/out/competitors.md" :content "Wato"}}]
+                       :usage {:input-tokens 800 :output-tokens 50} :stop-reason :tool-use})
+                  (throw (ex-info "Max retries exceeded" {:status 503}))))
+        run (fn [max-total]
+              (reset! calls 0)
+              (bench! model b (tmp "dvergr-room-run-home-") :repetitions 1 :fault-retries 1
+                      :budget-dollars 0.01 :max-total-dollars max-total))]
+    (testing "a ceiling that covers the cell twice: the faulted cell runs again"
+      (let [r (run 0.02)]
+        (is (= 2 @calls) "the first job's cell and its retry")
+        (is (not= "unfunded" (get-in r [:job :reason])))))
+    (testing "a ceiling the first job's spend leaves too little of: the retry's cell is not funded"
+      ;; the cell is granted $0.01 and spends $0.00105 before it faults:
+      ;; $0.00945 of the $0.0105 are left, less than its grant
+      (let [r (run 0.0105)]
+        (is (= 1 @calls) "the retry started no cell")
+        (is (= "unfunded" (get-in r [:job :reason])))
+        (is (= 1 (get-in r [:job :result :unfunded :cells])))))))
 
 (deftest an-old-experiment-directory-is-refused
   (let [home (tmp "dvergr-room-run-old-")]
@@ -331,6 +362,72 @@
               (is (== cost (:settled totals)) "the reported usage at list price")
               (is (zero? (:forfeited totals)))
               (is (== cost (:charged s)) "what the experiment cost"))))
+        (finally (claude-code/restore-settings! settings))))))
+
+;; Review 2, finding 1: a CLI agent cell reserves its whole grant, the CLI
+;; is given it as its ceiling, and a CLI that reports a cost beyond it all
+;; the same is stopped by its budget: a verdict that says so, the grant
+;; consumed and not a microdollar more, the rest shown as unpaid.
+(deftest a-claude-code-cell-that-overruns-its-grant-is-stopped-by-its-budget
+  (if-not (bb?)
+    (dvergr.test-support/skip! "a-claude-code-cell-that-overruns-its-grant-is-stopped-by-its-budget: no bb on PATH")
+    (let [home (tmp "dvergr-room-run-cc-over-")
+          dir (io/file (tmp "fake-claude-over-"))
+          ;; the same agent, reporting two billion input tokens, and keeping
+          ;; the ceiling it was started with
+          over (-> fake-claude
+                   (str/replace ":usage {:input_tokens 10 :output_tokens 2}"
+                                ":usage {:input_tokens 2000000000 :output_tokens 2}")
+                   (str "\n(spit \"" (io/file dir "ceiling") "\" (str (opt \"--max-budget-usd\")))\n"))
+          script (doto (io/file dir "claude") io/make-parents (spit over) (.setExecutable true))
+          settings (claude-code/settings-snapshot)
+          b (room-wf/bundle "competitors" room-test/files)]
+      (is (str/includes? over "2000000000"))
+      (try
+        (claude-code/configure! {:cli (.getAbsolutePath ^java.io.File script)})
+        (let [r (with-redefs-fn
+                  {#'providers/ensure-initialized! (fn [] (providers/register-claude-code! {}))
+                   #'claude-code/cli-work-dir (constantly (.getParentFile ^java.io.File script))}
+                  #(room-run/benchmark! b (merge (dvergr.test-support/funds)
+                                                 {:home home :models ["claude-code-haiku"] :repetitions 1
+                                                  :fault-retries 0 :timeout-ms 120000})))
+              s (runner/with-home home
+                  #(ops/invoke % dvergr.principal/local-principal :run/spend
+                               {:room "competitors" :run (get-in r [:job :id])}))
+              [cell] (:children s)
+              receipts (runner/with-home home
+                         (fn [daemon]
+                           (let [room (ops/resolve-room daemon "competitors")]
+                             (mapv :attempt/receipt (store/-list-attempts (:store room) (:id room) {})))))
+              metrics (:attempt/metrics (first receipts))]
+          (is (zero? (:failed-cells r)) (pr-str (dissoc (:job r) :result)))
+          (testing "the CLI was started with the cell's grant as its ceiling"
+            (is (== (:granted cell) (Double/parseDouble (slurp (io/file dir "ceiling"))))))
+          (testing "the Attempt is a verdict stopped by its budget"
+            (is (= 1 (count receipts)))
+            (is (= :budget (:stopped-by metrics)) (pr-str (:failure metrics)))
+            (is (= {:kind :model :limit :budget-dollars} (select-keys (:failure metrics) [:kind :limit]))))
+          (testing "the ledger charged the grant and nothing more; the rest is unpaid, and said"
+            (is (== (:granted cell) (get-in cell [:totals :charged])))
+            (is (zero? (get-in cell [:left] 0)))
+            (is (pos? (get-in cell [:totals :unpaid])))
+            (is (pos? (:unpaid cell)))
+            (is (pos? (:unpaid s)) "the job's statement says it too")
+            (is (== (:charged s) (:charged-list s)) "all of it at the subscription's list price: not billed")
+            (is (pos? (get-in metrics [:spend :unpaid-microdollars])))
+            (is (zero? (get-in metrics [:spend :microdollars])) "a subscription's calls: nothing was paid")
+            (is (== (* 1e6 (:granted cell)) (get-in metrics [:spend :notional-microdollars]))
+                "at list price, what the wallet was charged"))
+          (testing "the report's Grants section shows the budget stop and what stayed unpaid"
+            (let [line (some #(when (re-find #"^\| claude-code-haiku\S* \| 1 \| \$" %) %)
+                             (str/split-lines (subs (:report r) (str/index-of (:report r) "## Grants"))))
+                  cols (mapv str/trim (str/split (str line) #"\|"))]
+              (is (some? line) (:report r))
+              ;; | Candidate | Attempts | Granted | Charged | Paid | Returned | Forfeited | Refused | Budget stops | Unpaid |
+              (is (= (nth cols 3) (nth cols 4)) "charged all it was granted")
+              (is (= "$0.0000" (nth cols 5)) "nothing paid")
+              (is (= "1" (nth cols 9)) "one attempt stopped by its budget")
+              (is (not= "$0.0000" (nth cols 10)) "and its unpaid cost"))))
         (finally (claude-code/restore-settings! settings))))))
 
 (deftest a-poll-says-how-far-the-benchmark-is

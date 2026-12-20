@@ -192,17 +192,25 @@ model calls times one worst-case call, at least $2); subscription models count a
 - **Before it starts** the runner computes what the experiment may cost at most: `run!` logs it
   (`:experiment/funding`), calls `:on-funding` with it and returns it as `:funding`;
   `catalog_benchmark` returns it as the job's `funding`; `room-run` prints `Funding: at most
-  $…`. `:max-total-dollars` (`--max-total-dollars`) refuses to start above a total;
+  $…`. `:max-total-dollars` (`--max-total-dollars`) refuses to start above a total, and
+  bounds what the call takes in all, its pilot and fault retries included;
   `:overdraft-dollars` (`--overdraft-dollars`) lets each cell draw that much beyond its grant
   from the experiment's wallet. A derived grant is a bound, not an estimate: 128 model steps of
   a dear model is tens of dollars per cell. Name a budget, a step bound or an output limit
   (an LLM program's `:max-output-tokens`) to lower it.
 - **While it runs and after**, `run_spend {room, run}` is a Run's statement from the ledger: its
   grant, its overdraft draws, each model call (model, tokens, price basis, reserved, settled,
-  released, forfeited) and the Runs under it. For the experiment's job Run it shows the
-  experiment's wallet, the judge's calls and every cell.
-- **The report's cost** is each Attempt's `:spend`, which for a granted cell is what the ledger
-  charged it (settled answers and forfeited reservations).
+  released, forfeited), the calls its wallet did not cover (`refused`) and the Runs under it.
+  For the experiment's job Run it shows the experiment's wallet, the judge's calls and every
+  cell.
+- **The report's cost** is each Attempt's `:spend`, which for a granted cell is read from what
+  the ledger charged it (settled answers and forfeited reservations). Its **Grants** section
+  shows the ledger's side per candidate: granted, charged, paid (not a subscription's calls),
+  returned, forfeited, the calls refused before they were sent, the attempts stopped by their
+  budget, and what stayed unpaid (cost a Claude Code agent reported beyond the ceiling it was
+  given).
+- **A candidate no granted Run can call** (a model without a price or outside the registry, the
+  Codex CLI fallback) is refused before anything starts, with the reason.
 - What an experiment does not spend returns to its source when its job ends.
 - `run!` keeps each ExperimentDef in a room of its own, so a new ExperimentDef (a changed
   provider prompt, a grader version) has a development account of its own, empty until it is

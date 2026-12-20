@@ -45,9 +45,12 @@
   "Per candidate: `{:candidate :n :passes :pass-rate :pass-interval :reward
    :reward-interval :notional-per-attempt :notional-per-pass :tokens-per-attempt
    :median-seconds :failed-checks {check n} :judge-notional-total
-   :judge-billed-total}` from a run result. The judge totals (nil when no
-   receipt records a judge) are what judging the candidate's attempts cost:
-   in none of its own costs."
+   :judge-billed-total :ledger}` from a run result. The judge totals (nil
+   when no receipt records a judge) are what judging the candidate's
+   attempts cost: in none of its own costs. `:ledger` (nil when no attempt
+   ran on a grant) is what the attempts' wallets say, summed, in
+   microdollars: `{:attempts n :granted :charged :paid :returned :forfeited
+   :refused-calls n :budget-stops n :unpaid}` (`dvergr.resource.statement`)."
   [{:keys [scorecard receipts]}]
   (let [receipt-by-id (into {} (map (juxt :attempt/id identity)) receipts)]
     (vec
@@ -69,7 +72,10 @@
                  ;; judging the candidate's attempts: the experiment's cost,
                  ;; never in the candidate's own
                  judge (spend/measurements (keep #(get-in % [:attempt/metrics :judge-spend]) receipts))
-                 judged? (some #(get-in % [:attempt/metrics :judge-spend]) receipts)]]
+                 judged? (some #(get-in % [:attempt/metrics :judge-spend]) receipts)
+                 ;; the attempts that ran on a grant: their wallets' side
+                 granted (filter #(get-in % [:spend :ledger]) entries)
+                 ledger (fn [k] (reduce + 0 (map #(or (get-in % [:spend :ledger k]) 0) granted)))]]
        {:candidate cid :n n :passes passes
         :pass-rate (when (pos? n) (/ passes (double n)))
         :pass-interval (xstats/pass-rate-interval passes n)
@@ -94,6 +100,21 @@
         :wall-seconds (when (seq spans)
                         (/ (- (reduce max (map second spans)) (reduce min (map first spans))) 1000.0))
         :failed-checks (into (sorted-map) failed)
+        :ledger (when (seq granted)
+                  {:attempts (count granted)
+                   :granted (ledger :granted)
+                   ;; reservations settled or forfeited, a subscription's
+                   ;; calls at list price
+                   :charged (ledger :charged)
+                   ;; what of that was paid: not a subscription's calls
+                   :paid (reduce + 0 (map #(or (get-in % [:spend :microdollars]) 0) granted))
+                   :returned (ledger :returned)
+                   :forfeited (ledger :forfeited)
+                   ;; calls a grant did not cover, refused before they were sent
+                   :refused-calls (ledger :refused)
+                   :budget-stops (count (filter #(= :budget (get-in % [:attempt/metrics :stopped-by])) receipts))
+                   ;; cost reported beyond a grant: no wallet paid it
+                   :unpaid (reduce + 0 (map #(or (get-in % [:spend :unpaid-microdollars]) 0) granted))})
         :judge-recorded? (boolean judged?)
         :judge-notional-total (when judged? (:notional-microdollars judge))
         :judge-billed-total (when judged? (:microdollars judge))}))))
@@ -241,6 +262,30 @@
                    (if-some [n (total :judge-notional-total)] (money n) "–")
                    (if-some [n (total :judge-billed-total)] (money n) "–"))))))
 
+(defn- ledger-markdown
+  "What the attempts' wallets say, per candidate whose attempts ran on a
+   grant: the room's ledger, not the usage the attempts reported."
+  [rs]
+  (when (some :ledger rs)
+    (str "\n## Grants\n\n"
+         "From the room's ledger: what each candidate's attempts were granted and what their wallets were "
+         "charged for model calls.\n\n"
+         "| Candidate | Attempts on a grant | Granted | Charged | Paid | Returned | Forfeited | Calls refused | Stopped by budget | Unpaid |\n"
+         "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|\n"
+         (str/join
+          (for [{:keys [candidate ledger]} rs :when ledger
+                :let [{:keys [attempts granted charged paid returned forfeited refused-calls budget-stops unpaid]} ledger]]
+            (format "| %s | %d | %s | %s | %s | %s | %s | %d | %d | %s |\n" (name candidate) attempts
+                    (money granted) (money charged) (money paid) (money returned) (money forfeited)
+                    refused-calls budget-stops (money unpaid))))
+         "\nCharged is what the attempts' model calls cost their wallets: answers settled at their usage and "
+         "reservations forfeited (a call whose outcome is unknown keeps its bound), a subscription's calls at "
+         "list price. Paid is the part of it that was billed, not a subscription's. Returned is what the "
+         "attempts gave back when they ended. Calls refused are calls a grant did not cover: refused before "
+         "they were sent, they cost nothing, and the attempt is stopped by its budget. Unpaid is cost an "
+         "attempt reported beyond its grant (a CLI agent that overran the ceiling it was given): no wallet "
+         "paid it, and the attempt is stopped by its budget.\n")))
+
 (defn markdown
   "The pilot report: `title`, the run `result`, and optionally the bundle's
    `certification` (`dvergr.catalog.casepack`), a `note`, a `baseline`
@@ -288,6 +333,7 @@
      "Cached input is the share of input tokens read from the provider's cache (– where it was not recorded).\n"
      "\nCosts are at the models' list prices (what the same tokens cost through the API), whether or not "
      "a subscription paid for them. Unreported or incompletely priced usage is shown as –, never as measured zero.\n"
+     (ledger-markdown rs)
      (judge-markdown rs)
      (when (seq checks)
        (str "\n## Where answers fail\n\n"

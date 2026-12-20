@@ -5,7 +5,8 @@
    subscription model at its list price, and a Claude Code call in explicit
    text mode is one such dispatch (doc/worlds-and-forks.md, Worlds,
    savepoints and budgets)."
-  (:require [clojure.test :refer [deftest is testing use-fixtures]]
+  (:require [clojure.string :as str]
+            [clojure.test :refer [deftest is testing use-fixtures]]
             [datahike.api :as dh]
             [dvergr.agent.run :as run]
             [dvergr.chat.schema :as schema]
@@ -23,6 +24,7 @@
             [dvergr.resource :as resource]
             [dvergr.resource.dispatch :as dispatch]
             [dvergr.resource.lifecycle :as lifecycle]
+            [dvergr.resource.statement :as statement]
             [dvergr.room.store :as store]
             [dvergr.room.store.datahike :as datahike-store]
             [dvergr.runtime.ctx :as rctx]
@@ -376,7 +378,15 @@
         (fn [cap]
           (is (thrown? clojure.lang.ExceptionInfo (chat/chat [{:role "user" :content "hello"}] cli-call)))
           (is (nil? (cap)) "the CLI never started")
-          (is (= 10000M (left room run-id))))))))
+          (is (= 10000M (left room run-id)))
+          (testing "the Run's statement lists the call it refused, with the bound the wallet did not cover"
+            (let [s (statement/statement room run-id)
+                  [r] (:refused s)]
+              (is (= [] (:calls s)))
+              (is (= 1 (get-in s [:totals :refused])))
+              (is (= {:model "claude-code-haiku" :charged-model "claude-haiku-5-5" :basis :list}
+                     (select-keys r [:model :charged-model :basis])))
+              (is (> (:bound r) 10000M)))))))))
 
 (deftest a-governed-claude-code-call-refused-before-its-process-releases-its-reservation
   (with-run {resource/microdollars 1000000M} list-price
@@ -398,50 +408,91 @@
           (is (< (left room run-id) 1000000M) "an unknown outcome keeps its bound"))))))
 
 ;; It was: the CLI's agent mode and its implicit text mode are refused under
-;; any model scope (`::claude-code/unbounded-cli-call`). A call of many model
-;; turns has no bound of its own, so under money governance it now reserves
-;; all its Run's wallet holds and settles what the CLI reports (D5); a Run
-;; governed by dispatch admissions alone still cannot make it.
-(deftest a-cli-call-without-a-bound-reserves-the-whole-wallet-and-other-direct-chat-providers-stay-refused
-  (with-run {resource/microdollars 1000000M} list-price
-    (fn [room run-id]
-      (with-cli (result-line {:input_tokens 1000 :output_tokens 100})
-        (fn [cap]
-          (let [haiku (registry/get-model! (:list-price-of (registry/get-model! "claude-code-haiku")))
-                cost (:microdollars (pricing/priced-usage (:id haiku) {:input-tokens 1000 :output-tokens 100}))
-                agent-mode {:model "claude-code-haiku" :room-id "work"
-                            :tools [{:name "t" :description "t" :parameters {:type "object"}}]}]
-            ;; neither the implicit text mode nor the agent mode has a bound
-            ;; of its own (the agent mode is not started here: it would start
-            ;; this process's MCP listener; `dvergr.catalog.room-run-test`
-            ;; runs a CLI agent cell end to end)
-            (doseq [opts [{:model "claude-code-haiku"} agent-mode]]
-              (is (true? (:whole-grant? (p/dispatch-extent (claude-code/create {}) [{:role "user" :content "hello"}] opts)))))
-            (let [response (chat/chat [{:role "user" :content "hello"}] {:model "claude-code-haiku"})]
+;; any model scope (`::claude-code/unbounded-cli-call`). Then (D5) both
+;; reserved all their Run's wallet holds. Review 2 (findings 1 and 2): only
+;; the Run's own agent call has no bound of its own. Every other call under a
+;; model scope, also one whose caller named no mode (a judge, a tool's model
+;; call, a compaction), is one bounded text call; and the agent call's
+;; reservation is the ceiling the CLI is given, beyond which the Run's budget
+;; is spent.
+(def ^:private agent-call
+  "The options of a Run's own CLI agent call into its work room."
+  {:model "claude-code-haiku" :room-id "work"
+   :tools [{:name "t" :description "t" :parameters {:type "object"}}]})
+
+(defn- with-agent-cli
+  "`f` with the CLI a script that records its arguments and then answers
+   `line`, and with the agent mode's MCP side left out (it would start this
+   process's MCP listener; `dvergr.catalog.room-run-test` runs a CLI agent
+   cell end to end): the call is accounted as an agent call and runs the
+   script. `(f args)`: `args` reads the arguments the CLI started with."
+  [line f]
+  (let [dir (doto (.getAbsoluteFile (java.io.File/createTempFile "governed-agent-cli" "")) (.delete) (.mkdirs))
+        script (doto (java.io.File. dir "claude") (.createNewFile) (.setExecutable true))
+        before (claude-code/settings-snapshot)]
+    (try
+      (spit script (str "#!/bin/sh\ncat >/dev/null\n"
+                        "printf '%s\\n' \"$@\" > '" dir "/args'\n"
+                        (when line (str "printf '%s\\n' '" line "'\n"))))
+      (claude-code/configure! {:cli (.getAbsolutePath script) :env nil})
+      (with-redefs [providers/ensure-initialized! (constantly nil)
+                    providers/get-provider! (constantly (claude-code/create {}))
+                    claude-code/agent-invocation (constantly nil)]
+        (f #(let [file (java.io.File. dir "args")]
+              (when (.exists file) (str/split-lines (slurp file))))))
+      (finally
+        (claude-code/restore-settings! before)
+        (run! #(.delete ^java.io.File %) (reverse (file-seq dir)))))))
+
+(defn- refusal-of [f]
+  (try (f) nil (catch clojure.lang.ExceptionInfo e e)))
+
+(deftest only-a-run-s-own-cli-agent-call-reserves-its-whole-wallet
+  (let [extent #(p/dispatch-extent (claude-code/create {}) [{:role "user" :content "hello"}] %)]
+    (testing "the agent call into the work room has no bound of its own"
+      (is (true? (:whole-grant? (extent agent-call)))))
+    (testing "a call that names no mode is one bounded text call: a judge, a tool's model call, a compaction"
+      (doseq [opts [{:model "claude-code-haiku"}
+                    {:model "claude-code-haiku" :max-tokens 200}
+                    ;; tools without a work room, a work room without tools
+                    (dissoc agent-call :room-id)
+                    (dissoc agent-call :tools)]]
+        (let [e (extent opts)]
+          (is (nil? (:whole-grant? e)) (pr-str opts))
+          (is (pos-int? (:max-output e)))
+          (is (= :text (get-in e [:opts :execution-mode])) "and runs in the explicit text mode"))))
+    (testing "the explicit text mode stays a text call, also with a work room and tools"
+      (is (nil? (:whole-grant? (extent (assoc agent-call :execution-mode :text)))))))
+  (testing "such a call reserves its own bound, not the wallet: a judge beside it still finds money"
+    (with-run {resource/microdollars 1000000M} list-price
+      (fn [room run-id]
+        (with-cli (result-line {:input_tokens 1000 :output_tokens 100})
+          (fn [cap]
+            (let [seen (atom nil)
+                  cost (:microdollars (pricing/priced-usage "claude-haiku-5-5" {:input-tokens 1000 :output-tokens 100}))
+                  bound (binding [resource/*model-scope* list-price]
+                          (dispatch/dispatch-bound (registry/get-model! "claude-haiku-5-5") {} 1000 200))
+                  response (binding [p/*before-dispatch* #(reset! seen (left room run-id))]
+                             (chat/chat [{:role "user" :content "hello"}] {:model "claude-code-haiku" :max-tokens 200}))]
               (is (true? (:usage-settled response)))
-              (is (= (- 1000000M cost) (left room run-id))
-                  "what the CLI reported is paid at list price, the rest of the wallet returned"))
-            (is (some? (cap)) "the CLI ran"))))))
-  (testing "a failed call of that kind forfeits what it reserved: the whole wallet"
-    (with-run {resource/microdollars 5000M} list-price
+              (is (= "200" (cap)) "the CLI ran with the output limit the call asked for")
+              (is (< 900000M @seen 1000000M) "a bound of a 200-token answer left the wallet, not the wallet")
+              (is (<= (- 1000000M @seen) (* 2 bound)))
+              (is (= (- 1000000M cost) (left room run-id)))))))))
+  (testing "a failed call of that kind forfeits its own bound, not the wallet"
+    (with-run {resource/microdollars 1000000M} list-price
       (fn [room run-id]
         (with-cli nil
           (fn [_]
-            (is (thrown? Exception (chat/chat [{:role "user" :content "hello"}] {:model "claude-code-haiku"})))
-            (is (= 0M (left room run-id)))
-            (is (= ::dispatch/insufficient-funds
-                   (:type (ex-data (try (chat/chat [{:role "user" :content "hello"}] {:model "claude-code-haiku"}) nil
-                                        (catch clojure.lang.ExceptionInfo e e)))))
-                "an empty wallet refuses the next one before the CLI starts"))))))
-  (testing "a Run governed by dispatch admissions alone cannot make it"
+            (is (thrown? Exception (chat/chat [{:role "user" :content "hello"}] {:model "claude-code-haiku" :max-tokens 200})))
+            (is (< 900000M (left room run-id) 1000000M)))))))
+  (testing "a Run governed by dispatch admissions alone cannot make an agent call"
     (with-run {resource/model-dispatches 2M} nil
       (fn [_ _]
-        (with-cli (result-line {:input_tokens 1 :output_tokens 1})
-          (fn [cap]
-            (is (= ::dispatch/unbounded-dispatch
-                   (:type (ex-data (try (chat/chat [{:role "user" :content "hello"}] {:model "claude-code-haiku"}) nil
-                                        (catch clojure.lang.ExceptionInfo e e))))))
-            (is (nil? (cap)) "the CLI never started"))))))
+        (with-agent-cli (result-line {:input_tokens 1 :output_tokens 1})
+          (fn [args]
+            (is (= ::dispatch/unbounded-dispatch (:type (ex-data (refusal-of #(chat/chat [{:role "user" :content "hello"}] agent-call))))))
+            (is (nil? (args)) "the CLI never started"))))))
   (with-run {resource/microdollars 1000000M} list-price
     (fn [room run-id]
       (let [direct (reify p/LLMProvider (provider-id [_] :other)
@@ -450,6 +501,89 @@
           (is (= ::chat/unsupported-dispatch-accounting
                  (:type (ex-data (try (chat/chat [{:role "user" :content "hello"}] {:model "claude-code-haiku"}) nil
                                       (catch clojure.lang.ExceptionInfo e e)))))))))))
+
+;; Review 2, finding 1: a CLI agent call reserves its Run's whole wallet, the
+;; CLI is given that reservation as the ceiling it enforces, and a cost at or
+;; beyond it ends the Run's budget: settled, visible on the statement, and
+;; thrown as a dispatch the wallet did not cover.
+(deftest a-cli-agent-call-cannot-spend-past-its-grant-unseen
+  (let [price #(bigdec (:microdollars (pricing/priced-usage "claude-haiku-5-5" %)))
+        [call] [(fn [] (chat/chat [{:role "user" :content "hello"}] agent-call))]]
+    (testing "a call within the grant: the whole wallet is reserved, the CLI gets it as its ceiling, the rest returns"
+      (with-run {resource/microdollars 1000000M} list-price
+        (fn [room run-id]
+          (with-agent-cli (result-line {:input_tokens 1000 :output_tokens 100})
+            (fn [args]
+              (let [seen (atom nil)
+                    response (binding [p/*before-dispatch* #(reset! seen (left room run-id))] (call))
+                    argv (args)]
+                (is (= 0M @seen) "all the wallet held was reserved before the CLI started")
+                (is (= "1.000000" (second (drop-while #(not= "--max-budget-usd" %) argv)))
+                    "the reservation is the CLI's own ceiling")
+                (is (true? (:usage-settled response)))
+                (is (= (- 1000000M (price {:input-tokens 1000 :output-tokens 100})) (left room run-id)))))))))
+    ;; The usage of an `error_max_budget_usd` result leaves out the response
+    ;; that crossed the ceiling (Claude Code's cost tracking), so it is short
+    ;; of what the call cost: the call costs its whole reservation, and what
+    ;; the CLI itself counted (`total_cost_usd`) beyond it stays unpaid.
+    (testing "the CLI stops on its ceiling: the call costs its whole reservation and the Run's budget is spent"
+      (doseq [[cli-cost unpaid] [[nil 0M] [1.0 0M] [1.25 250000M]]]
+        (with-run {resource/microdollars 1000000M} list-price
+          (fn [room run-id]
+            (with-agent-cli (json/write-value-as-string
+                             (cond-> {:type "result" :subtype "error_max_budget_usd" :is_error true :session_id "s"
+                                      :usage {:input_tokens 400000 :output_tokens 2000}
+                                      :modelUsage {"claude-haiku-5-5" {}}}
+                               cli-cost (assoc :total_cost_usd cli-cost)))
+              (fn [_]
+                (let [usage-cost (price {:input-tokens 400000 :output-tokens 2000})
+                      e (refusal-of call)
+                      s (statement/statement room run-id)
+                      [c] (:calls s)]
+                  (is (< 0M usage-cost 1000000M) "the usage it reports is short of the ceiling")
+                  (is (dispatch/insufficient-funds? e) "a budget stop, as a dispatch the wallet does not cover")
+                  (is (true? (:budget-stopped? (ex-data e))))
+                  (is (= (+ 1000000M unpaid) (bigdec (:cost (ex-data e)))))
+                  (is (= [:settle 1000000M] ((juxt :outcome :settled) c)) "the whole reservation is consumed")
+                  (is (= {:input 400000 :output 2000} (select-keys (:tokens c) [:input :output]))
+                      "with the tokens it did report")
+                  (is (= 0M (get-in s [:totals :forfeited])) "nothing is forfeited")
+                  (is (= unpaid (get-in s [:totals :unpaid])) (str "the CLI's own count beyond the grant: " cli-cost))
+                  (is (= 0M (left room run-id))))))))))
+    (testing "a cost beyond the reservation: the grant is consumed, the rest is on the statement as unpaid, and the Run's budget is spent"
+      (with-run {resource/microdollars 5000M} list-price
+        (fn [room run-id]
+          (with-agent-cli (result-line {:input_tokens 400000 :output_tokens 2000})
+            (fn [args]
+              (let [cost (price {:input-tokens 400000 :output-tokens 2000})
+                    e (refusal-of call)
+                    s (statement/statement room run-id)
+                    [c] (:calls s)]
+                (is (> cost 5000M))
+                (is (= "0.005000" (second (drop-while #(not= "--max-budget-usd" %) (args)))))
+                (is (dispatch/insufficient-funds? e))
+                (is (= {:bound 5000M :cost (:microdollars (pricing/priced-usage "claude-haiku-5-5" {:input-tokens 400000 :output-tokens 2000}))}
+                       (select-keys (ex-data e) [:bound :cost])))
+                (is (= 0M (left room run-id)) "the wallet paid what it held")
+                (is (= 5000M (:settled c)))
+                (is (= (- cost 5000M) (:excess c) (:unpaid c)) "the cost beyond the grant, which no wallet paid")
+                (is (= (- cost 5000M) (get-in s [:totals :unpaid])))
+                (is (= 5000M (get-in s [:totals :charged])) "the ledger never charged more than the grant")
+                (testing "the next call is refused before the CLI starts, and the statement lists it"
+                  (is (dispatch/insufficient-funds? (refusal-of call)))
+                  (let [after (statement/statement room run-id)]
+                    (is (= 1 (count (:calls after))) "it reserved nothing")
+                    (is (= 1 (get-in after [:totals :refused])))
+                    (is (= ["claude-code-haiku"] (map :model (:refused after))))))))))))
+    (testing "a failed agent call forfeits what it reserved: the whole wallet"
+      (with-run {resource/microdollars 5000M} list-price
+        (fn [room run-id]
+          (with-agent-cli nil
+            (fn [_]
+              (is (thrown? Exception (call)))
+              (is (= 0M (left room run-id)))
+              (is (= ::dispatch/insufficient-funds (:type (ex-data (refusal-of call))))
+                  "an empty wallet refuses the next one before the CLI starts"))))))))
 
 (deftest an-ungoverned-claude-code-text-call-is-unchanged
   (with-cli (result-line {:input_tokens 3 :output_tokens 2})

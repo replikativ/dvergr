@@ -404,6 +404,8 @@
                                          [id (:microdollars g)])))
                      ids)
         total (reduce + 0M (keep grants order))
+        ;; an attempt whose model no granted Run can call starts nothing
+        _ (funding/require-boundable! (into {} (for [id ids :when (grants id)] [id (roster/agent team id)])))
         parent (:parent-run opts)
         ;; dvergr creates no money: the attempts' grants come from the
         ;; source the caller names, up to its amount

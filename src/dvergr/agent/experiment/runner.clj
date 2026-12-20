@@ -719,8 +719,12 @@
         _ (log/info :experiment/funding "What the experiment may cost at most" (assoc (funding/summary funding) :room slug))
         _ (when-let [f (:on-funding opts)] (f (funding/summary funding)))
         ;; the amount is the call's: a later job of it (after the pilot, a
-        ;; retry of faulted cells) gets what the earlier ones left of it
-        amount-left (atom (:amount funding))
+        ;; retry of faulted cells) gets what the earlier ones left of it.
+        ;; `:max-total-dollars` bounds the call the same way: what all its
+        ;; jobs take together, not each job's plan again
+        amount-left (atom (let [amount (:amount funding)
+                                ceiling (some-> (:max-total-dollars opts) funding/microdollars)]
+                            (if (and amount ceiling) (min amount ceiling) amount)))
         run-once (fn run-once
                    ([] (run-once admit))
                    ([admit]

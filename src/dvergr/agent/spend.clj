@@ -22,7 +22,15 @@
    carries `:notional-microdollars`: the same tokens at that model's list
    price. For any other model the notional cost is the cost. So cost per
    solved task compares across a subscription, a customer's own key and a
-   paid run; the bill (`:microdollars`) stays what was paid."
+   paid run; the bill (`:microdollars`) stays what was paid.
+
+   For a Run that ran on a grant both are read from the ledger
+   (`dvergr.resource.statement/reconcile`): `:microdollars` the charges at
+   the calls' own prices, `:notional-microdollars` all its charges when one
+   was at list price. Such a spend also carries `:ledger` (the wallet's
+   totals), `:unpaid-microdollars` (cost reported beyond what the wallet
+   held: nothing paid it) and `:provisional-microdollars` (reservations not
+   settled yet, counted at their bound) when there are any."
   (:require [dvergr.agent.measurements :as measurements]
             [dvergr.model.pricing :as pricing]
             [dvergr.model.registry :as registry]))

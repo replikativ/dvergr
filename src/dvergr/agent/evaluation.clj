@@ -634,7 +634,11 @@
         judging (resource/spending (observation-payer room durable) [:observe run-id])
         ;; an experiment's wallet (its job Run's, money-governed) reserves
         ;; each of the judge's dispatches before it starts, as a cell's does
-        judge-scope (when-let [parent (:run/parent durable)] (resource/model-scope room parent))
+        ;; only a wallet that reserves money: a parent that is governed by
+        ;; admissions alone (a sandbox child experiment's job) planned none
+        ;; for a judge, whose calls are then charged when they return
+        judge-scope (when-let [scope (some->> (:run/parent durable) (resource/model-scope room))]
+                      (when (:money-governed? scope) scope))
         stopped (stopped-by result timeout? deadline-timer)
         ;; the environment's deadline, not the program's own timer
         environment-timeout? (= :timeout stopped)

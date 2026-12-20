@@ -686,6 +686,9 @@
     (op-error! (ex-message e) ::no-source 400 (dissoc (ex-data e) :type))
     :dvergr.agent.experiment.funding/invalid-amount
     (op-error! (ex-message e) ::invalid-amount 400 (dissoc (ex-data e) :type))
+    :dvergr.agent.experiment.funding/unboundable
+    (op-error! (ex-message e) ::unboundable 400
+               {:candidates (into {} (map (fn [[c why]] [(name c) (update-vals why name)])) (:candidates (ex-data e)))})
     :dvergr.resource/invalid-source
     (op-error! (ex-message e) ::invalid-source 400 {:source (str (:source (ex-data e)))})
     (throw e)))
@@ -779,11 +782,12 @@
   [room run-id]
   (let [usd #(some-> % (/ 1000000M) double)
         totals (fn [t] (when t
-                         (-> (into {} (map (fn [[k v]] [k (if (#{:calls :tokens} k) v (usd v))])) t))))
+                         (-> (into {} (map (fn [[k v]] [k (if (#{:calls :refused :tokens} k) v (usd v))])) t))))
         child (fn child [c]
                 (cond-> {:run (str (:run c)) :role (some-> (:role c) name) :status (some-> (:status c) name)
                          :granted (usd (:granted c)) :charged (usd (:charged c)) :left (usd (:left c))
                          :totals (totals (:totals c))}
+                  (pos? (or (:unpaid c) 0M)) (assoc :unpaid (usd (:unpaid c)))
                   (seq (:children c)) (assoc :children (mapv child (:children c)))))
         s (try (statement/subtree room run-id)
                (catch Throwable e {::unavailable (ex-message e)}))]
@@ -809,11 +813,22 @@
                                 (and (:charged-model c) (not= (:charged-model c) (:model c)))
                                 (assoc :priced-as (:charged-model c))
                                 (pos? (or (:outstanding c) 0M)) (assoc :outstanding (usd (:outstanding c)))
-                                (:excess c) (assoc :excess (usd (:excess c)))))
+                                (:excess c) (assoc :excess (usd (:excess c)))
+                                (pos? (or (:unpaid c) 0M)) (assoc :unpaid (usd (:unpaid c)))))
                             (:calls s))
+               ;; the calls its wallet did not cover: refused before they
+               ;; were sent
+               :refused (mapv (fn [c] (cond-> {:model (:model c)}
+                                        (:bound c) (assoc :bound (usd (:bound c)))
+                                        (:at c) (assoc :at (str (.toInstant ^java.util.Date (:at c))))))
+                              (:refused s))
                :totals (totals (:totals s))
                :charged (usd (:subtree-charged s))
+               ;; the part of it at a subscription's list price: not billed
+               :charged-list (usd (:subtree-charged-list s))
                :children (mapv child (:children s))}
+        ;; cost reported beyond what the wallets held: nothing paid it
+        (pos? (or (:subtree-unpaid s) 0M)) (assoc :unpaid (usd (:subtree-unpaid s)))
         (:overdraft s) (assoc :overdraft {:limit (usd (get-in s [:overdraft :limit]))
                                           :drawn (usd (get-in s [:overdraft :drawn]))
                                           :draws (mapv (fn [d] {:from (str (:from d)) :dollars (usd (:microdollars d))})
@@ -1181,7 +1196,10 @@
               "paid, in order: model, tokens (input including cached, output), price basis (`billed`: the "
               "model's own prices; `list`: a subscription's list price), and what the call reserved, "
               "settled (the answer's cost), released (returned unused) and forfeited (a call whose outcome "
-              "is unknown keeps its whole reservation). `totals` sums them; `charged` is what the Run cost. "
+              "is unknown keeps its whole reservation). `refused` lists the calls the wallet did not cover: "
+              "refused before they were sent, they cost nothing. `totals` sums them; `charged` is what the "
+              "Run cost, `charged_list` the part of it at a subscription's list price (not billed), and "
+              "`unpaid` (when there is any) the cost a call reported beyond the grant it had reserved. "
               "`children` are the Runs under it with their totals (an experiment job's cells), `by_role` "
               "the spend of the whole subtree by role. An experiment's job Run shows the experiment: its "
               "wallet, its judge's calls, its cells.")

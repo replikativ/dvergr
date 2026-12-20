@@ -17,11 +17,14 @@
             [dvergr.agent.roster :as roster]
             [dvergr.agent.run :as run]
             [dvergr.agent.spend :as spend]
+            [dvergr.agent.workflow]
             [dvergr.chat.schema :as chat-schema]
             [dvergr.discourse :as d]
             [dvergr.model.api.openai :as openai]
             [dvergr.model.chat :as model-chat]
             [dvergr.model.gateway :as gateway]
+            [dvergr.model.provider]
+            [dvergr.ops]
             [dvergr.model.providers :as providers]
             [dvergr.model.registry :as registry]
             [dvergr.resource :as resource]
@@ -296,6 +299,19 @@
         (is (true? (experiment/verdict? (:attempt result))) "a verdict, not a fault")
         (is (= 2 (:model-calls metrics)) "a refused call is no model call")
         (is (= (* 2 call-cost) (bigdec (get-in metrics [:spend :microdollars]))))
+        ;; review 2, finding 14: on the real path nothing is spent beyond
+        ;; the grant, so nothing stays unpaid, and the refusal is on the
+        ;; receipt's ledger block
+        (is (not (contains? (:spend metrics) :unpaid-microdollars)))
+        (is (<= (get-in metrics [:spend :microdollars]) grant))
+        (is (= 1 (get-in metrics [:spend :ledger :refused])) "the call the grant did not cover")
+        (testing "the run_spend op lists the refused call, with the bound the wallet did not cover"
+          (let [s (#'dvergr.ops/run-spend-data room (:attempt/run-id receipt))]
+            (is (= 2 (count (:calls s))))
+            (is (= 1 (get-in s [:totals :refused])))
+            (is (= [{:model model :bound (double (/ bound 1000000M))}]
+                   (mapv #(select-keys % [:model :bound]) (:refused s))))
+            (is (string? (:at (first (:refused s)))))))
         (is (= (- (+ before grant) (* 2 call-cost)) (usd room))
             "the Run's wallet paid two calls and returned the rest")))))
 
@@ -361,6 +377,26 @@
             (is (empty? @entered))
             (is (= :refused (get-in result [:evidence :judgement])))
             (is (= 100M (left room job)))
+            (end-run! room job)))
+        ;; Review 2, finding 8: only a wallet that reserves money is the
+        ;; judge's scope. A parent governed by admissions alone (a sandbox
+        ;; child experiment's job, whose plan has no judge term) keeps its
+        ;; admissions for its cells.
+        (testing "a parent governed by admissions alone gives the judge none of them"
+          (reset! entered [])
+          (let [job (random-uuid) trigger (d/message :test :_runs "run" nil {:role :user})
+                admissions #(get (resource/run-balance room job) resource/model-dispatches 0M)]
+            (d/post! room trigger)
+            (run/start! room :test trigger nil {:id job})
+            (resource/install-unit! room {:symbol resource/model-dispatches :name "Admission" :precision 0})
+            (resource/mint! room {:id (random-uuid) :resources {resource/model-dispatches 1M}})
+            (resource/allocate-run! room job nil {resource/model-dispatches 1M} nil)
+            (is (= {:admission? true :money-governed? false}
+                   (select-keys (resource/model-scope room job) [:admission? :money-governed?])))
+            (let [result (judge! job)]
+              (is (= :judged (get-in result [:evidence :judgement])) "the judge was asked")
+              (is (= [nil] @entered) "its call reserved nothing: it is charged when it returns")
+              (is (= 1M (admissions)) "and took none of the job's admissions"))
             (end-run! room job)))))))
 
 ;; ---------------------------------------------------------------------------
@@ -404,7 +440,29 @@
                           r (run/run room run-id)]]
               (is (uuid? (:run/parent r)))
               (is (= {:money-governed? true :list-price? true}
-                     (select-keys (resource/run-dispatch-policy room run-id) [:money-governed? :list-price?]))))))))))
+                     (select-keys (resource/run-dispatch-policy room run-id) [:money-governed? :list-price?])))))
+          ;; review 2, finding 14: the `run_spend` op's data for a job of
+          ;; more than one cell
+          (testing "the job's statement, as the run_spend op gives it, shows the experiment: its cells and what each cost"
+            (let [job (:run/parent (run/run room (get-in (first attempts) [:attempt/receipt :attempt/run-id])))
+                  s (#'dvergr.ops/run-spend-data room job)
+                  cost (double (/ call-cost 1000000M))]
+              (is (:available s))
+              (is (= 0.1 (:granted s)))
+              (is (= [] (:calls s) (:refused s)) "the job made no call of its own")
+              (is (= 2 (count (:children s))))
+              (is (= #{(str (get-in (first attempts) [:attempt/receipt :attempt/run-id]))
+                       (str (get-in (second attempts) [:attempt/receipt :attempt/run-id]))}
+                     (set (map :run (:children s)))))
+              (doseq [c (:children s)]
+                (is (= 0.05 (:granted c)))
+                (is (= 2 (get-in c [:totals :calls])))
+                (is (= 0 (get-in c [:totals :refused])) "a count, not an amount")
+                (is (< (Math/abs (- (:charged c) (* 2 cost))) 1e-12)))
+              (is (< (Math/abs (- (:charged s) (* 4 cost))) 1e-12) "what the experiment cost: its cells' calls")
+              (is (== 0 (:charged-list s)) "none of it at a subscription's list price")
+              (is (not (contains? s :unpaid)))
+              (is (< (Math/abs (- (:returned s) (- 0.1 (* 4 cost)))) 1e-12) "the rest went back to the source"))))))))
 
 ;; ---------------------------------------------------------------------------
 ;; D2: an overdraft is a permission with a limit
@@ -533,6 +591,108 @@
                (refusal #(runner/funding-plan candidates definition {:overdraft-dollars 0.5 :max-total-dollars 14.99}))))))))
 
 ;; ---------------------------------------------------------------------------
+;; Review 2, findings 5 and 11: an Attempt's spend keeps the spend contract.
+;; `:microdollars` is what was paid; what a subscription's calls are worth at
+;; list price is notional money, in its own field; reservations that are not
+;; settled yet are named as provisional.
+
+(deftest a-spend-keeps-what-was-paid-apart-from-list-price-money
+  (let [statement (fn [m] (merge {:granted 5000M :returned 0M :children []
+                                  :totals {:calls 2 :refused 0 :reserved 0M :settled 0M :released 0M
+                                           :forfeited 0M :direct 0M :outstanding 0M}}
+                                 m))
+        spend (fn [usage s] (:spend (statement/reconcile (merge {:priced? true :tokens {:input 10 :output 2}} usage) s)))]
+    (testing "a subscription's calls: nothing was paid, the ledger's charge is notional"
+      (let [s (spend {:microdollars 0 :notional-microdollars 880}
+                     (statement {:calls [{:basis :list}] :subtree-charged 900M :subtree-charged-list 900M}))]
+        (is (= 0 (:microdollars s)))
+        (is (= 900 (:notional-microdollars s)))
+        (is (= 900 (get-in s [:ledger :charged])))))
+    (testing "billed calls: the charge is what was paid, and no notional money appears"
+      (let [s (spend {:microdollars 690}
+                     (statement {:calls [{:basis :billed}] :subtree-charged 700M :subtree-charged-list 0M}))]
+        (is (= 700 (:microdollars s)))
+        (is (not (contains? s :notional-microdollars)))))
+    (testing "a Run of both: the billed part is paid, all of it is the worth at list price"
+      (let [s (spend {:microdollars 400 :notional-microdollars 1000}
+                     (statement {:calls [{:basis :list} {:basis :billed}]
+                                 :subtree-charged 1000M :subtree-charged-list 600M}))]
+        (is (= 400 (:microdollars s)))
+        (is (= 1000 (:notional-microdollars s)))))
+    (testing "reservations not settled yet are counted at their bound, and named"
+      (let [settled (spend {:microdollars 700}
+                           (statement {:calls [{:basis :billed}] :subtree-charged 700M :subtree-charged-list 0M}))
+            pending (spend {:microdollars 700}
+                           (statement {:calls [{:basis :billed}] :subtree-charged 1200M :subtree-charged-list 0M
+                                       :totals {:calls 2 :outstanding 300M}
+                                       :children [{:totals {:outstanding 150M}
+                                                   :children [{:totals {:outstanding 50M}}]}]}))]
+        (is (not (contains? settled :provisional-microdollars)))
+        (is (= 1200 (:microdollars pending)))
+        (is (= 500 (:provisional-microdollars pending)))))))
+
+;; ---------------------------------------------------------------------------
+;; Review 2, finding 3: a granted candidate whose model no Run on a grant can
+;; call is refused in the funding plan, with the reason, before anything
+;; starts; it was an infrastructure fault of every cell at its first call.
+
+(deftest a-granted-candidate-on-a-model-that-cannot-be-bounded-is-refused-before-anything-starts
+  (let [candidate (fn [model-id]
+                    (roster/make-agent (roster/make-roster {:id :law-omp-unboundable})
+                                       {:id :candidate :tools #{} :sandbox #{}
+                                        :model-policy {:provider provider-key :model model-id}
+                                        :program {:kind :llm :max-model-steps 3}}))
+        definition (fn [team]
+                     (experiment/make-experiment
+                      {:id :law-omp/unboundable
+                       :dataset (experiment/make-dataset {:id :law-omp/unboundable-data
+                                                          :environments [(env :law-omp/unboundable-a)]})
+                       :candidates [(roster/agent team :candidate)]}))
+        plan! (fn [model-id]
+                (let [team (candidate model-id)]
+                  (try (runner/funding-plan team (definition team) {:source :development :amount-dollars 5.0})
+                       (catch clojure.lang.ExceptionInfo e (ex-data e)))))
+        cli-only (reify dvergr.model.provider/LLMProvider (provider-id [_] :law-omp-cli)
+                   dvergr.model.provider/DirectChat (direct-chat [_ _ _] (throw (AssertionError. "never called"))))]
+    (registry/register-model! {:id "law-omp-unpriced" :provider provider-key})
+    (registry/register-model! {:id "law-omp-free" :provider provider-key :pricing {:input 0.0 :output 0.0}})
+    (registry/register-model! {:id "law-omp-cli-model" :provider :law-omp-cli :pricing {:input 1.0 :output 2.0}})
+    (testing "a priced model is planned"
+      (is (pos? (:total (plan! model))))
+      (is (nil? (funding/unboundable (roster/agent (candidate model) :candidate)))))
+    (testing "a model priced at zero can be bounded (at nothing): planned"
+      (is (pos? (:total (plan! "law-omp-free")))))
+    (testing "a model without a price: no bound of a call's cost can be reserved"
+      (is (= {:type ::funding/unboundable :candidates {:candidate {"law-omp-unpriced" :unpriced}}}
+             (plan! "law-omp-unpriced"))))
+    (testing "a model the registry does not know"
+      (is (= {:type ::funding/unboundable :candidates {:candidate {"law-omp-nowhere" :unknown-model}}}
+             (plan! "law-omp-nowhere"))))
+    (testing "a provider that answers through a CLI whose call cannot be bounded (the Codex CLI fallback)"
+      (with-redefs [providers/get-provider (fn [k] (when (= :law-omp-cli k) cli-only))]
+        (is (= {:type ::funding/unboundable :candidates {:candidate {"law-omp-cli-model" :unbounded-provider}}}
+               (plan! "law-omp-cli-model")))))
+    (testing "what the plan refuses is what the call would refuse: the unpriced model's first call faults, unsent"
+      (with-ledger-room :law-omp-unboundable
+        (fn [room]
+          (resource/pay-in! room {:microdollars 1000000M :who "test" :why "a grant"})
+          (let [run-id (start-run! room nil 100000M governed)]
+            (is (= ::dispatch/unbounded-dispatch
+                   (binding [resource/*model-scope* (resource/model-scope room run-id)]
+                     (refusal #(model-chat/chat [{:role "user" :content "hello"}]
+                                                {:model "law-omp-unpriced" :max-tokens 100})))))
+            (is (= [] @entered) "nothing reached the transport")
+            (end-run! room run-id)))))
+    (testing "a workflow's attempts are refused the same way"
+      (with-ledger-room :law-omp-unboundable-workflow
+        (fn [room]
+          (with-redefs [dvergr.agent.workflow/candidates
+                        (fn [_] {:team (candidate "law-omp-unpriced") :ids [:candidate]})]
+            (is (= ::funding/unboundable
+                   (refusal #(dvergr.agent.workflow/start room {:task "t" :source :development :amount-dollars 5.0
+                                                                :validate-only? true}))))))))))
+
+;; ---------------------------------------------------------------------------
 ;; D7: a Run's statement is read from the ledger, and so is an Attempt's spend
 
 (defn- broken [_] (throw (IllegalStateException. "the connection broke")))
@@ -565,8 +725,12 @@
                  (map (juxt :reserved :settled :released :forfeited) calls)))
           (is (every? #(= (:reserved %) (+ (:settled %) (:released %) (:forfeited %))) calls)
               "every reservation is accounted for")
-          (is (= {:calls 3 :reserved (* 3 bound) :settled call-cost :released (- (* 2 bound) call-cost)
+          ;; review 2: the totals also say what was charged at list price
+          ;; (none: these calls are billed), what stayed unpaid and how many
+          ;; calls were refused
+          (is (= {:calls 3 :refused 0 :reserved (* 3 bound) :settled call-cost :released (- (* 2 bound) call-cost)
                   :forfeited bound :outstanding 0M :direct 0M :charged (+ call-cost bound)
+                  :charged-list 0M :unpaid 0M
                   :tokens {:input 100 :output 50}}
                  (:totals s)))
           (is (= (- grant call-cost bound) (:left s) (left room run-id))))
@@ -620,8 +784,12 @@
           (is (= 2 (count @entered)))
           (is (= (* 2 call-cost) (get-in s [:totals :charged])))
           (is (== (get-in s [:totals :charged]) (:microdollars spent)))
-          (is (= (statement/plain (select-keys (:totals s) [:calls :reserved :settled :released :forfeited :direct]))
+          ;; review 2: the receipt's ledger block also carries what the
+          ;; report shows: granted, charged, returned, refused calls
+          (is (= (statement/plain (merge (select-keys (:totals s) [:calls :refused :reserved :settled :released :forfeited :direct])
+                                         {:granted 100000M :charged (* 2 call-cost) :returned (- 100000M (* 2 call-cost))}))
                  (:ledger spent)))
+          (is (not (contains? spent :notional-microdollars)) "billed calls: the bill is the cost")
           (is (= {:input 200 :output 100} (get-in s [:totals :tokens])
                  (select-keys (:tokens spent) [:input :output]))
               "the tokens the Run reported are the tokens the ledger's calls settled")))

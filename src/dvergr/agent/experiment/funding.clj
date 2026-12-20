@@ -29,8 +29,10 @@
    A grant is sized to the work (`cell-grant`): what the candidate or the
    environment names as its budget, else its bound on model calls times one
    worst-case call at its model's prices, at least `floor-microdollars`."
-  (:require [dvergr.agent.program :as program]
+  (:require [clojure.string :as str]
+            [dvergr.agent.program :as program]
             [dvergr.agent.roster :as roster]
+            [dvergr.model.provider :as p]
             [dvergr.model.providers :as providers]
             [dvergr.model.registry :as registry]
             [dvergr.resource :as resource]
@@ -108,6 +110,71 @@
               {:provider (:provider m)})))
          0M))))
 
+(defn- run-models
+  "The models a Run of `agent` would call: those it names (`models`), else
+   the default of the provider it would run on."
+  [agent]
+  (or (models agent)
+      ;; no model policy: the provider default it would run
+      (do (providers/ensure-initialized!)
+          (some-> (providers/default-spec) :model registry/resolve-alias vector))))
+
+(defn unboundable
+  "Why a Run of `agent` on a grant could not make one model call: nil, or
+   `{model-id reason}` for each model it would call (`run-models`) that a
+   money-governed Run cannot call, known before anything starts:
+     :unknown-model       the registry does not know it
+     :unpriced            neither it nor the model its tokens are worth
+                          (`:list-price-of`) has a price, so no bound of a
+                          call's cost can be reserved
+     :unbounded-provider  its provider answers through a CLI whose call
+                          dvergr cannot bound (`p/BoundedDirectChat`: the
+                          Codex CLI fallback)
+   A fake model costs nothing and dispatches nothing. Content without a
+   bound (a remote URL, a PDF) is known only at the call, which is refused
+   then (`:dvergr.resource.dispatch/unbounded-dispatch`)."
+  [agent]
+  (providers/ensure-initialized!)
+  (not-empty
+   (into (sorted-map)
+         (keep (fn [id]
+                 (let [m (registry/get-model id)
+                       provider (some-> m :provider providers/get-provider)]
+                   (cond
+                     (nil? m) [id :unknown-model]
+                     (:fake? m) nil
+                     (and provider (p/implements-direct-chat? provider)
+                          (not (p/implements-bounded-direct-chat? provider)))
+                     [id :unbounded-provider]
+                     (nil? (binding [resource/*model-scope* {:list-price? true}]
+                             (dispatch/dispatch-bound (dispatch/charged-model-def m) {:messages []}
+                                                      nominal-request-bytes
+                                                      (or (:max-output m) default-output-tokens)
+                                                      {:provider (:provider m)})))
+                     [id :unpriced]))))
+         (run-models agent))))
+
+(defn require-boundable!
+  "Throw `::unboundable`, with the reasons (`{candidate-id {model
+   reason}}`), when an agent of `agents` (`{candidate-id agent}`: the
+   candidates that are granted money) names a model a Run on a grant cannot
+   call (`unboundable`): every call of its cells would be refused before it
+   is sent, so nothing starts."
+  [agents]
+  (when-let [refused (not-empty (into (sorted-map)
+                                      (keep (fn [[id agent]] (when-let [why (some-> agent unboundable)] [id why])))
+                                      agents))]
+    (throw (ex-info (str "A granted candidate names a model a Run on a grant cannot call: "
+                         (str/join "; " (for [[candidate why] refused [model reason] why]
+                                          (str (name candidate) " " model " ("
+                                               (case reason
+                                                 :unknown-model "not in the model registry"
+                                                 :unpriced "no price: a call's cost cannot be bounded"
+                                                 :unbounded-provider "its provider's call cannot be bounded")
+                                               ")")))
+                         ". Every call of such a cell would be refused before it is sent.")
+                    {:type ::unboundable :candidates refused}))))
+
 (defn cell-grant
   "What a cell of `agent` in EnvironmentDef `definition` is granted: nil for
    a candidate that needs none (`needs-grant?`) or an environment whose
@@ -127,10 +194,7 @@
                                       (:budget-dollars limits)]))]
       (if explicit
         {:microdollars (microdollars (apply min explicit)) :basis :explicit}
-        (let [ms (or (models agent)
-                     ;; no model policy: the provider default it would run
-                     (do (providers/ensure-initialized!)
-                         (some-> (providers/default-spec) :model registry/resolve-alias vector)))
+        (let [ms (run-models agent)
               calls (or (program/model-call-bound agent (select-keys limits [:max-model-steps])) 1)
               call (reduce max 0M (map #(worst-case-call % (get-in agent [:agent/program :max-output-tokens])) ms))]
           {:microdollars (max floor-microdollars (* calls call))
@@ -162,7 +226,11 @@
    reserved from the experiment's wallet: `{:model id :requests n
    :max-output-tokens n}` (that many worst-case calls a cell; a fake judge
    costs nothing) or `{:dollars-per-cell n}`; `:max-total-dollars`: a plan
-   above it throws `::over-total` and nothing starts."
+   above it throws `::over-total` and nothing starts. A candidate that is
+   granted money and names a model no granted Run can call (`unboundable`:
+   unpriced, or behind a provider whose call cannot be bounded) throws
+   `::unboundable` with the reasons: its cells would fail at their first
+   call."
   [team experiment {:keys [overdraft-dollars judge max-total-dollars source amount-dollars]}]
   (when-not (or (nil? amount-dollars) (and (number? amount-dollars) (pos? amount-dollars)))
     (throw (ex-info "An experiment's :amount-dollars is a positive amount"
@@ -189,6 +257,12 @@
                       [[(:candidate/id candidate) (:environment/content-id definition)]
                        (cond-> (assoc (dissoc grant :microdollars) :grant microdollars)
                          (and overdraft (pos? overdraft)) (assoc :overdraft overdraft))]))
+        ;; candidates whose every call would be refused: said before
+        ;; anything starts, not as a fault of each cell
+        _ (require-boundable!
+           (into {} (for [candidate (:experiment/candidates experiment)
+                          :when (some #(= (:candidate/id candidate) (first %)) (keys cells))]
+                      [(:candidate/id candidate) (roster/agent team (:candidate/agent candidate))])))
         sum (fn [k] (* repetitions (reduce + 0M (keep k (vals cells)))))
         lines {:grants (sum :grant) :overdraft (sum :overdraft)
                :judge (* cell-count judge-per-cell)}

@@ -174,6 +174,37 @@
         (is (= [50.0 5.0] (mapv :dollars (:top-ups development))) "the same top-up twice paid in once")
         (is (= ["the competitors pilot" "again"] (mapv :why (:top-ups development))))))))
 
+;; Review 2, finding 4: `:max-total-dollars` bounds the whole call. A retry
+;; of faulted cells is a job of its own, funded again; it gets what the
+;; earlier jobs left of the ceiling, not the ceiling again.
+(deftest max-total-dollars-bounds-the-call-across-its-fault-retries
+  (let [calls (atom 0)
+        ;; answers once, at $0.00425, then loses its connection: a fault
+        model (fn [messages _opts]
+                (model-provider/before-dispatch!)
+                (if (zero? (tool-results messages))
+                  (do (swap! calls inc)
+                      {:content "" :usage heavy :stop-reason :tool-use
+                       :tool-calls [{:id (str "w" (random-uuid)) :name "write_file"
+                                     :input {:path "/out/competitors.md" :content answer}}]})
+                  (throw (java.io.IOException. "connection reset by peer"))))
+        run (fn [max-total]
+              (reset! calls 0)
+              (run-experiment! files model {:budget-dollars 0.01} (home-dir)
+                               {:source :development :amount-dollars 1000.0 :max-total-dollars max-total
+                                :top-up (:top-up (ts/funds))}))]
+    (testing "a ceiling that covers the cell twice: the faulted cell runs again"
+      (let [r (run 0.02)]
+        (is (= 2 @calls) "the first job's cell and its retry")
+        (is (nil? (:unfunded r)))))
+    (testing "a ceiling the first job's spend leaves too little of: the retry's cell is not funded"
+      ;; the cell is granted $0.01 and spends $0.00425 before it faults:
+      ;; $0.00775 of the $0.012 are left, less than its grant
+      (let [r (run 0.012)]
+        (is (= 1 @calls) "the retry started no cell: the call took $0.00425 in all, not $0.0085")
+        (is (= 1 (get-in r [:unfunded :cells])))
+        (is (< 0.0077 (get-in r [:funding :amount-left-dollars]) 0.0078))))))
+
 ;; ---------------------------------------------------------------------------
 ;; The default step bound and the interpreter version
 
@@ -605,14 +636,27 @@
 (deftest a-compaction-summary-is-counted-before-the-candidate-is-called-again
   (let [candidate-calls (atom 0)
         candidate (counting-model {:usage heavy})
-        ;; the summarizer is asked without tools; 7,000 tokens at $1/M: its
-        ;; call alone takes the $0.01 budget past what is left
+        ;; the summarizer is asked without tools; 7,000 tokens at $1/M
         model (fn [messages opts]
                 (if (= (:id summarizer) (:model opts))
                   {:content "summary" :usage {:input-tokens 7000 :output-tokens 0} :stop-reason :end-turn}
                   (do (swap! candidate-calls inc) (candidate messages opts))))
+        ;; Review 2, finding 14: the calls go down the real money path
+        ;; (`ts/reserving-provider`): each reserves its bound before it is
+        ;; answered. A candidate call reserves (4000 + 4096) x $1 + 50 x $5
+        ;; per million = 8346 microdollars and costs 4250; the summary
+        ;; reserves 7000 + 4096 + 1 = 11097 and costs 7000. The $0.016
+        ;; grant covers the candidate's first call (11750 left) and the
+        ;; summary (4750 left), not the candidate's next call: had the
+        ;; summary not been counted, 11750 would have covered it.
+        provider (ts/reserving-provider
+                  model
+                  (fn [_ opts] (if (= (:id summarizer) (:model opts))
+                                 {:body-bytes 7000 :max-output 1}
+                                 {:body-bytes 4000 :max-output 50})))
         r (try
-            (with-redefs [compaction/maybe-compact!
+            (with-redefs [providers/get-provider! (constantly provider)
+                          compaction/maybe-compact!
                           ;; compaction is due once the conversation holds a
                           ;; tool result: the summary of it
                           (fn [chat-ctx & {:keys [model provider on-response]}]
@@ -620,22 +664,20 @@
                               (compaction/summarize-messages [] {:model model :provider provider
                                                                  :on-response on-response})))]
               (:attempt-receipt
-               (evaluate! (candidate-team {:budget-dollars 0.01 :auto-compact? true
+               (evaluate! (candidate-team {:budget-dollars 0.016 :auto-compact? true
                                            :compaction-model (:id summarizer)})
-                          (stop-env {:timeout-ms 60000}) stop-evaluator model nil
+                          (stop-env {:timeout-ms 60000}) stop-evaluator ts/real-chat nil
                           (fn [_] (registry/ensure-models-loaded!) (registry/register-model! summarizer)))))
             (finally (registry/unregister-model! (:id summarizer))))
         m (:attempt/metrics r)]
     (is (= :budget (:stopped-by m)) (pr-str (:failure m)))
     (is (= 1 @candidate-calls) "the summary spent what was left: the candidate was not called again")
-    ;; It was `(= (+ 4250 7000) (:microdollars spend))`: an Attempt's spend
-    ;; is now what the ledger charged its wallet, here the whole $0.01 grant
-    ;; (this test's model is a double that reserves nothing: the summary is
-    ;; charged after it returned, capped at what the wallet held); what the
-    ;; usage cost beyond it stays unpaid.
-    (is (= 10000 (get-in m [:spend :microdollars])) "what its wallet was charged: its whole grant")
-    (is (= (+ 4250 7000) (+ (get-in m [:spend :microdollars]) (get-in m [:spend :unpaid-microdollars])))
+    ;; the exact spend, as before the ledger's spend (it pinned the whole
+    ;; grant plus an unpaid rest while the model double reserved nothing)
+    (is (= (+ 4250 7000) (get-in m [:spend :microdollars]))
         "the candidate's call and the summary, billed once")
+    (is (not (contains? (:spend m) :unpaid-microdollars)) "nothing was spent beyond the grant")
+    (is (= 1 (get-in m [:spend :ledger :refused])) "the candidate's next call, which the grant did not cover")
     (is (= {"claude-haiku-4-5" 4250 (:id summarizer) 7000}
            (update-vals (get-in m [:spend :by-model]) :microdollars))
         "each under its own model")

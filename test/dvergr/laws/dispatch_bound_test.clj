@@ -73,3 +73,23 @@
             "(40000 + 4096) x $0.10 + 8192 x $0.50 per million")
         (is (= (+ (* (+ above 4096) 0.5M) (* 8192 2.5M))
                (dispatch/dispatch-bound haiku {:messages []} above 8192)))))))
+
+;; Review 2, finding 13: the long band is billed alone (`pricing/rates`), so
+;; a cache rate it does not list is its own default (an hour's write at twice
+;; its input rate), also where the base band lists that rate lower.
+(deftest a-long-band-s-missing-cache-rate-is-bounded-at-its-own-default
+  (with-redefs-fn {#'registry/registry (atom @@#'registry/registry)}
+    (fn []
+      (registry/register-model!
+       {:id "law-bound-long" :provider :anthropic
+        :pricing {:input 1.0 :output 2.0 :cache-read 0.1 :cache-write 1.25 :cache-write-1h 1.5}
+        :long-context {:above 1000 :pricing {:input 3.0 :output 6.0}}})
+      (let [m (registry/get-model! "law-bound-long")
+            bytes 40000 out 1000
+            in (+ bytes dispatch/dispatch-overhead-tokens)
+            bound (dispatch/dispatch-bound m cached-body bytes out)]
+        (is (== (+ (* in 6) (* out 6)) bound)
+            "an hour's write in the long band: twice its input rate, $6, not the base band's $1.50")
+        (doseq [usage (worst-usages in out #{:cache-write :cache-write-1h})
+                :let [cost (:microdollars (pricing/priced-usage "law-bound-long" usage))]]
+          (is (<= cost bound) (pr-str usage)))))))

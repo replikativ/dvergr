@@ -246,7 +246,11 @@
                             (ops/invoke daemon principal/local-principal :run/spend {:room name :run (:id job)})]
                         (max 0.0 (- (or granted 0.0) (or returned 0.0)))))
               [done exp-id report]
-              (loop [n 0 amount amount-dollars]
+              ;; the amount is the call's, and so is `max-total-dollars`:
+              ;; a retry gets what the earlier jobs left of the lesser
+              (loop [n 0 amount (if (and amount-dollars max-total-dollars)
+                                  (min amount-dollars max-total-dollars)
+                                  amount-dollars)]
                 (let [{exp-id :experiment :as job}
                       (ops/invoke daemon principal/local-principal :catalog/benchmark
                                   (cond-> args amount (assoc :amount-dollars (double amount))))

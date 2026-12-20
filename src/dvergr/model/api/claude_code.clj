@@ -14,16 +14,22 @@
    response, of which only the opening run of calls executes.
 
    Under a model scope (a dispatch-governed Run, `dvergr.resource/model-scope`)
-   only the explicit text mode (`:execution-mode :text`) runs: one CLI call is
-   one bounded dispatch (`dvergr.model.provider/BoundedDirectChat`), reserved
-   and settled at the list price of the model its tokens are worth
-   (`:list-price-of`, when the Run opted into it) with the output limit set
-   through `CLAUDE_CODE_MAX_OUTPUT_TOKENS` (`dispatch-extent`). The MCP agent
-   mode's up to 60 internal turns have no per-call bound: under a
-   money-governed scope such a call reserves all its Run's wallet holds
-   before the CLI starts and settles what the CLI reports at the end, at
-   list price (`dvergr.resource.dispatch/whole-wallet-bound`); under a scope
-   governed by dispatch admissions alone it is refused.
+   a call that is no agent call runs in the explicit text mode
+   (`:execution-mode :text`, also when its caller did not ask for it: a
+   judge, a tool's model call, a compaction): one CLI call is one bounded
+   dispatch (`dvergr.model.provider/BoundedDirectChat`), reserved and settled
+   at the list price of the model its tokens are worth (`:list-price-of`,
+   when the Run opted into it) with the output limit set through
+   `CLAUDE_CODE_MAX_OUTPUT_TOKENS` (`dispatch-extent`). Only the MCP agent
+   mode (`agent-call?`: the Run's own agent into its work room) has no
+   per-call bound, its up to 60 internal turns: under a money-governed scope
+   it reserves all its Run's wallet holds before the CLI starts
+   (`dvergr.resource.dispatch/whole-wallet-bound`), the CLI is given that
+   reservation as its ceiling (`--max-budget-usd`), and what the CLI reports
+   at the end is settled at list price; a CLI that stopped on its ceiling, or
+   reports a cost above the reservation, ended the Run's budget
+   (`dvergr.model.chat`). Under a scope governed by dispatch admissions alone
+   an agent call is refused.
 
    Subscription usage limits are tracked from the CLI's `rate_limit_event`s:
    `rate-limit-status`, `usage-limited?` and `await-usage-window!` let long
@@ -603,6 +609,16 @@
                                 :env {"DVERGR_HOME" (paths/home)
                                       "DVERGR_MCP_TOKEN" token}}}}))))
 
+(defn agent-call?
+  "Would a call with `opts` run the CLI as an agent into a work room
+   (`agent-invocation`): not the explicit text mode, a `:room-id`, tools,
+   and the relay?"
+  [opts]
+  (boolean (and (not= :text (:execution-mode opts))
+                (:room-id opts)
+                (seq (keep :name (:tools opts)))
+                (relay-command))))
+
 (defn- agent-invocation
   "When `opts` name a work room (`:room-id`) and tools, the CLI runs as an
    agent INTO that room: dvergr's tools over MCP, natively called, and the
@@ -662,7 +678,12 @@
       agent (into ["--allowedTools" (str/join " " (:allowed agent))])
       system (into ["--system-prompt" system])
       (:image-input? opts) (into ["--input-format" "stream-json"])
-      effort (into ["--effort" effort]))))
+      effort (into ["--effort" effort])
+      ;; a call that reserved its Run's whole grant (the agent mode): the
+      ;; reservation is the ceiling the CLI enforces on its own cost
+      (pos? (or (:budget-microdollars opts) 0))
+      (into ["--max-budget-usd" (.toPlainString (.setScale (/ (bigdec (:budget-microdollars opts)) 1000000M)
+                                                           6 java.math.RoundingMode/FLOOR))]))))
 
 ;; ============================================================================
 ;; Streaming Event Processing
@@ -883,8 +904,11 @@
             stderr @stderr-future]
         (when @cancelled?
           (throw (CancellationException. "LLM call cancelled")))
-        ;; An error result carries an error message, never a model reply.
-        (when (:is_error result-event)
+        ;; An error result carries an error message, never a model reply. The
+        ;; CLI's own budget ceiling (`--max-budget-usd`) is not a failure of
+        ;; the call: it reports what the turns cost, which is settled, and
+        ;; says the budget stopped it (`:budget-stopped?`).
+        (when (and (:is_error result-event) (not= "error_max_budget_usd" (:subtype result-event)))
           (let [text (str (:result result-event))
                 data {:exit-code exit-code :subtype (:subtype result-event)
                       :result text :stderr stderr}]
@@ -902,14 +926,18 @@
                                                                       (set (keep :name tools)))
                                                     :tool-calls #(some->> % (coerce-arguments tools) not-empty))
                                             {:text raw-content :tool-calls nil})]
-            {:content text
-             :tool-calls tool-calls
-             :usage (parse-result-usage result-event)
-             :stop-reason (if (seq tool-calls) :tool-use :end-turn)
-             :model (when model-key (name model-key))
-             :served (into #{} (map name) (keys model-usage))
-             :id (:session_id result-event)
-             :cost-usd (:total_cost_usd result-event)})
+            (cond->
+             {:content text
+              :tool-calls tool-calls
+              :usage (parse-result-usage result-event)
+              :stop-reason (if (seq tool-calls) :tool-use :end-turn)}
+              (= "error_max_budget_usd" (:subtype result-event))
+              (assoc :content "" :tool-calls nil :stop-reason :budget :budget-stopped? true)
+              true (assoc
+                    :model (when model-key (name model-key))
+                    :served (into #{} (map name) (keys model-usage))
+                    :id (:session_id result-event)
+                    :cost-usd (:total_cost_usd result-event))))
           (throw (ex-info (str "claude CLI failed (exit " exit-code ")")
                           {:exit-code exit-code
                            :stderr stderr
@@ -988,16 +1016,19 @@
   p/BoundedDirectChat
 
   (dispatch-extent [_ messages opts]
-    ;; Only the explicit text mode is one model call of known input with an
-    ;; output limit the CLI enforces. Its agent mode (MCP tools) takes up to
-    ;; `agent-max-turns` turns, and the implicit text mode runs the CLI in
-    ;; the host's environment, where nothing pins its output limit: such a
-    ;; call has no bound of its own, so it reserves the whole grant of its
-    ;; Run and settles what the CLI reports at the end.
-    (if-not (= :text (:execution-mode opts))
+    ;; The agent mode (MCP tools into the Run's work room) takes up to
+    ;; `agent-max-turns` turns: it has no bound of its own, so it reserves
+    ;; the whole grant of its Run and settles what the CLI reports at the
+    ;; end. Every other call under a model scope is one model call of known
+    ;; input, and runs in the explicit text mode, where the CLI enforces its
+    ;; output limit: also one whose caller named no mode (a judge, a tool's
+    ;; model call, a compaction), which would else reserve, and on a failure
+    ;; forfeit, a whole wallet for one answer.
+    (if (agent-call? opts)
       {:whole-grant? true :opts opts}
       (binding [*call-settings* (or *call-settings* @settings)]
-        (let [{:keys [images? prompt system]} (text-call-input messages opts nil)
+        (let [opts (assoc opts :execution-mode :text)
+              {:keys [images? prompt system]} (text-call-input messages opts nil)
               limit (registry/max-output (:model opts))
               requested (:max-tokens opts)
             ;; the CLI caps each request's max_tokens at
