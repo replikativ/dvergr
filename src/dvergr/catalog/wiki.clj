@@ -694,4 +694,5 @@
                  :dir dir
                  :repetitions repetitions
                  :parallelism (or parallelism 1))
+          (select-keys opts experiment-runner/funding-option-keys)
           (select-keys opts [:fault-retries :daemon :experiment-id]))))

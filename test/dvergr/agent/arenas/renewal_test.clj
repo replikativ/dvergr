@@ -1,9 +1,10 @@
 (ns dvergr.agent.arenas.renewal-test
   (:require [dvergr.test-support :as ts]
+            [dvergr.test-model :as test-model]
             [clojure.edn :as edn]
             [clojure.java.io :as io]
             [clojure.string :as str]
-            [clojure.test :refer [deftest is testing]]
+            [clojure.test :refer [deftest is testing use-fixtures]]
             [datahike.api :as dh]
             [dvergr.agent.arenas.renewal :as renewal]
             [dvergr.agent.experiment :as experiment]
@@ -56,6 +57,8 @@
   ((:prepare setup) {:room work-room
                      :run/id run-id
                      :environment (renewal/environment-def)}))
+
+(use-fixtures :each test-model/with-scripted-model)
 
 (deftest portable-task-exposes-recursion-and-verifier-requires-child-results
   (let [task (:environment/task (renewal/environment-def))
@@ -256,7 +259,7 @@
                          (roster/make-agent
                           {:id :simulated-model
                            :tools #{:clojure-eval :renewal-plan}
-                           :model-policy {:provider :test :model "deterministic"}
+                           :model-policy {:provider :test-scripted :model test-model/scripted-model}
                            :program {:kind :llm :max-model-steps 3
                                      :budget-dollars 2.0 :auto-compact? false}}))
                 definition

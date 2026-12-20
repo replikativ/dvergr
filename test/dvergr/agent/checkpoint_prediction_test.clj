@@ -1,7 +1,8 @@
 (ns dvergr.agent.checkpoint-prediction-test
   (:require [dvergr.test-support :as ts]
+            [dvergr.test-model :as test-model]
             [clojure.string :as str]
-            [clojure.test :refer [deftest is]]
+            [clojure.test :refer [deftest is use-fixtures]]
             [datahike.api :as db]
             [dvergr.agent.checkpoint-admission-test :as fixture]
             [dvergr.agent.environment :as environment]
@@ -20,6 +21,8 @@
             [geschichte.repo :as repo]
             [muschel.fs :as fs]
             [org.replikativ.spindel.core :as spindel]))
+
+(use-fixtures :each test-model/with-scripted-model)
 
 (defn- commit-files! [conn marker]
   (repo/write! conn "AGENTS.md" (bytes/utf8 (str "# Instructions\n" marker "\n")))
@@ -48,7 +51,7 @@
   (let [team (roster/make-agent
               (roster/make-roster)
               {:id :candidate :tools #{:clojure_eval} :sandbox #{}
-               :model-policy {:provider :test :model "checkpoint-inputs-test"}
+               :model-policy {:provider :test-scripted :model test-model/scripted-model}
                :program {:kind :llm :max-model-steps 2 :budget-dollars 1.0 :auto-compact? false}})
         env (environment/make-environment
              {:id :checkpoint/prediction :task "answer" :verifier {:id :checkpoint/prediction :version 1}

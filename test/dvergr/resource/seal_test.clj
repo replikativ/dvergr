@@ -63,7 +63,8 @@
   [conn minted granted reserved]
   (let [[a w r] (repeatedly 3 random-uuid)]
     (ledger/open-account! conn {:id a :purpose :room})
-    (send! conn {:kind :mint :source kontor/source-account :destination (ref a) :resources {usd minted}})
+    (ledger/top-up! conn {:id (random-uuid) :who "test" :why "wallet settlement"
+                          :destination (ref a) :resources {usd minted}})
     (ledger/open-account! conn {:id w :purpose :world :refund-to a})
     (send! conn {:kind :grant :source (ref a) :destination (ref w) :resources {usd granted}})
     (ledger/open-account! conn {:id r :purpose :reservation :refund-to w})
@@ -232,7 +233,8 @@
       (let [a (random-uuid) e (random-uuid) x (random-uuid)]
         (ledger/open-account! conn {:id a :purpose :room})
         (ledger/open-account! conn {:id x :purpose :world :refund-to a})
-        (send! conn {:kind :mint :source kontor/source-account :destination (ref a) :resources {usd 10M}})
+        (ledger/top-up! conn {:id (random-uuid) :who "test" :why "wallet settlement"
+                              :destination (ref a) :resources {usd 10M}})
         ;; an escrow, as the deleted LedgerAuthority opened them: no refund-to
         (ledger/open-account! conn {:id e :purpose :escrow})
         (send! conn {:kind :grant :source (ref a) :destination (ref e) :resources {usd 4M}})

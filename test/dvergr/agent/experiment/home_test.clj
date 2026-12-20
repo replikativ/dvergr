@@ -8,6 +8,7 @@
             [clojure.test :refer [deftest is testing]]
             [dvergr.agent.experiment.runner :as runner]
             [dvergr.catalog.wiki :as wiki]
+            [dvergr.test-support :as ts]
             [dvergr.chat.agent :as chat-agent]
             [dvergr.mcp.server :as mcp]
             [dvergr.model.api.claude-code :as cc]
@@ -70,8 +71,8 @@
   (with-redefs [providers/ensure-initialized! (constantly nil)
                 chat-agent/messages->api-format (fn [messages _ _] messages)
                 model-chat/chat (silent-model calls)]
-    (wiki/experiment! (merge {:dir dir :version 2 :models ["claude-haiku-4-5"] :repetitions 1
-                              :timeout-ms 60000 :fault-retries 0}
+    (wiki/experiment! (merge (ts/funds) {:dir dir :version 2 :models ["claude-haiku-4-5"] :repetitions 1
+                                         :timeout-ms 60000 :fault-retries 0}
                              opts))))
 
 (deftest run-keeps-the-experiment-in-a-room-of-its-home
