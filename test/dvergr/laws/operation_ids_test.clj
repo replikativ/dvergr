@@ -9,10 +9,21 @@
      with or without its Run) is answered after the restart with the
      reconciled outcome, never with a second Run.
 
+   - An id names one operation of its room: the same id in two rooms (also
+     of one store) is two operations.
+   - Each store decides an admission once, also under direct contention and
+     for a write whose acknowledgement was lost (its admission token), and
+     an acknowledged admission survives the process's crash.
+   - A repeat answers with the Run its resume chain ends in, as `op_status`
+     reads it; `op_status` shows an operation only to who may read its job.
+
    The entry points: the `catalog_benchmark` op (a job), `program/hire!` (a
-   Run) and `runner/run!` (an experiment in a home), with fake models."
-  (:require [clojure.string :as str]
+   Run), `jobs/start!` and `runner/run!` (an experiment in a home), with fake
+   models."
+  (:require [clojure.edn :as edn]
+            [clojure.string :as str]
             [clojure.test :refer [deftest is testing]]
+            [datahike.api :as dh]
             [dvergr.agent.experiment.runner :as runner]
             [dvergr.agent.program :as program]
             [dvergr.agent.roster :as roster]
@@ -29,7 +40,9 @@
             [dvergr.principal :as principal]
             [dvergr.room.operation :as operation]
             [dvergr.room.store :as store]
+            [dvergr.room.store.datahike :as datahike-store]
             [dvergr.room.store.memory :as memory]
+            [dvergr.room.store.operations :as store-operations]
             [dvergr.runtime.ctx :as rctx]
             [dvergr.substrate.paths :as paths]
             [dvergr.system.db :as sdb]
@@ -294,6 +307,196 @@
                 (is (= 1 (count (attempts room))))
                 (is (= 2 @calls))))
             (testing "the same id with other arguments is refused"
-              (let [e (try (runner/run! (assoc opts :parallelism 2)) nil
-                           (catch clojure.lang.ExceptionInfo e e))]
-                (is (= ::operation/op-conflict (:type (ex-data e))) (pr-str e))))))))))
+              (doseq [changed [(assoc opts :parallelism 2)
+                               ;; the CLI's environment changes the ExperimentDef's host metadata
+                               (assoc opts :claude-env {"ANTHROPIC_BASE_URL" "http://elsewhere"})
+                               (assoc opts :host-context-note "another note")
+                               (assoc opts :preflight {:budget {:dollars 1.0}})]]
+                (let [e (try (runner/run! changed) nil
+                             (catch clojure.lang.ExceptionInfo e e))]
+                  (is (= ::operation/op-conflict (:type (ex-data e))) (pr-str e))))
+              (is (not= (operation/args-hash (runner/operation-args opts))
+                        (operation/args-hash (runner/operation-args
+                                              (assoc-in opts [:capabilities :evaluator :ref] {:verifier/id :other}))))
+                  "capabilities count by their references"))))))))
+
+;; ---------------------------------------------------------------------------
+;; An id names one operation of its room
+
+(deftest an-id-names-one-operation-of-its-room
+  (let [shared (memory/make)
+        rooms [(d/make-room {:id :op-ids-a :ctx (rctx/world) :store shared})
+               (d/make-room {:id :op-ids-b :ctx (rctx/world) :store shared})
+               (d/make-room {:id :op-ids-c :ctx (rctx/world) :store (memory/make)})]
+        team (roster/make-agent (roster/make-roster {:id :op-team})
+                                {:id :worker :program {:kind :scripted :delay-ms 100 :reply :done}})
+        op-id (random-uuid)]
+    (try
+      (let [answers (concurrently 6 (let [n (atom -1)]
+                                      #(let [room (nth rooms (mod (swap! n inc) 3))]
+                                         [(:id room)
+                                          (spindel/with-world (:ctx room)
+                                            (program/hire! room team :worker {:task "work" :op-id op-id}))])))]
+        (is (every? vector? answers) (pr-str answers))
+        (doseq [room rooms]
+          (testing (str (:id room))
+            (let [mine (keep (fn [[rid a]] (when (= rid (:id room)) a)) answers)
+                  runs (run/runs room {:limit 100})]
+              (is (= 1 (count (remove map? mine))) "one caller per room hired")
+              (is (= 1 (count runs)) "one Run per room, also where two rooms share a store")
+              (is (= (:run/id (first runs)) (:run (operation/status room op-id))))
+              (is (every? #(= (:run/id (first runs)) (:run/id %)) mine)))))
+        (is (= 3 (count (distinct (map #(:run (operation/status % op-id)) rooms))))))
+      (finally (run! d/close-room! rooms)))))
+
+;; ---------------------------------------------------------------------------
+;; A store decides an admission once
+
+(defn- datahike-conn []
+  (let [cfg {:store {:backend :memory :id (random-uuid)} :keep-history? false :schema-flexibility :write}]
+    (dh/create-database cfg)
+    (dh/connect cfg)))
+
+(defn- admission [op-id]
+  {:operation/id op-id :operation/admission (random-uuid) :operation/kind :test/op
+   :operation/args-hash (operation/args-hash {:a 1}) :operation/status :admitted
+   ;; one instant for every caller: equal records but for their tokens
+   :operation/admitted-at #inst "2026-12-19T00:00:00.000-00:00"})
+
+(deftest each-store-decides-an-admission-once
+  ;; Directly on the stores, without the process's table of admissions.
+  (doseq [[label st] [["memory" (memory/make)] ["datahike" (datahike-store/make (datahike-conn))]]]
+    (testing label
+      (let [op-id (random-uuid)
+            records (repeatedly 8 #(admission op-id))
+            answers (let [gate (promise)
+                          calls (doall (map (fn [r] (future @gate (store/-admit-operation! st :room-a r))) records))]
+                      (deliver gate true)
+                      (mapv deref calls))
+            [winner] (keep :admitted answers)]
+        (is (= 1 (count (keep :admitted answers))) "one caller's write admitted the id")
+        (is (= 7 (count (keep :existing answers))))
+        (is (every? #(= (:operation/admission winner) (:operation/admission (or (:admitted %) (:existing %)))) answers)
+            "every caller is answered with the winner's record")
+        (is (= winner (store/-load-operation st :room-a op-id)))
+        (is (some? (:admitted (store/-admit-operation! st :room-b (admission op-id))))
+            "the same id in another room of the store is another operation")
+        (is (= :room-b (:operation/room (store/-load-operation st :room-b op-id))))))))
+
+(deftest an-unacknowledged-admission-is-decided-by-its-token
+  (let [conn (datahike-conn)
+        st (datahike-store/make conn)
+        transact dh/transact]
+    (testing "a write that committed but threw is the caller's"
+      (let [r (admission (random-uuid))]
+        (with-redefs [dh/transact (fn [& args] (apply transact args) (throw (ex-info "ack lost" {})))]
+          (is (= (:operation/admission r)
+                 (:operation/admission (:admitted (store/-admit-operation! st :room-a r))))))))
+    (testing "a write that threw while another's record, equal but for its token, stands is not"
+      (let [op-id (random-uuid)
+            first-r (admission op-id)
+            second-r (admission op-id)]
+        (is (:admitted (store/-admit-operation! st :room-a first-r)))
+        (is (= (dissoc first-r :operation/admission) (dissoc second-r :operation/admission)))
+        (with-redefs [dh/transact (fn [& _] (throw (ex-info "ack lost" {})))]
+          (is (= (:operation/admission first-r)
+                 (:operation/admission (:existing (store/-admit-operation! st :room-a second-r))))))))))
+
+(defn- run-crash-probe
+  "Admit an operation in a fresh JVM on the Datahike file store `cfg` and
+   halt it the moment the admission is acknowledged; what it printed."
+  [cfg op-id]
+  (let [java (str (System/getProperty "java.home") "/bin/java")
+        code (str "(require '[datahike.api :as d] '[dvergr.room.store.operations :as o])"
+                  "(let [conn (o/ensure-schema! (d/connect " (pr-str cfg) "))"
+                  "      a (o/admit! conn {:operation/id " (pr-str op-id) " :operation/room :room-a"
+                  "                        :operation/admission (random-uuid) :operation/kind :test/op"
+                  "                        :operation/args-hash (random-uuid) :operation/status :admitted"
+                  "                        :operation/admitted-at (java.util.Date.)})]"
+                  "  (println \"PROBE-RESULT\" (pr-str {:admitted (some-> (:admitted a) :operation/admission)}))"
+                  "  (flush)"
+                  ;; no close, no shutdown hooks: the process dies here
+                  "  (.halt (Runtime/getRuntime) 0))")
+        p (.start (doto (ProcessBuilder. ^java.util.List
+                         [java "-Xmx512m" (str "-Djava.io.tmpdir=" (System/getProperty "java.io.tmpdir"))
+                          "-cp" (System/getProperty "java.class.path") "clojure.main" "-e" code])
+                    (.redirectErrorStream true)))
+        out (future (slurp (.getInputStream p)))]
+    (if (.waitFor p 180000 java.util.concurrent.TimeUnit/MILLISECONDS)
+      (or (some->> (str/split-lines (deref out 10000 ""))
+                   (some #(when (str/starts-with? % "PROBE-RESULT ") (subs % 13)))
+                   edn/read-string)
+          {::no-result (deref out 10000 "")})
+      (do (.destroyForcibly p) ::timeout))))
+
+(deftest an-acknowledged-admission-survives-a-crash
+  ;; The admission boundary in a process of its own: the process halts as
+  ;; soon as its admission is acknowledged; a new process finds the record
+  ;; and answers a repeat with it.
+  (let [dir (str (System/getProperty "java.io.tmpdir") "/dvergr-op-crash-" (random-uuid))
+        cfg {:store {:backend :file :path dir :id (random-uuid)} :keep-history? false
+             :schema-flexibility :write}
+        op-id (random-uuid)]
+    (dh/create-database cfg)
+    (let [{:keys [admitted] :as result} (run-crash-probe cfg op-id)]
+      (is (uuid? admitted) (pr-str result))
+      (let [conn (dh/connect cfg)
+            st (datahike-store/make conn)]
+        (try
+          (is (= admitted (:operation/admission (store/-load-operation st :room-a op-id))))
+          (is (= admitted (:operation/admission (:existing (store/-admit-operation! st :room-a (admission op-id))))))
+          (finally (dh/release conn)))))))
+
+;; ---------------------------------------------------------------------------
+;; A repeat follows the resume chain; op_status reads as the job is read
+
+(deftest a-repeat-answers-with-the-run-its-resume-chain-ends-in
+  (let [room (d/make-room {:id :op-ids-resumed :ctx (rctx/world) :store (memory/make)})
+        [r s] [(random-uuid) (random-uuid)]
+        at (java.util.Date.)
+        base {:run/kind :experiment :run/room (:id room) :run/actor :dvergr :run/trigger (random-uuid)
+              :run/created-at at :run/started-at at :run/updated-at at :run/ended-at at}
+        op-id (random-uuid)
+        opts {:kind :experiment :op-id op-id :op-args {:work "resumed"}}]
+    (try
+      ;; what a job orphaned by a restart and resumed by a successor leaves
+      (store/-store-run! (:store room) (:id room) (assoc base :run/id r :run/status :failed :run/reason :orphaned))
+      (store/-store-run! (:store room) (:id room) (assoc base :run/id s :run/status :completed
+                                                         :run/resumes r :run/caused-by #{r}))
+      (swap! (:state (:store room)) assoc-in [:runs (:id room) r :run/resumed-by] s)
+      (store/-admit-operation! (:store room) (:id room)
+                               (assoc (admission op-id) :operation/kind :job/experiment :operation/run r
+                                      :operation/args-hash (operation/args-hash (jobs/operation-args room opts nil))))
+      (let [status (operation/status room op-id)
+            again (jobs/start! room opts (fn [_] (throw (ex-info "a repeat must not start" {}))))]
+        (is (= [:completed s] [(:status status) (:resumed-as status)]))
+        (is (= s (:id again)) "the repeat answers with the successor")
+        (is (= [:completed :completed true] [(:status again) (:op-status again) (:repeated? again)])))
+      (testing "the job's descriptor is part of its identity: another owner is another call"
+        (let [e (try (jobs/start! room (assoc opts :actor :someone-else) (fn [_] nil)) nil
+                     (catch clojure.lang.ExceptionInfo e e))]
+          (is (= ::operation/op-conflict (:type (ex-data e))) (pr-str e))))
+      (finally (d/close-room! room)))))
+
+(deftest op-status-shows-an-operation-only-to-who-may-read-its-job
+  (let [room (d/make-room {:id :op-ids-authz :ctx (rctx/world) :store (memory/make)})
+        alice {:principal/id "party/alice" :principal/kind :human :principal/scopes #{:dvergr/admin}}
+        dmn (fn [authorize] {:execution-ctx (:ctx room) :config {:auth {:authorize authorize}}})
+        job (random-uuid)
+        op-id (random-uuid)
+        at (java.util.Date.)]
+    (try
+      (store/-store-run! (:store room) (:id room)
+                         {:run/id job :run/kind :experiment :run/room (:id room) :run/actor :party/bob
+                          :run/trigger (random-uuid) :run/status :running :run/created-at at
+                          :run/started-at at :run/updated-at at})
+      (store/-admit-operation! (:store room) (:id room)
+                               (assoc (admission op-id) :operation/kind :catalog/benchmark :operation/run job))
+      (let [args {:room "op-ids-authz" :op-id (str op-id)}
+            rooms-only (fn [_ {:keys [resource]}] (= :room (first resource)))]
+        (is (= (str job) (:job (ops/invoke (dmn (constantly true)) alice :op/status args))))
+        (let [e (try (ops/invoke (dmn rooms-only) alice :op/status args) nil
+                     (catch clojure.lang.ExceptionInfo e e))]
+          (is (= 404 (ops/error-status e)) "may read the room, not the job: no such operation")
+          (is (= (str "No operation " op-id " in this room") (ex-message e)))))
+      (finally (d/close-room! room)))))

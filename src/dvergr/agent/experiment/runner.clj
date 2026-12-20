@@ -701,13 +701,32 @@
     (try (run-on* daemon opts)
          (finally (cc/restore-settings! cc-before)))))
 
+(defn- capability-refs
+  "The capabilities of a `run!` by their exact portable references (and the
+   evaluator's trust tier): what names their code, not the host objects."
+  [{:keys [evaluator protocol] :as capabilities}]
+  (cond-> {:world-setups (into (sorted-map) (map (fn [[ref _]] [(pr-str ref) ref]))
+                               (world-setups! capabilities))}
+    evaluator (assoc :evaluator (evaluation/evaluator-ref evaluator)
+                     :evaluator-tier (evaluation/evaluator-tier evaluator))
+    protocol (assoc :protocol (evaluation/protocol-ref protocol))))
+
 (defn operation-args
-  "What identifies a `run!` call as an operation: its experiment (what the
-   ExperimentDef is made of) and how it is run; capabilities, callbacks and
-   the host's settings are not part of it."
-  [opts]
-  (select-keys opts [:benchmark :experiment-id :environments :team :dataset :metadata :models
-                     :repetitions :parallelism :fault-retries :allowance]))
+  "What identifies a `run!` call as an operation: the experiment (what its
+   ExperimentDef is made of), its capabilities by reference
+   (`capability-refs`), and every setting that changes how it runs or what
+   the ExperimentDef's host metadata records: parallelism, retries, the
+   allowance, the preflight's budget, the Claude Code CLI, its environment
+   (hashed: the values never enter a record) and context note, the usage
+   waits. Display-only options (`:title`) and callbacks (`:on-room`) are
+   not part of it; a preflight's stratum function counts by presence."
+  [{:keys [capabilities preflight claude-env] :as opts}]
+  (cond-> (select-keys opts [:benchmark :experiment-id :environments :team :dataset :metadata :models
+                             :repetitions :parallelism :fault-retries :allowance :claude-cli
+                             :host-context-note :usage-pause-threshold :usage-retries])
+    capabilities (assoc :capabilities (capability-refs capabilities))
+    preflight (assoc :preflight {:budget (:budget preflight) :stratum-fn? (some? (:stratum-fn preflight))})
+    claude-env (assoc :claude-env (hasch/uuid (into (sorted-map) claude-env)))))
 
 (defn- operation-result
   "What the record of a `run!` operation keeps of its result."

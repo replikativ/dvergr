@@ -4,17 +4,20 @@
    chooses, so that repeating it is safe.
 
    The record of operation `id` lives in the control store of the room it
-   was admitted in (`dvergr.room.evidence/control-room`), keyed by the id:
-   `{kind, args hash, status, the Run it starts}`. Admission is one write,
-   \"absent → admitted\" (`dvergr.room.store/-admit-operation!`):
+   was admitted in (`dvergr.room.evidence/control-room`), keyed by that room
+   and the id (an id names one operation of its room): `{kind, args hash,
+   status, the Run it starts}`. Admission is one write, \"absent →
+   admitted\" (`dvergr.room.store/-admit-operation!`), carrying a token the
+   writer drew, so that a write whose acknowledgement was lost is still
+   decided:
 
    - the caller whose write admitted the id runs the operation;
    - a duplicate (same id, same kind and args) while the first runs joins
      it: it waits for the first caller's start and answers as a repeat does;
    - a duplicate after that is answered from the record: it never starts
      anything;
-   - the same id with another kind or other args (or in another room of the
-     same store) is refused (`::op-conflict`).
+   - the same id with another kind or other args is refused
+     (`::op-conflict`); the same id in another room is another operation.
 
    An operation that starts a Run records the Run's id at admission (drawn
    before anything starts) and takes its outcome from that Run: the Run's
@@ -30,7 +33,8 @@
 
    Operations of one room are admitted by the process that writes its store
    (one writer per room store); within the process, concurrent duplicates
-   are ordered by a table of the operations it is admitting. Local callers
+   are ordered by a table of the operations it is admitting, keyed as the
+   store keys them (control store, room, id). Local callers
    may omit the id: the operation then runs without a record, as an
    operation no one else can name."
   (:require [dvergr.agent.run :as run]
@@ -57,13 +61,19 @@
     :else (throw (ex-info (str "An operation id is a UUID, not " (pr-str x))
                           {:type ::invalid-op-id :op-id x}))))
 
-;; The operations this process is admitting or running, by id: the first
-;; caller's entry, which concurrent duplicates join.
+;; The operations this process is admitting or running, by `table-key`:
+;; the first caller's entry, which concurrent duplicates join.
 (defonce ^:private admitting (atom {}))
 
-;; The ids of the operations whose start this process runs, from their
+;; The keys of the operations whose start this process runs, from their
 ;; admission until their start returned.
 (defonce ^:private running (atom #{}))
+
+(defn- table-key
+  "An operation's key in this process: its control store, room and id, as
+   the store keys its record."
+  [st room-id id]
+  [st room-id id])
 
 (defn- operation-store [control]
   (let [st (evidence/store control)]
@@ -117,7 +127,8 @@
             (:run/error r) (assoc :error (:run/error r)))
           (assoc base :status :running))
 
-        (contains? @running id) (assoc base :status :running)
+        (contains? @running (table-key (operation-store control) (:operation/room record) id))
+        (assoc base :status :running)
 
         :else
         (assoc base :status :failed :reason run/orphaned-reason
@@ -213,9 +224,10 @@
           st (operation-store control)
           room-id (store/conversation-id control)
           hash (args-hash args)
+          k (table-key st room-id id)
           mine {:room room-id :kind kind :hash hash :done (promise)}
-          [before _] (swap-vals! admitting (fn [m] (if (contains? m id) m (assoc m id mine))))
-          first-caller (get before id)]
+          [before _] (swap-vals! admitting (fn [m] (if (contains? m k) m (assoc m k mine))))
+          first-caller (get before k)]
       (if first-caller
         ;; a concurrent duplicate in this process: join the first caller
         (do (when-not (and (= room-id (:room first-caller)) (= kind (:kind first-caller))
@@ -235,6 +247,7 @@
                             (repeat-answer control id observe))))))
         (try
           (let [record (cond-> {:operation/id id :operation/room room-id :operation/kind kind
+                                :operation/admission (random-uuid)
                                 :operation/args-hash hash :operation/status :admitted
                                 :operation/admitted-at (java.util.Date.)}
                          run? (assoc :operation/run (or run (random-uuid)))
@@ -245,7 +258,7 @@
                   (let [answer (repeat-answer control id observe)]
                     (deliver (:done mine) {:value answer})
                     answer))
-              (let [value (try (swap! running conj id)
+              (let [value (try (swap! running conj k)
                                (let [value (start! admitted)]
                                  (when settle
                                    (store/-settle-operation! st room-id id {:operation/status :completed
@@ -255,11 +268,11 @@
                                  (start-failed! control admitted t)
                                  (deliver (:done mine) {:error t})
                                  (throw t))
-                               (finally (swap! running disj id)))]
+                               (finally (swap! running disj k)))]
                 (deliver (:done mine) {:value value})
                 value)))
           (catch Throwable t
             (deliver (:done mine) {:error t})
             (throw t))
           (finally
-            (swap! admitting (fn [m] (if (identical? mine (get m id)) (dissoc m id) m)))))))))
+            (swap! admitting (fn [m] (if (identical? mine (get m k)) (dissoc m k) m)))))))))

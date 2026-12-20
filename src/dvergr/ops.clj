@@ -872,10 +872,13 @@
        (fn [record]
          (binding [*operation* (assoc record :fixture-slug fixture-slug)]
            (assoc (impl daemon args) :op-id (str (:operation/id record)))))
-       :observe (fn [{:keys [id run] :as v}]
-                  (assoc (or (some->> (jobs/status run) (job-data daemon))
-                             {:id (str run) :status (name (:status v))})
-                         :op (subs (str op) 1) :op-id (str id) :repeated true)))
+       ;; the job at the end of its resume chain, as op_status reads it
+       :observe (fn [{:keys [id run resumed-as status]}]
+                  (let [job-id (or resumed-as run)]
+                    (assoc (or (some->> (jobs/status job-id) (job-data daemon))
+                               {:id (str job-id) :status (name status)})
+                           :op (subs (str op) 1) :op-id (str id) :op-status (name status)
+                           :repeated true))))
       (catch clojure.lang.ExceptionInfo e
         (if-let [status (operation-error-status (:type (ex-data e)))]
           (throw (ex-info (ex-message e) (assoc (ex-data e) ::status status) e))
@@ -1299,7 +1302,14 @@
                 (throw (ex-info (str "No job " job) {:type ::no-job}))))}
 
    :op/status
-   {:doc (str "An operation you started with an `op-id` (catalog_benchmark, catalog_start): its "
+   {:authz {:filter (fn [visible? {:keys [job] :as result}]
+                      ;; the operation's job is read as the job is: a principal
+                      ;; that may not read it learns nothing of the operation
+                      (if (or (nil? job) (visible? [:job job]))
+                        result
+                        (op-error! (str "No operation " (:id result) " in this room") ::no-operation 404
+                                   {:op-id (:id result)})))}
+    :doc (str "An operation you started with an `op-id` (catalog_benchmark, catalog_start): its "
               "status (running, completed, failed or cancelled; failed with reason orphaned when "
               "the process stopped before it ended) and the job it started. Ask after a call whose "
               "answer you did not get, before calling again. `room` is the room the call named; "

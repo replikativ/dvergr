@@ -356,29 +356,51 @@
      room (:parent opts) id
      (fn [_] (apply start-unowned! room (assoc opts :id id) work options)))))
 
+(defn operation-args
+  "What identifies a `start!` under an operation id: the job's descriptor
+   (its room, kind, owner, parent, native observation, whether it names the
+   world its task runs in, and which host callbacks it has) and `:op-args`,
+   the caller's description of the work, which a function cannot carry. The
+   caller's data adds to the descriptor and never replaces it."
+  [room opts options]
+  {:job {:room (:id room)
+         :kind (:kind opts)
+         :actor (or (:actor opts) :dvergr)
+         :parent (:parent opts)
+         :observation (:observation opts)
+         :world? (contains? opts :ctx)
+         :options (into (sorted-set) (keys (apply hash-map options)))}
+   :work (:op-args opts)})
+
 (defn start!
   "Start a durable Job under its original parent's admission lease. The lease
    precedes work construction and survives exceptions after Run admission.
    Host only.
 
    With `:op-id` (an operation id, `dvergr.room.operation`) the job is
-   started once per id in `room`'s control room: a repeat with the same
-   `:kind` and `:op-args` (default `{:kind :parent :actor}`) returns the
-   job the first call started (`:op-id`, and `:repeated? true`), never a
-   second one; other arguments under the id are refused
-   (`:dvergr.room.operation/op-conflict`)."
+   started once per id in `room`'s control room. `:op-args` (required with
+   it) describes the work as data; with the job's descriptor it is the
+   operation's arguments (`operation-args`). A repeat with the same
+   arguments returns the job the first call started (with `:op-id` and
+   `:repeated? true`; a resumed job's last Run), never a second one; other
+   arguments under the id are refused (`:dvergr.room.operation/op-conflict`)."
   [room opts work & options]
   (host/refuse-in-body! "jobs/start!" {:room-id (:id room)})
   (if-let [op-id (:op-id opts)]
-    (operation/admit!
-     room {:id op-id :kind (keyword "job" (name (:kind opts)))
-           :args (if (contains? opts :op-args) (:op-args opts) (select-keys opts [:kind :parent :actor]))
-           :run? true}
-     (fn [{:operation/keys [id run]}]
-       (assoc (start-admitted! room (assoc (dissoc opts :op-id :op-args) :id run) work options)
-              :op-id id))
-     :observe (fn [{:keys [id run]}]
-                (assoc (job room (run/run room run)) :op-id id :repeated? true)))
+    (do
+      (when-not (contains? opts :op-args)
+        (throw (ex-info "A job started under an operation id describes its work as :op-args"
+                        {:type ::op-args-required :op-id op-id})))
+      (operation/admit!
+       room {:id op-id :kind (keyword "job" (name (:kind opts)))
+             :args (operation-args room opts options)
+             :run? true}
+       (fn [{:operation/keys [id run]}]
+         (assoc (start-admitted! room (assoc (dissoc opts :op-id :op-args) :id run) work options)
+                :op-id id))
+       :observe (fn [{:keys [id run resumed-as status]}]
+                  (assoc (job room (run/run room (or resumed-as run)))
+                         :op-id id :op-status status :repeated? true))))
     (start-admitted! room opts work options)))
 
 (defn- settlement-observation [room r]

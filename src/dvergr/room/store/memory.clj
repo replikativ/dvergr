@@ -457,29 +457,33 @@
 
 (extend-type MemoryStore
   store/POperationStore
-  (-admit-operation! [{:keys [state]} _ record]
-    (let [id (:operation/id record)
-          [before after] (swap-vals! state (fn [s] (if (get-in s [:operations id])
-                                                     s
-                                                     (assoc-in s [:operations id] record))))]
-      (if (get-in before [:operations id])
-        {:existing (get-in after [:operations id])}
-        {:admitted (get-in after [:operations id])})))
-  (-load-operation [{:keys [state]} _ op-id]
-    (get-in @state [:operations op-id]))
-  (-settle-operation! [{:keys [state]} _ op-id {:operation/keys [status result error]}]
+  (-admit-operation! [{:keys [state]} room-id record]
+    (when-not (uuid? (:operation/admission record))
+      (throw (ex-info "An operation admission carries its unique token"
+                      {:type :room-store/invalid-operation-admission})))
+    (let [k [room-id (:operation/id record)]
+          record (assoc record :operation/room room-id)
+          after (swap! state (fn [s] (if (get-in s [:operations k]) s (assoc-in s [:operations k] record))))
+          stored (get-in after [:operations k])]
+      (if (= (:operation/admission record) (:operation/admission stored))
+        {:admitted stored}
+        {:existing stored})))
+  (-load-operation [{:keys [state]} room-id op-id]
+    (get-in @state [:operations [room-id op-id]]))
+  (-settle-operation! [{:keys [state]} room-id op-id {:operation/keys [status result error]}]
     (when-not (contains? (disj store/operation-statuses :admitted) status)
       (throw (ex-info "An operation settles :completed, :failed or :cancelled"
                       {:type :room-store/invalid-operation-status :status status})))
-    (-> (swap! state (fn [s]
-                       (if (= :admitted (get-in s [:operations op-id :operation/status]))
-                         (update-in s [:operations op-id]
-                                    #(cond-> (assoc % :operation/status status
-                                                    :operation/settled-at (java.util.Date.))
-                                       (some? result) (assoc :operation/result result)
-                                       error (assoc :operation/error error)))
-                         s)))
-        (get-in [:operations op-id]))))
+    (let [k [room-id op-id]]
+      (-> (swap! state (fn [s]
+                         (if (= :admitted (get-in s [:operations k :operation/status]))
+                           (update-in s [:operations k]
+                                      #(cond-> (assoc % :operation/status status
+                                                      :operation/settled-at (java.util.Date.))
+                                         (some? result) (assoc :operation/result result)
+                                         error (assoc :operation/error error)))
+                           s)))
+          (get-in [:operations k])))))
 
 (defn make
   "Create a fresh in-memory store."

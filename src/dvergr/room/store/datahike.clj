@@ -2244,9 +2244,10 @@
 
 (extend-type DatahikeStore
   store/POperationStore
-  (-admit-operation! [{:keys [conn]} _ record] (operations/admit! conn record))
-  (-load-operation [{:keys [conn]} _ op-id] (operations/load-record @conn op-id))
-  (-settle-operation! [{:keys [conn]} _ op-id outcome] (operations/settle! conn op-id outcome)))
+  (-admit-operation! [{:keys [conn]} room-id record]
+    (operations/admit! conn (assoc record :operation/room room-id)))
+  (-load-operation [{:keys [conn]} room-id op-id] (operations/load-record @conn room-id op-id))
+  (-settle-operation! [{:keys [conn]} room-id op-id outcome] (operations/settle! conn room-id op-id outcome)))
 
 (extend-protocol store/PFactFeed
   DatahikeStore

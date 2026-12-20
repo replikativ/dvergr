@@ -152,20 +152,29 @@ with it; `:run/room` is the room it was hired and admitted in.
 ## Operation ids
 
 An operation that starts work may be named by an id its caller chooses, so
-that repeating it is safe (`dvergr.room.operation`): `jobs/start!` and
-`program/hire!`/`hire-in!` take `:op-id`, `runner/run!` takes `:op-id`, and
+that repeating it is safe (`dvergr.room.operation`): `jobs/start!` (with
+`:op-args`, the work described as data), `program/hire!`/`hire-in!` and
+`runner/run!` take `:op-id`, and
 the `catalog_benchmark` and `catalog_start` ops take `op-id`
 ([mcp.md](mcp.md)). Without one, nothing changes: the operation runs as one
 no one else can name, and nothing is recorded for it.
 
 - **Record.** The control room of the room the operation names keeps
-  `op-id → {kind, args hash, status, the Run it starts}`, admitted by one
-  write that succeeds only while the id is absent. The caller whose write
-  admitted the id runs the operation. An id names one operation of its room.
+  `(room, op-id) → {kind, args hash, status, the Run it starts}`, admitted
+  by one write that succeeds only while the id is absent in that room. The
+  write carries a token its caller drew: the caller whose token the record
+  holds runs the operation, also when its write was not acknowledged. An id
+  names one operation of its room; in another room it is another one.
+- **Arguments.** What identifies the call: a job's descriptor (room, kind,
+  owner, parent, observation, callbacks) and its `:op-args`; a hire's agent,
+  AgentDef, task and options; an experiment run's ExperimentDef inputs, its
+  capabilities by reference and the settings that change how it runs (the
+  Claude Code CLI, its environment, by hash, and context note, the
+  preflight's budget, retries); an op's arguments and principal.
 - **Repeat.** The same id with the same kind and arguments joins: while the
   first call is starting it, the repeat waits for it; then, and after the
   operation ended, it is answered from the record and never starts anything
-  (a job: the same job; a hire: the record, whose `:run/id` is the Run; an
+  (a job: the same job, or the Run its resume chain ends in; a hire: the record, whose `:run/id` is the Run; an
   experiment run: the first call's result while it runs, then what the
   record kept). The same id with other arguments is refused
   (`:dvergr.room.operation/op-conflict`).
