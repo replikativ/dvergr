@@ -49,6 +49,7 @@
             [dvergr.agent.sci-program :as sci-program]
             [dvergr.agent.workspace :as ws]
             [dvergr.catalog.workspace :as files]
+            [dvergr.chat.agent :as chat-agent]
             [dvergr.chat.schema :as chat-schema]
             [dvergr.discourse :as d]
             [dvergr.model.chat :as model-chat]
@@ -357,25 +358,105 @@
              (is (= 2 (count @*calls*)))
              (is (= :budget (:stopped-by metrics)))
              (is (= {:budget-dollars 0.0045} (:limits metrics)))))))))
-  ;; A cell whose environment names its microdollars is not on a host grant:
-  ;; its calls reserve nothing and are charged when they return, capped at
-  ;; what the wallet holds (review 2, finding 6, open: such a cell is not
-  ;; money-governed). Kept as it was, on the fixture's double.
-  (testing "a wallet smaller than the program's budget is the budget"
-    (with-ledger-room :law-fpc-l4-wallet
-      (fn [room]
-        (reset! *calls* [])
+  ;; Review 3, finding 1: microdollars a cell's environment names are its
+  ;; grant as any other, a hard ceiling its calls reserve from. Before, such
+  ;; a cell was not money-governed (review 2, finding 6, open then): its
+  ;; calls reserved nothing and were charged when they returned, so a wallet
+  ;; of 300 microdollars paid two calls of 200. The assertions that pinned
+  ;; that are changed: on the real path a call the wallet does not cover is
+  ;; refused before it is sent.
+  (testing "microdollars the environment names are a hard ceiling too"
+    (reserving
+     (fn []
+       (with-ledger-room :law-fpc-l4-wallet
+         (fn [room]
+           (reset! *calls* [])
+           (ts/mint! room {:id (random-uuid) :resources {resource/microdollars 100000M}})
+           (let [;; the default budget is $0.50; the environment gives the
+                 ;; Run 4500 microdollars: two calls, as the grant above
+                 code (sci (call-source granted-model 5) {:models #{granted-model}})
+                 result (evaluate! room (team code)
+                                   (env :law-fpc/l4-wallet {:world {:resources {resource/microdollars 4500M}}}))
+                 metrics (get-in result [:attempt-receipt :attempt/metrics])]
+             (is (= 2 (count @*calls*)) "the third call's bound is not covered: it is refused before it is sent")
+             (is (= :budget (:stopped-by metrics)))
+             (is (true? (experiment/verdict? (:attempt result))))
+             (is (= 1 (get-in metrics [:spend :ledger :refused])))
+             (is (= (* 2 call-microdollars) (get-in metrics [:spend :microdollars])))
+             (is (not (contains? (:spend metrics) :unpaid-microdollars)))
+             (testing "the wallet paid two calls and returned the rest"
+               (is (= (- 100000M (* 2 call-microdollars)) (usd room)))))
+           (testing "a wallet below one call's bound makes no call"
+             (reset! *calls* [])
+             (let [code (sci (call-source granted-model 5) {:models #{granted-model}})
+                   before (usd room)
+                   result (evaluate! room (team code)
+                                     (env :law-fpc/l4-small {:world {:resources {resource/microdollars 300M}}}))
+                   metrics (get-in result [:attempt-receipt :attempt/metrics])]
+               (is (empty? @*calls*) "nothing was sent")
+               (is (= :budget (:stopped-by metrics)))
+               (is (true? (experiment/verdict? (:attempt result))))
+               (is (= before (usd room)) "and nothing was paid")))))))))
+
+;; Review 3, finding 12: a model call a tool makes for an LLM candidate
+;; (`llm_call`) reserves from the Run's wallet as the candidate's own calls
+;; do. One the wallet does not cover is refused before it starts, and that is
+;; the Run's budget stop: the turn ends on it, a verdict that says which
+;; limit stopped it. It was: the tool handed the model an error and the Run
+;; went on.
+(deftest r3-a-tool-s-model-call-the-grant-does-not-cover-stops-the-run-on-its-budget
+  (with-ledger-room :law-fpc-llm-call-tool
+    (fn [room]
+      (let [asked (atom [])
+            ;; a model that calls tools, at the granted model's prices
+            tool-model "law-fpc-tool-user"
+            _ (registry/register-model! {:id tool-model :provider provider-key :capabilities #{:tools}
+                                         :pricing {:input 1.0 :output 2.0}})
+            ;; the candidate asks for the tool once, and would answer after
+            ;; its result; `llm_call` asks with an output limit of 500
+            provider (ts/reserving-provider
+                      (fn [messages opts]
+                        (swap! asked conj (if (= 500 (:max-tokens opts)) :tool :candidate))
+                        (cond
+                          (= 500 (:max-tokens opts)) {:content "a summary" :usage usage :model (:model opts)}
+                          (some #(= :tool-result (or (:role %) (:message/role %))) messages)
+                          {:content "done" :usage usage :model (:model opts) :stop-reason :end-turn}
+                          :else {:content "" :usage usage :model (:model opts) :stop-reason :tool-use
+                                 :tool-calls [{:id "c1" :name "llm_call"
+                                               :input {:prompt "Summarize." :content "text" :model granted-model}}]}))
+                      ;; the candidate's call reserves 4197 microdollars,
+                      ;; the tool's 14097 (5000 output tokens at $2 per million)
+                      (fn [_messages opts] {:body-bytes 1 :max-output (if (= 500 (:max-tokens opts)) 5000 50)}))
+            llm (roster/make-agent (roster/make-roster {:id :law-fpc-tool})
+                                   {:id :candidate :tools #{:llm-call} :sandbox #{}
+                                    :model-policy {:provider provider-key :model tool-model}
+                                    :program {:kind :llm :max-model-steps 4}})
+            run (fn [id microdollars]
+                  (reset! asked [])
+                  (with-redefs [providers/ensure-initialized! (constantly nil)
+                                providers/get-provider! (constantly provider)
+                                chat-agent/messages->api-format (fn [messages _ _] messages)
+                                model-chat/chat ts/real-chat]
+                    (let [result (evaluate! room llm (env id {:world {:resources {resource/microdollars microdollars}}}))]
+                      (get-in result [:attempt-receipt :attempt/metrics]))))]
         (ts/mint! room {:id (random-uuid) :resources {resource/microdollars 100000M}})
-        (let [;; the default budget is $0.50; the Run is granted 300 microdollars
-              code (sci (call-source granted-model 5) {:models #{granted-model}})
-              result (evaluate! room (team code)
-                                (env :law-fpc/l4-wallet {:world {:resources {resource/microdollars 300M}}}))
-              metrics (get-in result [:attempt-receipt :attempt/metrics])]
-          (is (= 2 (count @*calls*)) "the second call spends the wallet; the third is refused")
-          (is (= :budget (:stopped-by metrics)))
-          (is (true? (experiment/verdict? (:attempt result))))
-          (testing "the wallet paid what it held, no more"
-            (is (= (- 100000M 300M) (usd room)))))))))
+        (testing "a grant that covers the tool's call: the Run goes on and answers"
+          (let [metrics (run :law-fpc/r3-tool-covered 30000M)]
+            (is (= [:candidate :tool :candidate] @asked))
+            (is (nil? (:stopped-by metrics)))
+            (is (nil? (:failure metrics)))
+            (is (= (* 3 call-microdollars) (get-in metrics [:spend :microdollars])))))
+        (testing "a grant that covers the candidate's calls and not the tool's: a budget stop"
+          ;; 10000 less the first call's 200 leaves 9800: enough for another
+          ;; call of the candidate (4197), not for the tool's (14097)
+          (let [metrics (run :law-fpc/r3-tool-short 10000M)]
+            (is (= [:candidate] @asked) "the tool's call was not sent, and the candidate was not asked again")
+            (is (= :budget (:stopped-by metrics)))
+            (is (= {:kind :model :cause "budget exhausted" :limit :budget-dollars}
+                   (select-keys (:failure metrics) [:kind :cause :limit])))
+            (is (= 1 (get-in metrics [:spend :ledger :refused])) "the refusal is on the Run's statement")
+            (is (= call-microdollars (get-in metrics [:spend :microdollars])) "it paid its one call")
+            (is (not (contains? (:spend metrics) :unpaid-microdollars)))))))))
 
 ;; ---------------------------------------------------------------------------
 ;; L5
@@ -414,6 +495,59 @@
               (is (= :completed (get-in result [:attempt-receipt :attempt/status])))
               (is (true? (:inputs-drifted? metrics)))
               (is (nil? (:inputs-id metrics))))))))))
+
+;; Review 3 (the owner's rule): this branch changes what a program candidate
+;; (`:sci`) is presented with, and nothing an LLM or a protocol candidate is.
+;; A cell of those stored before it keeps its inputs id, so a resume keeps
+;; the cell; a stored `:sci` cell gets another (the SCI interpreter's own
+;; version) and runs again once. What `run-inputs` gave before this branch is
+;; written out here: its interpreter version was 13, a model was its registry
+;; entry without its id, name and list price model, and a SCI program's
+;; inputs were its program data and that version.
+(deftest r3-only-program-candidates-get-other-inputs-than-before
+  (let [stored-model (fn [id]
+                       (let [entry (registry/get-model id)]
+                         (merge (dissoc entry :id :name :list-price-of) {:provider (:provider entry) :model id})))
+        agent (fn [spec] (roster/agent (roster/make-agent (roster/make-roster {:id :law-fpc-stored})
+                                                          (merge {:id :candidate :tools #{} :sandbox #{}} spec))
+                                       :candidate))
+        subscription "law-fpc-subscription"
+        _ (registry/register-model! {:id subscription :provider provider-key :pricing {:input 0.0 :output 0.0}
+                                     :list-price-of granted-model})
+        id program/inputs-id]
+    (is (= 13 program/interpreter-version) "the version stored LLM and protocol cells carry")
+    (doseq [model [granted-model subscription]]
+      (testing (str "an LLM cell of " model " keeps its inputs id")
+        (let [llm (agent {:model-policy {:provider provider-key :model model}
+                          :program {:kind :llm :auto-compact? false}})
+              now (with-redefs [providers/ensure-initialized! (constantly nil)] (program/run-inputs llm))
+              stored {:inputs/kind :llm :interpreter-version 13
+                      :prompt-id (:prompt-id now) :tools (:tools now)
+                      :model (stored-model model)}]
+          (is (= stored now))
+          (is (= (id stored) (id now)))))
+      (testing (str "a protocol cell of " model " keeps its inputs id")
+        (let [protocol (evaluation/make-protocol {:id :law-fpc/stored-protocol :version 1 :run (constantly {})})
+              candidate (agent {:model-policy {:provider provider-key :model model} :program {:kind :llm}})
+              now (program/run-inputs candidate protocol)
+              stored {:inputs/kind :protocol :interpreter-version 13
+                      :protocol (:ref protocol) :model (stored-model model)}]
+          (is (= stored now))
+          (is (= (id stored) (id now))))))
+    (testing "what a subscription model is charged as is recorded beside the inputs id, not in it"
+      (is (uuid? (program/run-charging-id (agent {:model-policy {:provider provider-key :model subscription}
+                                                  :program {:kind :llm :auto-compact? false}}))))
+      (is (nil? (program/run-charging-id (agent {:model-policy {:provider provider-key :model granted-model}
+                                                 :program {:kind :llm :auto-compact? false}})))))
+    (testing "a program candidate's cell does not: it runs again once"
+      (doseq [program [(sci "(defn main [_] :done)")
+                       (sci (call-source granted-model 1) {:models #{granted-model}})]]
+        (let [candidate (agent {:program program})
+              now (program/run-inputs candidate)
+              stored {:inputs/kind :sci :program (:agent/program candidate) :interpreter-version 13}]
+          (is (= stored (dissoc now :sci-interpreter-version :models)) "its program data and the version, as before")
+          (is (= program/sci-interpreter-version (:sci-interpreter-version now)))
+          (is (not= (id stored) (id now))))))))
 
 ;; ---------------------------------------------------------------------------
 ;; L6

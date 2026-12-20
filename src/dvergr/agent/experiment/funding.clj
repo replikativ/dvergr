@@ -177,35 +177,62 @@
 
 (defn cell-grant
   "What a cell of `agent` in EnvironmentDef `definition` is granted: nil for
-   a candidate that needs none (`needs-grant?`) or an environment whose
-   world names microdollars of its own (`:resources`), else `{:microdollars n
-   :basis b}`. `:explicit`: the least of the budget its program names
-   (`:budget-dollars`) and the environment's limit. `:derived` (neither
-   names one): its bound on model calls (`program/model-call-bound`,
-   `:calls`) times one worst-case call of its dearest model
-   (`worst-case-call` at its program's `:max-output-tokens`,
+   a candidate that needs none (`needs-grant?`) in an environment that names
+   no money, else `{:microdollars n :basis b}`. `:environment`: the
+   microdollars its environment's world names (`:resources`), which are the
+   cell's grant whatever its candidate (its Run is allocated them, a hard
+   ceiling as any grant: `evaluation/evaluate`). `:explicit`: the least of
+   the budget its program names (`:budget-dollars`) and the environment's
+   limit. `:derived` (neither names one): its bound on model calls
+   (`program/model-call-bound`, `:calls`) times one worst-case call of its
+   dearest model (`worst-case-call` at its program's `:max-output-tokens`,
    `:call-microdollars`), at least `floor-microdollars`."
   [agent definition]
-  (when (and (needs-grant? agent)
-             ;; an environment that names microdollars funds its cell itself
-             (not (contains? (get-in definition [:environment/world :resources]) resource/microdollars)))
-    (let [limits (:environment/limits definition)
-          explicit (seq (remove nil? [(get-in agent [:agent/program :budget-dollars])
-                                      (:budget-dollars limits)]))]
-      (if explicit
-        {:microdollars (microdollars (apply min explicit)) :basis :explicit}
-        (let [ms (run-models agent)
-              calls (or (program/model-call-bound agent (select-keys limits [:max-model-steps])) 1)
-              call (reduce max 0M (map #(worst-case-call % (get-in agent [:agent/program :max-output-tokens])) ms))]
-          {:microdollars (max floor-microdollars (* calls call))
-           :basis :derived :calls calls :call-microdollars call})))))
+  (let [own (get-in definition [:environment/world :resources resource/microdollars])]
+    (cond
+      ;; an environment that names microdollars funds its cell itself: that
+      ;; money is part of what the experiment may cost
+      (and (number? own) (pos? own)) {:microdollars (bigdec own) :basis :environment}
+      (some? own) nil
+      (needs-grant? agent)
+      (let [limits (:environment/limits definition)
+            explicit (seq (remove nil? [(get-in agent [:agent/program :budget-dollars])
+                                        (:budget-dollars limits)]))]
+        (if explicit
+          {:microdollars (microdollars (apply min explicit)) :basis :explicit}
+          (let [ms (run-models agent)
+                calls (or (program/model-call-bound agent (select-keys limits [:max-model-steps])) 1)
+                call (reduce max 0M (map #(worst-case-call % (get-in agent [:agent/program :max-output-tokens])) ms))]
+            {:microdollars (max floor-microdollars (* calls call))
+             :basis :derived :calls calls :call-microdollars call}))))))
+
+(defn environment-plan
+  "The part of `plan` an experiment has without a host's funding: the cells
+   whose environment names money (`cell-grant` `:environment`) for a
+   candidate that calls providers that cost (`needs-grant?`). nil when there
+   is none. Such cells are paid work too: `experiment/run` without
+   `:funding` and without a job that holds their money refuses them
+   (`require-source!`)."
+  [team experiment]
+  (let [cells (into {}
+                    (for [candidate (:experiment/candidates experiment)
+                          definition (get-in experiment [:experiment/dataset :dataset/environments])
+                          :let [agent (roster/agent team (:candidate/agent candidate))
+                                grant (when (and agent (needs-grant? agent)) (cell-grant agent definition))]
+                          :when (= :environment (:basis grant))]
+                      [[(:candidate/id candidate) (:environment/content-id definition)]
+                       {:grant (:microdollars grant) :basis :environment}]))]
+    (when (seq cells)
+      {:cells cells
+       :total (* (:experiment/repetitions experiment 1) (reduce + 0M (map :grant (vals cells))))})))
 
 (defn plan
   "The funding of ExperimentDef `experiment` over `team`, computed before
    anything starts:
      :cells  `{[candidate-id environment-content-id] {:grant microdollars
-             :overdraft microdollars? :basis b …}}` for the cells that need
-             a grant (`cell-grant`)
+             :overdraft microdollars? :basis b …}}` for the cells that are
+             granted money (`cell-grant`: a grant sized here, or the money
+             their environment names)
      :judge-per-cell  microdollars the judge of one cell may reserve from
              the experiment's wallet
      :lines  `{:grants n :overdraft n :judge n}`: the cells' grants and
@@ -261,8 +288,10 @@
         ;; anything starts, not as a fault of each cell
         _ (require-boundable!
            (into {} (for [candidate (:experiment/candidates experiment)
-                          :when (some #(= (:candidate/id candidate) (first %)) (keys cells))]
-                      [(:candidate/id candidate) (roster/agent team (:candidate/agent candidate))])))
+                          :let [agent (roster/agent team (:candidate/agent candidate))]
+                          :when (and agent (needs-grant? agent)
+                                     (some #(= (:candidate/id candidate) (first %)) (keys cells)))]
+                      [(:candidate/id candidate) agent])))
         sum (fn [k] (* repetitions (reduce + 0M (keep k (vals cells)))))
         lines {:grants (sum :grant) :overdraft (sum :overdraft)
                :judge (* cell-count judge-per-cell)}
@@ -300,11 +329,19 @@
 (defn cell-funding
   "What `evaluation/evaluate` takes for the cell `[candidate-id
    environment-content-id]` of `plan`: `{:grant {microUSD n} :overdraft n?}`,
-   or nil for a cell that is granted nothing."
+   or nil for a cell that is granted nothing. A cell whose environment names
+   its money (`:basis :environment`) takes no `:grant` beside it: its Run is
+   allocated the environment's. With a judge's line (`:judge-per-cell`)
+   every cell also takes `:judge-grant`, what its observation may spend."
   [plan cell]
-  (when-let [{:keys [grant overdraft]} (get-in plan [:cells cell])]
-    (cond-> {:grant {resource/microdollars grant}}
-      overdraft (assoc :overdraft overdraft))))
+  (let [{:keys [grant overdraft basis]} (get-in plan [:cells cell])
+        judge (:judge-per-cell plan)]
+    (not-empty
+     (cond-> {}
+       (and grant (not= :environment basis)) (assoc :grant {resource/microdollars grant})
+       overdraft (assoc :overdraft overdraft)
+       ;; the judge's line of one cell: its observation's own grant
+       (and judge (pos? judge)) (assoc :judge-grant judge)))))
 
 (defn total-of
   "What the cells `cells` (`[candidate-id environment-content-id]`, one per

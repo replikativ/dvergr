@@ -27,6 +27,7 @@
             [dvergr.orchestration.daemon :as daemon]
             [dvergr.rooms.forks :as forks]
             [dvergr.resource :as resource]
+            [dvergr.resource.statement :as statement]
             [dvergr.substrate.paths :as paths]
             [dvergr.system.db :as sdb]))
 
@@ -656,14 +657,17 @@
     (with-redefs [catalog/workflows (assoc-in catalog/workflows [:wiki/v4 :review] spec)
                   providers/ensure-initialized! (constantly nil)
                   chat-agent/messages->api-format (fn [messages _ _] messages)
+                  ;; review 3: the constructor is also told who pays the
+                  ;; reviewer's Run (the workflow's job): one more argument
                   review/model-reviewer
-                  (fn [daemon room world spec caller]
+                  (fn [daemon room world spec caller payer]
                     (swap! workers conj {:delegation (:principal/delegation caller)
+                                         :payer payer
                                          :active-body? (spindel/in-run?)
                                          :settlement-owned?
                                          (boolean (some #(= :settlement (:run/kind %))
                                                         (run/active-runs (:id room))))})
-                    (make-reviewer daemon room world spec caller))
+                    (make-reviewer daemon room world spec caller payer))
                   model-chat/chat
                   (fn [messages opts]
                     (if (str/includes? (str (:model opts)) "haiku")
@@ -707,7 +711,21 @@
                       @workers)
               "the reviewer runs as host work owned by a settlement Run with the caller's delegation")
           (is (every? #(= :discarded (:run/settlement-status %))
-                      (filter #(= :reviewer (:run/actor %)) (run/runs r)))))))))
+                      (filter #(= :reviewer (:run/actor %)) (run/runs r))))
+          ;; review 3, finding 4: the reviewer's Run is the job's child,
+          ;; granted from the job's wallet, and its call was paid there
+          (let [jobs (set (map #(java.util.UUID/fromString (:id %)) [good bad]))
+                [reviewer] (filter #(= :reviewer (:run/actor %)) (run/runs r))
+                job (:run/parent reviewer)
+                st (statement/subtree r job)
+                line (first (filter #(= (:run/id reviewer) (:run %)) (:children st)))]
+            (is (= (set (map :payer @workers)) jobs) "each review is paid by its workflow's job")
+            (is (contains? jobs job))
+            (is (= 500000M (:granted line)) "the reviewer's $0.50 from the job's wallet")
+            (is (= {:money-governed? true :list-price? true}
+                   (select-keys (resource/run-dispatch-policy r (:run/id reviewer)) [:money-governed? :list-price?]))
+                "a hard ceiling its calls reserve from")
+            (is (pos? (:charged line)))))))))
 
 (deftest a-room-bundle-carries-its-review-policy-into-settlement
   (let [room (:id (ops/invoke *daemon* dvergr.principal/local-principal :room/create {:slug "bundle-review"}))

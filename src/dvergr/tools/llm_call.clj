@@ -10,7 +10,11 @@
    Also exports `cheap-llm-call` for use from SCI (the 'llm namespace).
 
    Budget: tokens are accounted to the calling agent's chat-ctx when
-   :chat-ctx is present in the tool execution context."
+   :chat-ctx is present in the tool execution context. Under a Run's grant
+   the call reserves its bound from the Run's wallet as every model call
+   does; one the wallet does not cover is refused before it starts, and the
+   tool's result carries `:budget-refused? true`: the Run's budget is spent,
+   and the turn that called the tool ends on it."
   (:require [dvergr.model.chat :as model-chat]
             [dvergr.model.registry :as registry]
             [dvergr.chat.context :as chat-ctx]
@@ -113,5 +117,11 @@
                                 :max-tokens (min (or max_tokens 500) 2000)})]
                    (account-response! chat-ctx result)
                    (if (:error result)
-                     {:type :error :error (:error result)}
+                     ;; a call the Run's wallet did not cover was refused
+                     ;; before it started: the tool result says so
+                     ;; (`:budget-refused?`), and the turn that called the
+                     ;; tool ends on its budget (`dvergr.chat.agent`), as it
+                     ;; does when its own model call is refused
+                     (cond-> {:type :error :error (:error result)}
+                       (:budget-refused? result) (assoc :budget-refused? true))
                      {:type :success :content (:text result)})))})

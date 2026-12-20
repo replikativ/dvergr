@@ -586,6 +586,94 @@
               (is (= ::dispatch/insufficient-funds (:type (ex-data (refusal-of call))))
                   "an empty wallet refuses the next one before the CLI starts"))))))))
 
+;; Review 3, findings 7, 8 and 16: what a CLI result says about usage decides
+;; what its call costs. A result prices its call only when its usage counts
+;; both the tokens that went in and those that came out. Any other result
+;; (no usage, one count alone, nothing but fields this does not know) prices
+;; nothing: the call's reservation stands for its cost. A budget stop keeps
+;; what is known of it whatever the usage says: the whole reservation is
+;; consumed and what the CLI itself counted beyond it stays on the statement
+;; as unpaid.
+(deftest a-cli-result-without-complete-usage-prices-nothing
+  (let [agent (fn [] (chat/chat [{:role "user" :content "hello"}] agent-call))
+        line (fn [m] (json/write-value-as-string
+                      (merge {:type "result" :result "ok" :session_id "s" :modelUsage {"claude-haiku-5-5" {}}} m)))
+        stop (fn [m] (line (merge {:subtype "error_max_budget_usd" :is_error true :total_cost_usd 1.25} m)))
+        ;; no usage at all; one count alone; nothing this knows
+        incomplete [["absent" {}]
+                    ["output tokens alone" {:usage {:output_tokens 2000}}]
+                    ["input tokens alone" {:usage {:input_tokens 400000}}]
+                    ["unfamiliar fields alone" {:usage {:server_tool_use {:web_search_requests 3}}}]]]
+    (testing "the CLI's usage is read by the fields this knows"
+      (let [parse #'claude-code/parse-result-usage]
+        (is (nil? (parse {})))
+        (is (nil? (parse {:usage {:server_tool_use {:web_search_requests 3}}})) "nothing known: no usage")
+        (is (= {:output-tokens 2000} (parse {:usage {:output_tokens 2000}})) "one count alone stays one count")
+        (is (= {:input-tokens 10 :raw-input-tokens 10 :output-tokens 2}
+               (parse {:usage {:input_tokens 10 :output_tokens 2 :service_tier "standard"}})))))
+    (testing "a budget stop keeps the known excess, whatever usage it reports"
+      (doseq [[what usage] incomplete]
+        (testing what
+          (with-run {resource/microdollars 1000000M} list-price
+            (fn [room run-id]
+              (with-agent-cli (stop usage)
+                (fn [_]
+                  (let [uncertain (atom 0)
+                        e (refusal-of #(chat/tracked-chat [{:role "user" :content "hello"}] agent-call
+                                                          (fn [] (swap! uncertain inc))))
+                        s (statement/statement room run-id)
+                        [c] (:calls s)]
+                    (is (dispatch/insufficient-funds? e) "a budget stop of the Run")
+                    (is (true? (:budget-stopped? (ex-data e))))
+                    (is (= 1250000M (bigdec (:cost (ex-data e)))) "the CLI's own count")
+                    (is (= [:settle 1000000M] ((juxt :outcome :settled) c)) "charged: the whole reservation")
+                    (is (= 0M (:released c)) "released: nothing")
+                    (is (= 0M (get-in s [:totals :forfeited])) "forfeited: nothing, its cost is known")
+                    (is (= 250000M (get-in s [:totals :unpaid])) "unpaid: the known excess")
+                    (is (= 1000000M (get-in s [:totals :charged])))
+                    (is (= 0M (left room run-id)))
+                    (is (= 1 @uncertain) "the tokens behind it are not known, and the caller is told")))))))))
+    (testing "a result that is no budget stop prices nothing: its reservation stands for its cost"
+      (doseq [[what usage] incomplete]
+        (testing (str what ": a bounded text call forfeits its bound")
+          (with-run {resource/microdollars 1000000M} list-price
+            (fn [room run-id]
+              (with-cli (line usage)
+                (fn [_]
+                  (let [response (chat/chat [{:role "user" :content "hello"}] cli-call)
+                        s (statement/statement room run-id)
+                        [c] (:calls s)]
+                    (is (= {:input-tokens 0 :output-tokens 0} (:usage response)) "no usage is left to charge")
+                    (is (not (:usage-settled response)))
+                    (is (= :forfeit (:outcome c)))
+                    (is (pos? (:reserved c)))
+                    (is (= [0M 0M (:reserved c)] ((juxt :settled :released :forfeited) c)))
+                    (is (= 0M (get-in s [:totals :unpaid])))
+                    (is (= (- 1000000M (:reserved c)) (left room run-id)))))))))
+        (testing (str what ": an agent call forfeits the grant it reserved")
+          (with-run {resource/microdollars 1000000M} list-price
+            (fn [room run-id]
+              (with-agent-cli (line usage)
+                (fn [_]
+                  (let [response (agent)
+                        s (statement/statement room run-id)
+                        [c] (:calls s)]
+                    (is (= {:input-tokens 0 :output-tokens 0} (:usage response)))
+                    (is (= [:forfeit 0M 0M 1000000M] ((juxt :outcome :settled :released :forfeited) c)))
+                    (is (= 1000000M (get-in s [:totals :charged])))
+                    (is (= 0M (get-in s [:totals :unpaid])))
+                    (is (= 0M (left room run-id)))))))))))
+    (testing "complete usage prices the call: charged its cost, the rest released"
+      (with-run {resource/microdollars 1000000M} list-price
+        (fn [room run-id]
+          (with-agent-cli (line {:usage {:input_tokens 1000 :output_tokens 100}})
+            (fn [_]
+              (let [cost (bigdec (:microdollars (pricing/priced-usage "claude-haiku-5-5" {:input-tokens 1000 :output-tokens 100})))
+                    response (agent)
+                    [c] (:calls (statement/statement room run-id))]
+                (is (true? (:usage-settled response)))
+                (is (= [:settle cost (- 1000000M cost) 0M] ((juxt :outcome :settled :released :forfeited) c)))))))))))
+
 (deftest an-ungoverned-claude-code-text-call-is-unchanged
   (with-cli (result-line {:input_tokens 3 :output_tokens 2})
     (fn [cap]

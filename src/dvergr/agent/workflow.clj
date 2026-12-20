@@ -261,14 +261,38 @@
                    :review/host-checks (vec (concat [:fork/review-tier [:diff/only-paths paths]] kb)))
             downgrades)))
 
+(defn- reviewer-cap
+  "What the caller lets one review cost at most, in dollars: the least of
+   the workflow's `:budget-dollars` and the caller's own cap (each $0.50
+   when not named)."
+  [opts]
+  (min (double (or (:budget-dollars opts) 0.50))
+       (double (or (:principal/budget-dollars (:principal opts)) 0.50))))
+
+(defn reviewer-payer
+  "The Run whose wallet a model reviewer's grant is split from: the
+   workflow's job (`:parent-run`, whose wallet was funded with the reviews'
+   line, `start`), else the caller's own payer Run (`:principal/run`), else
+   nil (the Room's development account)."
+  [opts]
+  (or (:parent-run opts) (:principal/run (:principal opts))))
+
+(defn review-grant
+  "What the automatic review of one attempt is granted at most, in
+   microdollars, known before anything starts: the model reviewer's
+   `:budget-dollars` (default $0.50) under the caller's cap
+   (`reviewer-cap`). nil without a model reviewer (no `:review`, or a host
+   `:reviewer` function, which dvergr does not pay)."
+  [opts]
+  (when-let [reviewer (when-not (:reviewer opts) (:review/reviewer (:review opts)))]
+    (funding/microdollars (min (double (or (:budget-dollars reviewer) 0.50)) (reviewer-cap opts)))))
+
 (defn bounded-reviewer-spec
   [room opts policy]
   (if-let [reviewer (when-not (:reviewer opts) (:review/reviewer policy))]
-    (let [caller (:principal opts)
-          model (:model (admit-model! (assoc opts :room (:id room)) (:model reviewer)))
-          cap (min (double (or (:budget-dollars opts) 0.50))
-                   (double (or (:principal/budget-dollars caller) 0.50)))
-          remaining (if-let [payer (:principal/run caller)]
+    (let [model (:model (admit-model! (assoc opts :room (:id room)) (:model reviewer)))
+          cap (reviewer-cap opts)
+          remaining (if-let [payer (reviewer-payer opts)]
                       (/ (double (resource/wallet-microdollars room payer)) 1000000.0)
                       cap)
           budget (min (double (or (:budget-dollars reviewer) 0.50)) cap remaining)]
@@ -315,7 +339,10 @@
                     (forks/commit-workspace! w (str "Attempt " run-id)))
                   (let [reviewer (or (:reviewer opts)
                                      (when (:review/reviewer policy)
-                                       ((review-fn "model-reviewer") (:daemon opts) room world policy (:principal opts))))
+                                       ;; paid from the workflow's job, which holds the
+                                       ;; reviews' line of its funding
+                                       ((review-fn "model-reviewer") (:daemon opts) room world policy (:principal opts)
+                                                                     (reviewer-payer opts))))
                         decision ((review-fn "review!") room world policy :run-id run-id
                                                         :id ((review-fn "decision-id") run-id) :reviewer reviewer :invoke (:invoke auth))]
                     (when-let [hook (:on-settlement opts)]
@@ -370,7 +397,10 @@
    every attempt's Run is that Run's child (a job, `dvergr.jobs`), and that
    Run's wallet holds the attempts' grants (`dvergr.agent.experiment.funding`;
    whoever started it closes it, `funding/close!`); `:funding` is what they
-   may cost at most. Attempts that are granted money take it from the
+   may cost at most, the automatic reviews included (`review-grant`: a
+   model reviewer's grant for every attempt, `:review-dollars`; each
+   reviewer's Run is granted from the same wallet, a hard ceiling its calls
+   reserve from). Attempts that are granted money take it from the
    funding source the caller names (`:source`: `:development`, the Room's
    development account, or a pool of its ledger; without a `:parent-run`
    only the development account) up to `:amount-dollars`: without them
@@ -403,18 +433,38 @@
         grants (into {} (keep (fn [id] (when-let [g (funding/cell-grant (roster/agent team id) env)]
                                          [id (:microdollars g)])))
                      ids)
-        total (reduce + 0M (keep grants order))
-        ;; an attempt whose model no granted Run can call starts nothing
-        _ (funding/require-boundable! (into {} (for [id ids :when (grants id)] [id (roster/agent team id)])))
+        ;; the automatic review of each attempt is paid work too: a model
+        ;; reviewer's grant, one for every attempt, is part of what the
+        ;; workflow may cost and is held by the same wallet
+        reviewed (review-grant opts)
+        reviews (* (count order) (or reviewed 0M))
         parent (:parent-run opts)
-        ;; dvergr creates no money: the attempts' grants come from the
-        ;; source the caller names, up to its amount
+        ;; a caller that is a Run's (`:principal/run`) and starts no job
+        ;; (`:parent-run`; `:job?` says one will be started, when a host
+        ;; validates first) pays its reviews from that Run's wallet, a
+        ;; grant of its own: they are part of what the workflow may cost,
+        ;; and not of what it takes from the funding source
+        sourced (when (or parent (:job? opts) (nil? (reviewer-payer opts))) reviewed)
+        total (+ (reduce + 0M (keep grants order)) (* (count order) (or sourced 0M)))
+        ;; an attempt (or a reviewer) whose model no granted Run can call
+        ;; starts nothing
+        _ (funding/require-boundable!
+           (cond-> (into {} (for [id ids :when (grants id)] [id (roster/agent team id)]))
+             reviewed (assoc :reviewer {:agent/program {:kind :llm}
+                                        :agent/model-policy
+                                        {:model (registry/resolve-alias (get-in opts [:review :review/reviewer :model]))}})))
+        ;; dvergr creates no money: the attempts' grants and the reviews'
+        ;; come from the source the caller names, up to its amount. The
+        ;; review's grant is the line of one cell beside its own grant, as
+        ;; an experiment's judge is (`funding/total-of`).
         plan (funding/require-source!
               (cond-> {:cells (update-vals grants (fn [g] {:grant g})) :total total}
+                sourced (assoc :judge-per-cell sourced)
                 (some? (:source opts)) (assoc :source (:source opts))
                 (:amount-dollars opts) (assoc :amount (funding/microdollars (:amount-dollars opts)))))]
-    {:funding (cond-> {:total-dollars (funding/dollars total)
+    {:funding (cond-> {:total-dollars (funding/dollars (+ (reduce + 0M (keep grants order)) reviews))
                        :attempts (count order)}
+                reviewed (assoc :review-dollars (funding/dollars reviews))
                 (some? (:source plan)) (assoc :source (let [s (:source plan)] (if (keyword? s) (name s) (str s))))
                 (:amount plan) (assoc :amount-dollars (funding/dollars (:amount plan))))
      ;; `:validate-only?`: what `start` would refuse is refused, nothing

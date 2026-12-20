@@ -334,19 +334,37 @@
         (end-run! room run-id)))))
 
 ;; ---------------------------------------------------------------------------
-;; D6: the judge's calls reserve from the experiment's wallet
+;; D6: the judge is paid from a grant of its own (review 3, findings 3, 6,
+;; 10 and 11). Before review 3 the judge's calls reserved from the
+;; experiment's wallet itself when that was money-governed, and were charged
+;; after they returned otherwise: the first shared one wallet with every
+;; cell, the second was paid work outside a grant. Both are gone, and the
+;; assertions that pinned them are changed here.
 
-(deftest d6-a-judges-calls-reserve-from-the-experiments-wallet
+(defn- judge-runs
+  "The judge Runs under `parent` in `room`."
+  [room parent]
+  (filter #(= :judge (:run/actor %)) (run/runs room {:root-run-id parent :limit 1000})))
+
+(deftest d6-a-judge-is-paid-from-a-grant-of-its-own
   (with-ledger-room :law-omp-judge
     (fn [room]
-      (let [judged (evaluation/make-evaluator
+      (let [asks (atom 1)
+            ;; called when the judge has made its calls
+            asked (atom (fn []))
+            judged (evaluation/make-evaluator
                     {:id :law-omp/judged :version 1
                      :observe (fn [{:keys [default]}]
-                                (let [{:keys [error usage] :as r}
-                                      (llm-call/cheap-llm-call "judge" "the answer" {:model model :max-tokens 50})]
-                                  (when-not error
-                                    (resource/charge-usage! model usage {:settled? (:usage-settled r) :priced (:priced r)}))
-                                  (assoc default :judgement (if error :refused :judged))))
+                                (let [answers (vec (repeatedly
+                                                    @asks
+                                                    #(let [{:keys [error usage] :as r}
+                                                           (llm-call/cheap-llm-call "judge" "the answer" {:model model :max-tokens 50})]
+                                                       (when-not error
+                                                         (resource/charge-usage! model usage {:settled? (:usage-settled r) :priced (:priced r)}))
+                                                       (cond (:budget-refused? r) :refused error :failed :else :judged))))]
+                                  (@asked)
+                                  (assoc default :judgement (if (every? #{:judged} answers) :judged :refused)
+                                         :answers answers)))
                      :verify (fn [_ evidence]
                                {:checks {:judged? (= :judged (:judgement evidence))}
                                 :reward (if (= :judged (:judgement evidence)) 1.0 0.0)})})
@@ -357,36 +375,80 @@
                           :world {:isolation :ctx :settlement :discard}})
             unpaid (team {:kind :sci :source "(ns law.omp)\n(defn main [_] :done)"
                           :entrypoint 'law.omp/main :args [] :timeout-ms 60000})
-            judge! (fn [job]
+            judge! (fn [job judge-grant]
                      (spindel/with-world (:ctx room)
                        (spindel/value (evaluation/evaluate room unpaid :candidate environment judged
-                                                           {:parent-run job}))))]
+                                                           (cond-> {:parent-run job}
+                                                             judge-grant (assoc :judge-grant judge-grant))))))
+            bound (call-bound room)
+            ;; what one call of the judge reserves
+            judge-bound (atom nil)
+            judge-spend #(get-in % [:attempt-receipt :attempt/metrics :judge-spend])]
         (ts/mint! room {:id (random-uuid) :resources {resource/microdollars 1000000M}})
-        (testing "an experiment's wallet pays the judge, each call reserved before it starts"
+        (testing "the judge's grant is a wallet of its own, split from the experiment's: each call reserves from it"
           (let [job (start-run! room nil 100000M governed)
-                result (judge! job)]
+                result (judge! job (* 3 bound))
+                [judge :as judges] (judge-runs room job)]
             (is (= 1.0 (get-in result [:attempt-receipt :attempt/reward])))
             (is (= 1 (count @entered)))
             (is (pos? (first @entered)) "the judge's call reserved a bound")
-            (is (= (- 100000M call-cost) (left room job)))
-            (is (= call-cost (bigdec (get-in result [:attempt-receipt :attempt/metrics :judge-spend :microdollars]))))
+            (reset! judge-bound (first @entered))
+            (is (= 1 (count judges)) "the observation is a Run of its own")
+            (is (= job (:run/parent judge)))
+            (is (= :completed (:run/status judge)))
+            (testing "its statement: granted exactly the judge's grant, charged the call, the rest returned"
+              (let [s (statement/statement room (:run/id judge))]
+                (is (= (* 3 bound) (:granted s)))
+                (is (= call-cost (get-in s [:totals :charged])))
+                (is (= (- (* 3 bound) call-cost) (:returned s)))
+                (is (zero? (:left s)))
+                (is (zero? (get-in s [:totals :outstanding] 0M)) "no reservation is left behind its closed wallet")))
+            (is (= (- 100000M call-cost) (left room job)) "the experiment's wallet paid the judge's call, once")
+            (testing "the judge's spend is the ledger's"
+              (is (= call-cost (bigdec (:microdollars (judge-spend result)))))
+              (is (= (* 3 bound) (bigdec (get-in (judge-spend result) [:ledger :granted]))))
+              (is (= call-cost (bigdec (get-in (judge-spend result) [:ledger :charged])))))
             (end-run! room job)))
-        (testing "a wallet that does not cover the judge's call refuses it before it starts"
+        (testing "the judge's grant bounds the judge, whatever the experiment's wallet holds"
           (reset! entered [])
-          (let [job (start-run! room nil 100M governed)
-                result (judge! job)]
+          (reset! asks 2)
+          (let [job (start-run! room nil 100000M governed)
+                ;; one call's bound, and what a first call leaves does not
+                ;; cover a second
+                result (judge! job (+ @judge-bound 1M))]
+            (is (= [:judged :refused] (get-in result [:evidence :answers])))
+            (is (= 1 (count @entered)) "the second call was refused before it was sent")
+            (is (= (- 100000M call-cost) (left room job)) "nothing beyond the judge's grant left the experiment's wallet")
+            (is (= 1 (get-in (judge-spend result) [:ledger :refused])))
+            (end-run! room job))
+          (reset! asks 1))
+        (testing "a judge's grant the experiment's wallet does not cover starts no observation"
+          (reset! entered [])
+          (let [job (start-run! room nil 100M governed)]
+            (is (thrown? Throwable (judge! job (* 3 bound))))
             (is (empty? @entered))
-            (is (= :refused (get-in result [:evidence :judgement])))
             (is (= 100M (left room job)))
             (end-run! room job)))
-        ;; Review 2, finding 8: only a wallet that reserves money is the
-        ;; judge's scope. A parent governed by admissions alone (a sandbox
-        ;; child experiment's job, whose plan has no judge term) keeps its
-        ;; admissions for its cells.
-        (testing "a parent governed by admissions alone gives the judge none of them"
+        (testing "without a grant the judge calls no model that costs, although the experiment's wallet could pay"
+          (reset! entered [])
+          (let [job (start-run! room nil 100000M governed)
+                result (judge! job nil)]
+            (is (empty? @entered) "refused before it was sent")
+            (is (= :refused (get-in result [:evidence :judgement])))
+            (is (= 100000M (left room job)))
+            (is (empty? (judge-runs room job)))
+            (is (nil? (judge-spend result)))
+            (end-run! room job)))
+        ;; Review 2, finding 8 kept the judge of an admission-only parent (a
+        ;; sandbox child experiment's job, whose plan has no judge term)
+        ;; charged after its call. Review 3, finding 3: that is paid work
+        ;; without a grant too, so it is refused; the parent's admissions
+        ;; stay its cells'.
+        (testing "nor under a parent governed by admissions alone"
           (reset! entered [])
           (let [job (random-uuid) trigger (d/message :test :_runs "run" nil {:role :user})
-                admissions #(get (resource/run-balance room job) resource/model-dispatches 0M)]
+                admissions #(get (resource/run-balance room job) resource/model-dispatches 0M)
+                before (usd room)]
             (d/post! room trigger)
             (run/start! room :test trigger nil {:id job})
             (resource/install-unit! room {:symbol resource/model-dispatches :name "Admission" :precision 0})
@@ -394,10 +456,42 @@
             (resource/allocate-run! room job nil {resource/model-dispatches 1M} nil)
             (is (= {:admission? true :money-governed? false}
                    (select-keys (resource/model-scope room job) [:admission? :money-governed?])))
-            (let [result (judge! job)]
-              (is (= :judged (get-in result [:evidence :judgement])) "the judge was asked")
-              (is (= [nil] @entered) "its call reserved nothing: it is charged when it returns")
-              (is (= 1M (admissions)) "and took none of the job's admissions"))
+            (let [result (judge! job nil)]
+              (is (= :refused (get-in result [:evidence :judgement])))
+              (is (empty? @entered) "no call was sent")
+              (is (= before (usd room)) "and the Room's account paid nothing")
+              (is (= 1M (admissions)) "nor the job's admissions"))
+            (end-run! room job)))
+        (testing "a settlement that kept failing during the judge's call is settled before the judge's wallet closes"
+          (reset! entered [])
+          (let [job (start-run! room nil 100000M governed)
+                submit @#'dispatch/submit-dispatch-command!
+                failing? (atom true)
+                failed (atom 0)]
+            ;; every submission of the settlement fails while the judge
+            ;; works; only the reconciliation after it can settle the call
+            (reset! asked #(reset! failing? false))
+            (binding [lifecycle/*close-await-ms* 5000]
+              (with-redefs-fn {#'dispatch/submit-dispatch-command!
+                               (fn [id key payer]
+                                 (if (and (= :settle-command key) @failing?)
+                                   (do (swap! failed inc)
+                                       (throw (ex-info "Model dispatch accounting requires reconciliation"
+                                                       {:type ::dispatch/dispatch-accounting-failed :dispatch id :phase key})))
+                                   (submit id key payer)))}
+                (fn []
+                  (let [result (judge! job (* 3 bound))
+                        [judge] (judge-runs room job)
+                        s (statement/statement room (:run/id judge))]
+                    (is (pos? @failed) "the judge's settlement failed while it worked")
+                    (is (= 1 (count @entered)))
+                    (is (= call-cost (get-in s [:totals :charged])) "the call is settled at its cost, not left reserved")
+                    (is (zero? (get-in s [:totals :outstanding] 0M)))
+                    (is (= (- (* 3 bound) call-cost) (:returned s)))
+                    (is (= (- 100000M call-cost) (left room job))
+                        "the experiment's wallet has the rest of the judge's grant back")
+                    (is (= call-cost (bigdec (get-in (judge-spend result) [:ledger :charged]))))))))
+            (reset! asked (fn []))
             (end-run! room job)))))))
 
 ;; ---------------------------------------------------------------------------

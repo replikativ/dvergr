@@ -140,6 +140,13 @@
      (merge
       ;; where the cells' money comes from, and how much of it
       (select-keys opts runner/funding-option-keys)
+      ;; the judge is paid work too: its line of the funding, one call a
+      ;; cell (a task's NL assertions are asked together, `t2/nl-assertion-checks`),
+      ;; granted to each cell's observation. An injected `:judge-fn` calls
+      ;; no model through dvergr.
+      (when (and judge (not judge-fn))
+        {:judge (cond-> {:model (:model judge) :requests 1}
+                  (:max-tokens judge) (assoc :max-output-tokens (:max-tokens judge)))})
       (select-keys opts [:dir :daemon :repetitions :parallelism :experiment-id :fault-retries :claude-cli :claude-env
                          :host-context-note :usage-pause-threshold :usage-retries
                          :preflight :allowance])

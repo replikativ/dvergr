@@ -318,8 +318,11 @@
    (`:priced`, at `dispatch/charged-model`'s prices), so no consumer prices
    the same usage again, and a settled answer says it is paid
    (`:usage-settled`): its consumers record its usage without charging it.
-   `at-least` (microdollars, optional) is a cost the priced usage is known
-   to fall short of: the settlement consumes the greater of both."
+   `at-least` (microdollars, optional) is a cost the call is known to have
+   reached whatever usage it reports (a provider that stopped on its
+   ceiling): the settlement consumes the greater of both, and that cost
+   alone when no final usage prices the answer, which then says its usage
+   is incomplete (`:usage-incomplete?`)."
   [model-id response & [at-least]]
   (let [reserved? (some :reserve-command @dispatch/*dispatches*)
         ;; a wallet pays the settled answer: its settlement debits it, also
@@ -328,19 +331,32 @@
         priced (when-let [usage (and (:usage-final? response) (:usage response))]
                  (pricing/priced-usage (dispatch/charged-model model-id) usage))
         response (cond-> response priced (assoc :priced priced))
-        cost (when (:priced? priced) (:microdollars priced))
-        cost (if (and cost at-least) (max (bigdec cost) (bigdec at-least)) cost)]
-    (binding [dispatch/*settled-usage* (when cost (:usage response))]
+        usage-cost (when (:priced? priced) (:microdollars priced))
+        cost (cond
+               (and usage-cost at-least) (max (bigdec usage-cost) (bigdec at-least))
+               ;; the known minimum stands without the tokens behind it
+               at-least (bigdec at-least)
+               :else usage-cost)]
+    (binding [dispatch/*settled-usage* (when usage-cost (:usage response))]
       (dispatch/settle-dispatches! cost))
     ;; A later answer settles only its own dispatch. A previous lost attempt
     ;; still makes the aggregate usage incomplete.
     (cond-> response
       (some #(= :forfeit (get-in % [:settlement :kind])) (butlast @dispatch/*dispatches*))
       (assoc :usage-incomplete? true)
+      ;; settled at a known minimum: what it cost in tokens is not known
+      (and (some? cost) (nil? usage-cost))
+      (assoc :usage-incomplete? true)
       (and reserved? (nil? cost))
       (assoc :usage {:input-tokens 0 :output-tokens 0}
              :usage-forfeited (:usage response))
       (and paid? (some? cost)) (assoc :usage-settled true))))
+
+(defn- complete-usage?
+  "Does `usage` (a provider's reported usage under canonical keys) count
+   both the tokens that went in and those that came out?"
+  [usage]
+  (and (map? usage) (number? (:input-tokens usage)) (number? (:output-tokens usage))))
 
 (defn- governed-direct-chat
   "One call of a `p/BoundedDirectChat` provider (the Claude Code CLI in
@@ -368,6 +384,10 @@
           (try
             (let [{:keys [body body-bytes max-output whole-grant?] call-opts :opts}
                   (p/dispatch-extent provider messages opts)
+                  ;; work that was granted nothing calls no model that costs
+                  _ (when whole-grant?
+                      (binding [dispatch/*dispatch-facts* (dispatch/dispatch-facts model-def)]
+                        (dispatch/refuse-ungranted! nil)))
                   bound (if whole-grant?
                           ;; a call of many model turns (the CLI's agent
                           ;; mode): all its Run's wallet holds
@@ -393,7 +413,10 @@
                                (p/direct-chat provider messages call-opts))]
                   (dispatch/dispatch-status! :answered)
                   ;; the usage a bounded call returns is its final usage
-                  (assoc answer :model model-id :usage-final? (map? (:usage answer))))))
+                  ;; when it counts both what went in and what came out: a
+                  ;; result with one of them, or with fields this does not
+                  ;; know, prices nothing (its reservation stands)
+                  (assoc answer :model model-id :usage-final? (complete-usage? (:usage answer))))))
             (catch Throwable e (settle-failed-call! e)))
           ;; The provider stopped on the ceiling it was given: its cost
           ;; reached the reservation. The usage it reports then leaves out
@@ -407,12 +430,16 @@
                               (.setScale (* 1000000M (bigdec usd)) 0 java.math.RoundingMode/CEILING)
                               0M)))
           settled (settle-answer! model-id response stopped-at)
-          cost (when-let [usage-cost (get-in settled [:priced :microdollars])]
-                 (if stopped-at (max (bigdec usage-cost) stopped-at) usage-cost))]
+          usage-cost (get-in settled [:priced :microdollars])
+          cost (cond (and usage-cost stopped-at) (max (bigdec usage-cost) stopped-at)
+                     stopped-at stopped-at
+                     :else usage-cost)]
       (when-let [reserved @whole]
         (when (or (:budget-stopped? settled) (and cost (> (bigdec cost) reserved)))
-          ;; settled and noted: nothing of this call is left uncertain
-          (when *refusal* (vreset! *refusal* true))
+          ;; settled and noted: nothing of this call's cost is left
+          ;; uncertain. Without final usage its tokens are: the caller is
+          ;; told (`tracked-chat`'s `on-uncertain!`)
+          (when (and *refusal* usage-cost) (vreset! *refusal* true))
           (throw (ex-info "The call spent the grant it reserved: the Run's budget is exhausted"
                           {:type ::dispatch/insufficient-funds :bound reserved
                            :cost cost :budget-stopped? (boolean (:budget-stopped? settled))

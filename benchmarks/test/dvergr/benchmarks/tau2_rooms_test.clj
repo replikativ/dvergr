@@ -26,6 +26,13 @@
 
 (use-fixtures :each test-model/with-scripted-model restore-home)
 
+;; Where an experiment's cells get their grants: every candidate here names a
+;; model, so `tx/run!` needs a funding source (`runner/funding-option-keys`).
+;; The test pays in as the home's operator and grants it all.
+(def ^:private funds
+  {:source :development :amount-dollars 100.0
+   :top-up {:dollars 100.0 :who "test" :why "a test's attempts"}})
+
 (defn- temp-dir []
   (str (java.nio.file.Files/createTempDirectory "tau2-rooms" (make-array java.nio.file.attribute.FileAttribute 0))
        "/exp"))
@@ -55,10 +62,11 @@
     (let [dom (without-nl (t2/load-domain "retail"))
           dir (temp-dir)
           cfg {:dir dir :domain dom :task-ids ["0" "1" "5"] :repetitions 2 :parallelism 2
+               :source :development :amount-dollars 100.0
                :candidates [{:id :gold :harness :reference :model test-model/scripted-model}]
                :user-fn (constantly {:content "Hello, I need help."})
                :agent-generate gold-agent}
-          first-run (tx/run! cfg)
+          first-run (tx/run! (assoc cfg :top-up (:top-up funds)))
           resumed (tx/run! cfg)
           xs (runner/open-experiment dir (:room first-run))
           room-id (:room-id xs)]
@@ -109,9 +117,9 @@
                        user (fn [_]
                               (let [a (get actions @cursor)]
                                 (if (and a (user? a)) (emit) {:content "Done on my side."})))
-                       r (tx/run! {:dir dir :domain dom :task-ids [task-id] :experiment-id experiment-id
-                                   :candidates [{:id :gold :harness :reference :model test-model/scripted-model}]
-                                   :user-fn user :agent-generate agent-gen})]]
+                       r (tx/run! (merge funds {:dir dir :domain dom :task-ids [task-id] :experiment-id experiment-id
+                                                :candidates [{:id :gold :harness :reference :model test-model/scripted-model}]
+                                                :user-fn user :agent-generate agent-gen}))]]
              (do (is (= 1 (:results r)) task-id)
                  r))]
     ;; each task is an ExperimentDef of its own, so a room of its own
@@ -192,10 +200,10 @@
       (doseq [[action-space responses] [[:tools tool-responses] [:repl repl-responses]]
               :let [dir (temp-dir)
                     r (with-redefs [model-chat/chat (scripted-chat responses)]
-                        (tx/run! {:dir dir :domain dom :task-ids ["0"]
-                                  :candidates [{:id :dv :harness :dvergr :action-space action-space
-                                                :model test-model/scripted-model}]
-                                  :user-fn (constantly {:content "I need help with an exchange."})}))
+                        (tx/run! (merge funds {:dir dir :domain dom :task-ids ["0"]
+                                               :candidates [{:id :dv :harness :dvergr :action-space action-space
+                                                             :model test-model/scripted-model}]
+                                               :user-fn (constantly {:content "I need help with an exchange."})})))
                     xs (runner/open-experiment dir (:room r))]]
         (try
           (let [[a] (insp/attempts xs (:room-id xs))
@@ -212,12 +220,12 @@
     (support/skip! "faults-are-certified-but-never-scored: no ../tau2-bench checkout")
     (let [dom (without-nl (t2/load-domain "retail"))
           dir (temp-dir)
-          r (tx/run! {:dir dir :domain dom :task-ids ["0"]
-                      :candidates [{:id :gold :harness :reference :model test-model/scripted-model}]
+          r (tx/run! (merge funds {:dir dir :domain dom :task-ids ["0"]
+                                   :candidates [{:id :gold :harness :reference :model test-model/scripted-model}]
                       ;; one attempt: the fault is the subject, not its re-run
-                      :fault-retries 0
-                      :user-fn (fn [_] (throw (ex-info "provider 529" {:status 529})))
-                      :agent-generate gold-agent})
+                                   :fault-retries 0
+                                   :user-fn (fn [_] (throw (ex-info "provider 529" {:status 529})))
+                                   :agent-generate gold-agent}))
           xs (runner/open-experiment dir (:room r))]
       (try
         (let [[a] (insp/attempts xs (:room-id xs))
@@ -242,9 +250,9 @@
           ;; The agent looks up forever; tau2 counts two steps per tool batch.
           looping (fn [_] (fn [_] {:tool-calls [{:id (str (random-uuid)) :name "list_all_product_types"
                                                  :arguments {}}]}))
-          r (tx/run! {:dir dir :domain dom :task-ids ["0"] :limits {:max-steps 9 :max-errors 10}
-                      :candidates [{:id :looping :harness :reference :model test-model/scripted-model}]
-                      :user-fn (constantly {:content "Hi."}) :agent-generate looping})
+          r (tx/run! (merge funds {:dir dir :domain dom :task-ids ["0"] :limits {:max-steps 9 :max-errors 10}
+                                   :candidates [{:id :looping :harness :reference :model test-model/scripted-model}]
+                                   :user-fn (constantly {:content "Hi."}) :agent-generate looping}))
           xs (runner/open-experiment dir (:room r))]
       (try
         (let [[a] (insp/attempts xs (:room-id xs))
@@ -271,9 +279,9 @@
           chat (scripted-chat responses)
           dir (temp-dir)]
       (with-redefs [model-chat/chat (fn [messages opts] (swap! seen conj [messages opts]) (chat messages opts))]
-        (tx/run! {:dir dir :domain dom :task-ids ["0"]
-                  :candidates [{:id :dv :harness :dvergr :action-space :repl :model test-model/scripted-model}]
-                  :user-fn (constantly {:content "I need help with an exchange."})}))
+        (tx/run! (merge funds {:dir dir :domain dom :task-ids ["0"]
+                               :candidates [{:id :dv :harness :dvergr :action-space :repl :model test-model/scripted-model}]
+                               :user-fn (constantly {:content "I need help with an exchange."})})))
       (let [[first-messages first-opts] (first @seen)
             ;; The evaluation result is the last message of the second model call.
             result (str (:content (last (first (second @seen)))))

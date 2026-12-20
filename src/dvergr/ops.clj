@@ -792,7 +792,10 @@
         s (try (statement/subtree room run-id)
                (catch Throwable e {::unavailable (ex-message e)}))]
     (cond
-      (nil? s) {:available false :reason "the Run has no wallet on this room's ledger, and no Run under it has one"}
+      ;; `:no-wallet`: read, and there is none (the Run took no money); an
+      ;; unavailable statement without it could not be read
+      (nil? s) {:available false :no-wallet true
+                :reason "the Run has no wallet on this room's ledger, and no Run under it has one"}
       (::unavailable s) {:available false :reason (::unavailable s)}
       :else
       (cond-> {:available true
@@ -980,7 +983,7 @@
         finish (promise)
         funding (promise)]
     ;; validated before the job Run exists: the same call the job makes
-    (try (workflow/start r (assoc opts :daemon daemon :principal principal :validate-only? true))
+    (try (workflow/start r (assoc opts :daemon daemon :principal principal :validate-only? true :job? true))
          (catch clojure.lang.ExceptionInfo e (funding-error! e)))
     (-> (jobs/start! r (job-opts {:kind :workflow})
                      (fn [job-id]
@@ -1202,7 +1205,8 @@
               "`unpaid` (when there is any) the cost a call reported beyond the grant it had reserved. "
               "`children` are the Runs under it with their totals (an experiment job's cells), `by_role` "
               "the spend of the whole subtree by role. An experiment's job Run shows the experiment: its "
-              "wallet, its judge's calls, its cells.")
+              "wallet, its judge's Runs, its cells. `available: false` with `no_wallet: true` says the Run "
+              "has no wallet (it took no money); without it the statement could not be read.")
     :kind :read
     :schema [:map [:room Room] [:run [:string {:description "a run id (a cell's Run, or an experiment job)"}]]]
     :impl (fn [daemon {:keys [room run]}]

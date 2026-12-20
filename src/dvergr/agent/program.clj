@@ -68,7 +68,16 @@
    to a Participant is a separate, explicit speech act."
   :_runs)
 
-(def interpreter-version 14)
+(def interpreter-version 13)
+
+(def sci-interpreter-version
+  "The version of how a SCI program's Run is interpreted: part of a SCI
+   program's inputs (`run-inputs`) beside `interpreter-version`, so a change
+   to it gives stored program-candidate cells other inputs (they run again)
+   and leaves the inputs ids of LLM and protocol cells as they are.
+   2: a program that declares models calls them from its own code, on a
+   grant."
+  2)
 
 (def ^:private default-max-model-steps 128)
 
@@ -298,19 +307,15 @@
           (on-settled! (run/require-child-publication!)))
         handle))))
 
-(defn on-worker!
-  "HOST: call `f` (host work) as the work of a `:settlement` Run admitted in
-   `room` under the structural parent `owner` (nil: a root), and return its
-   value (or rethrow its error). The work is a task in `room`'s runtime whose
-   body runs `f` in `blocking`; cancelling the Run (or the parent's family)
-   cancels it, and the Run ends once it has joined (R9). A cancelled Run
-   throws `::settlement-cancelled`."
-  [room owner f]
+(defn- worker-run!
+  "`on-worker!` whose work `f` is called with its Run's id; `actor` is who
+   the Run is (`:settlement`, `:judge`)."
+  [room owner actor f]
   (host/refuse-in-body! "program/on-worker!" {:room-id (:id room)})
   (run/call-with-child-admission!
    room owner (random-uuid)
    (fn [child-id]
-     (let [r (run/start! room :settlement (random-uuid) nil
+     (let [r (run/start! room actor (random-uuid) nil
                          (cond-> {:id child-id :kind :settlement}
                            owner (assoc :parent owner)))
            id (:run/id r)
@@ -318,7 +323,7 @@
            task (d/spawn-in!
                  room
                  #(spindel/task
-                   (let [v (try (host/blocking (f))
+                   (let [v (try (host/blocking (f id))
                                 (catch Throwable t
                                   (when-not (spindel/cancelled? t) (reset! outcome {:error t}))
                                   (throw t)))]
@@ -336,6 +341,45 @@
            :else (do (run/finish-durably! id :cancelled
                                           {:reason (if (run/cancel-requested? id) :cancel-requested :abandoned)})
                      (throw (ex-info "Settlement cancelled" {:type ::settlement-cancelled :run/id id})))))))))
+
+(defn on-worker!
+  "HOST: call `f` (host work) as the work of a `:settlement` Run admitted in
+   `room` under the structural parent `owner` (nil: a root), and return its
+   value (or rethrow its error). The work is a task in `room`'s runtime whose
+   body runs `f` in `blocking`; cancelling the Run (or the parent's family)
+   cancels it, and the Run ends once it has joined (R9). A cancelled Run
+   throws `::settlement-cancelled`."
+  [room owner f]
+  (worker-run! room owner :settlement (fn [_] (f))))
+
+(defn on-granted-worker!
+  "HOST: `on-worker!` for host work that calls models on money of its own
+   (a judge's observation of an Attempt). Its Run (actor `actor`) is granted
+   `resources` (with microdollars) from `owner`'s wallet, the Room's root
+   when `owner` is nil, before `f` runs: money-governed and at list prices
+   (`resource/allocate-run!`), a hard ceiling no call of `f` exceeds. `f` is
+   called with the Run's model scope (to bind as `resource/*model-scope*`
+   around its model calls; it carries the Run's dispatch owner) and the
+   Run's id: `(f scope run-id)`. When `f` has returned or thrown, the Run's
+   dispatches are reconciled (`dispatch/reconcile-dispatch-owner!`: a
+   settlement whose acknowledgement was lost is submitted again, so no
+   reservation is left behind a closed wallet), then its wallet closes and
+   what is left returns to where the grant came from; the seal is awaited at
+   most `lifecycle/*close-await-ms*`. Returns `f`'s value or rethrows its
+   error; an allocation the wallet it comes from does not cover is refused
+   before `f` is called."
+  [room owner actor resources f]
+  (worker-run!
+   room owner actor
+   (fn [id]
+     (let [owner-of-dispatches (dispatch/make-dispatch-owner)]
+       (resource/allocate-run! room id owner resources {:money-governed? true :list-price? true})
+       (try
+         (f (assoc (resource/model-scope room id) :dispatch-owner owner-of-dispatches) id)
+         (finally
+           (dispatch/reconcile-dispatch-owner! owner-of-dispatches room (resource/run-wallet-id id))
+           (lifecycle/close-wallet! room (resource/run-wallet-id id))
+           (lifecycle/await-closed! room (resource/run-wallet-id id) lifecycle/*close-await-ms*)))))))
 
 ;; ---------------------------------------------------------------------------
 ;; Run handles
@@ -562,8 +606,9 @@
    at (`:pricing`, its `:long-context` band): a Run's budget is counted at
    them, so a changed rate can change where a budget stops it. Its display
    name is not in it, nor the list price a subscription model's tokens are
-   worth (`:list-price-of`, reporting only). A models.dev refresh that
-   changes a limit or a rate changes it."
+   charged at under a grant (`:list-price-of`: `charging-inputs`, recorded
+   beside the inputs id). A models.dev refresh that changes a limit or a
+   rate changes it."
   [{:keys [provider model]}]
   (registry/ensure-models-loaded!)
   (let [id (when model (registry/resolve-alias model))
@@ -571,6 +616,33 @@
     (merge (dissoc definition :id :name :list-price-of)
            {:provider (or provider (:provider definition))
             :model id})))
+
+(defn- charging-inputs
+  "What a subscription model's calls are charged as under a grant
+   (`dvergr.resource.dispatch/charged-model`): the model `spec` names, the
+   model whose list prices its calls reserve and settle at (`:charged-as`,
+   its `:list-price-of`) and that entry's rates over its bands (`:pricing`,
+   `:long-context`). nil for a model charged at its own rates, which
+   `model-inputs` holds. A grant stops its Run where these rates say, so a
+   changed list price can change what the Run does."
+  [{:keys [model]}]
+  (registry/ensure-models-loaded!)
+  (when-let [id (some-> model registry/resolve-alias)]
+    (when-let [charged (:list-price-of (registry/get-model id))]
+      (let [entry (registry/get-model charged)]
+        (cond-> {:model id :charged-as charged :pricing (:pricing entry)}
+          (:long-context entry) (assoc :long-context (:long-context entry)))))))
+
+(defn- charging-id
+  "The content id of what the models `specs` (model specs; nil for none) are
+   charged as (`charging-inputs`), or nil when each is charged at its own
+   rates. A Run records it beside its inputs id (`:charging-id` of its
+   metrics): the inputs id of a cell stored before list prices were charged
+   stays what it was, and a resume compares the charging ids of the cells
+   that recorded one (`dvergr.agent.experiment`)."
+  [specs]
+  (when-let [charged (seq (keep #(some-> % charging-inputs) specs))]
+    (hasch/uuid [:dvergr/run-charging (vec charged)])))
 
 (defn- tool-inputs
   "The tools a model is offered, as it is offered them: each one's name,
@@ -607,11 +679,16 @@
    (`before`, their `model-inputs` then), the Run drops its inputs id and
    says so (`:inputs-drifted?`): its model calls were not all shaped alike,
    so no single id says what it was presented with, and it enters no
-   Scorecard (a resume runs its cell again)."
+   Scorecard (a resume runs its cell again). The same when what they are
+   charged as is no longer what the Run recorded at its start (the
+   `:charging-id` of its metrics, `charging-id`): a subscription model's
+   list price entry, at whose rates its grant is counted."
   [rc run-id before specs]
-  (when (not= before (mapv #(some-> % model-inputs) specs))
+  (when (or (not= before (mapv #(some-> % model-inputs) specs))
+            (and (not (:inputs-drifted? @(:metrics rc)))
+                 (not= (:charging-id @(:metrics rc)) (charging-id specs))))
     (log/warn ::model-entry-changed "A model's registry entry changed during the Run: it records no inputs id" {:run/id run-id :models (mapv :model specs)})
-    (update-llm-metrics! rc #(-> % (dissoc :inputs-id) (assoc :inputs-drifted? true)))))
+    (update-llm-metrics! rc #(-> % (dissoc :inputs-id :charging-id) (assoc :inputs-drifted? true)))))
 
 (defmacro ^:private with-model-entry-checked
   "`body` (one or more model calls), then `model-entry-changed!`."
@@ -690,7 +767,8 @@
    - A protocol (`protocol`, the environment's): its ref, the resolved model
      of the AgentDef's policy, and what the protocol's own `:inputs` says
      (`dvergr.agent.evaluation/make-protocol`).
-   - A SCI program: exact program data, interpreter version and resolved
+   - A SCI program: exact program data, interpreter version, the SCI
+     interpreter's own version (`sci-interpreter-version`) and resolved
      sandbox extension revisions. Task data remains the EnvironmentDef's input.
      One that declares models (`:models`) adds each granted model resolved
      now (`model-inputs`: its registry id, provider, registry entry and
@@ -728,7 +806,10 @@
      (= :sci (get-in agent [:agent/program :kind]))
      (let [models (mapv model-inputs (granted-model-specs agent))]
        (cond-> {:inputs/kind :sci :program (:agent/program agent)
-                :interpreter-version interpreter-version}
+                :interpreter-version interpreter-version
+                ;; a SCI program's own version: changing it re-runs program
+                ;; candidates only
+                :sci-interpreter-version sci-interpreter-version}
          (seq (:agent/sandbox agent)) (assoc :sandbox (extensions/refs (:agent/sandbox agent)))
          (seq models) (assoc :models models)
          (some #(= :claude-code (:provider %)) models)
@@ -743,6 +824,23 @@
    deterministic program, which resolves nothing at Run start)."
   [inputs]
   (when (some? inputs) (hasch/uuid [:dvergr/run-inputs inputs])))
+
+(defn run-charging-id
+  "The charging id (`charging-id`) a Run of `agent` records when it starts
+   now, under `protocol` when the environment names one: what the models it
+   calls are charged as when that is not their own rates (a subscription
+   model at its list price); nil otherwise. Not part of the inputs id, so
+   the inputs id of a stored cell does not depend on it; a resume compares
+   it for the cells that recorded one."
+  ([agent] (run-charging-id agent nil))
+  ([agent protocol]
+   (charging-id
+    (cond
+      protocol [(:agent/model-policy (pin-model agent))]
+      (= :llm (get-in agent [:agent/program :kind]))
+      (let [spec (resolve-model-spec agent)] [spec (compaction-spec agent spec nil)])
+      (= :sci (get-in agent [:agent/program :kind])) (granted-model-specs agent)
+      :else nil))))
 
 (defn- new-program-context
   [control-room work-room run-id agent budget-dollars chat-id rc]
@@ -956,6 +1054,9 @@
         :model (:model model-spec)
         :model-steps 0
         :usage {}}
+        ;; what its calls are charged as, when not at the model's own
+        ;; rates: compared as the inputs id is
+        (charging-id [model-spec compaction]) (assoc :charging-id (charging-id [model-spec compaction]))
         (seq limits) (assoc :limits {:max-model-steps (:max-model-steps limits)
                                      :budget-dollars budget-dollars}))))
     (if resumed
@@ -1257,7 +1358,9 @@
                   pinned (pin-model (dissoc agent ::limits ::protocol))
                   inputs (run-inputs pinned protocol rc)]
               ;; what the protocol presents, as `run-inputs` predicts it
-              (update-llm-metrics! rc (constantly {:inputs-id (inputs-id inputs)}))
+              (update-llm-metrics! rc (constantly (cond-> {:inputs-id (inputs-id inputs)}
+                                                    (charging-id [(:agent/model-policy pinned)])
+                                                    (assoc :charging-id (charging-id [(:agent/model-policy pinned)])))))
               (let [scope (run-model-scope control-room run-id rc)]
                 (binding [resource/*model-scope* scope
                           ;; the protocol's model calls, the candidate's and its
@@ -1448,6 +1551,7 @@
               (register-session-release! rc chat-ctx work-room)
               (update-llm-metrics!
                rc merge (cond-> {:inputs-id (inputs-id inputs)}
+                          (charging-id specs) (assoc :charging-id (charging-id specs))
                           grant (assoc :models (mapv :model granted) :model-calls 0 :usage {})
                           (and grant (seq limits)) (assoc :limits {:budget-dollars budget-dollars})))
               (let [;; sticky, as the Run's cancellation is: a program that

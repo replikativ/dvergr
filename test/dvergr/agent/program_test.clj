@@ -1790,11 +1790,14 @@
           (is (= "The result is 2." (:run/value result)))
           (is (uuid? (get-in result [:run/metrics :prompt-id])))
           (is (uuid? (get-in result [:run/metrics :inputs-id])))
+          ;; beside the inputs id: the rates its calls are charged and valued
+          ;; at (`program/run-charging-id`), recorded since review 3
+          (is (uuid? (get-in result [:run/metrics :charging-id])))
           (is (= {:provider :codex-subscription
                   :model "codex-subscription-sol"
                   :model-steps 2
                   :usage {:used 0 :by-type {}}}
-                 (dissoc (:run/metrics result) :prompt-id :inputs-id)))
+                 (dissoc (:run/metrics result) :prompt-id :inputs-id :charging-id)))
           (is (= :completed (:run/status durable)))
           (is (uuid? (:run/chat-id durable)))
           (is (= 2 (count @calls)))

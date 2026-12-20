@@ -564,20 +564,31 @@
           ;; (tool_uses + their results are both present); a nudge tells the
           ;; model why it stopped, and the next human turn resumes it. This
           ;; finally wires detect-doom-loop, which was dead code.
-        (if-let [looped (detect-doom-loop (chat-ctx/get-messages chat-ctx))]
+        (if (some #(:budget-refused? (:result %)) results)
+          ;; A model call one of the tools made (`llm_call`) was refused
+          ;; before it started: the Run's wallet did not cover it. The
+          ;; budget is spent, as when the turn's own call is refused
+          ;; (`failure-of-exception`): the turn ends here and says why, a
+          ;; verdict on the candidate, instead of handing the model an
+          ;; error it may ignore.
           (do
-            (log/warn :agent/doom-loop "Repeated identical tool call with no progress — ending turn cycle" {:tool (:tool-use/name looped) :turn turn-number})
-            (chat-ctx/add-system-note! chat-ctx
-                                       (str "You have called `" (:tool-use/name looped)
-                                            "` with identical arguments "
-                                            doom-loop-threshold "+ times without making "
-                                            "progress. Stop repeating it — either take a "
-                                            "materially different approach, or reply to the "
-                                            "room describing what you found and what is "
-                                            "blocking you.")
-                                       :important? true)
-            outcome/repeated-tool-call)
-          :continue))
+            (log/warn :agent/tool-budget-refused "A tool's model call was refused: the Run's budget is spent" {:turn turn-number :run-id run-id})
+            (record-failure! {:kind :model :cause "budget exhausted" :limit :budget-dollars})
+            :error)
+          (if-let [looped (detect-doom-loop (chat-ctx/get-messages chat-ctx))]
+            (do
+              (log/warn :agent/doom-loop "Repeated identical tool call with no progress — ending turn cycle" {:tool (:tool-use/name looped) :turn turn-number})
+              (chat-ctx/add-system-note! chat-ctx
+                                         (str "You have called `" (:tool-use/name looped)
+                                              "` with identical arguments "
+                                              doom-loop-threshold "+ times without making "
+                                              "progress. Stop repeating it — either take a "
+                                              "materially different approach, or reply to the "
+                                              "room describing what you found and what is "
+                                              "blocking you.")
+                                         :important? true)
+              outcome/repeated-tool-call)
+            :continue)))
 
         ;; No tool calls. Usually that means the agent is done — but a model can
         ;; also fumble its code into the PROSE channel (stop_reason=stop, no

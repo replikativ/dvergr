@@ -233,8 +233,11 @@
    MCP only. Optional `claims` is a map merged into the principal and passed
    untouched to the host authorizer. It may not contain :principal/id,
    :principal/actor, :principal/room, :principal/tools, :principal/kind,
-   :principal/scopes or :dvergr.principal/local. Returns the token."
-  [{:keys [actor room tools ttl-ms claims] :or {ttl-ms 3600000}}]
+   :principal/scopes or :dvergr.principal/local. Optional `run-scope` is
+   process-local data of the invocation that minted the token (the Run's
+   model scope and spend binding, `run-scope`): kept beside the principal,
+   never in it, and gone with the token. Returns the token."
+  [{:keys [actor room tools ttl-ms claims run-scope] :or {ttl-ms 3600000}}]
   (when-not (or (nil? claims) (map? claims))
     (throw (ex-info "Run token claims must be a map" {:type ::invalid-run-claims})))
   (when-let [reserved (not-empty (filterv reserved-run-claim-keys (keys claims)))]
@@ -247,8 +250,22 @@
                               :principal/actor (or actor :agent)
                               :principal/room (str room)
                               :principal/tools (set (map str tools)))
+            :run-scope run-scope
             :expires-at (+ (System/currentTimeMillis) ttl-ms)})
     t))
+
+(defn run-scope
+  "What the invocation that minted run principal `principal`'s token gave as
+   its scope (`mint-run-token!` `:run-scope`), while the token is live; nil
+   for any other principal, or once the token ended. A tool call the
+   token's agent makes over MCP is that invocation's work: it runs under
+   this scope (`dvergr.mcp.server`), so what it spends is the Run's."
+  [principal]
+  (when-let [id (:principal/id principal)]
+    (some (fn [[_ {:keys [expires-at run-scope] p :principal}]]
+            (when (and (= id (:principal/id p)) (>= expires-at (System/currentTimeMillis)))
+              run-scope))
+          @run-tokens)))
 
 (defn on-revoke!
   "Call `(f)` when run token `t` ends (revoked or expired): a connection

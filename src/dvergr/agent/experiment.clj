@@ -322,6 +322,22 @@
   [attempt]
   (get-in attempt [:attempt/receipt :attempt/metrics :inputs-id]))
 
+(defn charging-id
+  "The charging id an Attempt recorded (`dvergr.agent.program/run-charging-id`):
+   what its models were charged as when not at their own rates (a
+   subscription model at its list price). Nil for an Attempt whose models
+   bill their own rates, and for one certified before list prices were
+   charged: such an Attempt says nothing about charging, and is compared by
+   its inputs id alone."
+  [attempt]
+  (get-in attempt [:attempt/receipt :attempt/metrics :charging-id]))
+
+(defn- same-charging?
+  "Whether `attempt` was charged as `current` (a charging id, or nil) says:
+   an Attempt that recorded no charging id says nothing about it."
+  [attempt current]
+  (or (nil? (charging-id attempt)) (= current (charging-id attempt))))
+
 (defn inputs-drifted?
   "Whether `attempt`'s Run dropped its inputs id because its model's
    registry entry changed while it ran: its calls were not shaped alike, so
@@ -423,6 +439,18 @@
             [[(:candidate/id candidate) (:environment/content-id definition)]
              (by candidate (protocol! protocols definition) checkpoints)]))))
 
+(defn- current-charging-ids
+  "What each candidate/environment's models would be charged as now
+   (`program/run-charging-id`), for the cells where that is not the models'
+   own rates: `{[candidate-id environment-content-id] charging-id}`."
+  [team experiment protocols]
+  (into {}
+        (for [candidate (:experiment/candidates experiment)
+              definition (get-in experiment [:experiment/dataset :dataset/environments])
+              :let [id (program/run-charging-id (exact-agent! team candidate) (protocol! protocols definition))]
+              :when id]
+          [[(:candidate/id candidate) (:environment/content-id definition)] id])))
+
 (defn- completed-cells
   "What this exact ExperimentDef already has in `room`, for a resume:
    `:done`, `{[candidate-id environment-content-id repetition] Attempt}` of
@@ -431,11 +459,15 @@
    Attempt of a cell), and `:stale`, the cells with a verdict made with other
    inputs only: they run again. An Attempt certified before inputs ids were
    recorded has none, so it is stale unless its cell's current inputs id is
-   nil too (a deterministic program)."
-  [room experiment current]
+   nil too (a deterministic program). An Attempt that recorded what its
+   models were charged as (`charging-id`) is kept only while they would be
+   charged the same now (`charging`, as `current-charging-ids` gives it): a
+   subscription model's changed list price runs its cells again."
+  [room experiment current charging]
   (let [verdicts (filter verdict? (experiment-attempts room (:experiment/content-id experiment)))
         valid? (fn [a] (let [[c e] (attempt-cell a)]
-                         (= (get current [c e]) (inputs-id a))))
+                         (and (= (get current [c e]) (inputs-id a))
+                              (same-charging? a (get charging [c e])))))
         ;; newest first: the first Attempt of a cell is its newest
         done (reduce (fn [m a] (let [k (attempt-cell a)]
                                  (if (contains? m k) m (assoc m k a))))
@@ -456,7 +488,11 @@
    says nothing about the current inputs: the newest Attempt with one
    decides, and only a candidate none of whose Attempts has one (a
    deterministic program, or an experiment from before) has nil. An Attempt
-   whose Run's inputs drifted (`inputs-drifted?`) is current for nothing."
+   whose Run's inputs drifted (`inputs-drifted?`) is current for nothing.
+   Among the Attempts with the current inputs id, those that recorded what
+   their models were charged as (`charging-id`) are current only with the
+   one the most recently certified of them recorded; one that recorded none
+   says nothing about charging and stays current."
   [attempts]
   (let [attempts (remove inputs-drifted? attempts)
         k (fn [a] [(first (attempt-cell a)) (get-in a [:attempt/environment :environment/world :protocol])])
@@ -467,8 +503,16 @@
                            (if (and (contains? m (k a)) (>= (compare (first (get m (k a))) rank) 0))
                              m
                              (assoc m (k a) [rank (inputs-id a)]))))
-                       {} attempts)]
-    (filterv #(= (second (get newest (k %))) (inputs-id %)) attempts)))
+                       {} attempts)
+        current? #(= (second (get newest (k %))) (inputs-id %))
+        charging (reduce (fn [m a]
+                           (let [t (or (:attempt/certified-at a) 0)]
+                             (if (or (nil? (charging-id a)) (not (current? a))
+                                     (and (contains? m (k a)) (>= (compare (first (get m (k a))) t) 0)))
+                               m
+                               (assoc m (k a) [t (charging-id a)]))))
+                         {} attempts)]
+    (filterv #(and (current? %) (same-charging? % (second (get charging (k %))))) attempts)))
 
 (defn inputs-changes
   "How the inputs of one ExperimentDef's `attempts` changed over its runs:
@@ -958,7 +1002,14 @@
          capabilities {:world-setups world-setups :protocols protocols}
          ;; what each cell is granted (`funding/plan`), given by the host:
          ;; money it grants comes from a source its caller named
-         funding-plan (funding/require-source! (:funding opts))
+         ;; (`require-source!`). Money an environment names is its cell's
+         ;; grant too: a paid candidate's is refused the same way unless a
+         ;; host's plan covers it or a job holds it (`:parent-run`: a child
+         ;; experiment admitted with it from its parent's grant)
+         funding-plan (:funding opts)
+         _ (funding/require-source! (or funding-plan
+                                        (when-not (:parent-run opts)
+                                          (funding/environment-plan team experiment))))
          cell-funding (fn [candidate definition]
                         (when funding-plan
                           (funding/cell-funding funding-plan [(:candidate/id candidate)
@@ -984,7 +1035,10 @@
          ;; that, and so must a new one), and for a resume the cells done
          plan! (fn []
                  (let [current (current-inputs-ids room team experiment protocols world-setups opts)
-                       {:keys [done stale]} (if resume? (completed-cells room experiment current) {:done {} :stale #{}})]
+                       {:keys [done stale]} (if resume?
+                                              (completed-cells room experiment current
+                                                               (current-charging-ids team experiment protocols))
+                                              {:done {} :stale #{}})]
                    (when (seq stale)
                      (log/info ::inputs-changed "Cells made with other inputs run again" {:experiment (:experiment/content-id experiment) :cells (count stale)}))
                    ;; the experiment's wallet: its job Run's, holding what

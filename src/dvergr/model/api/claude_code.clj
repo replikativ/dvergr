@@ -41,6 +41,7 @@
             [dvergr.model.provider :as p]
             [dvergr.model.quirks :as quirks]
             [dvergr.model.registry :as registry]
+            [dvergr.resource :as resource]
             [dvergr.resource.dispatch :as dispatch]
             [dvergr.model.subscription :as subscription]
             [dvergr.chat.tool-schema :as tool-schema]
@@ -623,16 +624,27 @@
   "When `opts` name a work room (`:room-id`) and tools, the CLI runs as an
    agent INTO that room: dvergr's tools over MCP, natively called, and the
    CLI's own loop; the call returns its final answer. Its run token
-   (`:token`) is revoked when the call ends (`run-claude-streaming`). Else
-   nil (the text protocol)."
+   (`:token`) is revoked when the call ends (`run-claude-streaming`), and
+   carries the calling Run's model scope (`principal/run-scope`): a tool
+   the CLI calls over the relay is that Run's work, paid from its wallet or
+   refused. Else nil (the text protocol)."
   [opts]
   (when-not (contains? #{nil :text} (:execution-mode opts))
     (throw (ex-info "Unsupported Claude Code execution mode" {:type ::invalid-mode})))
   (let [room-id (:room-id opts)
         tool-names (vec (keep :name (:tools opts)))]
     (when (and (not= :text (:execution-mode opts)) room-id (seq tool-names) (relay-command))
-      (let [token (principal/mint-run-token! {:actor (or (:actor opts) :claude-code)
-                                              :room room-id :tools tool-names})]
+      (let [token (principal/mint-run-token!
+                   {:actor (or (:actor opts) :claude-code)
+                    :room room-id :tools tool-names
+                    ;; the tools the CLI calls over the relay are this
+                    ;; call's Run's work: they run under its model scope
+                    ;; (its payer and dispatch owner) and its spend binding,
+                    ;; so a tool that calls a model reserves from the Run's
+                    ;; wallet, which this call's reservation has emptied
+                    :run-scope (when resource/*model-scope*
+                                 {:model-scope resource/*model-scope*
+                                  :spend-wallet resource/*spend-wallet*})})]
         (if-let [config (agent-mcp-config room-id tool-names token)]
           {:mcp-config config
            :token token
@@ -772,7 +784,11 @@
         output (or (:output_tokens usage) 0)
         cache-read (or (:cache_read_input_tokens usage) 0)
         cache-creation (or (:cache_creation_input_tokens usage) 0)]
-    (when (seq usage)
+    ;; only fields this knows: a usage of nothing but unfamiliar fields is
+    ;; no usage (nil), and one without `input_tokens` or `output_tokens` is
+    ;; partial (it prices nothing under a grant: `dvergr.model.chat`)
+    (when (some #(contains? usage %) [:input_tokens :output_tokens
+                                      :cache_read_input_tokens :cache_creation_input_tokens])
       (cond-> {}
         (contains? usage :input_tokens) (assoc :input-tokens (+ input cache-read cache-creation)
                                                :raw-input-tokens input)

@@ -528,8 +528,12 @@
 
 (defn- model-judge
   "Ask `model` one judge question: its answer as text (at most 500 characters).
-   Its usage is charged to the bound spend wallet (`resource/charge-usage!`):
-   the evaluation binds the payer of the Attempt's observation."
+   The call is paid from the grant of the Attempt's observation (the
+   experiment's judge line, `evaluation/evaluate`'s `:judge-grant`): it
+   reserves from that wallet, and its usage is recorded in the bound charge
+   scope (`resource/charge-usage!`). A call the grant does not cover, or one
+   made without a grant, is refused before it is sent (`::judge-failed`
+   with `:budget-refused? true`)."
   [model]
   (fn [prompt]
     (let [{:keys [text error usage] :as answer}
@@ -542,7 +546,9 @@
                                  :priced (:priced answer)
                                  :usage-incomplete? (:usage-incomplete? answer)}))
       (when error
-        (throw (ex-info (str "The judge failed: " error) {:type ::judge-failed})))
+        (throw (ex-info (str "The judge failed: " error)
+                        (cond-> {:type ::judge-failed}
+                          (:budget-refused? answer) (assoc :budget-refused? true)))))
       (let [t (str/trim (str text))] (subs t 0 (min (count t) 500))))))
 
 (defn- fake-judge

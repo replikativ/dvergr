@@ -105,7 +105,12 @@
         alias-before (get @registry/aliases model-alias)]
     (try
       (registry/register-alias! model-alias "inputs-test-model-a")
-      (f room)
+      ;; a candidate that is granted money names a model a granted Run can
+      ;; call (`funding/require-boundable!`): one the registry prices
+      (with-redefs-fn {#'registry/registry (atom @registry/registry)}
+        (fn []
+          (registry/register-model! {:id "inputs-test-model-a" :provider :test :pricing {:input 1.0 :output 2.0}})
+          (f room)))
       (finally
         (if alias-before
           (registry/register-alias! model-alias alias-before)

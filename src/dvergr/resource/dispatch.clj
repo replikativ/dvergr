@@ -471,6 +471,21 @@
               (throw (ex-info "A money-governed Run has no microdollar wallet"
                               {:type ::unfunded-dispatch :run/id run-id})))))))
 
+(defn refuse-ungranted!
+  "Under a scope that was granted no money (`:ungranted?`: an observation
+   without a judge's grant) a model call that costs is refused before it is
+   sent, as a call its wallet does not cover is (`insufficient-funds?`,
+   with `:ungranted? true`): nothing paid runs outside a grant. `bound` is
+   the call's cost bound in microdollars; only a call bounded at nothing (a
+   free model) passes, so one without a bound is refused too."
+  [bound]
+  (when (:ungranted? resource/*model-scope*)
+    (when-not (and (number? bound) (zero? bound))
+      (throw (ex-info (str "A model call that costs needs a grant, and this work was given none"
+                           " (an experiment's judge is funded by its :judge option)")
+                      {:type ::insufficient-funds :ungranted? true :bound bound
+                       :model (:model *dispatch-facts*)})))))
+
 (defn reserve-dispatch!
   "Begin one governed dispatch before any ledger submission or HTTP entry.
    Zero-price and admission-only calls retain their admission identity too.
@@ -481,6 +496,7 @@
    (`resource/top-up!`)."
   []
   (resource/require-model-scope!)
+  (refuse-ungranted! *dispatch-bound*)
   (when resource/*model-scope*
     (let [payer (dispatch-payer) amount *dispatch-bound*]
       (when payer

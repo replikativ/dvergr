@@ -14,6 +14,7 @@
             [dvergr.resource.world :as world]
             [replikativ.logging :as log]
             [dvergr.model.pricing :as pricing]
+            [dvergr.model.registry :as registry]
             [dvergr.substrate.load :as load])
   (:import [java.nio.charset StandardCharsets]
            [java.util UUID]))
@@ -1023,11 +1024,22 @@
    (`dvergr.model.pricing/priced-usage`), and the record keeps it, so its
    report does not price it again. An answer its settlement paid
    (`settled?`, the response's `:usage-settled`) is recorded, not charged
-   again."
+   again. Under a scope that was granted no money (`:ungranted?`) usage
+   that costs, or that has no price (a fake model's apart), is refused
+   (`:dvergr.resource.dispatch/insufficient-funds`)."
   ([model usage] (charge-usage! model usage nil))
   ([model usage {:keys [settled? priced usage-incomplete?]}]
    (when (or (map? usage) usage-incomplete?)
      (let [priced (or priced (when (map? usage) (pricing/priced-usage model usage)))]
+       ;; work that was granted no money (an observation without a judge's
+       ;; grant) made a call that cost: there is no wallet it may be
+       ;; charged to, and it is not recorded as if it had been paid
+       (when (and (:ungranted? *model-scope*) (map? usage) (not settled?)
+                  (not (or (:fake? (registry/get-model model))
+                           (and (:priced? priced) (zero? (or (:microdollars priced) 0))))))
+         (throw (ex-info (str "A model call that costs needs a grant, and this work was given none"
+                              " (an experiment's judge is funded by its :judge option)")
+                         {:type :dvergr.resource.dispatch/insufficient-funds :ungranted? true :model model})))
        (when-let [{:keys [calls]} *spend-wallet*]
          (swap! calls conj (cond-> {:model model :usage usage :priced priced}
                              usage-incomplete? (assoc :usage-incomplete? true))))

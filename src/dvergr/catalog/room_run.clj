@@ -239,12 +239,21 @@
                                       (cond-> {:room name :title (get-in b [:definition :title]) :experiment exp-id}
                                         (get-in job [:result :scorecard])
                                         (assoc :scorecard (get-in job [:result :scorecard])))))
-              ;; what a job took of the amount: what its wallet was granted
-              ;; less what it returned
-              taken (fn [job]
-                      (let [{:keys [granted returned]}
-                            (ops/invoke daemon principal/local-principal :run/spend {:room name :run (:id job)})]
-                        (max 0.0 (- (or granted 0.0) (or returned 0.0)))))
+              ;; what a job took of `amount`, the amount it was given: what
+              ;; its wallet was granted less what it returned, read from
+              ;; its statement. A job without a wallet took nothing. When
+              ;; the statement cannot be read, or does not say what the
+              ;; wallet was granted and returned, the job counts as having
+              ;; taken all it was given: an amount is never granted twice
+              ;; because its first use could not be confirmed.
+              taken (fn [job amount]
+                      (let [{:keys [available no-wallet granted returned]}
+                            (try (ops/invoke daemon principal/local-principal :run/spend {:room name :run (:id job)})
+                                 (catch Throwable _ nil))]
+                        (cond
+                          no-wallet 0.0
+                          (and available (number? granted) (number? returned)) (max 0.0 (- granted returned))
+                          :else amount)))
               [done exp-id report]
               ;; the amount is the call's, and so is `max-total-dollars`:
               ;; a retry gets what the earlier jobs left of the lesser
@@ -268,7 +277,7 @@
                   ;; call would grant a fresh share
                   ;; nor when its funding did not cover cells: a retry
                   ;; gets what is left of the amount, and none without any
-                  (let [left (when amount (- amount (taken job)))]
+                  (let [left (when amount (- amount (taken job amount)))]
                     (if (and (= "completed" (:status st)) (not (contains? #{"refused" "unfunded"} (:reason st)))
                              (or (pos? (or (get-in st [:result :failed-cells]) 0))
                                  (not (:complete report))) (< n fault-retries)

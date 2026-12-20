@@ -19,6 +19,7 @@
             [dvergr.agent.experiment :as experiment]
             [dvergr.agent.experiment.funding :as funding]
             [dvergr.agent.experiment.runner :as runner]
+            [dvergr.agent.program :as program]
             [dvergr.agent.roster :as roster]
             [dvergr.agent.run :as run]
             [dvergr.chat.schema :as chat-schema]
@@ -55,15 +56,19 @@
 
 (def ^:private calls "How many requests reached the transport." (atom 0))
 
+(def ^:private on-request "Called (when set) as a request reaches the transport." (atom nil))
+
 (use-fixtures :each
   (fn [f]
     (registry/ensure-models-loaded!)
     (reset! calls 0)
+    (reset! on-request nil)
     (with-redefs-fn {#'registry/registry (atom @registry/registry)
                      #'providers/ensure-initialized! (constantly nil)
                      #'providers/get-provider! (constantly (openai/create {:api-key "test" :base-url "https://model.test"}))
                      #'gateway/*request-fn* (fn [_]
                                               (swap! calls inc)
+                                              (when-let [f @on-request] (f))
                                               {:status 200 :body (ByteArrayInputStream. (.getBytes ^String answer "UTF-8"))})}
       (fn []
         (registry/register-model! {:id model :provider :law-fs :pricing {:input 1.0 :output 2.0}})
@@ -194,6 +199,151 @@
           (let [result (run-funded! room definition {:source :development :amount-dollars 0.1})]
             (is (= 2 (count (filter some? (:attempts result)))))
             (is (= 4 @calls))))))))
+
+;; ---------------------------------------------------------------------------
+;; Review 3, finding 1: money an environment names is funded as any grant
+
+(deftest r3-money-an-environment-names-is-part-of-the-experiments-funding
+  (with-ledger-room :law-fs-env
+    (fn [room]
+      (let [own 20000M
+            environment (fn [id]
+                          (environment/make-environment
+                           {:id id :task {:q 1}
+                            :verifier {:id :law-fs/completion :version 1}
+                            :limits {:timeout-ms 60000 :cancel-timeout-ms 5000}
+                            ;; the environment gives its cell its money
+                            :world {:isolation :ctx :settlement :discard
+                                    :resources {resource/microdollars own}}}))
+            definition (experiment/make-experiment
+                        {:id :law-fs/env
+                         :dataset (experiment/make-dataset
+                                   {:id :law-fs/env-data
+                                    :environments [(environment :law-fs/env-a) (environment :law-fs/env-b)]})
+                         :candidates [(roster/agent @candidates :candidate)]})
+            plan (runner/funding-plan @candidates definition {})]
+        (pay-in! room 100000M)
+        (testing "the plan counts it: a cell's grant is what its environment names"
+          (is (= (* 2 own) (:total plan)))
+          (is (= #{{:grant own :basis :environment}} (set (vals (:cells plan)))))
+          (is (= {} (or (funding/cell-funding plan (first (keys (:cells plan)))) {}))
+              "the cell takes no second grant beside its environment's"))
+        (testing "so the experiment names its source and amount, or nothing starts"
+          (is (= ::funding/no-source (refusal #(run-funded! room definition {}))))
+          (is (= ::funding/no-source
+                 (refusal #(experiment/run room @candidates definition
+                                           {(evaluation/evaluator-ref scorer) scorer} {})))
+              "nor does the experiment run on the Room's account without a plan")
+          (is (empty? (run/runs room {:limit 1000})))
+          (is (zero? @calls))
+          (is (= 100000M (source-left room))))
+        (testing "funded, the money moves from the source into the job, and each cell reserves from its own"
+          (let [result (run-funded! room definition {:source :development :amount-dollars 0.04})
+                job (:run (:funded result))
+                s (statement/subtree room job)
+                cells (filter #(pos? (or (:granted %) 0M)) (:children s))]
+            (is (= 4 @calls))
+            (is (= [(* 2 own)] (mapv money (from-source room))) "one transfer, of what the cells' environments name")
+            (is (= [own own] (mapv :granted cells)) "each cell's Run was granted its environment's, from the job")
+            (doseq [{:keys [run]} cells]
+              (is (= {:money-governed? true :list-price? true}
+                     (select-keys (resource/model-scope room run) [:money-governed? :list-price?]))
+                  "a hard ceiling its calls reserve from, at list prices")
+              (is (= 2 (get-in (statement/statement room run) [:totals :calls])) "each call reserved"))
+            (is (= (- 100000M (* 4 call-cost)) (source-left room)) "what was not spent returned to the source")))))))
+
+;; ---------------------------------------------------------------------------
+;; Review 3, findings 9 and 17: what a subscription model is charged as
+;;
+;; A granted cell of a subscription model reserves and settles at the list
+;; price of the model it stands for, so that registry entry decides where
+;; its grant stops it. It is recorded with the Attempt beside its inputs id
+;; (its charging id), not in it: the inputs id of a cell stored before list
+;; prices were charged stays what it was. A resume keeps a cell only while
+;; its models would be charged the same, and a Run during which the list
+;; price entry changes drops its inputs id.
+
+(deftest r3-a-changed-list-price-runs-a-subscription-s-cells-again
+  (let [sub "law-fs-subscription"
+        list-model "law-fs-list"
+        ;; only the referenced list-price entry changes
+        list-price! (fn [input] (registry/register-model! {:id list-model :provider :law-fs
+                                                           :pricing {:input input :output 2.0}}))
+        _ (registry/register-model! {:id sub :provider :law-fs :pricing {:input 0.0 :output 0.0}
+                                     :list-price-of list-model})
+        _ (list-price! 1.0)
+        team (roster/make-agent
+              (roster/make-roster {:id :law-fs-sub})
+              {:id :candidate :tools #{} :sandbox #{}
+               :program {:kind :sci
+                         :source (str "(ns law.fs.sub)\n(require '[llm])\n"
+                                      "(defn main [_] (:text (llm/call \"extract\" \"x\" {:model " (pr-str sub) " :max-tokens 100})))")
+                         :entrypoint 'law.fs.sub/main :args [] :timeout-ms 60000
+                         :models #{sub} :budget-dollars 0.05}})
+        agent (roster/agent team :candidate)
+        definition (experiment/make-experiment
+                    {:id :law-fs/sub
+                     :dataset (experiment/make-dataset {:id :law-fs/sub-data :environments [(env :law-fs/sub-a)]})
+                     :candidates [agent]})
+        run! (fn [room]
+               (runner/run-funded room {:capabilities {:evaluator scorer} :team team
+                                        :experiment definition :benchmark :law-fs :resume? true
+                                        :funding (runner/funding-plan team definition
+                                                                      {:source :development :amount-dollars 0.05})}))
+        metrics #(get-in (first (:results %)) [:attempt :attempt/receipt :attempt/metrics])
+        inputs #(program/inputs-id (program/run-inputs agent))
+        charging #(program/run-charging-id agent)]
+    (testing "the charging id names the list price entry; the inputs id does not"
+      (let [inputs-before (inputs)
+            charging-before (charging)]
+        (is (uuid? charging-before))
+        (list-price! 3.0)
+        (is (= inputs-before (inputs)) "a stored cell's inputs id does not depend on a list price")
+        (is (not= charging-before (charging)))
+        (list-price! 1.0)
+        (is (= charging-before (charging)))
+        (is (nil? (program/run-charging-id (roster/agent @candidates :candidate)))
+            "a model at its own rates has none: they are in its inputs")))
+    (with-ledger-room :law-fs-list-price
+      (fn [room]
+        (pay-in! room 1000000M)
+        (let [first-run (run! room)
+              charged-at-one (charging)]
+          (testing "the Attempt records what its model was charged as"
+            (is (= 1 @calls))
+            (is (= charged-at-one (:charging-id (metrics first-run))))
+            (is (= (inputs) (:inputs-id (metrics first-run)))))
+          (testing "resumed with the same list price, the cell is kept"
+            (let [again (run! room)]
+              (is (= 1 @calls) "no call")
+              (is (every? :resumed? (:results again)))
+              (is (zero? (:stale-cells again)))))
+          (testing "resumed after only the list price entry changed, the cell runs again"
+            (list-price! 3.0)
+            (let [rerun (run! room)
+                  attempts (#'experiment/experiment-attempts room (:experiment/content-id definition))]
+              (is (= 2 @calls) "it ran again")
+              (is (= 1 (:stale-cells rerun)))
+              (is (not-any? :resumed? (:results rerun)))
+              (is (= (charging) (:charging-id (metrics rerun))))
+              (is (not= charged-at-one (:charging-id (metrics rerun))))
+              (is (= (:inputs-id (metrics first-run)) (:inputs-id (metrics rerun))) "the same inputs id")
+              (is (= 2 (count attempts)))
+              (is (= [(:charging-id (metrics rerun))]
+                     (mapv experiment/charging-id (experiment/current-attempts attempts)))
+                  "and only the Attempt charged as now counts as current")))
+          (testing "a list price entry that changes while the Run executes leaves it without an inputs id"
+            (list-price! 4.0)
+            (reset! on-request #(list-price! 5.0))
+            (let [drifted (run! room)
+                  m (metrics drifted)]
+              (reset! on-request nil)
+              (is (= 3 @calls))
+              (is (true? (:inputs-drifted? m)))
+              (is (nil? (:inputs-id m)))
+              (is (nil? (:charging-id m)))
+              (is (true? (experiment/inputs-drifted? (:attempt (first (:results drifted)))))
+                  "it counts in no Scorecard"))))))))
 
 ;; ---------------------------------------------------------------------------
 ;; Conservation: what leaves the source is spent or returns
