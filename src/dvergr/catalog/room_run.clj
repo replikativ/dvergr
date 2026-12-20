@@ -52,9 +52,7 @@
    [nil "--repetitions N" "Attempts per model" :default 1 :parse-fn #(Integer/parseInt %)]
    [nil "--budget-dollars USD" "Budget per attempt, its grant (over workflow.edn's :budget-dollars; default: sized to the work, at least 2.00)"
     :parse-fn #(Double/parseDouble %) :validate [#(and (pos? %) (Double/isFinite %)) "Must be positive"]]
-   [nil "--overdraft-dollars USD" "What each attempt may draw beyond its grant from the experiment's wallet (default: nothing)"
-    :parse-fn #(Double/parseDouble %) :validate [#(and (pos? %) (Double/isFinite %)) "Must be positive"]]
-   [nil "--max-total-dollars USD" "Do not start when the experiment may cost more than this (its grants, overdrafts and judge)"
+   [nil "--max-total-dollars USD" "Do not start when the experiment may cost more than this (its grants and judge)"
     :parse-fn #(Double/parseDouble %) :validate [#(and (pos? %) (Double/isFinite %)) "Must be positive"]]
    [nil "--source SOURCE" (str "Where the attempts' money comes from: development (the room's development account) or "
                                "the id of a pool of its ledger. Needed, with --amount-dollars, when attempts are granted money")]
@@ -181,7 +179,7 @@
    once more when cells faulted (`:fault-retries`, default 1), and the report
    from `experiment_report`. `:candidates` names the bundle's program
    candidates to run beside `:models` (alone when there are no models).
-   `:parallelism`, `:params`, `:prompt`, `:overdraft-dollars`,
+   `:parallelism`, `:params`, `:prompt`,
    `:max-total-dollars`, `:source` and `:amount-dollars` go to
    `catalog_benchmark`: attempts that are granted money take it from the
    source (`:development`, the room's development account, or a pool's id),
@@ -199,7 +197,7 @@
    a cell result or its in-process summary expired. With `:check?`, returns `{:home :room :calibration}`."
   [{:keys [name files] :as b} {:keys [home models candidates repetitions budget-dollars timeout-ms max-model-steps cases check?
                                       fault-retries parallelism params prompt on-progress fake-models?
-                                      overdraft-dollars max-total-dollars on-funding
+                                      max-total-dollars on-funding
                                       source amount-dollars top-up]
                                :or {fault-retries 1} :as opts}]
   (when-not (re-matches #"[a-z0-9][a-z0-9-]*" (str name))
@@ -238,7 +236,6 @@
                      source (assoc :source (if (keyword? source) (clojure.core/name source) (str source)))
                      (seq candidates) (assoc :candidates (vec candidates))
                      budget-dollars (assoc :budget-dollars (double budget-dollars))
-                     overdraft-dollars (assoc :overdraft-dollars (double overdraft-dollars))
                      max-total-dollars (assoc :max-total-dollars (double max-total-dollars))
                      timeout-ms (assoc :timeout-ms timeout-ms)
                      max-model-steps (assoc :max-model-steps max-model-steps)
@@ -340,11 +337,11 @@
                                                                 (when (pos? (or faults 0)) (str ", " faults " faulted"))
                                                                 " (" phase ")")))}
                             true (assoc :on-funding
-                                        (fn [{:keys [total-dollars grants-dollars overdraft-dollars judge-dollars cells
+                                        (fn [{:keys [total-dollars grants-dollars judge-dollars cells
                                                      source amount-dollars]}]
-                                          (println (format "Funding: at most $%.2f (%d cells: grants $%.2f, overdraft $%.2f, judge $%.2f)"
+                                          (println (format "Funding: at most $%.2f (%d cells: grants $%.2f, judge $%.2f)"
                                                            (double (or total-dollars 0)) (long (or cells 0))
-                                                           (double (or grants-dollars 0)) (double (or overdraft-dollars 0))
+                                                           (double (or grants-dollars 0))
                                                            (double (or judge-dollars 0))))
                                           (when source
                                             (println (format "Source: %s, up to $%.2f" source (double (or amount-dollars 0)))))))
@@ -353,7 +350,6 @@
                             (:amount-dollars options) (assoc :amount-dollars (:amount-dollars options))
                             (:top-up-dollars options) (assoc :top-up {:dollars (:top-up-dollars options)
                                                                       :who (:who options) :why (:why options)})
-                            (:overdraft-dollars options) (assoc :overdraft-dollars (:overdraft-dollars options))
                             (:max-total-dollars options) (assoc :max-total-dollars (:max-total-dollars options))
                             (:timeout-ms options) (assoc :timeout-ms (:timeout-ms options))
                             (:max-model-steps options) (assoc :max-model-steps (:max-model-steps options))

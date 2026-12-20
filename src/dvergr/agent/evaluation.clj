@@ -1068,11 +1068,11 @@
          :or {settlement :review}}
         (:environment/world definition)
         model-limits (when agent (require-supported-policy! definition agent protocol))
-        {:keys [grant overdraft judge-grant]} opts]
+        {:keys [grant judge-grant]} opts]
     (when-let [unknown (seq (remove #{:from :parent-run :world-setup
                                       :protocol :metrics :world-parent
                                       :hold? :experiment-capabilities :delegation-policy
-                                      :grant :overdraft :judge-grant}
+                                      :grant :judge-grant}
                                     (keys opts)))]
       (throw (ex-info "Evaluation contains unknown options"
                       {:type ::unknown-evaluation-options
@@ -1082,12 +1082,6 @@
                        (not (contains? resources resource/microdollars))))
       (throw (ex-info "An evaluation's :grant is a resource vector with microdollars, for an environment whose :resources name none"
                       {:type ::invalid-grant :grant grant :resources resources})))
-    (when-not (or (nil? overdraft)
-                  (and (or grant (pos? (get resources resource/microdollars 0)))
-                       (:parent-run opts) (number? overdraft) (pos? overdraft)))
-      (throw (ex-info (str "An evaluation's :overdraft is a positive microdollar limit beside a :grant (or the "
-                           "microdollars its environment names), drawn from its :parent-run's wallet")
-                      {:type ::invalid-overdraft :overdraft overdraft})))
     (when-not (or (nil? judge-grant) (and (number? judge-grant) (pos? judge-grant)))
       (throw (ex-info "An evaluation's :judge-grant is a positive amount of microdollars: what its observation may spend"
                       {:type ::invalid-judge-grant :judge-grant judge-grant})))
@@ -1123,12 +1117,9 @@
      ;; money a cell is given is a hard ceiling, whether its host grants
      ;; it (`:grant`) or its environment names it (`:resources`): its Run
      ;; reserves every dispatch from it, subscription models at their list
-     ;; price, and exceeds it only by the overdraft it was given, drawn
-     ;; from its parent's wallet
+     ;; price. The cell has no authority to draw more from the job.
      :allocation (when (pos? (get (merge resources grant) resource/microdollars 0))
-                   (cond-> {:money-governed? true :list-price? true}
-                     overdraft (assoc :draw-from [(resource/run-wallet-id (:parent-run opts))]
-                                      :overdraft overdraft)))}))
+                   {:money-governed? true :list-price? true})}))
 
 (defn validate-evaluation
   "Throw when `evaluate` would refuse these arguments; nil otherwise. Starts
@@ -1190,9 +1181,7 @@
    or the Room's root) gives its Run a wallet that is a hard ceiling: every
    dispatch reserves a bound of its cost from it before it starts,
    subscription models at their list price, and one it does not cover is
-   refused: the Attempt's budget verdict (`:stopped-by :budget`). HOST
-   `:overdraft` (microdollars, with `:grant` and `:parent-run`) lets the
-   wallet draw up to that much more from its parent's. Microdollars an
+   refused: the Attempt's budget verdict (`:stopped-by :budget`). Microdollars an
    environment's own `:resources` name are its cell's grant in the same
    way: a hard ceiling, reserved from, at list prices. The model calls of
    the observation (a judge) are paid from a grant of their own: HOST

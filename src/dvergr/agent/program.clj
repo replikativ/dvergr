@@ -109,7 +109,7 @@
     ;; the room the Run was hired in: its control room, or a fork below it
     (::hire-room host-options) (assoc ::hire-room (::hire-room host-options))
     ;; HOST: how the Run's grant is governed (`resource/allocate-run!`'s
-    ;; options: money governance, list prices, an overdraft)
+    ;; options: money governance and list prices)
     (:allocation host-options) (assoc ::allocation (:allocation host-options))
     (contains? host-options :operations) (assoc ::operations (:operations host-options))))
 
@@ -990,16 +990,12 @@
   "The budget of a Run in dollars: the least of what its program names
    (`own`, nil when it names none), the environment's `:budget-dollars`
    (`limits`) and, when the Run spends a wallet (`spend-wallet`), what that
-   wallet holds and may still draw (its overdraft,
-   `resource/wallet-draw-limit`). A program that names no budget has
+   wallet holds. A program that names no budget has
    `default` without a wallet; with one its grant is its budget (a grant is
    sized to the work, `dvergr.agent.experiment.funding`)."
   [control-room run-id own default limits spend-wallet]
   (let [wallet (when spend-wallet
-                 (let [{:keys [limit drawn]} (resource/wallet-draw-limit control-room (:wallet spend-wallet))]
-                   (/ (double (+ (resource/wallet-microdollars control-room run-id)
-                                 (if limit (max 0M (- limit drawn)) 0M)))
-                      1e6)))]
+                 (/ (double (resource/wallet-microdollars control-room run-id)) 1e6))]
     (apply min (map double (remove nil? [(or own (when-not wallet default))
                                          (:budget-dollars limits)
                                          wallet])))))

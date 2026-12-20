@@ -379,7 +379,7 @@
     "- Money: every model call is billed to the room's wallet (`room_wallet`); a spent wallet refuses work."
     "  A candidate that calls models runs on a grant and cannot exceed it: each call reserves its worst case"
     "  first, and a call the grant does not cover does not start. `run_spend` is a Run's statement: its grant,"
-    "  its overdraft, each call (model, tokens, reserved, settled, released, forfeited) and the Runs under it."
+    "  its funding chain draws, each call (model, tokens, reserved, settled, released, forfeited) and the Runs under it."
     "  dvergr creates no money: a job whose attempts are granted some names its `source` (\"development\", the room's"
     "  development account) and `amount-dollars`; what it does not spend returns there, and attempts the source does"
     "  not cover do not run (`unfunded`). Money enters a room only by `wallet_topup` (who, why; admin)."

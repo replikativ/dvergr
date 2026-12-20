@@ -352,7 +352,7 @@ names the world and Run that spent it.
 wrappers; foerster's inference when given an authority. A world nobody funded spends nothing.
 This holds for top-level cells too: an evaluation refuses a candidate that calls models that
 cost without a grant, an experiment's job Run is its wallet and grants each cell, and a grant is
-a hard ceiling that only an explicit, bounded overdraft from the granting wallet extends
+a hard ceiling for that cell
 (`doc/evaluation-model.md`, "Funding"). dvergr creates no money: an experiment's caller names
 the account of the Room's ledger its money comes from and the amount it may take, what the job
 does not spend returns there, cells the account or the amount does not cover do not run, and

@@ -20,6 +20,7 @@ home. A moved home is adopted; a copied one is refused.
 (require '[dvergr.benchmarks.bird.experiment :as bird])
 (bird/run! {:dir "runs/bird-held-out" :split :eval :sample 10 :seed 1
             :parallelism 2
+            :source :development :amount-dollars 100
             :candidates [{:id :sqlite  :model "codex-subscription-luna" :engine :sqlite}
                          {:id :datalog :model "codex-subscription-luna" :engine :datalog}]})
 ```
@@ -31,8 +32,14 @@ command line:
 
 ```bash
 clojure -M -m dvergr.catalog.room-run examples/workflows/bank-booking \
-  --models codex-subscription-luna,claude-code-haiku --cases 30 --home runs/bank-booking
+  --models codex-subscription-luna,claude-code-haiku --cases 30 --home runs/bank-booking \
+  --source development --amount-dollars 100 --budget-dollars 1
 ```
+
+Both examples assume a funded development account. For a new CLI home an operator can
+include `--top-up-dollars 100 --who lab --why "initial benchmark budget"` on the first
+invocation. Omit those flags on subsequent invocations. Each CLI top-up is a new payment.
+For a retryable payment use `wallet_topup` with a stable UUID.
 
 `room-run` calls the ops an MCP client calls, in process (`dvergr.ops/invoke`
 on the home's daemon, no MCP transport): it opens the home (default
@@ -193,13 +200,13 @@ model calls times one worst-case call, at least $2); subscription models count a
   (`:experiment/funding`), calls `:on-funding` with it and returns it as `:funding`;
   `catalog_benchmark` returns it as the job's `funding`; `room-run` prints `Funding: at most
   $…`. `:max-total-dollars` (`--max-total-dollars`) refuses to start above a total, and
-  bounds what the call takes in all, its pilot and fault retries included;
-  `:overdraft-dollars` (`--overdraft-dollars`) lets each cell draw that much beyond its grant
-  from the experiment's wallet. A derived grant is a bound, not an estimate: 128 model steps of
+  bounds what the call takes in all, its pilot and fault retries included.
+  Each attempt has a fixed grant. If a reservation cannot fit, that attempt stops on its
+  budget even if its parent has funds left. A derived grant is a bound, not an estimate: 128 model steps of
   a dear model is tens of dollars per cell. Name a budget, a step bound or an output limit
   (an LLM program's `:max-output-tokens`) to lower it.
 - **While it runs and after**, `run_spend {room, run}` is a Run's statement from the ledger: its
-  grant, its overdraft draws, each model call (model, tokens, price basis, reserved, settled,
+  grant, any host funding chain draws, each model call (model, tokens, price basis, reserved, settled,
   released, forfeited), the calls its wallet did not cover (`refused`) and the Runs under it.
   For the experiment's job Run it shows the experiment's wallet, the judge's calls and every
   cell.

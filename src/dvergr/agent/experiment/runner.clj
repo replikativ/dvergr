@@ -365,16 +365,16 @@
 (def funding-option-keys
   "The options of `run!` that fund an experiment's cells: a benchmark's
    `run!` forwards them."
-  [:source :amount-dollars :top-up :overdraft-dollars :max-total-dollars :on-funding])
+  [:source :amount-dollars :top-up :max-total-dollars :on-funding])
 
 (defn funding-plan
   "What `experiment` over `team` may cost at most and what each cell is
    granted (`dvergr.agent.experiment.funding/plan`), from a caller's options:
    `:source` and `:amount-dollars` (where its money comes from, and how much
-   of it the caller grants), `:overdraft-dollars` (per cell),
+   of it the caller grants),
    `:max-total-dollars`, `:judge`."
   [team experiment options]
-  (funding/plan team experiment (select-keys options [:overdraft-dollars :max-total-dollars :judge
+  (funding/plan team experiment (select-keys options [:max-total-dollars :judge
                                                       :source :amount-dollars])))
 
 (defn run-funded
@@ -797,7 +797,7 @@
                        {:cells (:cells u)
                         :short-dollars (funding/dollars (:short-microdollars u))
                         :available-dollars (funding/dollars (:available-microdollars u))})
-           ;; what it could cost at most: the cells' grants, overdrafts and
+           ;; what it could cost at most: the cells' grants and
            ;; the judge's line; its source and amount, and what is left of
            ;; the amount
            :funding (cond-> (funding/summary funding)

@@ -2242,7 +2242,6 @@
   store/PFundingChain
   (-draw-resources! [{:keys [conn]} spec] (resource-ledger/draw! conn spec))
   (-funding-chain [{:keys [conn]} wallet] (resource-ledger/funding-chain @conn wallet))
-  (-funding-limit [{:keys [conn]} wallet unit] (resource-ledger/funding-limit @conn wallet unit))
 
   store/PWalletSeal
   (-seal-wallet! [{:keys [conn]} spec] (wallet-seal/seal! conn spec))

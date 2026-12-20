@@ -310,7 +310,7 @@ neither listed nor callable.
 | `reviews` | `review_list`: reviews of retained worlds (checks, verdict, decision); `decision: escalated` is what waits for a person |
 | `catalog` | `catalog_list`, `catalog_start`: workflows with their own checker |
 | `bench` | `catalog_benchmark`, `catalog_check`, `catalog_calibrate`, `catalog_cases`, `catalog_freeze`, `catalog_deploy`, `catalog_export`, `catalog_import`, `experiment_progress`, `experiment_report`, `attempt_export` |
-| `wallets` | `room_wallet` (with the statement of the room's development account, or of the pool `source` names: its top-ups and what each Run funded from it took and gave back), `run_spend` (a Run's statement: grant, overdraft, each model call, the Runs under it), `wallet_topup` (pay money into a room's development account, naming who and why: the one way money enters; host-wide admin rights), `models_list` |
+| `wallets` | `room_wallet` (with the statement of the room's development account, or of the pool `source` names: its top-ups and what each Run funded from it took and gave back), `run_spend` (a Run's statement: grant, funding chain draws, each model call, the Runs under it), `wallet_topup` (pay money into a room's development account, naming who and why: the one way money enters; host-wide admin rights), `models_list` |
 | `repl` | `clojure_eval` in the room's SCI sandbox |
 | `describe` | `repl_describe`: the REPL's API (dvergr namespaces, functions, signatures, docs), filtered by a query |
 | `agents` | agent administration (`agent_create`/`agent_update` take `tools`, below), `room_invite` |

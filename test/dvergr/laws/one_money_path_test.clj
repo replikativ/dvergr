@@ -1,7 +1,7 @@
 (ns dvergr.laws.one-money-path-test
   "Laws of the one money path (funded program candidates, D1, D2, D6): every
    model call a candidate makes is paid from a grant, a grant is a hard
-   ceiling, and nothing exceeds it without an overdraft its host gave it.
+   ceiling for each evaluation.
 
    The model calls here go through the real model path (`dvergr.model.chat`,
    the OpenAI provider, `dvergr.model.gateway`) with the transport stubbed
@@ -549,7 +549,7 @@
             plan (runner/funding-plan candidates definition {})]
         (testing "what it may cost at most is known before it starts"
           (is (= 100000M (:total plan)) "two cells, each granted the candidate's budget")
-          (is (= {:total-dollars 0.1 :grants-dollars 0.1 :overdraft-dollars 0.0 :judge-dollars 0.0 :cells 2
+          (is (= {:total-dollars 0.1 :grants-dollars 0.1 :judge-dollars 0.0 :cells 2
                   :cell-grants [{:dollars 0.05 :basis :explicit :cells 2}]}
                  (funding/summary plan)))
           (is (= ::funding/over-total
@@ -599,10 +599,10 @@
               (is (< (Math/abs (- (:returned s) (- 0.1 (* 4 cost)))) 1e-12) "the rest went back to the source"))))))))
 
 ;; ---------------------------------------------------------------------------
-;; D2: an overdraft is a permission with a limit
+;; D2: an evaluation can spend only its grant
 
-(deftest d2-nothing-exceeds-a-grant-without-an-overdraft-and-an-overdraft-has-a-limit
-  (with-ledger-room :law-omp-overdraft
+(deftest d2-a-grant-is-a-hard-ceiling
+  (with-ledger-room :law-omp-grant
     (fn [room]
       (let [bound (call-bound room)
             _ (ts/mint! room {:id (random-uuid) :resources {resource/microdollars 1000000M}})
@@ -610,7 +610,7 @@
             ;; the first call fits the grant; the second lacks 100, the third 300
             grant (+ bound 100M)
             child! (fn [opts] (start-run! room job grant opts))]
-        (testing "without an overdraft the second call is refused: the grant is the ceiling"
+        (testing "the second call cannot draw from the parent"
           (let [cell (child! nil)]
             (is (= {:money-governed? true :list-price? true}
                    (select-keys (resource/run-dispatch-policy room cell) [:money-governed? :list-price?]))
@@ -621,30 +621,12 @@
             (is (= (- 500000M grant) (left room job)) "nothing was drawn from the experiment's wallet")
             (end-run! room cell)
             (is (= (- 500000M call-cost) (left room job)) "what the cell did not spend returned")))
-        (testing "with an overdraft a call the grant does not cover draws what it lacks, up to the limit"
-          (let [before (left room job)
-                limit 250M
-                cell (start-run! room job grant {:draw-from [(resource/run-wallet-id job)] :overdraft limit})]
-            (is (= {:limit limit :drawn 0M} (resource/wallet-draw-limit room cell)))
-            (is (= :answered (call! room cell)))
-            (is (= 0M (:drawn (resource/wallet-draw-limit room cell))) "a call the grant covers draws nothing")
-            (is (= :answered (call! room cell)))
-            (is (= 100M (:drawn (resource/wallet-draw-limit room cell))) "the second drew the 100 it lacked")
-            (is (= (- before grant 100M) (left room job)) "from the granting wallet")
-            (is (= ::dispatch/insufficient-funds (call! room cell))
-                "the third lacks 300: with the 100 drawn that is past the limit")
-            (is (= 100M (:drawn (resource/wallet-draw-limit room cell))) "nothing more was drawn")
-            (is (= 3 (count (filter some? @entered))) "the refused call did not start")
-            (end-run! room cell)
-            (is (= (- before (* 2 call-cost)) (left room job))
-                "the draws and the rest of the grant returned to the wallet that gave them")))
-        (testing "an overdraft needs a chain to draw from, and a limit is a positive amount"
-          (doseq [opts [{:overdraft 100M} {:draw-from [(resource/run-wallet-id job)] :overdraft 0M}]]
-            (is (= ::resource/invalid-dispatch-policy (refusal #(child! opts))))))
+        (is (= ::resource/invalid-dispatch-policy
+               (refusal #(child! {:draw-from [(resource/run-wallet-id job)] :overdraft 100M}))))
         (end-run! room job)))))
 
-(deftest d2-an-evaluations-overdraft-draws-from-its-parent-runs-wallet
-  (with-ledger-room :law-omp-cell-overdraft
+(deftest d2-an-evaluation-cannot-extend-its-grant
+  (with-ledger-room :law-omp-cell-grant
     (fn [room]
       (let [_ (resource/pay-in! room {:microdollars 1000000M :who "test" :why "a grant"})
             pilot (evaluate! room (team (looping 1 nil)) (env :law-omp/pilot) {:grant {resource/microdollars 1000000M}})
@@ -654,17 +636,17 @@
             job (start-run! room nil 500000M governed)
             grant (+ bound 300M)]
         (is (= 1.0 (get-in pilot [:attempt-receipt :attempt/reward])))
-        (testing "an overdraft is given beside a grant and a parent Run"
-          (is (= ::evaluation/invalid-overdraft
-                 (refusal #(evaluation/validate-evaluation room (team (looping 5 nil)) :candidate (env :law-omp/od) scorer
-                                                           {:grant {resource/microdollars grant} :overdraft 100M})))))
-        (testing "five calls: the grant covers two, the overdraft the rest"
-          (let [result (evaluate! room (team (looping 5 nil)) (env :law-omp/od)
-                                  {:parent-run job :grant {resource/microdollars grant} :overdraft 100000M})]
-            (is (= :completed (get-in result [:attempt-receipt :attempt/status])))
-            (is (= 5 (count @entered)))
-            (is (= (- 500000M (* 5 call-cost)) (left room job))
-                "the experiment's wallet is down by what the five calls cost: draws and grant returned")))
+        (let [opts {:parent-run job :grant {resource/microdollars grant}}
+              candidates (team (looping 5 nil))
+              e (env :law-omp/fixed)]
+          (is (= ::evaluation/unknown-evaluation-options
+                 (refusal #(evaluation/validate-evaluation room candidates :candidate e scorer
+                                                           (assoc opts :overdraft 100M)))))
+          (let [result (evaluate! room candidates e opts)]
+            (is (= :budget (get-in result [:attempt-receipt :attempt/metrics :stopped-by])))
+            (is (= 2 (count @entered)))
+            (is (= (- 500000M (* 2 call-cost)) (left room job))
+                "unused funds return to the job, which never pays a third call")))
         (end-run! room job)))))
 
 ;; ---------------------------------------------------------------------------
@@ -717,12 +699,12 @@
                          :dataset (experiment/make-dataset {:id :law-omp/d4-data
                                                             :environments [(env :law-omp/d4-a) (env :law-omp/d4-b)]})
                          :candidates [(roster/agent candidates :candidate)] :repetitions 3})
-            plan (runner/funding-plan candidates definition {:overdraft-dollars 0.5})]
-        (is (= {:total-dollars 15.0 :grants-dollars 12.0 :overdraft-dollars 3.0 :judge-dollars 0.0 :cells 6
-                :cell-grants [{:dollars 2.0 :basis :derived :overdraft-dollars 0.5 :cells 6}]}
+            plan (runner/funding-plan candidates definition {})]
+        (is (= {:total-dollars 12.0 :grants-dollars 12.0 :judge-dollars 0.0 :cells 6
+                :cell-grants [{:dollars 2.0 :basis :derived :cells 6}]}
                (funding/summary plan)))
         (is (= ::funding/over-total
-               (refusal #(runner/funding-plan candidates definition {:overdraft-dollars 0.5 :max-total-dollars 14.99}))))))))
+               (refusal #(runner/funding-plan candidates definition {:max-total-dollars 11.99}))))))))
 
 ;; ---------------------------------------------------------------------------
 ;; Review 2, findings 5 and 11: an Attempt's spend keeps the spend contract.
@@ -847,7 +829,7 @@
         (let [s (statement/statement room run-id)
               calls (:calls s)]
           (is (= grant (:granted s)))
-          (is (nil? (:overdraft s)))
+          (is (empty? (:draws s)))
           (is (= [1 2 3] (map :ordinal calls)))
           (is (= [:settle :forfeit :release] (map :outcome calls)))
           (is (= [model model model] (map :model calls)))
@@ -875,20 +857,21 @@
         (testing "a Run without a wallet has no statement"
           (is (nil? (statement/statement room (random-uuid)))))))))
 
-(deftest d7-a-statement-shows-an-overdrafts-limit-and-draws-and-the-runs-under-a-run
+(deftest d7-a-statement-shows-host-funding-chain-draws-and-child-runs
   (with-ledger-room :law-omp-statement-tree
     (fn [room]
       (let [bound (call-bound room)
             job (start-run! room nil 500000M governed)
             grant (+ bound 100M)
-            cell (start-run! room job grant {:draw-from [(resource/run-wallet-id job)] :overdraft 250M
+            cell (start-run! room job grant {:draw-from [(resource/run-wallet-id job)]
                                              ::child? true})]
         (is (= :answered (call! room cell)))
         (is (= :answered (call! room cell)))
         (let [s (statement/statement room cell)]
           (is (= grant (:granted s)) "a draw is not the grant")
-          (is (= {:limit 250M :drawn 100M :draws [{:from (resource/run-wallet-id job) :microdollars 100M}]}
-                 (:overdraft s))
+          (is (= 100M (:drawn s)))
+          (is (= [{:from (resource/run-wallet-id job) :microdollars 100M}]
+                 (:draws s))
               "each draw names where it came from and how much"))
         (end-run! room cell)
         (let [tree (statement/subtree room job)]

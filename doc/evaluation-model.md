@@ -458,7 +458,7 @@ cases. 12 cases against 2 decides (p = 0.013); 6 against 5 says nothing
 "No detectable difference" is not "equal": it means these cases do not
 separate the two. More cases, or harder ones, may.
 
-### Funding: grants, overdrafts and statements
+### Funding: grants and statements
 
 A candidate that calls models that cost runs on a **grant**, or not at all:
 `evaluate` refuses it before any Run (`:dvergr.agent.evaluation/unfunded-candidate`) unless
@@ -477,11 +477,10 @@ same experiment under another grant is the same experiment.
   while the wallet covers their reservations. A call whose outcome is unknown (the transport
   broke after the request left) forfeits its whole reservation; one the provider refused costs
   nothing. Headroom is not pooled across cells.
-- **Overdraft, by permission.** With `:overdraft` (microdollars, beside `:grant` and a
-  `:parent-run`) a reservation the wallet does not cover draws what it lacks from the parent
-  Run's wallet, up to that limit in all (`resource/allocate-run!` `:draw-from`, `:overdraft`).
-  Each draw is a ledger transfer from the granting wallet into the cell's. Without an overdraft
-  nothing exceeds the grant.
+- **A fixed grant per attempt.** Even when the parent has money left, a cell cannot draw
+  more. The host can give a new attempt a larger grant within the program and environment
+  limits. A judge has its own grant. The host's separate on-demand funding chains
+  (`resource/allocate-run!` with `:draw-from`) are never installed by evaluation.
 - **The default grant is sized to the work** (`dvergr.agent.experiment.funding/cell-grant`): a
   named budget (the program's `:budget-dollars`, the environment's limit, the least of both) is
   the grant; else the candidate's bound on model calls (`dvergr.agent.program/model-call-bound`:
@@ -523,12 +522,12 @@ same experiment under another grant is the same experiment.
   experiment whose cells are granted money and that names no source or no amount starts nothing
   (`:dvergr.agent.experiment.funding/no-source`).
 - **The experiment's wallet.** An experiment's funding (`funding/plan`, `runner/funding-plan`)
-  is computed before anything starts: the cells' grants and overdraft limits over every
+  is computed before anything starts: the cells' grants over every
   repetition, and the judge's line (cells x the judge's requests x one worst-case call). Its
   total is what the experiment may cost at most, and what dvergr proposes its caller grants it.
   The job Run that runs the experiment becomes its wallet (`funding/open!`): what the cells it
   funds need is moved from the source into it in the Run's one allocation (a replay moves
-  nothing more), every cell is its child Run granted from it, a judge's calls reserve from it,
+  nothing more), every cell is its child Run granted from it, each judge gets a separate grant from it,
   and what is left returns to the source when the job ends (`funding/close!`, which waits for
   it). `:max-total-dollars` refuses to start an experiment whose total is above it
   (`:dvergr.agent.experiment.funding/over-total`), and bounds what a call of `runner/run!` or
@@ -545,7 +544,7 @@ same experiment under another grant is the same experiment.
   when the amount or the source does not cover all of them, none starts
   (`:dvergr.agent.experiment.funding/short`).
 - **The statement.** `dvergr.resource.statement/statement` reads a Run's statement from the
-  ledger: what it was granted, its overdraft (limit, drawn, each draw), and one entry per model
+  ledger: what it was granted, any host funding chain draws, and one entry per model
   call in order (model, tokens, price basis, reserved, settled, released, forfeited), the calls
   the wallet did not cover (`:refused`: refused before they were sent, with the bound they
   asked for), with totals (`:charged`, the part of it at list price `:charged-list`, and

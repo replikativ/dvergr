@@ -227,11 +227,7 @@
      idempotency conflict.")
   (-funding-chain [this wallet]
     "The funding chain recorded with wallet uuid `wallet` when it was opened
-     (a vector of wallet uuids), or nil.")
-  (-funding-limit [this wallet unit]
-    "The limit on what wallet uuid `wallet` may draw from its chain in all,
-     recorded when it was opened, and what it drew so far, in `unit` (a
-     symbol): `{:limit n :drawn n}`, or nil when it has none."))
+     (a vector of wallet uuids), or nil."))
 
 (defprotocol PWalletSeal
   "The ledger's wallet seal (`dvergr.resource.seal`): the authority on

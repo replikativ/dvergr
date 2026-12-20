@@ -251,7 +251,6 @@
                             (throw (IOException. "Draw committed; acknowledgement lost")))
                           r))
                       (-funding-chain [_ w] (store/-funding-chain st w))
-                      (-funding-limit [_ w unit] (store/-funding-limit st w unit))
                       store/PWalletSeal
                       (-seal-wallet! [_ spec] (store/-seal-wallet! st spec))
                       (-wallet-seal [_ w] (store/-wallet-seal st w))

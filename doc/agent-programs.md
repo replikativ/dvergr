@@ -278,8 +278,7 @@ hires inherits none: a child's ceiling is built from the child's own program.
   function an earlier Run of a workspace session kept.
 - **The budget** is the least of the program's `:budget-dollars`, the
   environment's `:budget-dollars` limit and the Run's wallet, as for an LLM
-  program; a program that names none has its grant (and what is left of its
-  overdraft). A call that would start with the budget exhausted is refused and
+  program; a program that names none has its grant. A call that would start with the budget exhausted is refused and
   stops the Run, whatever the program does with the refusal: the Run fails
   with `{:kind :model :cause "budget exhausted" :limit :budget-dollars}`,
   which an evaluation scores as `:stopped-by :budget`. So does a call whose

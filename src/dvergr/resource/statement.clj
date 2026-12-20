@@ -1,6 +1,6 @@
 (ns dvergr.resource.statement
   "A Run's statement: what its wallet was granted, what it drew on an
-   overdraft, and each model call it paid, read from the ledger.
+   funding chain draws, and each model call it paid, read from the ledger.
 
    The amounts are the ledger's transfers: a call reserves its bound from the
    Run's wallet into a reservation wallet, and its settlement consumes what
@@ -102,14 +102,11 @@
             ;; reservations, and what of their excess the wallet paid
             list-charged (reduce + 0M (for [c calls :when (= :list (:basis c))]
                                         (+ (:settled c) (:forfeited c) (:outstanding c)
-                                           (- (or (:excess c) 0M) (or (:unpaid c) 0M)))))
-            limit (when (satisfies? store/PFundingChain st) (store/-funding-limit st wallet unit))]
+                                           (- (or (:excess c) 0M) (or (:unpaid c) 0M)))))]
         {:run run-id
          :granted (amount (filter #(and (= :grant (:kind %)) (not (:draw? %))) in))
-         :overdraft (when (or limit (seq draws))
-                      {:limit (:limit limit)
-                       :drawn (amount draws)
-                       :draws (mapv (fn [d] {:from (:source d) :microdollars (get-in d [:resources unit] 0M)}) draws)})
+         :drawn (amount draws)
+         :draws (mapv (fn [d] {:from (:source d) :microdollars (get-in d [:resources unit] 0M)}) draws)
          :calls calls
          :refused refused
          :totals {:calls (count calls)
@@ -138,7 +135,7 @@
   "Run `run-id`'s statement in `room`, in microdollars, or nil when it has
    no wallet on the ledger:
      :granted    what its wallet was granted (draws apart)
-     :overdraft  `{:limit n :drawn n :draws [{:from wallet :microdollars n}]}`
+     :drawn and :draws  total and individual transfers from a host funding chain
                  when it may draw or drew on a funding chain
      :calls      one entry per reserved model call, in the order they
                  reserved: `:ordinal :model :charged-model :basis` (`:billed`
@@ -287,7 +284,7 @@
    (a settlement handed to the resolver): when they settle, the ledger's
    charge can only be lower than this spend."
   [spend s]
-  (if-not (and s (pos? (+ (or (:granted s) 0M) (or (get-in s [:overdraft :drawn]) 0M))))
+  (if-not (and s (pos? (+ (or (:granted s) 0M) (or (:drawn s) 0M))))
     ;; no microdollars on the ledger: the spend is what the usage says
     {:spend spend}
     (let [charged (:subtree-charged s)
@@ -301,7 +298,7 @@
           over (when reported (- (bigdec reported) charged))
           over? (and over (> over tolerance))
           ;; what the wallet was given and did not spend
-          unspent (- (+ (or (:granted s) 0M) (or (get-in s [:overdraft :drawn]) 0M)) charged)
+          unspent (- (+ (or (:granted s) 0M) (or (:drawn s) 0M)) charged)
           list-charged (or (:subtree-charged-list s) 0M)
           unpaid (max (or (:subtree-unpaid s) 0M) (if over? over 0M))
           ;; reservations of the Run or a Run under it that are not settled

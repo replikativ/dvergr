@@ -832,10 +832,9 @@
                :children (mapv child (:children s))}
         ;; cost reported beyond what the wallets held: nothing paid it
         (pos? (or (:subtree-unpaid s) 0M)) (assoc :unpaid (usd (:subtree-unpaid s)))
-        (:overdraft s) (assoc :overdraft {:limit (usd (get-in s [:overdraft :limit]))
-                                          :drawn (usd (get-in s [:overdraft :drawn]))
-                                          :draws (mapv (fn [d] {:from (str (:from d)) :dollars (usd (:microdollars d))})
-                                                       (get-in s [:overdraft :draws]))})
+        (seq (:draws s)) (assoc :drawn (usd (:drawn s))
+                                :draws (mapv (fn [d] {:from (str (:from d)) :dollars (usd (:microdollars d))})
+                                             (:draws s)))
         (:by-role s) (assoc :by-role (into {} (map (fn [[role v]]
                                                      [(name role) (usd (get v resource/microdollars 0M))]))
                                            (:by-role s)))
@@ -1195,7 +1194,7 @@
 
    :run/spend
    {:doc (str "A Run's statement, from the room's ledger, in dollars: what its wallet was granted, "
-              "its overdraft (limit, drawn, each draw) when it has one, and one entry per model call it "
+              "its funding chain draws, and one entry per model call it "
               "paid, in order: model, tokens (input including cached, output), price basis (`billed`: the "
               "model's own prices; `list`: a subscription's list price), and what the call reserved, "
               "settled (the answer's cost), released (returned unused) and forfeited (a call whose outcome "
@@ -1913,8 +1912,7 @@
              [:params {:optional true} [:map-of {:description "a room workflow's task parameters, over its workflow.edn :params"} :keyword :any]]
              [:prompt {:optional true} [:string {:description "the candidates' system prompt (default the workflow's)"}]]
              [:budget-dollars {:optional true} (budget-dollars "budget per attempt in USD: the attempt's grant, a hard ceiling (default a room workflow's workflow.edn :budget-dollars, else sized to the work: the candidate's bound on model calls times one worst-case call at its model's prices, at least $2)")]
-             [:overdraft-dollars {:optional true} (budget-dollars "what one attempt may draw beyond its grant from the experiment's wallet, in USD (default none)")]
-             [:max-total-dollars {:optional true} (budget-dollars "refuse to start when the experiment could cost more than this in USD (the attempts' grants, their overdrafts and the judge's calls; the result's `funding` says how much)")]
+             [:max-total-dollars {:optional true} (budget-dollars "refuse to start when the experiment could cost more than this in USD (the attempts' grants and the judge's calls; the result's `funding` says how much)")]
              [:source {:optional true} Source]
              [:amount-dollars {:optional true} (amount-dollars)]
              [:top-up {:optional true} (inline-top-up)]
@@ -1978,7 +1976,7 @@
                   ;; no new cell once the run has taken its share of a
                   ;; subscription window (the user's own quota)
                   ;; what the experiment may cost at most: every cell's
-                  ;; grant, its overdraft and the judge's line, known before
+                  ;; grant and the judge's line, known before
                   ;; anything starts; above `max-total-dollars` nothing does
                   ;; dvergr creates no money: cells that are granted some
                   ;; take it from the `source` the caller names, an account
@@ -1986,7 +1984,7 @@
                   ;; `amount-dollars`; without them no job starts
                   funding (try (funding/require-source!
                                 (runner/funding-plan (:team plan) exp
-                                                     (assoc (select-keys args [:overdraft-dollars :max-total-dollars
+                                                     (assoc (select-keys args [:max-total-dollars
                                                                                :source :amount-dollars])
                                                             :judge (:judge plan))))
                                (catch clojure.lang.ExceptionInfo e (funding-error! e)))
@@ -2051,7 +2049,7 @@
                          :bundle (get-in plan [:dataset :metadata :bundle])
                          :room (if control (id->str (:id control)) slug)
                          ;; what it may cost at most (cells' grants,
-                         ;; overdrafts, the judge's line), in dollars;
+                         ;; the judge's line), in dollars;
                          ;; run_spend {room, run: <job>} is the statement
                          :funding (funding/summary funding)
                          :poll-after-ms 30000)

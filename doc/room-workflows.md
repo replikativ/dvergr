@@ -67,12 +67,9 @@ value overrides the bundle's, as for `:max-model-steps`: `catalog_benchmark`'s a
 the candidate's AgentDef's `:budget-dollars`, so a different budget is a different
 ExperimentDef, never pooled; a derived grant is not part of it. A subscription candidate's calls
 count at the list price of the model their tokens are worth. `catalog_benchmark` computes what
-the experiment may cost at most before it starts (the cells' grants, their overdraft limits, the
-judge's line) and returns it as the job's `funding`; `max-total-dollars` (`room-run
+the experiment may cost at most before it starts (the cells' grants and the judge's line) and returns it as the job's `funding`; `max-total-dollars` (`room-run
 --max-total-dollars USD`) refuses to start above it (and bounds what a `room-run` call takes
-over its fault retries), and `overdraft-dollars` (`room-run
---overdraft-dollars USD`) lets each attempt draw that much beyond its grant from the
-experiment's wallet. `run_spend {room, run: <job id>}` is the experiment's statement.
+over its fault retries). Each attempt has a fixed grant. `run_spend {room, run: <job id>}` is the experiment's statement.
 
 dvergr creates no money: a benchmark whose attempts are granted some names where it comes from
 and how much of it it may take, `source` and `amount-dollars` (`room-run --source development
@@ -328,7 +325,8 @@ from the shell, without a daemon of your own:
 
 ```
 clojure -M -m dvergr.catalog.room-run path/to/competitors --check
-clojure -M -m dvergr.catalog.room-run path/to/competitors --models claude-haiku-4-5,codex-subscription-luna --repetitions 2 --home runs/competitors
+clojure -M -m dvergr.catalog.room-run path/to/competitors --models claude-haiku-4-5,codex-subscription-luna --repetitions 2 --home runs/competitors \
+  --source development --amount-dollars 10 --budget-dollars 2
 ```
 
 `room-run` is a client of the room path, the one an MCP client takes: it calls the same ops in

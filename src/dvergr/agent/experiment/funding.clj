@@ -6,10 +6,7 @@
    reserves a bound of its cost from it before it starts and settles what
    the provider reports (`dvergr.resource.dispatch`), and a call the wallet
    does not cover is refused before egress: the cell's budget verdict. A
-   grant is a hard ceiling. Nothing is pooled across cells, and a cell
-   exceeds its grant only by an overdraft its host gave it: a limit on what
-   its wallet may draw from the experiment's (`resource/allocate-run!`
-   `:overdraft`).
+   grant is a hard ceiling. Cells cannot draw on the parent or on other cells.
 
    dvergr creates no money. An experiment's caller names, when it creates
    it, the funding source (an account of the Room's ledger: its development
@@ -18,9 +15,9 @@
    who paid it in and why.
 
    The experiment's wallet is its job Run's (`open!`): what the cells it
-   funds need is moved into it from the source in one transfer, it holds the
-   cells' grants, their overdraft limits and the judge's line, every cell's
-   Run is the job Run's child, and what is left returns to the source when
+   funds need is moved into it from the source in one transfer. It holds the
+   candidate and judge grants. Each cell runs as a child of the job.
+   What is left returns to the source when
    it closes (`close!`). Cells the amount does not cover are unfunded: they
    do not run until a later job funds them. Subscription models are reserved and settled
    at their list price (`:list-price?`), so a Claude Code or Codex
@@ -230,14 +227,12 @@
   "The funding of ExperimentDef `experiment` over `team`, computed before
    anything starts:
      :cells  `{[candidate-id environment-content-id] {:grant microdollars
-             :overdraft microdollars? :basis b …}}` for the cells that are
+             :basis b …}}` for the cells that are
              granted money (`cell-grant`: a grant sized here, or the money
              their environment names)
      :judge-per-cell  microdollars the judge of one cell may reserve from
              the experiment's wallet
-     :lines  `{:grants n :overdraft n :judge n}`: the cells' grants and
-             overdraft limits over every repetition, and the judge's line
-             over every cell
+     :lines  `{:grants n :judge n}`: candidate and judge grants over every cell
      :total  their sum, in microdollars: what the experiment may cost at
              most, and what dvergr proposes its caller grants it
      :source :amount  where its money comes from and how much of it the
@@ -247,8 +242,7 @@
    `:amount-dollars`, what the caller grants the experiment from it: with
    less than `:total`, the cells it does not cover are unfunded and do not
    run (`open!`), and a plan that grants money and names neither starts
-   nothing (`require-source!`); `:overdraft-dollars`, the overdraft every granted cell may draw
-   from the experiment's wallet (none by default: nothing exceeds a grant);
+   nothing (`require-source!`).
    `:judge`, the model calls an evaluator makes when it observes a cell,
    reserved from the experiment's wallet: `{:model id :requests n
    :max-output-tokens n}` (that many worst-case calls a cell; a fake judge
@@ -258,12 +252,11 @@
    unpriced, or behind a provider whose call cannot be bounded) throws
    `::unboundable` with the reasons: its cells would fail at their first
    call."
-  [team experiment {:keys [overdraft-dollars judge max-total-dollars source amount-dollars]}]
+  [team experiment {:keys [judge max-total-dollars source amount-dollars]}]
   (when-not (or (nil? amount-dollars) (and (number? amount-dollars) (pos? amount-dollars)))
     (throw (ex-info "An experiment's :amount-dollars is a positive amount"
                     {:type ::invalid-amount :amount-dollars amount-dollars})))
-  (let [overdraft (some-> overdraft-dollars microdollars)
-        repetitions (:experiment/repetitions experiment 1)
+  (let [repetitions (:experiment/repetitions experiment 1)
         judge-per-cell (cond
                          (:dollars-per-cell judge) (microdollars (:dollars-per-cell judge))
                          (:model judge)
@@ -282,8 +275,7 @@
                                 {:keys [microdollars] :as grant} (when agent (cell-grant agent definition))]
                           :when grant]
                       [[(:candidate/id candidate) (:environment/content-id definition)]
-                       (cond-> (assoc (dissoc grant :microdollars) :grant microdollars)
-                         (and overdraft (pos? overdraft)) (assoc :overdraft overdraft))]))
+                       (assoc (dissoc grant :microdollars) :grant microdollars)]))
         ;; candidates whose every call would be refused: said before
         ;; anything starts, not as a fault of each cell
         _ (require-boundable!
@@ -293,7 +285,7 @@
                                      (some #(= (:candidate/id candidate) (first %)) (keys cells)))]
                       [(:candidate/id candidate) agent])))
         sum (fn [k] (* repetitions (reduce + 0M (keep k (vals cells)))))
-        lines {:grants (sum :grant) :overdraft (sum :overdraft)
+        lines {:grants (sum :grant)
                :judge (* cell-count judge-per-cell)}
         total (reduce + 0M (vals lines))]
     (when (and max-total-dollars (> total (microdollars max-total-dollars)))
@@ -313,13 +305,11 @@
   [{:keys [cells lines total repetitions cell-count source amount]}]
   (cond-> {:total-dollars (dollars total)
            :grants-dollars (dollars (:grants lines))
-           :overdraft-dollars (dollars (:overdraft lines))
            :judge-dollars (dollars (:judge lines))
            :cells cell-count
            :cell-grants (->> (vals cells)
-                             (map (fn [{:keys [grant overdraft basis]}]
-                                    (cond-> {:dollars (dollars grant) :basis basis}
-                                      overdraft (assoc :overdraft-dollars (dollars overdraft)))))
+                             (map (fn [{:keys [grant basis]}]
+                                    {:dollars (dollars grant) :basis basis}))
                              frequencies
                              (mapv (fn [[grant n]] (assoc grant :cells (* (or repetitions 1) n)))))}
     ;; where the money comes from and how much of it the caller granted
@@ -328,28 +318,31 @@
 
 (defn cell-funding
   "What `evaluation/evaluate` takes for the cell `[candidate-id
-   environment-content-id]` of `plan`: `{:grant {microUSD n} :overdraft n?}`,
+   environment-content-id]` of `plan`: `{:grant {microUSD n}}`,
    or nil for a cell that is granted nothing. A cell whose environment names
    its money (`:basis :environment`) takes no `:grant` beside it: its Run is
    allocated the environment's. With a judge's line (`:judge-per-cell`)
    every cell also takes `:judge-grant`, what its observation may spend."
   [plan cell]
-  (let [{:keys [grant overdraft basis]} (get-in plan [:cells cell])
+  (let [{:keys [grant basis]} (get-in plan [:cells cell])
         judge (:judge-per-cell plan)]
     (not-empty
      (cond-> {}
        (and grant (not= :environment basis)) (assoc :grant {resource/microdollars grant})
-       overdraft (assoc :overdraft overdraft)
        ;; the judge's line of one cell: its observation's own grant
        (and judge (pos? judge)) (assoc :judge-grant judge)))))
+
+(defn- cell-need
+  "Money set aside for one attempt and its judge, in microdollars."
+  [plan cell]
+  (+ (get-in plan [:cells cell :grant] 0M) (:judge-per-cell plan 0M)))
 
 (defn total-of
   "What the cells `cells` (`[candidate-id environment-content-id]`, one per
    cell to run, repetitions repeated) of `plan` and its judge's line need in
    the experiment's wallet, in microdollars."
   [plan cells]
-  (+ (reduce + 0M (mapcat (juxt :grant #(:overdraft % 0M)) (keep #(get-in plan [:cells %]) cells)))
-     (* (count cells) (:judge-per-cell plan 0M))))
+  (transduce (map #(cell-need plan %)) + 0M cells))
 
 (defn- ledger! [room]
   (let [st (evidence/store-of room)]
@@ -373,14 +366,6 @@
                     {:type ::no-source :total-dollars (dollars total)
                      :source source :amount-dollars (some-> amount dollars)})))
   plan)
-
-(defn- cell-need
-  "What one cell `[candidate-id environment-content-id]` of `plan` needs in
-   the experiment's wallet: its grant, its overdraft limit and the judge's
-   line of one cell (0M for a cell that is granted nothing and not judged)."
-  [plan cell]
-  (let [{:keys [grant overdraft]} (get-in plan [:cells cell])]
-    (+ (or grant 0M) (or overdraft 0M) (:judge-per-cell plan 0M))))
 
 (defn fund
   "Which of `cells` (`[candidate-id environment-content-id]`, one per cell
@@ -423,31 +408,32 @@
    (`::short`)."
   ([room run-id plan cells] (open! room run-id plan cells nil))
   ([room run-id plan cells {:keys [all?]}]
-   (when (pos? (total-of plan cells))
-     (require-source! (assoc plan :total (total-of plan cells)))
-     (ledger! room)
-     (let [source (resource/source-wallet room (:source plan))
-           _ (when (and (nil? run-id) (not= source (resource/development-account room)))
-               (throw (ex-info "Without a job Run the cells' grants are split from the Room's development account"
-                               {:type ::source-needs-job :source source})))
-           receipt (when run-id
-                     (store/-resource-receipt (evidence/store-of room) (resource/allocation-id run-id)))
+   (let [needed (total-of plan cells)]
+     (when (pos? needed)
+       (require-source! (assoc plan :total needed))
+       (ledger! room)
+       (let [source (resource/source-wallet room (:source plan))
+             _ (when (and (nil? run-id) (not= source (resource/development-account room)))
+                 (throw (ex-info "Without a job Run the cells' grants are split from the Room's development account"
+                                 {:type ::source-needs-job :source source})))
+             receipt (when run-id
+                       (store/-resource-receipt (evidence/store-of room) (resource/allocation-id run-id)))
           ;; a replay: what its allocation moved funds the same cells
-           available (if receipt
-                       (get (:resources receipt) resource/microdollars 0M)
-                       (min (:amount plan) (resource/account-microdollars room source)))
-           {:keys [microdollars] :as funded} (fund plan cells available)]
-       (when (and all? (seq (:unfunded funded)))
-         (throw (ex-info (str "The work needs $" (dollars (total-of plan cells)) " and its funding covers $"
-                              (dollars available) " (the amount named, and what the source holds): nothing starts."
-                              " Top up the source (wallet_topup) or name a larger amount.")
-                         {:type ::short :needed-dollars (dollars (total-of plan cells))
-                          :available-dollars (dollars available) :source source})))
-       (when (and run-id (pos? microdollars))
-         (resource/allocate-run! room run-id nil {resource/microdollars microdollars}
-                                 {:money-governed? true :list-price? true :from source}))
-       (cond-> (assoc funded :source source :available available)
-         run-id (assoc :run run-id))))))
+             available (if receipt
+                         (get (:resources receipt) resource/microdollars 0M)
+                         (min (:amount plan) (resource/account-microdollars room source)))
+             {:keys [microdollars] :as funded} (fund plan cells available)]
+         (when (and all? (seq (:unfunded funded)))
+           (throw (ex-info (str "The work needs $" (dollars needed) " and its funding covers $"
+                                (dollars available) " (the amount named, and what the source holds): nothing starts."
+                                " Top up the source (wallet_topup) or name a larger amount.")
+                           {:type ::short :needed-dollars (dollars needed)
+                            :available-dollars (dollars available) :source source})))
+         (when (and run-id (pos? microdollars))
+           (resource/allocate-run! room run-id nil {resource/microdollars microdollars}
+                                   {:money-governed? true :list-price? true :from source}))
+         (cond-> (assoc funded :source source :available available)
+           run-id (assoc :run run-id)))))))
 
 (def ^:dynamic *close-await-ms*
   "How long `close!` waits for the experiment's wallet to return what is
