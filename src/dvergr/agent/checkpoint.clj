@@ -408,23 +408,43 @@
           (when (and producer id (seq room))
             {:room (keyword room) :producer producer :id id}))))))
 
+(defn embedded-store
+  "Opt a host-owned control room into checkpointing against its own root.
+   Only systems explicitly registered with ::durable? true may hold pins.
+   The host owns stable store identities, exclusive room ownership, and
+   sweeping. Never consult the daemon registry by a coincidentally equal slug."
+  [store]
+  (assoc store ::embedded true))
+
+(defn- embedded-stores [room]
+  (let [world (:ctx room)
+        metadata (systems/metas world)]
+    (into {} (filter (fn [[sid _]] (true? (::durable? (get metadata sid)))))
+          (systems/held world))))
+
 (defn- durable-room
-  "`{:slug s :room-id id}` of the durable Room `control-room` records in."
+  "The embedded root handles or daemon identity that owns the checkpoint."
   [control-room]
-  (let [slug (or (some-> control-room :meta deref :origin-slug) (:slug control-room)
+  (if (::embedded (:store control-room))
+    {:stores (embedded-stores control-room)}
+    (let [slug (or (some-> control-room :meta deref :origin-slug) (:slug control-room)
                  (store/room-id->slug (:id control-room)))]
-    {:slug slug :room-id (some-> (sdb/room-by-slug slug) :room/id)}))
+      {:slug slug :room-id (some-> (sdb/room-by-slug slug) :room/id)})))
+
+(defn- durable-handle [{:keys [slug stores]} sid]
+  (if stores (get stores sid) (first (forks/room-system slug sid))))
 
 (defn- pin-targets
   "`[[sid base handle] …]` of `bases` to pin: those of systems the durable
    Room may write (`system-write-check`); a base of another Room's store is
    recorded, not pinned. A writable system without a durable handle refuses."
-  [{:keys [slug room-id]} bases]
-  (let [writable? ((load/resolve! 'dvergr.system.rooms/system-write-check) room-id false)]
+  [{:keys [room-id stores] :as durable} bases]
+  (let [writable? (if stores (constantly true)
+                      ((load/resolve! 'dvergr.system.rooms/system-write-check) room-id false))]
     (into []
           (keep (fn [[sid base]]
                   (when (writable? sid)
-                    (let [h (first (forks/room-system slug sid))]
+                    (let [h (durable-handle durable sid)]
                       (when-not h
                         (throw (ex-info "A writable base has no durable store to pin it on"
                                         {:type ::no-durable-store :sid sid})))
@@ -520,6 +540,36 @@
          (reduce (fn [acc p] (assoc acc [(:store p) (:pin p)] p)) {})
          vals)))
 
+(defn- sweep-listed! [listed inventory]
+  (let [live (set (map :run/id ((load/resolve! 'dvergr.agent.run/active-runs))))
+        inventories (into {} (keep (fn [room] (some->> (inventory room) (vector room))))
+                          (distinct (map :room listed)))
+        deleted (into []
+                      (keep (fn [{:keys [room producer id handle pin sid]}]
+                              (when-let [{:keys [held]} (get inventories room)]
+                                (when-not (or (contains? held id) (contains? live producer))
+                                  (try (when (delete-pin! handle pin) {:sid sid :pin pin})
+                                       (catch Throwable t
+                                         (log/warn ::pin-not-deleted "An unneeded checkpoint pin was not deleted; the next sweep tries again" {:pin pin :sid sid :error (ex-message t)})
+                                         nil))))))
+                      listed)]
+    {:listed (count listed) :live live
+     :inventories (update-vals inventories :basis-t) :deleted deleted}))
+
+(defn sweep-embedded!
+  "Sweep only this embedded room’s pins, even when stores are shared.
+   List before reading active Runs and the room inventory, as in sweep-pins!."
+  [room]
+  (host/refuse-in-body! "checkpoint/sweep-embedded!" {})
+  (when-not (::embedded (:store room))
+    (throw (ex-info "Expected embedded room" {:type ::not-embedded})))
+  (let [listed (vec (for [[sid handle] (embedded-stores room)
+                          pin (listed-pins handle)
+                          :let [parsed (parse-pin pin)]
+                          :when (= (:id room) (:room parsed))]
+                      (assoc parsed :pin pin :sid sid :handle handle)))]
+    (sweep-listed! listed (fn [_] (store/-checkpoint-inventory (:store room) (store/conversation-id room))))))
+
 (defn sweep-pins!
   "Delete the pins no checkpoint needs any more (§4.4), as host work: at
    boot after the fork-row cleanup, and at the start of a storage-GC sweep
@@ -544,21 +594,8 @@
    (host/refuse-in-body! "checkpoint/sweep-pins!" {})
    (let [rooms (durable-rooms)
          released (if release-before (vec (mapcat #(release-expired! (:room %) release-before) rooms)) [])
-         listed (list-pins rooms)
-         live (set (map :run/id ((load/resolve! 'dvergr.agent.run/active-runs))))
-         inventories (into {} (keep (fn [room] (some->> (room-inventory room) (vector room))))
-                           (distinct (map :room listed)))
-         deleted (into []
-                       (keep (fn [{:keys [room producer id handle pin sid]}]
-                               (when-let [{:keys [held]} (get inventories room)]
-                                 (when-not (or (contains? held id) (contains? live producer))
-                                   (try (when (delete-pin! handle pin) {:sid sid :pin pin})
-                                        (catch Throwable t
-                                          (log/warn ::pin-not-deleted "An unneeded checkpoint pin was not deleted; the next sweep tries again" {:pin pin :sid sid :error (ex-message t)})
-                                          nil))))))
-                       listed)]
-     {:released released :listed (count listed) :live live
-      :inventories (update-vals inventories :basis-t) :deleted deleted})))
+         listed (list-pins rooms)]
+     (assoc (sweep-listed! listed room-inventory) :released released))))
 
 ;; ---------------------------------------------------------------------------
 ;; The resume preflight (§3.2 step 4b)
@@ -599,7 +636,7 @@
                                   {:type ::checkpoint-unavailable :sid sid :base base
                                    :checkpoint/id (:checkpoint/id record)}
                                   %)
-            h (first (forks/room-system (:slug @durable) sid))]
+            h (durable-handle @durable sid)]
         (when-not (try (and h (base-available? h base))
                        (catch Throwable t (throw (unavailable t))))
           (throw (unavailable nil)))))))
@@ -639,7 +676,7 @@
                                  (catch clojure.lang.ExceptionInfo e
                                    (when-not (capture/too-large? e) (throw e))))]
             (let [durable (delay (durable-room control-room))
-                  durable-handle (fn [sid] (first (forks/room-system (:slug @durable) sid)))
+                  durable-handle (fn [sid] (durable-handle @durable sid))
                   {:keys [bases inexact]} (exact-bases work-world durable-handle)]
               (if (seq inexact)
                 {:status :skipped :reason :inexact :systems inexact}
