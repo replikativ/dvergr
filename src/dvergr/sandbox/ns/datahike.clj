@@ -432,25 +432,34 @@
           :when (and call (symbol? (first call)) (= "q" (name (first call))))]
     (refuse-query! "A sandbox query does not nest queries" call)))
 
-(deftype QuerySource [resolve-db]
+(deftype QuerySource [resolve-db attributes]
   Object
   (toString [_] "#sandbox/query-source")
   sci-fork/Forkable
   (fork-value [this] this))
 
 (defn query-source
-  "Host extension for a read view accepted only in a source position of
-   sandbox datahike.api/q. The resolver must select the current world and
-   authorize each use. No DB or connection crosses into the interpreter."
-  [resolve-db]
-  (QuerySource. resolve-db))
+  "A host-authorized read source for q, schema and commit-id. The resolver
+   checks the current world and grant on every use. An attribute allowlist
+   limits both schema discovery and query datoms."
+  ([resolve-db] (query-source resolve-db nil))
+  ([resolve-db attributes]
+   (when-not (or (nil? attributes) (set? attributes))
+     (throw (ex-info "Expected an attribute set" {})))
+   (QuerySource. resolve-db attributes)))
+
+(defn- source-db [^QuerySource source]
+  (let [db ((.-resolve-db source))]
+    (when-not (dbu/db? db)
+      (throw (ex-info "Query source unavailable" {})))
+    db))
 
 (defn- source-input [value]
   (if (instance? QuerySource value)
-    (let [db ((.-resolve-db ^QuerySource value))]
-      (when-not (dbu/db? db)
-        (throw (ex-info "Query source unavailable" {})))
-      db)
+    (let [db (source-db value)]
+      (if-let [attrs (.-attributes ^QuerySource value)]
+        (d/filter db (fn [_ datom] (contains? attrs (:a datom))))
+        db))
     (unseal value)))
 
 (defn- query-args
@@ -485,6 +494,9 @@
    stays sealed, so Datahike never computes on a raw value there."
   [sym args]
   (case sym
+    (schema commit-id)
+    (let [[target & more] args]
+      (cons (if (instance? QuerySource target) (source-db target) (resolve-connection target)) more))
     q (if (and (map? (first args)) (contains? (first args) :query))
         (let [{:keys [query] :as m} (first args)]
           (into [(update m :args #(query-args query (vec %)))] (rest args)))
@@ -531,7 +543,7 @@
 ;; mirror never drifts. Lifecycle (connect/create/delete/exists?) is GUARDED below.
 (def ^:private data-ops
   '[q pull pull-many entity entity-db datoms seek-datoms
-    schema reverse-schema metrics db history as-of since filter
+    schema commit-id reverse-schema metrics db history as-of since filter
     transact transact! with])
 
 (defn- replayable-database? [db]
@@ -766,7 +778,10 @@
                                                                        (when (and (replayable-database? (first resolved))
                                                                                   (every? immutable-index-argument? (rest resolved)))
                                                                          replay) 0))
-                                                    (sealed-result sym (untrusted #(apply f resolved))))
+                                                    (let [result (untrusted #(apply f resolved))
+                                                          attrs (when (and (= sym 'schema) (instance? QuerySource (first args)))
+                                                                  (.-attributes ^QuerySource (first args)))]
+                                                      (sealed-result sym (if attrs (select-keys result attrs) result))))
                                                   (catch Throwable error
                                                     (throw (sandbox-error sym resolved error))))))])))
                                  data-ops))
