@@ -309,9 +309,9 @@
     (with-redefs [room-context/ensure-ctx! (fn [& args]
                                              (when before-ctx (before-ctx))
                                              (apply ensure-ctx! args))]
-      (spindel/with-world (:ctx room)
-        (spindel/value (#'scheduler/code-task! room aid {:schedule/code "(some? (find-ns 'infer))"})))
-      (let [text (:content (last (d/log room)))]
+      (let [text (spindel/with-world (:ctx room)
+                   (spindel/value (#'scheduler/evaluate-task! room aid
+                                   {:schedule/code "(some? (find-ns 'infer))"})))]
         (cond (re-find #"→ true" (str text)) true
               (re-find #"→ false" (str text)) false
               :else text)))))
@@ -321,11 +321,11 @@
     (try
       (spindel/with-world (:ctx room)
         (d/join room (llm/llm-agent {:id :analyst :spec {:provider :mock :model "mock"}}))
-        (spindel/value (spindel/task
-                        (spindel/await (#'scheduler/code-task!
-                                        room :analyst
-                                        {:schedule/code "(require '[org.replikativ.spindel.core :refer [task]]) @(task (+ 1 2))"})))))
-      (is (re-find #"→ 3" (str (:content (last (d/log room))))))
+        (let [code "(require '[org.replikativ.spindel.core :refer [task]]) @(task (+ 1 2))"
+              result (spindel/value (spindel/task
+                                     (spindel/await (#'scheduler/evaluate-task!
+                                                     room :analyst {:schedule/code code}))))]
+          (is (re-find #"→ 3" (str result)))))
       (finally (d/close-room! room)))))
 
 (defn- plain-agent [] (llm/llm-agent {:id :analyst :spec {:provider :mock :model "mock"}}))

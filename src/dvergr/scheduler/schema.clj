@@ -20,7 +20,25 @@
   [ident]
   (first (filter #(= ident (:db/ident %)) schema)))
 
-(def schema
+(def occurrence-schema
+  [{:db/ident :schedule.fire/id :db/valueType :db.type/uuid
+    :db/cardinality :db.cardinality/one :db/unique :db.unique/identity}
+   {:db/ident :schedule.fire/schedule :db/valueType :db.type/uuid
+    :db/cardinality :db.cardinality/one :db/index true}
+   {:db/ident :schedule.fire/intended :db/valueType :db.type/instant
+    :db/cardinality :db.cardinality/one}
+   {:db/ident :schedule.fire/definition :db/valueType :db.type/uuid
+    :db/cardinality :db.cardinality/one}
+   {:db/ident :schedule.fire/agent :db/valueType :db.type/keyword
+    :db/cardinality :db.cardinality/one}
+   {:db/ident :schedule.fire/claim :db/valueType :db.type/uuid
+    :db/cardinality :db.cardinality/one}
+   {:db/ident :schedule.fire/state :db/valueType :db.type/keyword
+    :db/cardinality :db.cardinality/one :db/index true}
+   {:db/ident :schedule.fire/result :db/valueType :db.type/string
+    :db/cardinality :db.cardinality/one}])
+
+(def ^:private schedule-schema
   [{:db/ident       :schedule/id
     :db/valueType   :db.type/uuid
     :db/unique      :db.unique/identity
@@ -59,7 +77,7 @@ Output/errors post to the room as :_activity."}
    {:db/ident       :schedule/last-run
     :db/valueType   :db.type/instant
     :db/cardinality :db.cardinality/one
-    :db/doc         "Timestamp of the last successful fire"}
+    :db/doc         "Timestamp of the last prompt post or code admission"}
 
    {:db/ident       :schedule/description
     :db/valueType   :db.type/string
@@ -115,3 +133,5 @@ Output/errors post to the room as :_activity."}
     :db/valueType   :db.type/string
     :db/cardinality :db.cardinality/one
     :db/doc         "IANA timezone string; nil ⇒ system zone"}])
+
+(def schema (into schedule-schema occurrence-schema))

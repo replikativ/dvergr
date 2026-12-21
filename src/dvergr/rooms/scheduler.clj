@@ -25,7 +25,7 @@
             [dvergr.runtime.clock :as clock]
             [dvergr.room.registry :as rreg]
             [dvergr.sandbox :as sandbox]
-            [dvergr.scheduler.cron :as cron]
+            [dvergr.scheduler.occurrence :as occurrence]
             [org.replikativ.spindel.core :as spindel]
             [dvergr.runtime.room-scope :as room-scope]
             [dvergr.runtime.host :as host]
@@ -85,71 +85,75 @@
       (str "⏱ " (or (:schedule/description s) "code task")
            " FAILED: " (ex-message t)))))
 
-(defn- code-task!
-  "Run a due code schedule as a task, a child of the scheduler's (S3, O1):
-   the evaluation is host work of the task, raced against the schedule's
-   deadline inside it (K5); on timeout the evaluation is cancelled (its host
-   work interrupted) and the outcome says so. The outcome is posted to the
-   room as :_activity (transcript, no agent turn). Called in the scheduler
-   task's body."
-  [room aid s]
-  (spindel/task
-   (let [outcome (spindel/await-any [(spindel/task (host/blocking (code-outcome room aid s)))
-                                     (spindel/timer code-task-ms ::timeout)])]
-     (disc/post room (disc/message :scheduler :_activity
-                                   (if (= ::timeout outcome)
-                                     (str "⏱ " (or (:schedule/description s) "code task")
-                                          " FAILED: timed out")
-                                     outcome)
-                                   nil
-                                   {:role :assistant
-                                    :source :scheduler
-                                    :schedule-id (:schedule/id s)})))))
-
-(defn- fire-one!
-  "Fire one schedule: a :schedule/code task evals in the agent's sandbox
-   (deterministic, no LLM); otherwise the task message posts to the
-   agent as a prompt turn. Then advance the row: bump last-run,
-   recompute next-fire (or deactivate a fired :once)."
-  [room conn ^java.util.Date now s]
-  (let [aid (:schedule/agent-id s)]
-    (when-not (:schedule/code s)
-      ;; A crash can leave the message durable with the schedule still due.
-      ;; The persisted slot names the same message on every replay.
-      (let [id (hasch/uuid [::invocation (:id room) (:schedule/id s) (:schedule/next-fire s)])]
-        (disc/post! room (assoc (disc/message :scheduler aid (:schedule/task s) nil
-                                              {:source :scheduler
-                                               :schedule-id (:schedule/id s)})
-                                :id id :thread-root-id id))))
-    (let [next-fire (cron/compute-next-fire (assoc s :schedule/last-run now) now)]
-      (dh/transact conn [(cond-> {:schedule/id (:schedule/id s)
-                                  :schedule/last-run now}
-                           next-fire        (assoc :schedule/next-fire next-fire)
-                           (nil? next-fire) (assoc :schedule/active? false))]))
-    (log/info :scheduler/fired "Scheduled task fired" {:room (:slug room) :agent aid :schedule (:schedule/id s)})))
-
 (defn- wall-clock-room?
   [room]
   (let [metadata (some-> room :meta deref)]
     (not (or (contains? metadata :forked-from) (:run-world? metadata)))))
 
+(defn- publish! [room receipt]
+  (let [id (:schedule.fire/id receipt)]
+    (disc/post! room (assoc (disc/message :scheduler :_activity
+                                          (:schedule.fire/result receipt) nil
+                                          {:role :assistant :source :scheduler
+                                           :schedule-id (:schedule.fire/schedule receipt)})
+                            :id id :thread-root-id id))
+    (occurrence/published! (room-conn room) receipt)))
+
+(defn- evaluate-task! [room aid s]
+  (spindel/task
+   (let [outcome (spindel/await-any [(spindel/task (host/blocking (code-outcome room aid s)))
+                                     (spindel/timer code-task-ms ::timeout)])]
+     (if (= ::timeout outcome)
+       (str "⏱ " (or (:schedule/description s) "code task") " FAILED: timed out")
+       outcome))))
+
+(defn- code-task!
+  "Claim in the child immediately before evaluation. Cancellation after
+   claim leaves visible evidence. The deadline covers evaluation only."
+  [room s now]
+  (spindel/task
+   (try
+     (when-let [receipt (host/blocking
+                         (when (wall-clock-room? room)
+                           (occurrence/claim! (room-conn room) (:id room) s now)))]
+       (let [line (spindel/await (evaluate-task! room (:schedule/agent-id s) s))]
+         (host/blocking
+          (when-let [ready (occurrence/save-result! (room-conn room) receipt line)]
+            (publish! room ready)))))
+     (catch Throwable t
+       (log/warn :scheduler/code-error "Code handoff failed"
+                 {:schedule (:schedule/id s) :error (ex-message t)})))))
+
+(defn- fire-prompt! [room conn now s]
+  ;; The persisted slot names the same message after a lost advance.
+  (let [id (hasch/uuid [::invocation (:id room) (:schedule/id s) (:schedule/next-fire s)])]
+    (occurrence/admit-prompt! conn (:id room) s)
+    (disc/post! room (assoc (disc/message :scheduler (:schedule/agent-id s) (:schedule/task s) nil
+                                          {:source :scheduler :schedule-id (:schedule/id s)})
+                            :id id :thread-root-id id))
+    (dh/transact conn [(occurrence/advance s now)])))
+
 (defn fire-due!
-  "Fire every schedule in `room` due at `now`: post the prompt schedules'
-   tasks, advance every fired row, and return the fired code schedules, which
-   the scheduler task runs as its children (`code-task!`). Each fire is
-   isolated — one failure does not skip the rest. Forks/Run worlds are inert,
-   even when this entrypoint is called directly or an older handle still
-   exists."
+  "Retry saved activity posts, fire prompts and return due code candidates.
+   Selection does not admit code. The scheduler's child claims the slot."
   [room ^java.util.Date now]
   (when-let [conn (when (wall-clock-room? room) (room-conn room))]
+    (doseq [receipt (occurrence/outstanding @conn :ready)]
+      (try (publish! room receipt)
+           (catch Throwable t
+             (log/warn :scheduler/publication-error "Retrying code result failed"
+                       {:id (:schedule.fire/id receipt) :error (ex-message t)}))))
     (into []
           (keep (fn [s]
-                  (try (fire-one! room conn now s)
-                       (when (:schedule/code s) s)
-                       (catch Throwable t
-                         (log/warn :scheduler/fire-one-error "Scheduled fire failed" {:room (:slug room) :schedule (:schedule/id s)
-                                                                                      :error (.getMessage t)})
-                         nil))))
+                  (if (:schedule/code s)
+                    s
+                    (try (fire-prompt! room conn now s)
+                         nil
+                         (catch Throwable t
+                           (log/warn :scheduler/fire-one-error "Scheduled fire failed"
+                                     {:room (:slug room) :schedule (:schedule/id s)
+                                      :error (ex-message t)})
+                           nil)))))
           (due-schedules conn now))))
 
 (defonce ^:private suspended (atom false))
@@ -218,7 +222,7 @@
                                        (log/warn :scheduler/tick-error "Scheduler tick failed" {:room (:slug room) :error (.getMessage t)})
                                        nil)))]
                       ;; code schedules: children of this task (S3)
-                      (run! (fn [s] (code-task! room (:schedule/agent-id s) s)) code))
+                      (run! (fn [s] (code-task! room s now)) code))
                     (recur nx)))))]
     (swap! room-schedulers #(if (= (:incarnation room) (get-in % [(:id room) :incarnation]))
                               (update % (:id room) assoc :clock c :task task)

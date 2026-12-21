@@ -38,6 +38,16 @@
 ;; CRUD over the room's :schedule/* rows
 ;; ============================================================================
 
+(defn- put-schedule [db row]
+  ;; Reusing an ID replaces the definition. In particular, an old code
+  ;; body must never win over the new prompt. Keep the separate fire journal.
+  (let [id [:schedule/id (:schedule/id row)]
+        old (when (d/entity db id) (d/pull db '[*] id))]
+    (into [row]
+          (for [[k v] old
+                :when (and (= "schedule" (namespace k)) (not (contains? row k)))]
+            [:db/retract (:db/id old) k v]))))
+
 (defn create-schedule!
   "Create a schedule in `room`. `cfg`:
      :agent-id    keyword — a participant in this room to fire the task at
@@ -77,14 +87,7 @@
       (when (and (:schedule/second row)
                  (not (contains? (d/schema @conn) :schedule/second)))
         (d/transact conn [(schema/attribute :schedule/second)]))
-      (d/transact conn
-                  (cond-> [row]
-                    ;; re-created under the same id without seconds: the
-                    ;; stored ones must not outlive the rule they belonged to
-                    (not (:schedule/second row))
-                    (into (when-let [old (when (contains? (d/schema @conn) :schedule/second)
-                                           (:schedule/second (d/entity @conn [:schedule/id id])))]
-                            [[:db/retract [:schedule/id id] :schedule/second old]]))))
+      (d/transact conn [[:db.fn/call put-schedule row]])
       id)))
 
 (defn cancel-schedule!

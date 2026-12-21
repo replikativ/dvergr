@@ -23,8 +23,63 @@ On each tick, the [scheduler](../src/dvergr/rooms/scheduler.clj) calls
 messages and updates the fired rows off the world thread. A slow store
 can delay the scheduler's next tick while other room tasks continue.
 A prompt replay uses the same message ID for the same scheduled slot.
-For code schedules, the row advances before the evaluation starts.
-Account for that gap when planning recovery.
+
+## Code handoff and recovery
+
+The due row remains pending until a child is ready to evaluate. The
+[occurrence journal](../src/dvergr/scheduler/occurrence.clj) rechecks the
+entire selected definition and its intended instant inside the writer.
+Cancellation or replacement before claim invalidates that selection. One
+transaction advances the cursor (or deactivates a one-shot) and records
+the claim. A late tick uses the existing cadence calculation from that tick.
+
+| Last durable state | Next tick |
+| --- | --- |
+| Due row only | Offer it again, including after reopen |
+| `:claimed` | Hold this schedule. Execution may have produced side effects |
+| `:ready` | Retry the saved activity message with its stable ID |
+| `:published` | Allow a later slot. Never reevaluate this slot |
+
+From the trusted host, inspect unresolved work.
+
+```clojure
+(require '[dvergr.scheduler.occurrence :as occurrence])
+(occurrence/outstanding @conn :claimed)
+```
+
+Review the schedule ID, intended instant, agent, definition fingerprint
+and claim together. The fingerprint excludes the moving cursor and last run.
+Cancellation stops future admissions. It cannot undo work already admitted.
+After an interrupted evaluation the host must establish physical return and
+reconcile effects before calling
+`(occurrence/save-result! conn claim activity-line)` with that exact receipt.
+This authorizes publication of the supplied line on the next tick. There is
+no automatic timeout for reclaiming uncertain work.
+The journal stores the activity summary and
+does not capture the agent's interpreter or the full workspace basis.
+Prompt delivery still uses the room bus and its existing message identity.
+
+## Optional room limit on scheduled work
+
+On a provisioned control room the host can install a nonmonetary Kontor unit
+before starting the clock. Give the grant a persistent command UUID.
+
+```clojure
+(require '[dvergr.resource :as resource])
+(resource/install-unit! room {:symbol resource/schedule-admissions :precision 0})
+(resource/mint! room {:id grant-id :resources {resource/schedule-admissions 10M}})
+```
+
+Every scheduled code or prompt admission in that room uses one unit, including
+fresh timers created by other timers. Reusing a grant ID cannot replenish the
+balance. Code claims debit atomically. A prompt consumes its unit before posting
+and reuses that debit on retry, even after a lost acknowledgement. With no
+units left the slot stays due. Fund a new grant to resume. Existing rooms
+without this coordinate retain unmetered scheduling.
+
+This is a room-wide bound on timer admissions. It does not limit direct agent
+messages, prevent creation of schedule definitions, or transfer a causal
+allowance between rooms. Model spend and Run settlement remain independent.
 
 ## From an agent's sandbox
 

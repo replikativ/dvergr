@@ -141,3 +141,9 @@
             (is (thrown? Exception
                          (sci/eval-string*
                           ctx "(dvergr.scheduler/at \"09:00\" :agent \"task\")")))))))))
+
+(deftest replacing-code-with-a-prompt-removes-the-body
+  (let [id (scheduler/create-schedule! *room* {:agent-id :a :code "42" :interval-ms 60000})]
+    (scheduler/create-schedule! *room* {:id id :agent-id :b :task "check" :interval-ms 60000})
+    (is (= [{:agent-id :b :task "check" :code nil}]
+           (mapv #(select-keys % [:agent-id :task :code]) (scheduler/list-schedules *room*))))))
