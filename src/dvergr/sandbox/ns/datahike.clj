@@ -261,12 +261,21 @@
   [resolve-conn reason]
   (world-connection resolve-conn (constantly reason)))
 
+(deftype QuerySource [resolve-db attributes]
+  Object
+  (toString [_] "#sandbox/query-source")
+  sci-fork/Forkable
+  (fork-value [this] this))
+
 (defn refuse-write!
   "Throws when `target` is a read-only handle (`world-connection`'s
    `write-refusal` answers a reason). Returns nil otherwise; what is not a
    handle Datahike itself refuses to transact (a database value), or the
    host handed the sandbox on purpose."
   [target]
+  (when (instance? QuerySource target)
+    (throw (ex-info "A query source is read-only. Transact against a writable connection."
+                    {:type ::read-only})))
   (when (instance? WorldConnection target)
     (when-let [refusal (.-write-refusal ^WorldConnection target)]
       (when-let [reason (refusal)]
@@ -432,12 +441,6 @@
                            (and (vector? x) (sequential? (first x))) (first x))]
           :when (and call (symbol? (first call)) (= "q" (name (first call))))]
     (refuse-query! "A sandbox query does not nest queries" call)))
-
-(deftype QuerySource [resolve-db attributes]
-  Object
-  (toString [_] "#sandbox/query-source")
-  sci-fork/Forkable
-  (fork-value [this] this))
 
 (defn query-source
   "A host-authorized read source for q, pull, pull-many, schema and commit-id. The resolver

@@ -20,6 +20,10 @@
     (try
       (d/transact conn [{:item/value 42}])
       (is (:success (evaluate "(do (def view (example/source)) nil)")))
+      (doseq [op ["transact" "transact!"]]
+        (let [result (evaluate (str "(datahike.api/" op " view [{:item/value 99}])"))]
+          (is (false? (:success result)))
+          (is (re-find #"query source is read-only" (str result)))))
       (is (zero? @queries))
       (is (= #{[42]} (:value (evaluate q))))
       (is (= #{[42]} (:value (evaluate "(datahike.api/q {:query '[:find ?v :in $items :where [$items _ :item/value ?v]] :args [view]})"))))
