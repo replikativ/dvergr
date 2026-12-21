@@ -1118,32 +1118,10 @@
     (nil? body) (byte-array 0)
     :else (throw (ex-info "Binary HTTP body must be bytes, not decoded text" {}))))
 
-(defn add-http-ns!
-  "Expose the HTTP client as the `babashka.http-client` namespace in SCI.
-
-   Agents can make HTTP requests to build integrations.
-   Responses are maps with :status, :headers, :body. Default :as :string returns
-   text; :as :bytes or :byte-array preserves binary data. Binary reads are
-   bounded by :max-bytes (default and ceiling 128 MiB); streams stay host-side.
-
-   :effects        - boundary fn (`dvergr.effects/boundary-resolver`); every request is
-                     an effect (method + URL; the response body by digest only)
-   :fixture-transport - trusted host-only offline request function, local to this
-                        SCI namespace. Preserves domain checks and acquisition
-                        recording; replaces DNS/network and secret injection.
-                        Never expose transport installation to candidate code.
-   :allowed-domains - set of URL prefix strings; non-empty set restricts outbound requests.
-                      Empty or nil permits all domains (open).
-                      Example: #{\"https://api.github.com\" \"https://slack.com\"}
-
-   Usage in SCI:
-     (require '[babashka.http-client :as http])
-     (http/get \"https://api.github.com/repos/clojure/clojure\")
-     (http/post \"https://slack.com/api/chat.postMessage\"
-       {:headers {\"Authorization\" (str \"Bearer \" (env/get \"MY_SERVICE_TOKEN\"))}
-        :json {:channel \"#general\" :text \"Hello from dvergr\"}})
-     (http/request {:url \"...\" :method :put :headers {...} :body \"...\"})"
-  [sci-ctx & {:keys [effects allowed-domains secrets fixture-transport]}]
+(defn http-requester
+  "Host constructor shared by SCI and approved room observations. Keep
+   the transport, secret registry and effect resolver outside guest code."
+  [{:keys [effects allowed-domains secrets fixture-transport]}]
   (let [domain-check (make-domain-policy allowed-domains)
         perform-request
         (fn [{:keys [url method headers json query-params timeout]
@@ -1231,6 +1209,35 @@
                                                          (update response :body binary-http-body limit)
                                                          response))))
                                    (perform-request opts)))))))]
+    do-request))
+
+(defn add-http-ns!
+  "Expose the HTTP client as the `babashka.http-client` namespace in SCI.
+
+   Agents can make HTTP requests to build integrations.
+   Responses are maps with :status, :headers, :body. Default :as :string returns
+   text; :as :bytes or :byte-array preserves binary data. Binary reads are
+   bounded by :max-bytes (default and ceiling 128 MiB); streams stay host-side.
+
+   :effects        - boundary fn (`dvergr.effects/boundary-resolver`); every request is
+                     an effect (method + URL; the response body by digest only)
+   :fixture-transport - trusted host-only offline request function, local to this
+                        SCI namespace. Preserves domain checks and acquisition
+                        recording; replaces DNS/network and secret injection.
+                        Never expose transport installation to candidate code.
+   :allowed-domains - set of URL prefix strings; non-empty set restricts outbound requests.
+                      Empty or nil permits all domains (open).
+                      Example: #{\"https://api.github.com\" \"https://slack.com\"}
+
+   Usage in SCI:
+     (require '[babashka.http-client :as http])
+     (http/get \"https://api.github.com/repos/clojure/clojure\")
+     (http/post \"https://slack.com/api/chat.postMessage\"
+       {:headers {\"Authorization\" (str \"Bearer \" (env/get \"MY_SERVICE_TOKEN\"))}
+        :json {:channel \"#general\" :text \"Hello from dvergr\"}})
+     (http/request {:url \"...\" :method :put :headers {...} :body \"...\"})"
+  [sci-ctx & {:as options}]
+  (let [do-request (http-requester options)]
     (sci/add-namespace! sci-ctx 'babashka.http-client
                         {'request do-request
                          'get     (fn [url & [opts]] (do-request (merge {:url url :method :get} opts)))
