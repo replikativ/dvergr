@@ -109,7 +109,7 @@
       (finally (close! room conn cfg)))))
 
 (deftest nested-room-is-not-necessarily-a-fork
-  (is (#'rsched/wall-clock-room? {:parent-id :parent :meta (atom {})})))
+  (is (clock/wall-clock-room? {:parent-id :parent :meta (atom {})})))
 
 (deftest actual-forks-register-without-wall-clock-handles
   ;; `:none` forks (`:ctx` forks are port step 5's)

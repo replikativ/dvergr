@@ -85,11 +85,6 @@
       (str "⏱ " (or (:schedule/description s) "code task")
            " FAILED: " (ex-message t)))))
 
-(defn- wall-clock-room?
-  [room]
-  (let [metadata (some-> room :meta deref)]
-    (not (or (contains? metadata :forked-from) (:run-world? metadata)))))
-
 (defn- publish! [room receipt]
   (let [id (:schedule.fire/id receipt)]
     (disc/post! room (assoc (disc/message :scheduler :_activity
@@ -114,7 +109,7 @@
   (spindel/task
    (try
      (when-let [receipt (host/blocking
-                         (when (wall-clock-room? room)
+                         (when (clock/wall-clock-room? room)
                            (occurrence/claim! (room-conn room) (:id room) s now)))]
        (let [line (spindel/await (evaluate-task! room (:schedule/agent-id s) s))]
          (host/blocking
@@ -137,7 +132,7 @@
   "Retry saved activity posts, fire prompts and return due code candidates.
    Selection does not admit code. The scheduler's child claims the slot."
   [room ^java.util.Date now]
-  (when-let [conn (when (wall-clock-room? room) (room-conn room))]
+  (when-let [conn (when (clock/wall-clock-room? room) (room-conn room))]
     (doseq [receipt (occurrence/outstanding @conn :ready)]
       (try (publish! room receipt)
            (catch Throwable t
@@ -192,7 +187,7 @@
    or for a fork/Run world. The canonical :forked-from marker exists before
    register hooks, unlike the later :run-world? tag."
   [room]
-  (when-not (or (not (wall-clock-room? room)) @suspended)
+  (when-not (or (not (clock/wall-clock-room? room)) @suspended)
     (let [id (:id room) incarnation (:incarnation room)
           [old _] (swap-vals! room-schedulers
                               (fn [m] (if (= incarnation (:incarnation (get m id)))
