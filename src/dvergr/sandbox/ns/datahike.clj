@@ -432,6 +432,27 @@
           :when (and call (symbol? (first call)) (= "q" (name (first call))))]
     (refuse-query! "A sandbox query does not nest queries" call)))
 
+(deftype QuerySource [resolve-db]
+  Object
+  (toString [_] "#sandbox/query-source")
+  sci-fork/Forkable
+  (fork-value [this] this))
+
+(defn query-source
+  "Host extension for a read view accepted only in a source position of
+   sandbox datahike.api/q. The resolver must select the current world and
+   authorize each use. No DB or connection crosses into the interpreter."
+  [resolve-db]
+  (QuerySource. resolve-db))
+
+(defn- source-input [value]
+  (if (instance? QuerySource value)
+    (let [db ((.-resolve-db ^QuerySource value))]
+      (when-not (dbu/db? db)
+        (throw (ex-info "Query source unavailable" {})))
+      db)
+    (unseal value)))
+
 (defn- query-args
   "A query's inputs as Datahike takes them: databases unsealed in source
    positions, callables seeing sealed values, bindings and rules checked."
@@ -449,7 +470,7 @@
     (check-call-heads! (vec rules) #{})
     (into []
           (map-indexed (fn [i v]
-                         (if (source-sym? (get bindings i)) (unseal v) (sealing-input v))))
+                         (if (source-sym? (get bindings i)) (source-input v) (sealing-input v))))
           inputs)))
 
 (defn- tx-forms
