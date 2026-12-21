@@ -147,3 +147,28 @@
     (scheduler/create-schedule! *room* {:id id :agent-id :b :task "check" :interval-ms 60000})
     (is (= [{:agent-id :b :task "check" :code nil}]
            (mapv #(select-keys % [:agent-id :task :code]) (scheduler/list-schedules *room*))))))
+
+(deftest activity-keeps-unsettled-work-after-cancellation
+  (let [conn (get-in *room* [:store :conn])
+        id (scheduler/create-schedule! *room* {:agent-id :ada :code "(private)" :interval-ms 60000})
+        fire (random-uuid)
+        at (java.util.Date.)]
+    (dh/transact conn sched-schema/occurrence-schema)
+    (dh/transact conn [{:schedule.fire/id fire :schedule.fire/schedule id
+                        :schedule.fire/state :claimed :schedule.fire/intended at
+                        :schedule.fire/claim (random-uuid) :schedule.fire/agent :ada}])
+    (let [before @conn
+          {:keys [plans outstanding]} (scheduler/activity *room*)]
+      (is (= before @conn))
+      (is (= [id] (mapv :id plans)))
+      (is (not (contains? (first plans) :code)))
+      (is (= [{:id fire :schedule id :state :claimed :agent-id :ada
+               :definition nil :intended at}] outstanding)))
+    (scheduler/cancel-schedule! *room* id)
+    (dh/transact conn [{:schedule.fire/id fire :schedule.fire/state :ready :schedule.fire/result "private"}])
+    (let [{:keys [plans outstanding]} (scheduler/activity *room*)]
+      (is (empty? plans))
+      (is (= [:ready] (mapv :state outstanding)))
+      (is (not (str/includes? (pr-str outstanding) "private"))))
+    (dh/transact conn [{:schedule.fire/id fire :schedule.fire/state :published}])
+    (is (= {:plans [] :outstanding []} (scheduler/activity *room*)))))

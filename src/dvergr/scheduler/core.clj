@@ -138,3 +138,33 @@
        (mapcat (fn [room]
                  (map #(assoc % :room (:slug room)) (list-schedules room))))
        vec))
+
+(defn activity
+  "Passive room snapshot of active plans and unsettled code deliveries.
+   Cancellation does not erase claims. The plan alone says nothing about
+   clock ownership or execution. Never include task bodies or claim tokens."
+  [room]
+  (let [db (some-> (room-conn room) deref)
+        attrs (when db (d/schema db))]
+    {:plans
+     (if (contains? attrs :schedule/id)
+       (->> (d/q '[:find [(pull ?e [:schedule/id :schedule/agent-id :schedule/kind
+                                    :schedule/next-fire :schedule/last-run]) ...]
+                   :where [?e :schedule/active? true]] db)
+            (sort-by (juxt :schedule/next-fire :schedule/id))
+            (mapv (fn [s]
+                    (select-keys (ent->display s) [:id :agent-id :kind :next-fire :last-run]))))
+       [])
+     :outstanding
+     (if (contains? attrs :schedule.fire/id)
+       (->> (d/q '[:find [(pull ?e [:schedule.fire/id :schedule.fire/schedule
+                                    :schedule.fire/definition :schedule.fire/agent
+                                    :schedule.fire/intended :schedule.fire/state]) ...]
+                   :in $ [?state ...] :where [?e :schedule.fire/state ?state]]
+                 db [:claimed :ready])
+            (sort-by (juxt :schedule.fire/intended :schedule.fire/id))
+            (mapv (fn [r]
+                    {:id (:schedule.fire/id r) :schedule (:schedule.fire/schedule r)
+                     :definition (:schedule.fire/definition r) :agent-id (:schedule.fire/agent r)
+                     :intended (:schedule.fire/intended r) :state (:schedule.fire/state r)})))
+       [])}))

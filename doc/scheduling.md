@@ -150,3 +150,14 @@ minute still use this minute-resolution clock.
 Outside the sandbox, `dvergr.scheduler.core` exposes `create-schedule!`,
 `cancel-schedule!`, and `list-schedules` on a Room value — the same functions
 the sandbox namespace wraps.
+
+## Observing a room
+
+`(dvergr.scheduler.core/activity room)` reads one database value without
+starting a clock or installing schema. It returns active `:plans` in next-fire
+order and `:outstanding` code deliveries in intended-time order. A claimed
+delivery has no confirmed result yet. A ready delivery has a saved result
+awaiting publication. Either can outlive cancellation of the plan.
+The snapshot omits code, prompts, results and claim tokens. Authorize the
+caller against the room before exposing it. A next-fire instant alone
+does not establish that a process is running or that a Run was admitted.
