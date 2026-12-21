@@ -600,7 +600,16 @@
                         (sensitive-path-policy p)
                         (when target
                           (sensitive-path-policy (str target (subs p (count source)))))))
-        relative #(str/replace % #"^/+" "")
+        ;; Preserve round trips through list-dir, stat and parent. Outside
+        ;; the initial directory a returned path must stay absolute.
+        relative (fn [path]
+                   (let [cwd (mfs/cwd filesystem)
+                         prefix (str (str/replace cwd #"/$" "") "/")]
+                     (cond
+                       (= cwd "/") (str/replace path #"^/+" "")
+                       (= cwd path) "."
+                       (str/starts-with? path prefix) (subs path (count prefix))
+                       :else path)))
         stat-map (fn [path]
                    (when-let [stat (mfs/stat filesystem path)]
                      (assoc stat :path (relative path))))

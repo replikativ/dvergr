@@ -409,6 +409,13 @@ failed or answered malformed (with a warning) is asked again at the next composi
 A system the world does not hold, or a repository not declared as one, is left out with
 a warning.
 
+A host can select one repository as the initial directory with
+`(mounts/repository id {:working-directory? true})`. File tools, SCI and
+fresh shell sessions start there. An explicit shell `cd` persists in that
+session only. Absolute paths still address the whole virtual filesystem.
+Without a selection the workspace root remains the default. Conflicting
+selections fail during composition. Selecting a directory grants no rights.
+
 A provider registered with `:admit` decides every operation under its system and
 repository mounts. Before each read (content, metadata, listings) and each write, the
 function is called with `{:world :room-id :mount :system :action :path}`, where

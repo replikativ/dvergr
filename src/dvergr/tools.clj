@@ -195,7 +195,7 @@
   "Create an execution context for tool calls.
 
    Options:
-   - :cwd           - Working directory. If omitted, \"/\" of the virtual
+   - :cwd           - Working directory. If omitted, the current directory of the virtual
                       filesystem or the path of a registered native Git
                       worktree. Without any workspace, file tools refuse.
    - :workspace     - Explicit registered Geschichte workspace descriptor
@@ -230,7 +230,7 @@
                                              :room-id (or (:room-id options) (:room-id chat-ctx)
                                                           (srooms/room-uuid (:room options)))})))]
     (merge options
-           {:cwd (or cwd (if filesystem "/" (when w (git/current-worktree-path w))))
+           {:cwd (or cwd (if filesystem (mfs/cwd filesystem) (when w (git/current-worktree-path w))))
             :workspace workspace
             :filesystem filesystem
             :sci-ctx sci-ctx

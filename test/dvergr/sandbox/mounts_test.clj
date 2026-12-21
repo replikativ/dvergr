@@ -427,3 +427,36 @@
           (is (nil? (refusal {:effect :fs/write :resource {:path "/m/a" :mount "/m"}})) "a shared mount")
           (is (= "refused 2" (refusal {:effect :fs/write :resource {:path "/a"}})) "the workspace's repository")))
       (finally (reset! hook before)))))
+
+(deftest a-repository-can-be-the-initial-working-directory
+  (with-world
+    (fn [{:keys [world]}]
+      (with-notes world
+        (fn [_]
+          (with-provider ::notes
+            (fn [_] {"/notes" (mounts/repository "notes-test" {:working-directory? true})})
+            (fn []
+              (let [ctx (tool-context world)
+                    interpreter (sci world)
+                    shell #(bash/run {:spindel-ctx world} %)]
+                (is (= "/notes" (:cwd ctx)))
+                (is (= :success (:type (tools/execute "write_file" {:path "a.md" :content "draft"} ctx))))
+                (is (= "draft" (eval-in world interpreter "(slurp \"a.md\")")))
+                (is (= "draft" (eval-in world interpreter "(slurp (first (babashka.fs/list-dir \".\")))")))
+                (is (= "draft" (str/trim (:stdout (shell "cat a.md")))))
+                (is (= "the workspace's own" (eval-in world interpreter "(slurp \"/own.md\")")))
+                (is (zero? (:exit (shell "cd /"))))
+                (is (= "/" (str/trim (:stdout (shell "pwd")))))
+                (is (= "draft" (:content (tools/execute "read_file" {:path "a.md"} ctx))))))))))))
+
+(deftest conflicting-working-directories-fail-before-use
+  (with-world
+    (fn [{:keys [world]}]
+      (with-notes world
+        (fn [_]
+          (let [m (mounts/repository "notes-test" {:working-directory? true})]
+            (with-provider ::notes
+              (fn [_] {"/first" m "/second" m})
+              (fn []
+                (is (thrown-with-msg? clojure.lang.ExceptionInfo #"Multiple mounts"
+                                      (tool-context world)))))))))))

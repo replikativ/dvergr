@@ -115,11 +115,15 @@
 (defn repository
   "A mount of the Geschichte repository the world holds as system
    `system-id`. Declares that the system's merge policy commits what a fork
-   wrote in it (see the namespace doc): a merge carries commits only."
-  [system-id]
-  (when-not (and (string? system-id) (seq system-id))
-    (throw (ex-info "A repository mount names a system id" {:type ::invalid-mount})))
-  {::repository system-id})
+   wrote in it (see the namespace doc): a merge carries commits only.
+   Mark at most one repository :working-directory? to start file tools,
+   SCI and fresh shell sessions there. Absolute paths keep their meaning."
+  ([system-id] (repository system-id {}))
+  ([system-id {:keys [working-directory?]}]
+   (when-not (and (string? system-id) (seq system-id))
+     (throw (ex-info "A repository mount names a system id" {:type ::invalid-mount})))
+   (cond-> {::repository system-id}
+     working-directory? (assoc ::working-directory? true))))
 
 ;; ---------------------------------------------------------------------------
 ;; A system's filesystem, resolved on first use
@@ -269,8 +273,13 @@
   [w mount-point mount options]
   (cond
     (string? mount) (system-filesystem w mount mount-point options)
-    (::repository mount) (system-filesystem w (::repository mount) mount-point
-                                            (assoc options :repository? true))
+    (::repository mount)
+    (let [fs (system-filesystem w (::repository mount) mount-point
+                                (assoc options :repository? true))]
+      (if (::working-directory? mount)
+        (if fs (vary-meta fs assoc ::working-directory? true)
+            (throw (ex-info "Working directory is unavailable" {:mount mount-point})))
+        fs))
     (::shared-ref mount) (or (get @shared-registry (::shared-ref mount))
                              (log/warn ::shared-mount-gone {:path mount-point}))
     :else (::shared mount)))
@@ -319,6 +328,12 @@
       (swap! owned assoc path child)))
   mount-fs)
 
+(defn initial-directory [m]
+  (let [[path & more] (keep (fn [[path fs]] (when (::working-directory? (meta fs)) path)) m)]
+    (when more
+      (throw (ex-info "Multiple mounts request the working directory" {:type ::ambiguous-directory})))
+    path))
+
 (defn filesystem
   "World `w`'s agent filesystem for `workspace`: its Geschichte filesystem
    with the room's mounts in it. Each call composes a new view with its own
@@ -327,11 +342,15 @@
    filesystem, so the mounts go into it rather than over it."
   [w workspace context]
   (let [base (geschichte/filesystem workspace)
-        m (mounts w context)]
-    (cond
-      (empty? m) base
-      (instance? muschel.fs.mount.MountFS base) (sync! base (atom {}) m)
-      :else (fs.mount/make base m))))
+        m (mounts w context)
+        fs (cond
+             (empty? m) base
+             (instance? muschel.fs.mount.MountFS base) (sync! base (atom {}) m)
+             :else (fs.mount/make base m))]
+    (when-let [path (initial-directory m)]
+      (when-not (mfs/cd! fs path)
+        (throw (ex-info "Working directory is unavailable" {:mount path}))))
+    fs))
 
 (defn owning-mount
   "`{:mount mount-point}` for the mount owning `path` in `filesystem`, with
