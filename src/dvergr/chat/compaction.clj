@@ -324,23 +324,40 @@
     (concat components
             (for [[idx _] indexed :when (not (contains? grouped idx))] #{idx}))))
 
+(defn- older-tool-group?
+  "Only unambiguous, complete call/result groups wholly before the
+   two newest tool steps may leave the protected conversation tail."
+  [messages cutoff indices]
+  (let [group (map messages (sort indices))
+        calls (:message/tool-uses (first group))
+        ids (map :tool-use/id calls)]
+    (and (seq calls) (= :assistant (:message/role (first group)))
+         (every? #(< % cutoff) indices)
+         (every? #(= :tool-result (:message/role %)) (rest group))
+         (every? some? ids) (= (count ids) (count (set ids)))
+         (= (frequencies ids) (frequencies (map :message/tool-use-id (rest group)))))))
+
 (defn select-for-compaction
   "Select older active messages, protecting recent turns and tool call/result groups.
-   Noncontiguous selection is intentional; only the selected identities are covered.
+   Long single-request Runs may opt into compacting older complete tool steps.
    Results are returned in source order, regardless of selection priority."
-  [messages tokens-to-remove]
+  [messages tokens-to-remove & {:keys [compact-tool-steps?]}]
   (let [messages (vec messages)
         protected-start (- (count messages) (count-turns-from-end messages protected-turns))
-        eligible? (fn [idx]
-                    (and (< idx protected-start)
-                         (message-compactable? (messages idx))))
+        cutoff (when compact-tool-steps?
+                 (second (filter #(seq (:message/tool-uses (messages %)))
+                                 (range (dec (count messages)) -1 -1))))
+        eligible? (fn [indices]
+                    (and (every? #(message-compactable? (messages %)) indices)
+                         (or (every? #(< % protected-start) indices)
+                             (and cutoff (older-tool-group? messages cutoff indices)))))
         score (fn [idx]
                 (case (:message/role (messages idx))
                   :tool-result 100
                   :assistant 50
                   10))
         candidates (->> (selection-groups messages)
-                        (filter #(every? eligible? %))
+                        (filter eligible?)
                         (map (fn [indices]
                                {:indices indices
                                 :score (apply max (map score indices))
@@ -568,7 +585,7 @@ Summary:")
    - :wiki-links - Extracted wiki-links
    - :summary - Generated summary
    - :snapshot-id - Present if the optional audit snapshot was persisted"
-  [chat-ctx & {:keys [model provider summarizer on-wiki-links on-response context-window cancel?]
+  [chat-ctx & {:keys [model provider summarizer on-wiki-links on-response context-window cancel? compact-tool-steps?]
                :or {model "accounts/fireworks/models/minimax-m3"
                     provider :fireworks
                     context-window 128000}}]
@@ -576,7 +593,7 @@ Summary:")
         tokens-to-remove (compaction-needed-tokens chat-ctx :context-window context-window)
 
         ;; Select messages to compact
-        to-compact (select-for-compaction messages tokens-to-remove)]
+        to-compact (select-for-compaction messages tokens-to-remove :compact-tool-steps? compact-tool-steps?)]
 
     (if (empty? to-compact)
       {:compacted-count 0

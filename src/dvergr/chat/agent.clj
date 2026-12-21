@@ -291,12 +291,12 @@
   (let [{:keys [fits? capacity]} (request-estimate (compaction/get-active-messages chat-ctx) window opts)]
     (when fits? capacity)))
 
-(defn- protected-overflow? [messages capacity]
+(defn- protected-overflow? [messages capacity compact-tool-steps?]
   ;; Only construct compaction groups on the overflow path. Even removing
   ;; every eligible group cannot help if the protected remainder is too big.
   (let [total (compaction/total-context-tokens messages)]
     (and (> total capacity)
-         (> (- total (reduce + 0 (map :tokens (compaction/select-for-compaction messages Long/MAX_VALUE))))
+         (> (- total (reduce + 0 (map :tokens (compaction/select-for-compaction messages Long/MAX_VALUE :compact-tool-steps? compact-tool-steps?))))
             capacity))))
 
 (defn- formatted-tokens [messages]
@@ -378,7 +378,7 @@
           schemas (definitions (:tools opts))
           {before :messages capacity :capacity} (turn-history chat-ctx window opts schemas)
           summarized? (volatile! false)]
-      (if (protected-overflow? before capacity)
+      (if (protected-overflow? before capacity (:compact-tool-steps? opts))
         outcome/context-limit
         (do
           (when (and auto-compact? (not (chat-ctx/budget-exceeded? chat-ctx)))
@@ -387,6 +387,7 @@
                   account! (summary-accounting chat-ctx summarizer)]
               (binding [model-provider/*before-dispatch* (:before-dispatch opts)]
                 (compaction/maybe-compact! chat-ctx
+                                           :compact-tool-steps? (:compact-tool-steps? opts)
                                            :model summarizer
                                            :provider summary-provider
                                            :context-window capacity

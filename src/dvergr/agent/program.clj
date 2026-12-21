@@ -745,7 +745,7 @@
    AgentDef's `:sandbox` ids): what they resolve to in this process's
    registry (`extensions/refs`), since a changed extension changes what the
    candidate can call while its name, in the AgentDef, stays the same."
-  [instructions tool-map model-spec compaction {sandbox :agent/sandbox {:keys [speaker-id execution-mode]} :agent/program}]
+  [instructions tool-map model-spec compaction {sandbox :agent/sandbox {:keys [speaker-id execution-mode compact-tool-steps?]} :agent/program}]
   (cond-> {:inputs/kind :llm
            :interpreter-version interpreter-version
            :prompt-id (prompt-id instructions)
@@ -754,6 +754,7 @@
     speaker-id (assoc :speaker-id speaker-id)
     execution-mode (assoc :execution-mode execution-mode :provider-policy (claude-code/execution-policy))
     compaction (assoc :compaction (model-inputs compaction))
+    compact-tool-steps? (assoc :compact-tool-steps? true)
     (seq sandbox) (assoc :sandbox (extensions/refs sandbox))))
 
 (defn speaker-id
@@ -1108,6 +1109,7 @@
               :tools tool-map :tool-ctx tool-ctx
               :cancel? (turn/cancel?-fn chat-ctx (:ctx work-room) #(cancel-requested? rc))
               :auto-compact? (get-in agent [:agent/program :auto-compact?] true)
+              :compact-tool-steps? (get-in agent [:agent/program :compact-tool-steps?])
               :summary-route compaction
               :run-id run-id :before-dispatch #(enter-provider! rc)
               ;; An external adapter enters the work room as this Run.
@@ -1709,14 +1711,14 @@
   #{:task :from :parent-run :settlement :resources :limits :role :workspace})
 
 (defn- validate-program!
-  [{:keys [kind delay-ms max-model-steps budget-dollars auto-compact? compaction-model execution-mode single-use? provider-policy]
+  [{:keys [kind delay-ms max-model-steps budget-dollars auto-compact? compact-tool-steps? compaction-model execution-mode single-use? provider-policy]
     :as program} agent-ref agent]
   (let [allowed (case kind
                   :scripted #{:kind :delay-ms :reply :result}
                   :echo #{:kind :delay-ms}
                   :sci #{:kind :source :entrypoint :args :timeout-ms :models :budget-dollars :max-model-calls}
                   :llm #{:kind :speaker-id :max-model-steps :budget-dollars :max-output-tokens
-                         :auto-compact? :compaction-model :execution-mode :single-use? :provider-policy}
+                         :auto-compact? :compact-tool-steps? :compaction-model :execution-mode :single-use? :provider-policy}
                   nil)]
     (when-not allowed
       (throw (ex-info "hire! does not have an interpreter for this program"
@@ -1753,6 +1755,11 @@
     (when (and (= :llm kind) (some? auto-compact?) (not (boolean? auto-compact?)))
       (throw (ex-info "LLM program :auto-compact? must be boolean"
                       {:type ::invalid-auto-compact :auto-compact? auto-compact?})))
+    (when (and (some? compact-tool-steps?)
+               (or (not (boolean? compact-tool-steps?))
+                   (and compact-tool-steps? (false? auto-compact?))))
+      (throw (ex-info "Tool-step compaction requires automatic compaction"
+                      {:type ::invalid-tool-compaction})))
     (when (and (= :llm kind) compaction-model (not (string? compaction-model)))
       (throw (ex-info "LLM program :compaction-model must be a string"
                       {:type ::invalid-compaction-model :compaction-model compaction-model})))
