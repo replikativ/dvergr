@@ -30,7 +30,8 @@
       (is (false? (:success (evaluate q))))
       (is (false? (:success (evaluate "(datahike.api/schema view)"))))
       (is (false? (:success (evaluate "(datahike.api/commit-id view)"))))
-      (is (= 7 @queries))
+      (is (false? (:success (evaluate "(dvergr.search.secondary/search view :idx/fulltext \"word\")"))))
+      (is (= 8 @queries))
       (finally (d/release conn) (d/delete-database cfg)))))
 
 (deftest restricted-source-uses-the-same-attributes-for-discovery-and-query
@@ -50,7 +51,13 @@
       (is (:success (evaluate "(do (require '[datahike.api :as d]) (def view (example/source)) nil)")))
       (is (= (select-keys (d/schema @conn) [:item/name]) (:value (evaluate "(d/schema view)"))))
       (is (= (d/commit-id @conn) (:value (evaluate "(d/commit-id view)"))))
+      (is (re-find #"whole query source"
+                   (str (evaluate "(dvergr.search.secondary/search view :idx/fulltext \"word\")"))))
       (is (= #{[:item/name "visible"]} (:value (evaluate "(d/q '[:find ?a ?v :where [_ ?a ?v]] view)"))))
+      (is (= {:item/name "visible"}
+             (:value (evaluate "(d/pull view [:item/name :storage/metadata] (ffirst (d/q '[:find ?e :where [?e :item/name]] view)))"))))
+      (is (= [{:item/name "visible"}]
+             (:value (evaluate "(d/pull-many view [:item/name :storage/metadata] (d/q '[:find [?e ...] :where [?e :item/name]] view))"))))
       (is (= [[{:item/name "visible"}]]
              (:value (evaluate "(d/q '[:find (pull ?e [:item/name :storage/metadata]) :where [?e :item/name]] view)"))))
       (finally (d/release conn) (d/delete-database cfg)))))

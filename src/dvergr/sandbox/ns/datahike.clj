@@ -30,6 +30,7 @@
             [datahike.impl.entity]
             [datahike.query.resolve :as resolve]
             [dvergr.effects :as effects]
+            [dvergr.search.secondary :as secondary]
             [dvergr.system.rooms :as srooms]
             [dvergr.runtime.ctx :as runtime-ctx]
             [org.replikativ.spindel.core :as spindel]
@@ -439,7 +440,7 @@
   (fork-value [this] this))
 
 (defn query-source
-  "A host-authorized read source for q, schema and commit-id. The resolver
+  "A host-authorized read source for q, pull, pull-many, schema and commit-id. The resolver
    checks the current world and grant on every use. An attribute allowlist
    limits both schema discovery and query datoms."
   ([resolve-db] (query-source resolve-db nil))
@@ -453,6 +454,24 @@
     (when-not (dbu/db? db)
       (throw (ex-info "Query source unavailable" {})))
     db))
+
+(defn- search-source
+  "Ranked [entity score] tuples for a d/q relation input. An attribute-filtered
+   source cannot grant access to the underlying index or its scores."
+  ([source ident text] (search-source source ident text {}))
+  ([source ident text opts]
+   (let [limit (get opts :limit 20)]
+     (when-not (and (instance? QuerySource source) (nil? (.-attributes ^QuerySource source))
+                    (keyword? ident) (string? text) (<= 1 (count text) 1024)
+                    (map? opts) (every? #{:limit} (keys opts))
+                    (integer? limit) (<= 1 limit 1000))
+       (throw (ex-info "Expected a whole query source, index, text and optional limit (1–1000)" {})))
+     (let [db (source-db source)]
+       (when-not (and (= :scriptum (get-in db [:schema ident :db.secondary/type]))
+                      (secondary/ready? db ident) (get-in db [:secondary-indices ident]))
+         (throw (ex-info "Full-text index unavailable at this snapshot" {})))
+       (try (seal (secondary/search db ident text {:limit limit}))
+            (catch Exception _ (throw (ex-info "Full-text query failed" {}))))))))
 
 (defn- source-input [value]
   (if (instance? QuerySource value)
@@ -497,6 +516,9 @@
     (schema commit-id)
     (let [[target & more] args]
       (cons (if (instance? QuerySource target) (source-db target) (resolve-connection target)) more))
+    (pull pull-many)
+    (let [[target & more] args]
+      (cons (if (instance? QuerySource target) (source-input target) (resolve-connection target)) more))
     q (if (and (map? (first args)) (contains? (first args) :query))
         (let [{:keys [query] :as m} (first args)]
           (into [(update m :args #(query-args query (vec %)))] (rest args)))
@@ -910,4 +932,5 @@
               (update 'create-database #(fx :db/create db-resource %))
               (update 'delete-database #(fx :db/delete db-resource %)))]
     ;; The real datahike.api name (the model aliases it `:as d` itself, as everyone does).
+    (sci/add-namespace! sci-ctx 'dvergr.search.secondary {'search search-source})
     (sci/add-namespace! sci-ctx 'datahike.api m)))
