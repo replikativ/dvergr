@@ -4,7 +4,8 @@
    executable-model scoring. Simmis needs a separately admitted host evaluator
    before offering the same artifact evaluation through its MCP."
   (:refer-clojure :exclude [run!])
-  (:require [clojure.edn :as edn]
+  (:require [dvergr.catalog.dataset :as dataset]
+            [clojure.edn :as edn]
             [clojure.java.io :as io]
             [dvergr.agent.evaluation :as evaluation]
             [dvergr.agent.experiment.runner :as runner]
@@ -75,12 +76,9 @@
    experiment/input identities. This performs no model dispatch."
   [bundle {:keys [split cases] :or {split :development} :as opts}]
   (let [b (with-model-contract bundle)
-        splits (some-> (get-in b [:files "benchmark.edn"]) edn/read-string :splits)
-        ids (or (get splits split)
-                (throw (ex-info "Unknown company-cash split" {:split split :known (keys splits)})))
+        ids (:cases (dataset/selection b {:split split}))
         selected (if cases (vec (take cases ids)) ids)
-        _ (when (empty? selected) (throw (ex-info "No company-cash cases selected" {:split split})))
-        plan (catalog/experiment-plan b (assoc opts :cases selected))
+        plan (catalog/experiment-plan b (assoc opts :cases selected :split split))
         setup (get-in plan [:capabilities :world-setup])
         ev (evaluator b opts)]
     (assoc plan :benchmark :company-cash-model

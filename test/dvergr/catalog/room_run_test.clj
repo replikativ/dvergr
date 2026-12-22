@@ -637,3 +637,14 @@
 
 (deftest a-retry-one-microdollar-short-remains-short
   (is (= 9999M (#'room-run/retry-amount 10002M {:available true :granted 0.01 :returned 0.009997}))))
+
+(deftest room-splits-cross-the-operation
+  (let [home (tmp "dvergr-room-run-home-")
+        b (room-wf/bundle "sums" (assoc case-files "benchmark.edn"
+                                       (pr-str {:version 1 :splits {:development ["one"] :held-out ["two"]}})))]
+    (is (thrown? Exception (room-run/benchmark! b {:home home :cases ["one"]})))
+    (is (empty? (.listFiles (io/file home))))
+    (let [result (bench! (writer (atom 0) "4") b home :split "held-out" :repetitions 1)
+          metadata (get-in result [:scorecard :scorecard/experiment :experiment/dataset :dataset/metadata])]
+      (is (= ["two"] (:cases metadata)))
+      (is (= "held-out" (get-in metadata [:partition :split]))))))

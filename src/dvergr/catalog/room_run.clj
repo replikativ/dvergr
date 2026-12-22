@@ -31,7 +31,8 @@
    `--candidates hybrid,rules` runs the bundle's program candidates of those
    names (workflow.edn `:candidates`, `dvergr.catalog.room/candidate-program`)
    beside the models; without `--models` they run alone."
-  (:require [clojure.java.io :as io]
+  (:require [dvergr.catalog.dataset :as dataset]
+            [clojure.java.io :as io]
             [clojure.string :as str]
             [clojure.tools.cli :as cli]
             [dvergr.principal :as principal]
@@ -66,6 +67,7 @@
    [nil "--timeout-ms MS" "Per attempt" :parse-fn #(Integer/parseInt %)]
    [nil "--max-model-steps N" "Model steps per attempt (1-256; over workflow.edn's :max-model-steps, default 128)"
     :parse-fn #(Integer/parseInt %) :validate [#(<= 1 % 256) "Must be from 1 to 256"]]
+   [nil "--split NAME" "Declared benchmark partition: development, validation or held-out"]
    [nil "--cases N" "A dataset's first N cases of a fixed shuffle (default all)" :parse-fn #(Integer/parseInt %)]
    [nil "--home DIR" (str "The dvergr home the experiment is kept in (default $DVERGR_HOME/workflow-runs/<bundle name>, "
                           "or workflow-runs/<bundle name> without DVERGR_HOME)")]
@@ -211,6 +213,8 @@
     (throw (ex-info (str "Not through catalog_benchmark: " (vec unsupported)
                          " (promote the bundle for its tier; a judge is the bundle's :judge model)")
                     {:type ::unsupported-options :options (vec unsupported)})))
+  ;; Reject invalid partitions before creating a home or transferring money.
+  (when-not check? (dataset/selection b opts))
   (runner/with-home home
     (fn [daemon]
       ;; the process holds the home now: the one writer of its home.edn
@@ -239,6 +243,7 @@
                      max-total-dollars (assoc :max-total-dollars (double max-total-dollars))
                      timeout-ms (assoc :timeout-ms timeout-ms)
                      max-model-steps (assoc :max-model-steps max-model-steps)
+                     (:split opts) (assoc :split (clojure.core/name (:split opts)))
                      (number? cases) (assoc :cases cases)
                      (and cases (not (number? cases))) (assoc :case-ids (vec cases))
                      parallelism (assoc :parallelism parallelism)
@@ -353,6 +358,7 @@
                             (:max-total-dollars options) (assoc :max-total-dollars (:max-total-dollars options))
                             (:timeout-ms options) (assoc :timeout-ms (:timeout-ms options))
                             (:max-model-steps options) (assoc :max-model-steps (:max-model-steps options))
+                            (:split options) (assoc :split (:split options))
                             (:cases options) (assoc :cases (:cases options))))]
         (if (:check options)
           (do (prn (select-keys calibration [:ok? :problems]))

@@ -29,7 +29,8 @@
    left under the captured directories and returns a verdict. It cannot read
    the room, the network or its own workspace. An unpromoted bundle's
    verifier is `:ad-hoc` on every receipt."
-  (:require [clojure.edn :as edn]
+  (:require [dvergr.catalog.dataset :as dataset]
+            [clojure.edn :as edn]
             [dvergr.catalog.checker :as checker]
             [clojure.java.io :as io]
             [clojure.string :as str]
@@ -697,17 +698,9 @@
    program candidate calls are admitted as the model candidates are
    (`dvergr.agent.workflow/admit-model!`) and are among the plan's `:models`.
    Without `models`, candidates run alone: no default model joins them."
-  [b {:keys [models candidates budget-dollars timeout-ms max-model-steps prompt params tier judge-fn cases] :as opts}]
-  (let [setup (world-setup b)
-        ;; `:cases`: a number, that many of a dataset's cases (the same
-        ;; ones every time), or the case ids
-        case-ids (let [all (vec (keys (:cases b)))]
-                   (cond
-                     (nil? cases) all
-                     (number? cases) (let [l (java.util.ArrayList. ^java.util.Collection all)]
-                                       (java.util.Collections/shuffle l (java.util.Random. 20261001))
-                                       (vec (sort (take cases l))))
-                     :else (vec (filter (set cases) all))))
+  [b {:keys [models candidates budget-dollars timeout-ms max-model-steps prompt params tier judge-fn] :as opts}]
+  (let [{case-ids :cases :as selection} (dataset/selection b opts)
+        setup (world-setup b)
         programs (mapv (fn [name] [name (candidate-program b name budget-dollars)]) (distinct candidates))
         _ (check-fake-models! b models (map second programs))
         ev (evaluator b {:params params :tier tier :judge-fn judge-fn})
@@ -746,8 +739,7 @@
      :judge (when-let [{:keys [model max-requests]} (get-in b [:definition :judge])]
               {:model model :requests (or max-requests 20) :max-output-tokens 200})
      :dataset {:id (keyword "room-workflow" (:name b))
-               :metadata (cond-> {:bundle (str (:id b))}
-                           (seq (:cases b)) (assoc :cases case-ids))}}))
+               :metadata (dataset/plan-metadata b selection)}}))
 
 (defn experiment!
   "Benchmark bundle `b` (made by `bundle` or `read-dir`) in the dvergr home

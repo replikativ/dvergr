@@ -720,3 +720,35 @@ supported execution policies, inputs and resource limits before admission.
 Benchmark consumers retain the default strict validation. The two purposes
 produce the same file-derived bundle identity for identical files; neither
 purpose executes the checker during parsing or inspection.
+
+## Partitioned experiments
+
+An optional `benchmark.edn` in the room workflow folder assigns every case
+directory to exactly one split. Development is required. Validation and
+held-out are optional. A split must have at least one case.
+
+```clojure
+{:version 1
+ :splits {:development ["first" "repeat"]
+          :validation ["dispute"]
+          :held-out ["retraction"]}}
+```
+
+Pass `--split development` to room-run, `:split "development"` to
+catalog_benchmark or `:split :development` to catalog.room/experiment-plan.
+With a manifest, omitting the split fails before execution. Calibration
+alone checks the bundle independently. A count samples within the split
+using the fixed shuffle. Explicit IDs must be distinct members of that
+split. Unpartitioned workflows need no split. The built-in wiki generator
+retains its own dev, test and real modes.
+
+The native DatasetDef records the bundle, selected cases and partition
+identity. The partition digest covers the manifest, fixtures, gold and
+replay inputs. Changing a candidate in the same suite changes the bundle
+identity while preserving this dataset identity. Compare outcomes with
+`dvergr.agent.experiment.comparison/paired-cases` only on the same split,
+evidence basis, execution conditions and case keys. The host supplies the
+scoring rule and decides whether a result warrants review.
+
+A split limits selection. Anyone with read access to the bundle can inspect
+all cases, including gold. Use an evaluator-controlled room for blind tests.

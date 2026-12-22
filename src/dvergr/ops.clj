@@ -2031,7 +2031,7 @@
              [:scale {:optional true} [:int {:min 1 :max 10 :description "documents per generated world, as a multiple (wiki/v3; default 1 = twelve documents)"}]]
              [:prose {:optional true} [:int {:min 0 :max 20 :description "paragraphs of routine text per generated document (wiki/v3; default 0)"}]]
              [:noise {:optional true} [:int {:min 0 :max 4 :description "kinds of noise in generated documents: 1 scan artefacts, 2 and an erratum, 3 and short names, 4 and retyped documents (wiki/v3; default 0)"}]]
-             [:split {:optional true} [:enum {:description "dev (public, the default), test (held out: the host's key) or real (real corpora)"} "dev" "test" "real"]]
+             [:split {:optional true} [:enum {:description "Room manifest: development, validation or held-out. Built-in wiki: dev, test or real."} "dev" "test" "real" "development" "validation" "held-out"]]
              [:repetitions {:optional true} [:int {:min 1 :max 10 :description "attempts per model (default 1)"}]]
              [:name {:optional true} [:string {:description "a name for the experiment, kept: benchmarking again with the same name, workflow and models into the same room resumes it (cells with a verdict made with the current inputs are kept, the others run again); default a new one. The job returns the ExperimentDef content id as `experiment`: that id, not this name, is what experiment_report takes"}]]
              [:experiment {:optional true} [:string {:description "deprecated: the old key for `name`, still accepted"}]]
@@ -2063,6 +2063,11 @@
                            {:id (keyword (:slug r) n)
                             :title (get-in b [:definition :title])
                             :experiment-plan #(room-wf/experiment-plan b %)}))
+                  _ (when (and (:split args) (get catalog/workflows (keyword workflow))
+                               (not (#{"dev" "test" "real"} (:split args))))
+                      (op-error! "Invalid built-in workflow split" ::invalid-split 400 {}))
+                  _ (when (and (:cases args) (:case-ids args))
+                      (op-error! "Specify either cases or case-ids" ::invalid-cases 400 {}))
                   plan-fn (or (:experiment-plan wf)
                               (throw (ex-info (str workflow " has no benchmark set") {:type ::no-benchmark})))
                   ;; program candidates are a bundle's (`room-wf/candidate-program`)
