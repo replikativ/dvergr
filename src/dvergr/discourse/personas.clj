@@ -107,7 +107,7 @@
      :id         :researcher
      :model      auto-detected from env (providers/default-spec)
      :tools      minimal-readonly: read_file, shell, clojure_eval — search via
-                 shell (grep/rg/find); web/data via clojure_eval (intake.web, dh/q)
+                 shell (grep/rg/find); web/data via clojure_eval (babashka.http-client, dh/q)
      :isolation  :native (trusted — no code mutation)
    Override any of these in `opts` (same shape as `llm-agent`)."
   ([] (researcher {}))

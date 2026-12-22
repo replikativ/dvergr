@@ -29,6 +29,11 @@
    This is neither a token budget nor a price. Each retry needs another unit."
   "model-dispatch")
 
+(def schedule-admissions
+  "Optional room-wide admission units for scheduled code and prompt slots.
+   Only the host installs and funds this coordinate."
+  "schedule-admission")
+
 (def cli-run-admissions
   "One bounded, non-resumable Claude text Run, not one internal HTTP request."
   "cli-run-admission")

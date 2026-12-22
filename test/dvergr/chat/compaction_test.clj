@@ -454,3 +454,22 @@
                                 (compaction/compact! {} :context-window 40000
                                                      :summarizer (fn [& _] bad))))
           (is (= history (compaction/get-active-messages {}))))))))
+
+(deftest long-tool-run-protects-request-recent-steps-and-incomplete-calls
+  (let [step (fn [id]
+               [(assoc (fixture-message :assistant "call" 1)
+                       :message/tool-uses [{:tool-use/id id}])
+                (assoc (fixture-message :tool-result "result" 100) :message/tool-use-id id)])
+        task (fixture-message :user "task" 1)
+        tail (concat (step "b") (step "c"))
+        history (fn [old] (vec (concat [task] old tail)))
+        selected #(mapv :msg (compaction/select-for-compaction (history %) 10000 :compact-tool-steps? true))
+        [call result :as first-step] (step "a")]
+    (is (empty? (compaction/select-for-compaction (history first-step) 10000)))
+    (is (= first-step (selected first-step)))
+    (is (empty? (selected [call])))
+    (is (empty? (selected [result])))
+    (is (empty? (selected [call (assoc result :message/important? true)])))
+    (is (empty? (selected [call result result])))
+    (is (empty? (selected (step "b"))))
+    (is (empty? (selected [(update call :message/tool-uses conj {:tool-use/id "pending"}) result])))))

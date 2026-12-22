@@ -6,6 +6,9 @@
             [datahike.api :as dh]
             [dvergr.chat.schema :as cschema]
             [dvergr.scheduler.schema :as sched-schema]
+            [dvergr.scheduler.occurrence :as occurrence]
+            [dvergr.resource :as resource]
+            [kontor.governance :as governance]
             [dvergr.scheduler.cron :as cron]
             [dvergr.rooms.scheduler :as rsched]
             [dvergr.discourse :as d]
@@ -106,7 +109,7 @@
       (finally (close! room conn cfg)))))
 
 (deftest nested-room-is-not-necessarily-a-fork
-  (is (#'rsched/wall-clock-room? {:parent-id :parent :meta (atom {})})))
+  (is (clock/wall-clock-room? {:parent-id :parent :meta (atom {})})))
 
 (deftest actual-forks-register-without-wall-clock-handles
   ;; `:none` forks (`:ctx` forks are port step 5's)
@@ -288,3 +291,125 @@
       (is (= at (first (spindel/value (:start c) 3000 nil))))
       (is (= at (clock/set-now! c at)))
       (finally (spindel/release-world! w)))))
+
+(deftest only-one-child-claims-and-publication-recovers
+  (let [[room conn cfg] (datahike-room "sched-handoff")
+        at (java.util.Date. 4102444800000)
+        later (java.util.Date. 4102444860000)]
+    (try
+      (add-schedule! conn {:schedule/agent-id :var :schedule/code "42"
+                           :schedule/kind :interval :schedule/interval-ms 60000
+                           :schedule/next-fire at})
+      (let [[candidate] (rsched/fire-due! room at)
+            _ (is (= candidate (the-schedule conn)))
+            start (promise)
+            claims (mapv (fn [_] (future @start (occurrence/claim! conn (:id room) candidate at))) (range 2))
+            _ (deliver start true)
+            winners (keep deref claims)
+            receipt (first winners)
+            [next-slot] (rsched/fire-due! room later)]
+        (is (= 1 (count winners)))
+        (is (= at (:schedule.fire/intended receipt)))
+        (is (= later (:schedule/next-fire next-slot)))
+        (is (nil? (occurrence/claim! conn (:id room) next-slot later)) "uncertain work blocks overlap")
+        (is (nil? (occurrence/save-result! conn (assoc receipt :schedule.fire/claim (random-uuid)) "wrong")))
+        (is (some? (occurrence/save-result! conn receipt "answer")))
+        ;; Drop the acknowledgement after the durable post, then retry.
+        (with-redefs [occurrence/published! (fn [& _] (throw (ex-info "lost ack" {})))]
+          (rsched/fire-due! room at))
+        (is (= 1 (count (occurrence/outstanding @conn :ready))))
+        (is (= ["answer"] (mapv :content (d/messages room {:limit 10}))))
+        (rsched/fire-due! room at)
+        (is (empty? (occurrence/outstanding @conn :ready)))
+        (is (nil? (occurrence/save-result! conn receipt "late")))
+        (is (= ["answer"] (mapv :content (d/messages room {:limit 10}))))
+        (is (some? (occurrence/claim! conn (:id room) next-slot later))))
+      (finally (close! room conn cfg)))))
+
+(deftest cancel-and-edit-invalidate-selected-code
+  (let [[room conn cfg] (datahike-room "sched-replace")
+        at (java.util.Date. 4102444800000)
+        id (random-uuid)]
+    (try
+      (add-schedule! conn {:schedule/id id :schedule/agent-id :var :schedule/code "old"
+                           :schedule/kind :once :schedule/next-fire at})
+      (let [[old] (rsched/fire-due! room at)]
+        (dh/transact conn [{:schedule/id id :schedule/code "new"}])
+        (is (nil? (occurrence/claim! conn (:id room) old at))))
+      (let [[selected] (rsched/fire-due! room at)]
+        (dh/transact conn [{:schedule/id id :schedule/active? false}])
+        (is (nil? (occurrence/claim! conn (:id room) selected at)))
+        (is (empty? (occurrence/outstanding @conn :claimed)))
+        (is (nil? (:schedule/last-run (the-schedule conn)))))
+      (finally (close! room conn cfg)))))
+
+(deftest scheduled-work-shares-a-host-allowance
+  (let [[room conn cfg] (datahike-room "sched-meter")
+        at (java.util.Date. 4102444800000)
+        code {:schedule/agent-id :var :schedule/code "42"
+              :schedule/kind :once :schedule/next-fire at}
+        unit resource/schedule-admissions
+        remaining #(get (resource/balance room) unit 0M)
+        fund! #(resource/mint! room {:id (random-uuid) :resources {unit 1M}})]
+    (try
+      (resource/install-connection! conn (:id room)
+                                    (dh/q '[:find ?id . :where [?c :chat/id ?id]] @conn))
+      (resource/install-unit! room {:symbol unit :precision 0})
+      (add-schedule! conn code)
+      (let [[s] (rsched/fire-due! room at)]
+        (is (thrown? Exception (occurrence/claim! conn (:id room) s at)))
+        (is (= s (the-schedule conn)))
+        (is (empty? (occurrence/outstanding @conn :claimed)))
+        (fund!)
+        (let [won (occurrence/claim! conn (:id room) s at)]
+          (is (some? won))
+          (is (zero? (remaining)))
+          (is (nil? (occurrence/claim! conn (:id room) s at)))
+          (occurrence/save-result! conn won "ok")))
+      ;; A freshly created timer and another agent share the exhausted grant.
+      (add-schedule! conn (-> code (dissoc :schedule/code)
+                              (assoc :schedule/agent-id :mira :schedule/task "next")))
+      (rsched/fire-due! room at)
+      (is (= #{"ok"} (contents room)))
+      (fund!)
+      (with-redefs [d/post! (fn [& _] (throw (ex-info "post interrupted" {})))]
+        (rsched/fire-due! room at))
+      (is (zero? (remaining)))
+      (is (= #{"ok"} (contents room)))
+      (rsched/fire-due! room at)
+      (is (= #{"ok" "next"} (contents room)))
+      (is (zero? (remaining)))
+      (finally
+        (governance/ungovern! conn)
+        (close! room conn cfg)))))
+
+(deftest reopen-holds-unknown-work-and-retries-only-the-saved-result
+  (let [[room conn cfg] (datahike-room "sched-recovery")
+        at (java.util.Date. 4102444800000)
+        later (java.util.Date. 4102444860000)
+        calls (atom 0)]
+    (try
+      (add-schedule! conn {:schedule/agent-id :var :schedule/code "42"
+                           :schedule/kind :interval :schedule/interval-ms 60000
+                           :schedule/next-fire at})
+      (let [s (first (rsched/fire-due! room at))]
+        (is (some? (occurrence/claim! conn (:id room) s at))))
+      (is (nil? (d/close-room! room)))
+      (dh/release conn)
+      (let [c (dh/connect cfg)
+            r (d/make-room {:id (:id room) :ctx (rctx/world) :store (store-dh/make c)})]
+        (try
+          (let [[claim] (occurrence/outstanding @c :claimed)
+                [candidate] (rsched/fire-due! r later)]
+            (is (= at (:schedule.fire/intended claim)))
+            (with-redefs [rsched/code-outcome (fn [& _] (swap! calls inc) "wrong")]
+              (spindel/with-world (:ctx r)
+                (spindel/value (#'rsched/code-task! r candidate later))))
+            (is (zero? @calls))
+            (is (some? (occurrence/save-result! c claim "reconciled")))
+            (rsched/fire-due! r at)
+            (is (= #{"reconciled"} (contents r))))
+          (finally (d/close-room! r) (dh/release c))))
+      (finally
+        (d/close-room! room)
+        (dh/delete-database cfg)))))

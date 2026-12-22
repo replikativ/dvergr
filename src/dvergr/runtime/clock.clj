@@ -15,6 +15,11 @@
 
 (def ^:private tick-ms 60000)
 
+(defn wall-clock-room?
+  [room]
+  (let [metadata (some-> room :meta deref)]
+    (not (or (contains? metadata :forked-from) (:run-world? metadata)))))
+
 (defn minute-now
   "The current instant truncated to the minute (seconds/millis zeroed)."
   ^java.util.Date []

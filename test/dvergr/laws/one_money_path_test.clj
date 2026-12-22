@@ -11,6 +11,7 @@
             [datahike.api :as dh]
             [dvergr.agent.environment :as environment]
             [dvergr.agent.evaluation :as evaluation]
+            [dvergr.agent.harness :as harness]
             [dvergr.agent.program :as program]
             [dvergr.agent.experiment :as experiment]
             [dvergr.agent.experiment.funding :as funding]
@@ -33,6 +34,7 @@
             [dvergr.resource.lifecycle :as lifecycle]
             [dvergr.resource.statement :as statement]
             [dvergr.room.registry :as rreg]
+            [dvergr.room.operation :as operation]
             [dvergr.room.store :as room-store]
             [dvergr.room.store.datahike :as datahike-store]
             [dvergr.runtime.ctx :as rctx]
@@ -856,6 +858,38 @@
           (is (= 0M (:left s))))
         (testing "a Run without a wallet has no statement"
           (is (nil? (statement/statement room (random-uuid)))))))))
+
+(deftest a-hire-can-draw-its-first-call-and-returns-the-rest
+  (with-ledger-room :law-draw-hire
+    (fn [room]
+      (resource/pay-in! room {:microdollars 1000000M :who "test" :why "host draws"})
+      (let [agents (roster/make-agent (roster/make-roster)
+                                      {:id :candidate :tools #{} :sandbox #{}
+                                       :model-policy {:provider provider-key :model model}
+                                       :program {:kind :llm :max-model-steps 2 :budget-dollars 1.0
+                                                 :max-output-tokens 512 :auto-compact? false}})
+            chain [(resource/funding-wallet room)]]
+        (doseq [setup [nil (operation/named ::setup (constantly nil))]]
+          (let [before (usd room)
+                op-id (random-uuid)
+                estimate (program/preview-llm (roster/agent agents :candidate) "hi")
+                handle (program/hire-prepared-in! room room agents :candidate {:task "hi" :op-id op-id}
+                                                  setup nil {:allocation (assoc governed :draw-from chain)})
+                result @handle
+                id (:run/id result)
+                s (statement/statement room id)]
+            (is (= 512 (:output-reserve estimate)))
+            (is (:fits? estimate))
+            (is (= (:prompt-id estimate) (get-in result [:run/metrics :prompt-id])))
+            (is (not= op-id id))
+            (is (= [id :completed true call-cost]
+                   ((juxt :run :execution-status :settled? :charged) (harness/receipt room op-id))))
+            (is (= :completed (:run/status result)) (pr-str (select-keys result [:run/status :run/error :run/reason])))
+            (is (some? (lifecycle/wallet-seal room (resource/run-wallet-id id))))
+            (is (= 0M (:granted s)))
+            (is (= call-cost (get-in s [:totals :charged])))
+            (is (= (:drawn s) (+ call-cost (:returned s))))
+            (is (= call-cost (- before (usd room))))))))))
 
 (deftest d7-a-statement-shows-host-funding-chain-draws-and-child-runs
   (with-ledger-room :law-omp-statement-tree

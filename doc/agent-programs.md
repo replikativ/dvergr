@@ -413,6 +413,14 @@ Set `:auto-compact? false` on an LLM program to disable automatic compaction.
 For a room speaker the equivalent setting is `:compaction {:auto? false}`,
 including when the strategy is `:race-with-turn`.
 
+A Run with a single user request can accumulate many tool steps inside
+the protected recent turns. Set `:compact-tool-steps? true` on an LLM
+program to let automatic compaction summarize older complete tool groups
+within those turns. Keep the last two tool steps, the request, important
+messages and any incomplete or ambiguous groups intact. This option is
+off by default. It changes eligibility under pressure and does not request
+a summary on every step.
+
 An explicit `:compaction-model` (room setting `{:compaction {:model id}}`) selects
 that model's registered provider and may incur charges there. Otherwise
 the registry default is used when it belongs to the turn's provider.

@@ -99,6 +99,8 @@
            ;; LIFO; closed once the host finish runs them
            :cleanups (atom {:open? true :stack []})}
     deadline-nanos (assoc :deadline-nanos deadline-nanos)
+    (:on-text host-options) (assoc :on-text (:on-text host-options))
+    (:take-guidance! host-options) (assoc :take-guidance! (:take-guidance! host-options))
     (:speaker-source host-options) (assoc :speaker-source (:speaker-source host-options))
     (contains? host-options :experiment-capabilities)
     (assoc :experiment-capabilities (:experiment-capabilities host-options))
@@ -596,10 +598,35 @@
           (str "\n\n" agent-prompt)))
    {:tools tool-map :isolation :sci :profile :workflow}))
 
+(defn- initial-messages [instructions task]
+  [{:role :system :content instructions}
+   {:role :user :content (result-content task)}])
+
+(defn- output-options [agent]
+  (when-let [limit (get-in agent [:agent/program :max-output-tokens])]
+    {:max-tokens limit}))
+
 (defn prompt-id
   "The content id of system prompt `instructions` (`:attempt/prompt-id`)."
   [instructions]
   (hasch/uuid [:dvergr/llm-system-prompt instructions]))
+
+(defn preview-llm
+  "Read-only first-turn estimate for a fresh LLM hire in the bound world.
+   Bind the workspace world if one exists, otherwise its parent. Reads skills
+   and the workspace guide. No hire, reservation, compaction or model call.
+   The prompt id identifies the assembled instructions, not the task."
+  [agent task]
+  (when-not (= :llm (get-in agent [:agent/program :kind]))
+    (throw (ex-info "Expected an LLM agent" {:type ::not-llm})))
+  (let [tool-map (tools/normalize-tools (or (:agent/tools agent) #{}))
+        instructions (llm-instructions agent tool-map)
+        messages (mapv (fn [{:keys [role content]}]
+                         {:message/role role :message/content content})
+                       (initial-messages instructions task))
+        window (chat-agent/turn-window (:model (resolve-model-spec agent)))]
+    (assoc (chat-agent/request-estimate messages window {:tools tool-map :model-opts (output-options agent)})
+           :tools (vec (sort (keys tool-map))) :prompt-id (prompt-id instructions))))
 
 (defn- model-inputs
   "What the Run's model is, resolved now: the alias resolved to its registry
@@ -718,7 +745,7 @@
    AgentDef's `:sandbox` ids): what they resolve to in this process's
    registry (`extensions/refs`), since a changed extension changes what the
    candidate can call while its name, in the AgentDef, stays the same."
-  [instructions tool-map model-spec compaction {sandbox :agent/sandbox {:keys [speaker-id execution-mode]} :agent/program}]
+  [instructions tool-map model-spec compaction {sandbox :agent/sandbox {:keys [speaker-id execution-mode compact-tool-steps?]} :agent/program}]
   (cond-> {:inputs/kind :llm
            :interpreter-version interpreter-version
            :prompt-id (prompt-id instructions)
@@ -727,6 +754,7 @@
     speaker-id (assoc :speaker-id speaker-id)
     execution-mode (assoc :execution-mode execution-mode :provider-policy (claude-code/execution-policy))
     compaction (assoc :compaction (model-inputs compaction))
+    compact-tool-steps? (assoc :compact-tool-steps? true)
     (seq sandbox) (assoc :sandbox (extensions/refs sandbox))))
 
 (defn speaker-id
@@ -991,12 +1019,15 @@
   "The budget of a Run in dollars: the least of what its program names
    (`own`, nil when it names none), the environment's `:budget-dollars`
    (`limits`) and, when the Run spends a wallet (`spend-wallet`), what that
-   wallet holds. A program that names no budget has
-   `default` without a wallet; with one its grant is its budget (a grant is
-   sized to the work, `dvergr.agent.experiment.funding`)."
+   wallet holds for a fixed grant. A draw-only wallet starts empty and
+   its chain is checked on each reservation. The default applies when
+   neither a fixed grant nor an explicit program budget supplies a limit."
   [control-room run-id own default limits spend-wallet]
   (let [wallet (when spend-wallet
-                 (/ (double (resource/wallet-microdollars control-room run-id)) 1e6))]
+                 (let [amount (resource/wallet-microdollars control-room run-id)]
+                   (when-not (and (zero? amount)
+                                  (seq (resource/wallet-funding-chain control-room (:wallet spend-wallet))))
+                     (/ (double amount) 1e6))))]
     (apply min (map double (remove nil? [(or own (when-not wallet default))
                                          (:budget-dollars limits)
                                          wallet])))))
@@ -1060,8 +1091,8 @@
                                      :budget-dollars budget-dollars}))))
     (if resumed
       (chat-context/replace-messages! chat-ctx resumed)
-      (do (chat-context/add-message! chat-ctx {:role :system :content instructions})
-          (chat-context/add-message! chat-ctx {:role :user :content (result-content task)})))
+      (doseq [message (initial-messages instructions task)]
+        (chat-context/add-message! chat-ctx message)))
     ;; Pin the exchange inputs once. The dispatch and cancellation checks
     ;; themselves run on every entry, even when the Run resumes.
     (let [mode (get-in agent [:agent/program :execution-mode])
@@ -1078,15 +1109,13 @@
               :tools tool-map :tool-ctx tool-ctx
               :cancel? (turn/cancel?-fn chat-ctx (:ctx work-room) #(cancel-requested? rc))
               :auto-compact? (get-in agent [:agent/program :auto-compact?] true)
+              :compact-tool-steps? (get-in agent [:agent/program :compact-tool-steps?])
               :summary-route compaction
               :run-id run-id :before-dispatch #(enter-provider! rc)
               ;; An external adapter enters the work room as this Run.
-              :model-opts (cond-> {:room-id (if (keyword? room-id) (subs (str room-id) 1) (str room-id))
-                                   :actor (:agent/id agent) :run-id run-id}
-                            ;; the program's own output limit of each model
-                            ;; call: what a funded call reserves for
-                            (get-in agent [:agent/program :max-output-tokens])
-                            (assoc :max-tokens (get-in agent [:agent/program :max-output-tokens]))
+              :model-opts (cond-> (merge {:room-id (if (keyword? room-id) (subs (str room-id) 1) (str room-id))
+                                          :actor (:agent/id agent) :run-id run-id}
+                                         (output-options agent))
                             mode (assoc :execution-mode mode
                                         :expected-provider-policy (:provider-policy inputs)))}})))
 
@@ -1106,7 +1135,20 @@
               resource/*model-scope* (run-model-scope control-room run-id rc)]
       (let [outcome (with-model-entry-checked rc run-id inputs specs
                       (enter-candidate! rc)
-                      (chat-agent/run-agent-turn! chat-ctx (assoc opts :turn-number model-step)))]
+                      ;; The host can steer only at a step boundary. Treat
+                      ;; its input as a user message under normal admission.
+                      (when-let [take! (and (pos? model-step) (:take-guidance! rc))]
+                        (when-let [text (take! model-step)]
+                          (when-not (and (string? text) (<= 1 (count text) 4000))
+                            (throw (ex-info "Invalid guidance" {:type ::invalid-guidance})))
+                          (chat-context/add-message! chat-ctx {:role :user :content text})))
+                      (chat-agent/run-agent-turn!
+                       chat-ctx (cond-> (assoc opts :turn-number model-step)
+                                  (:on-text rc)
+                                  (assoc :on-text (fn [delta]
+                                                    ;; A failed display must not retry a paid call.
+                                                    (try ((:on-text rc) model-step delta)
+                                                         (catch Exception _ nil)))))))]
         (if-let [note (when (and (= :complete outcome) required-outputs
                                  (not (:outputs-nudged? @activity)))
                         (missing-outputs-note (:tool-ctx opts) required-outputs))]
@@ -1669,14 +1711,14 @@
   #{:task :from :parent-run :settlement :resources :limits :role :workspace})
 
 (defn- validate-program!
-  [{:keys [kind delay-ms max-model-steps budget-dollars auto-compact? compaction-model execution-mode single-use? provider-policy]
+  [{:keys [kind delay-ms max-model-steps budget-dollars auto-compact? compact-tool-steps? compaction-model execution-mode single-use? provider-policy]
     :as program} agent-ref agent]
   (let [allowed (case kind
                   :scripted #{:kind :delay-ms :reply :result}
                   :echo #{:kind :delay-ms}
                   :sci #{:kind :source :entrypoint :args :timeout-ms :models :budget-dollars :max-model-calls}
                   :llm #{:kind :speaker-id :max-model-steps :budget-dollars :max-output-tokens
-                         :auto-compact? :compaction-model :execution-mode :single-use? :provider-policy}
+                         :auto-compact? :compact-tool-steps? :compaction-model :execution-mode :single-use? :provider-policy}
                   nil)]
     (when-not allowed
       (throw (ex-info "hire! does not have an interpreter for this program"
@@ -1713,6 +1755,11 @@
     (when (and (= :llm kind) (some? auto-compact?) (not (boolean? auto-compact?)))
       (throw (ex-info "LLM program :auto-compact? must be boolean"
                       {:type ::invalid-auto-compact :auto-compact? auto-compact?})))
+    (when (and (some? compact-tool-steps?)
+               (or (not (boolean? compact-tool-steps?))
+                   (and compact-tool-steps? (false? auto-compact?))))
+      (throw (ex-info "Tool-step compaction requires automatic compaction"
+                      {:type ::invalid-tool-compaction})))
     (when (and (= :llm kind) compaction-model (not (string? compaction-model)))
       (throw (ex-info "LLM program :compaction-model must be a string"
                       {:type ::invalid-compaction-model :compaction-model compaction-model})))
@@ -1891,6 +1938,19 @@
      :finish-opts (cond-> {:settlement-status status}
                     reason (assoc :settlement-reason reason))}))
 
+(defn- allocate-wallet!
+  "Both admission paths own a requested wallet until physical settlement,
+   including one that opens empty and draws from a funding chain."
+  [state room id parent resources policy]
+  (when (= :not-started @state)
+    (reset! state :attempting)
+    (try
+      (resource/allocate-run! room id parent resources policy)
+      (reset! state :allocated)
+      (catch Throwable t
+        (reset! state :uncertain)
+        (throw t)))))
+
 (defn- wallet-requested?
   "Was a wallet asked for this Run (whether or not it came to exist)?"
   [allocation-state]
@@ -1969,19 +2029,12 @@
                            t))))
        ;; Durable resource admission can block on Datahike: host work of the
        ;; Run's task, under the same cancellation and deadline as setup.
-       (when (seq resources)
+       (when (= :not-started @allocation-state)
          (reset! phase :resource-allocation)
          (try
            (host/blocking
-            (reset! allocation-state :attempting)
-            (try
-              (let [allocation (resource/allocate-run! (::hire-room rc control-room) id parent-run resources
-                                                       (::allocation rc))]
-                (reset! allocation-state :allocated)
-                allocation)
-              (catch Throwable t
-                (reset! allocation-state :uncertain)
-                (throw t))))
+            (allocate-wallet! allocation-state (::hire-room rc control-room) id parent-run resources
+                              (::allocation rc)))
            (catch Throwable t
              (rethrow-cancelled t)
              (throw (ex-info "Run resource allocation failed"
@@ -2305,7 +2358,8 @@
                                  (catch Throwable cleanup-error (.addSuppressed t cleanup-error))))
                           (throw t)))
         allocation-state
-        (atom (if (seq resources) :not-started :not-requested))
+        (atom (if (or (seq resources) (some? (get-in host-options [:allocation :draw-from])))
+                :not-started :not-requested))
         ;; Private Run facts are still Room messages, but never addressed to an
         ;; installed Participant: direct interpretation and participant routing
         ;; must not execute the same task twice.
@@ -2373,17 +2427,14 @@
     ;; Without a trusted setup the allocation is part of admission and fails
     ;; it synchronously; with one it runs in the Run's task, behind the setup.
     (when-not prepare-world!
-      (when (seq resources) (reset! allocation-state :attempting))
       (try
-        (resource/allocate-run! (::hire-room host-options control-room) id parent-run resources
-                                (:allocation host-options))
-        (when (seq resources) (reset! allocation-state :allocated))
+        (allocate-wallet! allocation-state (::hire-room host-options control-room) id parent-run resources
+                          (:allocation host-options))
         (catch Throwable t
           ;; The durable transfer may have committed even when its caller saw an
           ;; exception. Reconcile its stable receipt and return any authority
           ;; before publishing the failed Run; hire! retains its synchronous
           ;; admission-failure contract without leaking a committed grant.
-          (when (seq resources) (reset! allocation-state :uncertain))
           (try
             (close-run-wallet! control-room id allocation-state)
             (await-run-wallet! control-room id allocation-state)
@@ -2487,6 +2538,8 @@
         host (cond-> (with-experiment-inputs {} host-options)
                (contains? host-options :experiment-capabilities)
                (assoc :experiment-capability-kinds (into (sorted-set) (keys caps)))
+               (:on-text host-options) (assoc :on-text (operation/identify :on-text (:on-text host-options)))
+               (:take-guidance! host-options) (assoc :take-guidance! (operation/identify :take-guidance! (:take-guidance! host-options)))
                (contains? host-options :allocation) (assoc :allocation (:allocation host-options))
                (contains? host-options :operations) (assoc :operations (:operations host-options))
                (contains? host-options :checkpoints) (assoc :checkpoints (:checkpoints host-options))
@@ -2515,6 +2568,11 @@
    Run's world forks the workspace, under the owner's authority intersected
    with the caller's (`workspace-authority`); a hire that is not admitted
    releases it.
+
+   Optional process-local host callbacks: `:on-text` takes a zero-based step
+   and a provider text delta, `:take-guidance!` takes the next step number
+   after a tool exchange and returns nil or user text. Neither is inherited
+   by a child. Name both with operation/named for journaled hires.
 
    With `:op-id` in `opts` (an operation id, `dvergr.room.operation`) the
    Run is hired once per id in `room`'s control room: the first call

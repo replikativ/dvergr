@@ -252,3 +252,21 @@
       (is (thrown? Exception (sci/eval-string* ctx "(babashka.fs/write-bytes \"../escape\" (babashka.fs/read-all-bytes \"cases.zip\"))")))
       (is (thrown? Exception (sci/eval-string* ctx "(babashka.fs/write-bytes \".git/config\" (babashka.fs/read-all-bytes \"cases.zip\"))")))
       (finally (fs/delete-tree dir)))))
+
+(deftest shared-http-boundary
+  (let [sink (effects/make-sink)
+        calls (atom [])
+        opts {:effects (effects/boundary-resolver nil sink)
+              :allowed-domains #{"https://feed.invalid"}
+              :fixture-transport (fn [{:keys [url]}]
+                                   (swap! calls conj url)
+                                   {:status 200 :headers {} :body "fixture"})}
+        host (io/http-requester opts)
+        ctx (sci/init {})]
+    (io/add-http-ns! ctx opts)
+    (doseq [fetch [#(host {:method :get :url %})
+                   #(sci/eval-string* ctx (str "(babashka.http-client/get " (pr-str %) ")"))]]
+      (is (= "fixture" (:body (fetch "https://feed.invalid/news"))))
+      (is (thrown-with-msg? Exception #"unauthorized domain" (fetch "https://other.invalid/news"))))
+    (is (= ["https://feed.invalid/news" "https://feed.invalid/news"] @calls))
+    (is (= 4 (count (filter #(= :http/request (:effect %)) @sink))))))

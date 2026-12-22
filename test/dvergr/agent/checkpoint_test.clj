@@ -23,6 +23,8 @@
             [dvergr.room.store :as room-store]
             [dvergr.room.store.datahike :as datahike-store]
             [dvergr.runtime.ctx :as rctx]
+            [dvergr.substrate.systems :as systems]
+            [dvergr.system.forks :as forks]
             [dvergr.agent.wait-support :refer [await!]]
             [org.replikativ.spindel.core :as spindel]
             [yggdrasil.adapters.git :as git-adapter]))
@@ -158,6 +160,30 @@
     (let [conn (dh/connect cfg)]
       (chat-schema/ensure-full-schema! conn)
       [(d/make-room {:id id :ctx (rctx/world) :store (datahike-store/make conn)}) conn])))
+
+(deftest embedded-pins-are-explicit-and-scoped-to-the-control-room
+  (let [[room conn] (datahike-room :embedded)
+        local (update room :store checkpoint/embedded-store)
+        dir (fresh-repo (tmp-dir "embedded-pin-") "repo")
+        h (git-adapter/create dir {:system-name "repo"})
+        base {:snapshot (git! dir "rev-parse" "HEAD")}
+        pin #(checkpoint/pin-name {:checkpoint/control-room % :checkpoint/run (random-uuid)
+                                   :checkpoint/id (random-uuid)})
+        mine (pin :embedded)
+        other (pin :other)]
+    (try
+      (with-redefs [forks/room-system (fn [& _] (throw (AssertionError. "daemon lookup")))]
+        (systems/register! (:ctx room) h :repo {:id "repo" :meta {::checkpoint/durable? true}})
+        (is (nil? (checkpoint/preflight! local local {:checkpoint/bases {"repo" base}})))
+        (is (= ::checkpoint/no-durable-store
+               (try (checkpoint/pin-bases! {:stores {}} {:checkpoint/control-room :embedded
+                                                         :checkpoint/bases {"repo" base}})
+                    (catch clojure.lang.ExceptionInfo e (:type (ex-data e))))))
+        (doseq [p [mine other]] (checkpoint/pin! h base p))
+        (is (= [{:sid "repo" :pin mine}] (:deleted (checkpoint/sweep-embedded! local))))
+        (is (= (:snapshot base) (git! dir "rev-parse" (checkpoint/git-pin-ref other))))
+        (is (zero? (:listed (checkpoint/sweep-embedded! local)))))
+      (finally (d/close-room! room) (dh/release conn)))))
 
 (def ^:private team
   (roster/make-agent

@@ -273,20 +273,30 @@
   (let [messages (compaction/get-active-messages chat-ctx)]
     {:messages messages :capacity (history-window window messages opts schemas)}))
 
+(defn request-estimate
+  "Estimate an active history before provider formatting, without opening a
+   chat or running a summary. Use the same tool and output accounting as a
+   turn. A fit does not authorize dispatch or guarantee provider admission."
+  [messages window opts]
+  (let [capacity (history-window window messages opts (definitions (:tools opts)))
+        size (compaction/total-context-tokens messages)]
+    {:estimated-input size :capacity capacity :fits? (<= size capacity)
+     :output-reserve (max 0 (or (get-in opts [:model-opts :max-tokens]) 0))}))
+
 (defn racing-capacity
   "A racing summary cannot make room for a candidate already in flight.
    Return the same history allowance used for synchronous compaction, or
    nil when the candidate must compact synchronously."
   [chat-ctx window opts]
-  (let [{:keys [messages capacity]} (turn-history chat-ctx window opts (definitions (:tools opts)))]
-    (when (<= (compaction/total-context-tokens messages) capacity) capacity)))
+  (let [{:keys [fits? capacity]} (request-estimate (compaction/get-active-messages chat-ctx) window opts)]
+    (when fits? capacity)))
 
-(defn- protected-overflow? [messages capacity]
+(defn- protected-overflow? [messages capacity compact-tool-steps?]
   ;; Only construct compaction groups on the overflow path. Even removing
   ;; every eligible group cannot help if the protected remainder is too big.
   (let [total (compaction/total-context-tokens messages)]
     (and (> total capacity)
-         (> (- total (reduce + 0 (map :tokens (compaction/select-for-compaction messages Long/MAX_VALUE))))
+         (> (- total (reduce + 0 (map :tokens (compaction/select-for-compaction messages Long/MAX_VALUE :compact-tool-steps? compact-tool-steps?))))
             capacity))))
 
 (defn- formatted-tokens [messages]
@@ -368,7 +378,7 @@
           schemas (definitions (:tools opts))
           {before :messages capacity :capacity} (turn-history chat-ctx window opts schemas)
           summarized? (volatile! false)]
-      (if (protected-overflow? before capacity)
+      (if (protected-overflow? before capacity (:compact-tool-steps? opts))
         outcome/context-limit
         (do
           (when (and auto-compact? (not (chat-ctx/budget-exceeded? chat-ctx)))
@@ -377,6 +387,7 @@
                   account! (summary-accounting chat-ctx summarizer)]
               (binding [model-provider/*before-dispatch* (:before-dispatch opts)]
                 (compaction/maybe-compact! chat-ctx
+                                           :compact-tool-steps? (:compact-tool-steps? opts)
                                            :model summarizer
                                            :provider summary-provider
                                            :context-window capacity

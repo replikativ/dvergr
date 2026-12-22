@@ -38,6 +38,16 @@
 ;; CRUD over the room's :schedule/* rows
 ;; ============================================================================
 
+(defn- put-schedule [db row]
+  ;; Reusing an ID replaces the definition. In particular, an old code
+  ;; body must never win over the new prompt. Keep the separate fire journal.
+  (let [id [:schedule/id (:schedule/id row)]
+        old (when (d/entity db id) (d/pull db '[*] id))]
+    (into [row]
+          (for [[k v] old
+                :when (and (= "schedule" (namespace k)) (not (contains? row k)))]
+            [:db/retract (:db/id old) k v]))))
+
 (defn create-schedule!
   "Create a schedule in `room`. `cfg`:
      :agent-id    keyword — a participant in this room to fire the task at
@@ -77,14 +87,7 @@
       (when (and (:schedule/second row)
                  (not (contains? (d/schema @conn) :schedule/second)))
         (d/transact conn [(schema/attribute :schedule/second)]))
-      (d/transact conn
-                  (cond-> [row]
-                    ;; re-created under the same id without seconds: the
-                    ;; stored ones must not outlive the rule they belonged to
-                    (not (:schedule/second row))
-                    (into (when-let [old (when (contains? (d/schema @conn) :schedule/second)
-                                           (:schedule/second (d/entity @conn [:schedule/id id])))]
-                            [[:db/retract [:schedule/id id] :schedule/second old]]))))
+      (d/transact conn [[:db.fn/call put-schedule row]])
       id)))
 
 (defn cancel-schedule!
@@ -135,3 +138,33 @@
        (mapcat (fn [room]
                  (map #(assoc % :room (:slug room)) (list-schedules room))))
        vec))
+
+(defn activity
+  "Passive room snapshot of active plans and unsettled code deliveries.
+   Cancellation does not erase claims. The plan alone says nothing about
+   clock ownership or execution. Never include task bodies or claim tokens."
+  [room]
+  (let [db (some-> (room-conn room) deref)
+        attrs (when db (d/schema db))]
+    {:plans
+     (if (contains? attrs :schedule/id)
+       (->> (d/q '[:find [(pull ?e [:schedule/id :schedule/agent-id :schedule/kind
+                                    :schedule/next-fire :schedule/last-run]) ...]
+                   :where [?e :schedule/active? true]] db)
+            (sort-by (juxt :schedule/next-fire :schedule/id))
+            (mapv (fn [s]
+                    (select-keys (ent->display s) [:id :agent-id :kind :next-fire :last-run]))))
+       [])
+     :outstanding
+     (if (contains? attrs :schedule.fire/id)
+       (->> (d/q '[:find [(pull ?e [:schedule.fire/id :schedule.fire/schedule
+                                    :schedule.fire/definition :schedule.fire/agent
+                                    :schedule.fire/intended :schedule.fire/state]) ...]
+                   :in $ [?state ...] :where [?e :schedule.fire/state ?state]]
+                 db [:claimed :ready])
+            (sort-by (juxt :schedule.fire/intended :schedule.fire/id))
+            (mapv (fn [r]
+                    {:id (:schedule.fire/id r) :schedule (:schedule.fire/schedule r)
+                     :definition (:schedule.fire/definition r) :agent-id (:schedule.fire/agent r)
+                     :intended (:schedule.fire/intended r) :state (:schedule.fire/state r)})))
+       [])}))

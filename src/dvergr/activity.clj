@@ -26,6 +26,12 @@
       {:activity/status :failed
        :activity/outcome
        (cond
+         (str/includes? value "dvergr.intake.web")
+         "clojure-eval/web-helper-unavailable"
+
+         (str/includes? value "HTTP request to unauthorized domain")
+         "http/domain-denied"
+
          (str/includes?
           value "Cannot deref @(spin ...) from inside a drain context")
          "spindel/deref-in-drain"

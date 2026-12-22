@@ -30,6 +30,7 @@
             [datahike.impl.entity]
             [datahike.query.resolve :as resolve]
             [dvergr.effects :as effects]
+            [dvergr.search.secondary :as secondary]
             [dvergr.system.rooms :as srooms]
             [dvergr.runtime.ctx :as runtime-ctx]
             [org.replikativ.spindel.core :as spindel]
@@ -260,12 +261,21 @@
   [resolve-conn reason]
   (world-connection resolve-conn (constantly reason)))
 
+(deftype QuerySource [resolve-db attributes]
+  Object
+  (toString [_] "#sandbox/query-source")
+  sci-fork/Forkable
+  (fork-value [this] this))
+
 (defn refuse-write!
   "Throws when `target` is a read-only handle (`world-connection`'s
    `write-refusal` answers a reason). Returns nil otherwise; what is not a
    handle Datahike itself refuses to transact (a database value), or the
    host handed the sandbox on purpose."
   [target]
+  (when (instance? QuerySource target)
+    (throw (ex-info "A query source is read-only. Transact against a writable connection."
+                    {:type ::read-only})))
   (when (instance? WorldConnection target)
     (when-let [refusal (.-write-refusal ^WorldConnection target)]
       (when-let [reason (refusal)]
@@ -432,6 +442,48 @@
           :when (and call (symbol? (first call)) (= "q" (name (first call))))]
     (refuse-query! "A sandbox query does not nest queries" call)))
 
+(defn query-source
+  "A host-authorized read source for q, pull, pull-many, schema and commit-id. The resolver
+   checks the current world and grant on every use. An attribute allowlist
+   limits both schema discovery and query datoms."
+  ([resolve-db] (query-source resolve-db nil))
+  ([resolve-db attributes]
+   (when-not (or (nil? attributes) (set? attributes))
+     (throw (ex-info "Expected an attribute set" {})))
+   (QuerySource. resolve-db attributes)))
+
+(defn- source-db [^QuerySource source]
+  (let [db ((.-resolve-db source))]
+    (when-not (dbu/db? db)
+      (throw (ex-info "Query source unavailable" {})))
+    db))
+
+(defn- search-source
+  "Ranked [entity score] tuples for a d/q relation input. An attribute-filtered
+   source cannot grant access to the underlying index or its scores."
+  ([source ident text] (search-source source ident text {}))
+  ([source ident text opts]
+   (let [limit (get opts :limit 20)]
+     (when-not (and (instance? QuerySource source) (nil? (.-attributes ^QuerySource source))
+                    (keyword? ident) (string? text) (<= 1 (count text) 1024)
+                    (map? opts) (every? #{:limit} (keys opts))
+                    (integer? limit) (<= 1 limit 1000))
+       (throw (ex-info "Expected a whole query source, index, text and optional limit (1–1000)" {})))
+     (let [db (source-db source)]
+       (when-not (and (= :scriptum (get-in db [:schema ident :db.secondary/type]))
+                      (secondary/ready? db ident) (get-in db [:secondary-indices ident]))
+         (throw (ex-info "Full-text index unavailable at this snapshot" {})))
+       (try (seal (secondary/search db ident text {:limit limit}))
+            (catch Exception _ (throw (ex-info "Full-text query failed" {}))))))))
+
+(defn- source-input [value]
+  (if (instance? QuerySource value)
+    (let [db (source-db value)]
+      (if-let [attrs (.-attributes ^QuerySource value)]
+        (d/filter db (fn [_ datom] (contains? attrs (:a datom))))
+        db))
+    (unseal value)))
+
 (defn- query-args
   "A query's inputs as Datahike takes them: databases unsealed in source
    positions, callables seeing sealed values, bindings and rules checked."
@@ -449,7 +501,7 @@
     (check-call-heads! (vec rules) #{})
     (into []
           (map-indexed (fn [i v]
-                         (if (source-sym? (get bindings i)) (unseal v) (sealing-input v))))
+                         (if (source-sym? (get bindings i)) (source-input v) (sealing-input v))))
           inputs)))
 
 (defn- tx-forms
@@ -464,6 +516,12 @@
    stays sealed, so Datahike never computes on a raw value there."
   [sym args]
   (case sym
+    (schema commit-id)
+    (let [[target & more] args]
+      (cons (if (instance? QuerySource target) (source-db target) (resolve-connection target)) more))
+    (pull pull-many)
+    (let [[target & more] args]
+      (cons (if (instance? QuerySource target) (source-input target) (resolve-connection target)) more))
     q (if (and (map? (first args)) (contains? (first args) :query))
         (let [{:keys [query] :as m} (first args)]
           (into [(update m :args #(query-args query (vec %)))] (rest args)))
@@ -510,7 +568,7 @@
 ;; mirror never drifts. Lifecycle (connect/create/delete/exists?) is GUARDED below.
 (def ^:private data-ops
   '[q pull pull-many entity entity-db datoms seek-datoms
-    schema reverse-schema metrics db history as-of since filter
+    schema commit-id reverse-schema metrics db history as-of since filter
     transact transact! with])
 
 (defn- replayable-database? [db]
@@ -745,7 +803,10 @@
                                                                        (when (and (replayable-database? (first resolved))
                                                                                   (every? immutable-index-argument? (rest resolved)))
                                                                          replay) 0))
-                                                    (sealed-result sym (untrusted #(apply f resolved))))
+                                                    (let [result (untrusted #(apply f resolved))
+                                                          attrs (when (and (= sym 'schema) (instance? QuerySource (first args)))
+                                                                  (.-attributes ^QuerySource (first args)))]
+                                                      (sealed-result sym (if attrs (select-keys result attrs) result))))
                                                   (catch Throwable error
                                                     (throw (sandbox-error sym resolved error))))))])))
                                  data-ops))
@@ -874,4 +935,5 @@
               (update 'create-database #(fx :db/create db-resource %))
               (update 'delete-database #(fx :db/delete db-resource %)))]
     ;; The real datahike.api name (the model aliases it `:as d` itself, as everyone does).
+    (sci/add-namespace! sci-ctx 'dvergr.search.secondary {'search search-source})
     (sci/add-namespace! sci-ctx 'datahike.api m)))

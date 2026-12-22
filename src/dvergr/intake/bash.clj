@@ -431,7 +431,8 @@
 
    Stored under `[:dvergr/bash-session WORKSPACE-ID]`."
   ([chat-ctx] (get-or-create-session! chat-ctx nil))
-  ([chat-ctx session-key]
+  ([chat-ctx session-key] (get-or-create-session! chat-ctx session-key "/"))
+  ([chat-ctx session-key initial-dir]
    (let [world-of #(chat-ctx/selected-execution-context chat-ctx)
          world (world-of)
          key (or session-key
@@ -439,7 +440,7 @@
          path (session-path key)]
      (spindel/with-world world
        (or (spindel/get-in-world world (conj path :session))
-           (let [s (world-session world-of (conj path :state) (make-sandboxed-env {:cwd "/"}))]
+           (let [s (world-session world-of (conj path :state) (make-sandboxed-env {:cwd initial-dir}))]
              (get-in (spindel/update-in-world! world (conj path :session) #(or % s))
                      (conj path :session))))))))
 
@@ -476,7 +477,9 @@
             m (mounts/mounts world {:chat-ctx chat-ctx :room-id (:room-id chat-ctx)})]
         (when (instance? muschel.fs.mount.MountFS (:fs h))
           (mounts/sync! (:fs h) (::mounts (meta h)) m))
-        h))))
+        (if-let [dir (mounts/initial-directory m)]
+          (vary-meta h assoc ::initial-dir dir)
+          h)))))
 
 ;; ============================================================================
 ;; Public API
@@ -623,13 +626,19 @@
   (try
     (let [shell-host (or host (get-or-create-host! chat-ctx))
           sess (if-let [session-key (::session-key (meta shell-host))]
-                 (get-or-create-session! chat-ctx session-key)
+                 (get-or-create-session! chat-ctx session-key (or (::initial-dir (meta shell-host)) "/"))
                  (msession/atom-session (make-sandboxed-env {:cwd "/"})))
           ;; The session was seeded with a sanitised env at creation
           ;; time (make-sandboxed-env), so the snapshot is already
           ;; secret-free. Pass it as the explicit starting env so
           ;; one-shot library use stays well-defined.
           env0 (msession/-env sess)
+          ;; Muschel initializes each command from the filesystem cwd.
+          ;; Restore the session's last cd before pathname expansion.
+          _ (when-let [fs (and (::initial-dir (meta shell-host)) (:fs shell-host))]
+              (when (and (not= (:cwd env0) (m/fs-cwd fs))
+                         (not (m/fs-cd! fs (:cwd env0))))
+                (throw (ex-info "Shell directory is unavailable" {:cwd (:cwd env0)}))))
           interrupt-fn (mbudget/combine (process-abort-interrupt-fn process))
           [out-sink out-bytes out-total] (bounded-sink (* 4 max-out))
           [err-sink err-bytes err-total] (bounded-sink (* 4 max-out))
