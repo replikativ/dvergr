@@ -311,7 +311,7 @@
                                              (apply ensure-ctx! args))]
       (let [text (spindel/with-world (:ctx room)
                    (spindel/value (#'scheduler/evaluate-task! room aid
-                                   {:schedule/code "(some? (find-ns 'infer))"})))]
+                                                              {:schedule/code "(some? (find-ns 'infer))"})))]
         (cond (re-find #"→ true" (str text)) true
               (re-find #"→ false" (str text)) false
               :else text)))))

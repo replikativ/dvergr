@@ -168,7 +168,7 @@
         h (git-adapter/create dir {:system-name "repo"})
         base {:snapshot (git! dir "rev-parse" "HEAD")}
         pin #(checkpoint/pin-name {:checkpoint/control-room % :checkpoint/run (random-uuid)
-                                    :checkpoint/id (random-uuid)})
+                                   :checkpoint/id (random-uuid)})
         mine (pin :embedded)
         other (pin :other)]
     (try
@@ -177,7 +177,7 @@
         (is (nil? (checkpoint/preflight! local local {:checkpoint/bases {"repo" base}})))
         (is (= ::checkpoint/no-durable-store
                (try (checkpoint/pin-bases! {:stores {}} {:checkpoint/control-room :embedded
-                                                          :checkpoint/bases {"repo" base}})
+                                                         :checkpoint/bases {"repo" base}})
                     (catch clojure.lang.ExceptionInfo e (:type (ex-data e))))))
         (doseq [p [mine other]] (checkpoint/pin! h base p))
         (is (= [{:sid "repo" :pin mine}] (:deleted (checkpoint/sweep-embedded! local))))

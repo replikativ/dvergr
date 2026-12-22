@@ -428,7 +428,7 @@
   (if (::embedded (:store control-room))
     {:stores (embedded-stores control-room)}
     (let [slug (or (some-> control-room :meta deref :origin-slug) (:slug control-room)
-                 (store/room-id->slug (:id control-room)))]
+                   (store/room-id->slug (:id control-room)))]
       {:slug slug :room-id (some-> (sdb/room-by-slug slug) :room/id)})))
 
 (defn- durable-handle [{:keys [slug stores]} sid]

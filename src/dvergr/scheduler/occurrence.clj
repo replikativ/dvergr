@@ -46,7 +46,7 @@
          (nil? (d/entity db [:schedule.fire/id (:schedule.fire/id receipt)]))
          (not (d/q '[:find ?e . :in $ ?id [?state ...]
                      :where [?e :schedule.fire/state ?state]
-                            [?e :schedule.fire/schedule ?id]]
+                     [?e :schedule.fire/schedule ?id]]
                    db id [:claimed :ready])))))
 
 (defn- guard [db s now receipt metered]

@@ -641,7 +641,7 @@
 (deftest room-splits-cross-the-operation
   (let [home (tmp "dvergr-room-run-home-")
         b (room-wf/bundle "sums" (assoc case-files "benchmark.edn"
-                                       (pr-str {:version 1 :splits {:development ["one"] :held-out ["two"]}})))]
+                                        (pr-str {:version 1 :splits {:development ["one"] :held-out ["two"]}})))]
     (is (thrown? Exception (room-run/benchmark! b {:home home :cases ["one"]})))
     (is (empty? (.listFiles (io/file home))))
     (let [result (bench! (writer (atom 0) "4") b home :split "held-out" :repetitions 1)
