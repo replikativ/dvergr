@@ -274,6 +274,8 @@ deleted (`dvergr.intake.jail`). A fork's shell has its own mirror. Without bubbl
 host, the setting is ignored and the commands stay unavailable. The program runs inside the
 shell's `:process/run` effect, and with no network cannot reach past the sandbox's HTTP
 boundary. One jailed program runs at a time per workspace.
+Symbolic links that a program makes stay in the mirror: the syncs do not follow them, since
+they run outside the jail, and do not bring them into the worktree.
 
 ## Room-scoping & fork isolation
 
