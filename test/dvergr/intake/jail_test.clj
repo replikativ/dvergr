@@ -7,6 +7,7 @@
             [clojure.test :refer [deftest is testing]]
             [datahike.api :as d]
             [dvergr.intake.jail :as jail]
+            [dvergr.test-support :as ts]
             [geschichte.repo :as repo]
             [muschel.fs :as mfs]
             [muschel.fs.geschichte :as gfs]
@@ -127,7 +128,8 @@
 
 (deftest a-program-in-the-jail
   ;; Needs bubblewrap, and a machine that allows user namespaces.
-  (when (jailed?)
+  (if-not (jailed?)
+    (ts/skip! "no bubblewrap, or this host refuses unprivileged namespaces")
     (with-worktree
       (fn [fs root outside]
         (spit (io/file outside "secret.txt") "secret")
