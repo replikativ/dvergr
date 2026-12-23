@@ -460,3 +460,25 @@
               (fn []
                 (is (thrown-with-msg? clojure.lang.ExceptionInfo #"Multiple mounts"
                                       (tool-context world)))))))))))
+
+(deftest mounted-git-reads-the-world-repository-under-current-admission
+  (with-world
+    (fn [{:keys [world]}]
+      (with-notes world
+        (fn [conn]
+          (repo/write! conn "draft.md" (.getBytes "before\n" "UTF-8"))
+          (repo/stage-all! conn)
+          (repo/commit! conn {:message "notes only" :author "test"})
+          (let [allowed? (atom true)
+                run #(bash/run {:spindel-ctx world} %)]
+            (with-provider ::notes {:admit (fn [_] @allowed?)}
+              (fn [_] {"/notes" (mounts/repository "notes-test" {:git-read? true})})
+              (fn []
+                (is (= "/notes" (:cwd (run "cd /notes"))))
+                (is (zero? (:exit (run "echo after > draft.md"))))
+                (is (str/includes? (:stdout (run "git status --short")) "draft.md"))
+                (is (str/includes? (:stdout (run "git log --oneline")) "notes only"))
+                (is (str/includes? (:stdout (run "git diff -- draft.md")) "+after"))
+                (is (not (zero? (:exit (run "git add draft.md")))))
+                (reset! allowed? false)
+                (is (not (zero? (:exit (run "git log --oneline")))))))))))))

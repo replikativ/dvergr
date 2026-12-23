@@ -635,7 +635,7 @@
           env0 (msession/-env sess)
           ;; Muschel initializes each command from the filesystem cwd.
           ;; Restore the session's last cd before pathname expansion.
-          _ (when-let [fs (and (::initial-dir (meta shell-host)) (:fs shell-host))]
+          _ (when-let [fs (and (::mounts (meta shell-host)) (:fs shell-host))]
               (when (and (not= (:cwd env0) (m/fs-cwd fs))
                          (not (m/fs-cd! fs (:cwd env0))))
                 (throw (ex-info "Shell directory is unavailable" {:cwd (:cwd env0)}))))

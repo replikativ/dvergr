@@ -64,6 +64,7 @@
             [dvergr.drive.fs :as dfs]
             [dvergr.substrate.geschichte :as geschichte]
             [dvergr.substrate.systems :as systems]
+            [muschel.builtins.git :as git]
             [muschel.fs :as mfs]
             [muschel.fs.mount :as fs.mount]
             [org.replikativ.spindel.core :as spindel]
@@ -117,12 +118,15 @@
    `system-id`. Declares that the system's merge policy commits what a fork
    wrote in it (see the namespace doc): a merge carries commits only.
    Mark at most one repository :working-directory? to start file tools,
-   SCI and fresh shell sessions there. Absolute paths keep their meaning."
+   SCI and fresh shell sessions there. Absolute paths keep their meaning.
+   Enable :git-read? only when read access covers the whole repository
+   and its history. Each status, log or diff reads under fresh admission."
   ([system-id] (repository system-id {}))
-  ([system-id {:keys [working-directory?]}]
+  ([system-id {:keys [working-directory? git-read?]}]
    (when-not (and (string? system-id) (seq system-id))
      (throw (ex-info "A repository mount names a system id" {:type ::invalid-mount})))
    (cond-> {::repository system-id}
+     git-read? (assoc ::git-read? true)
      working-directory? (assoc ::working-directory? true))))
 
 ;; ---------------------------------------------------------------------------
@@ -139,8 +143,8 @@
                       {:type ::system-not-mountable :system sid})))
     (dfs/make conn)))
 
-(defn- repository-filesystem
-  "The filesystem of the Geschichte repository `sid` in world `w`: the
+(defn- repository-workspace
+  "The workspace of the Geschichte repository `sid` in world `w`: the
    world's handle (in a fork the first call branches the repository)."
   [w sid]
   (let [handle (systems/system w sid)]
@@ -148,7 +152,7 @@
       (throw (ex-info (str "System " sid " is not a repository")
                       {:type ::system-not-mountable :system sid})))
     (spindel/with-world w
-      (geschichte/filesystem (geschichte/workspace-for-system! w handle)))))
+      (geschichte/workspace-for-system! w handle))))
 
 (defn- admit!
   "Ask the provider's `admit`, when the mount has one, whether `action` on
@@ -161,7 +165,14 @@
                              (if (= :read action) " is not readable here" " is read-only here"))
                         (assoc (dissoc request :world) :type ::refused :muschel/denied true)))))))
 
-(defrecord SystemFS [system resolved context admit]
+(defrecord SystemFS [system resolved context admit git-workspace]
+  git/MountedGit
+  (-execute-git [this options args]
+    (if (and git-workspace (#{"status" "diff" "log"} (first args)))
+      (do
+        (admit! this :read "/")
+        (geschichte/execute-git @git-workspace args options))
+      {:exit 128 :stdout "" :stderr "fatal: Git command unavailable on this mount\n"}))
   mfs/FS
   (-resolve [_ path] (mfs/-resolve @resolved path))
   (-cwd [_] (mfs/-cwd @resolved))
@@ -195,17 +206,19 @@
    or a declared repository that is none. Nothing is resolved until an
    operation under the mount; an error then fails that operation only.
    `admit`, when given, is asked before every operation."
-  [w sid mount-point {:keys [repository? room-id admit]}]
+  [w sid mount-point {:keys [repository? room-id admit git-read?]}]
   (let [type (get-in (systems/metas w) [sid :type])]
     (cond
       (nil? type) (log/warn ::system-not-held {:system sid :path mount-point})
       (not= (boolean repository?) (= :repo type))
       (log/warn ::system-not-mountable {:system sid :type type :path mount-point
                                         :declared (if repository? :repository :system)})
-      :else (->SystemFS sid
-                        (delay (if repository? (repository-filesystem w sid) (drive-filesystem w sid)))
-                        {:world w :room-id room-id :mount mount-point :system sid}
-                        admit))))
+      :else
+      (let [workspace (when repository? (delay (repository-workspace w sid)))]
+        (->SystemFS sid
+                    (delay (if workspace (geschichte/filesystem @workspace) (drive-filesystem w sid)))
+                    {:world w :room-id room-id :mount mount-point :system sid}
+                    admit (when git-read? workspace))))))
 
 ;; ---------------------------------------------------------------------------
 ;; Providers' answers
@@ -275,7 +288,7 @@
     (string? mount) (system-filesystem w mount mount-point options)
     (::repository mount)
     (let [fs (system-filesystem w (::repository mount) mount-point
-                                (assoc options :repository? true))]
+                                (assoc options :repository? true :git-read? (::git-read? mount)))]
       (if (::working-directory? mount)
         (if fs (vary-meta fs assoc ::working-directory? true)
             (throw (ex-info "Working directory is unavailable" {:mount mount-point})))
@@ -307,7 +320,7 @@
 
 (defn- same-mount? [a b]
   (if (and (instance? SystemFS a) (instance? SystemFS b))
-    (= (:system a) (:system b))
+    (and (= (:system a) (:system b)) (= (some? (:git-workspace a)) (some? (:git-workspace b))))
     (identical? a b)))
 
 (defn sync!

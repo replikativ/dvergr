@@ -87,11 +87,9 @@
         ;; muschel — bash → AST → safely runnable shell.
         ;; Its optional muschel.session.spindel targets the retired Spindel
         ;; runtime; Dvergr never loads it (muschel's own port owns it).
-        ;; 0.2.18 is the release that carries the Geschichte-workspace mount
-        ;; API this branch's agent workspaces are built on (isolated worktrees,
-        ;; checkout semantics delegated to Geschichte, Git served from a virtual
-        ;; GeschichteFS base) — so no local root is needed to build it.
-        org.replikativ/muschel     {:mvn/version "0.2.19"
+        ;; MountedGit dispatch for admitted repository mounts (muschel #14).
+        org.replikativ/muschel     {:git/url "https://github.com/replikativ/muschel.git"
+                                    :git/sha "46666efe0b59594663778c1ff70853060194921d"
                                     :exclusions  [org.babashka/sci]}
 
         ;; Geschichte — authoritative virtual filesystem + Git compatibility.
