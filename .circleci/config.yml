@@ -272,7 +272,7 @@ jobs:
               if gh release view "v${VERSION}" >/dev/null 2>&1; then
                 echo "Release v${VERSION} already exists — skipping."
               else
-                gh release create "v${VERSION}" "$UBER_FILE" \
+                gh release create "v${VERSION}" "$UBER_FILE" --target "${CIRCLE_SHA1:?}" \
                   --title "dvergr v${VERSION}" \
                   --notes "Standalone harness uberjar — daemon + nREPL + MCP + Telegram. Run: java -jar $(basename "$UBER_FILE")"
               fi
