@@ -518,16 +518,18 @@
 (defn execute-git
   "Execute Git-compatible argv against a virtual workspace descriptor (nil:
    not a repository), under its `workspace-lock`."
-  [workspace argv]
-  (if-let [{:keys [conn]} workspace]
-    (locking (workspace-lock conn)
-      (command/execute {:conn conn :root "/" :config (atom {})
-                        :repo-relative #(let [path (str %)]
-                                          (if (contains? #{"." "/"} path)
-                                            ""
-                                            (str/replace path #"^/+" "")))}
-                       argv))
-    {:stdout "" :stderr "fatal: not a Geschichte repository\n" :exit 128}))
+  ([workspace argv] (execute-git workspace argv {}))
+  ([workspace argv {:keys [root repo-relative]}]
+   (if-let [{:keys [conn]} workspace]
+     (locking (workspace-lock conn)
+       (command/execute {:conn conn :root (or root "/") :config (atom {})
+                         :repo-relative (or repo-relative
+                                            #(let [path (str %)]
+                                               (if (contains? #{"." "/"} path)
+                                                 ""
+                                                 (str/replace path #"^/+" ""))))}
+                        argv))
+     {:stdout "" :stderr "fatal: not a Geschichte repository\n" :exit 128})))
 
 (def review-excluded-prefixes
   "Worktree prefixes kept OUT of fork/merge review.
