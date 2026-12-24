@@ -1,5 +1,6 @@
 (ns dvergr.agent.program-test
-  (:require [clojure.test :refer [deftest is testing]]
+  (:require [clojure.string :as str]
+            [clojure.test :refer [deftest is testing]]
             [datahike.api :as dh]
             [dvergr.agent.budget :as budget]
             [dvergr.agent.harness :as harness]
@@ -1738,6 +1739,46 @@
                 (do (is (= [[0 0] [1 1]] @seen))
                     (is (= :completed (:run/status result)))
                     (is (= "answer 1" (:run/value result)))))))))
+      (finally (d/close-room! room)))))
+
+(deftest guidance-added-during-the-last-reply-readmits-the-run
+  (let [room (test-room :late-guidance)
+        team (roster/make-agent
+              (roster/make-roster)
+              {:id :worker :tools #{} :model-policy {:provider :test :model "stub"}
+               :program {:kind :llm :max-model-steps 4 :auto-compact? false}})
+        long-text (apply str (repeat 5000 "x"))]
+    (try
+      (doseq [[limit text steps] [[4 "and 3+3?" 2] [4 long-text 2] [1 "and 3+3?" 1] [4 nil 1]]]
+        (let [pending (atom nil) asked (atom []) seen (atom [])]
+          (with-redefs [providers/ensure-initialized! (constantly nil)
+                        chat-agent/run-agent-turn!
+                        (fn [ctx {:keys [turn-number]}]
+                          (swap! seen conj (mapv (juxt :message/role :message/content)
+                                                 (take-last 3 (chat-context/get-messages ctx))))
+                          ;; The person writes while the model answers.
+                          (when (zero? turn-number) (reset! pending text))
+                          (chat-context/add-message! ctx {:role :assistant :content (str "answer " turn-number)})
+                          :complete)]
+            (let [h (spindel/with-world (:ctx room)
+                      (program/hire-prepared-in!
+                       room room team :worker
+                       {:task "what is 2+2?" :settlement :discard :limits {:max-model-steps limit}}
+                       nil nil {:take-guidance! (fn [step]
+                                                  (swap! asked conj step)
+                                                  (first (reset-vals! pending nil)))}))
+                  result (spindel/with-world (:ctx room) @h)]
+              (is (= :completed (:run/status result)))
+              (is (= (str "answer " (dec steps)) (:run/value result)))
+              (is (= steps (count @seen) (get-in result [:run/metrics :model-steps])))
+              (if (= 2 steps)
+                (let [[[r0 c0] [r1 c1]] (take-last 2 (second @seen))]
+                  (is (= [:assistant :user] [r0 r1]))
+                  (is (= "answer 0" c0))
+                  (is (str/starts-with? c1 text))
+                  (is (str/includes? c1 "I have not seen it")))
+                (is (= text @pending) "The host still holds what no step could read"))
+              (when (= 1 limit) (is (empty? @asked)))))))
       (finally (d/close-room! room)))))
 
 (deftest llm-program-lifts-the-native-turn-loop
