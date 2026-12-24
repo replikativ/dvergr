@@ -502,7 +502,8 @@ same experiment under another grant is the same experiment.
   at such a stop leaves out the response that crossed the ceiling, so the call counts as its
   whole reservation, plus what the CLI itself counted beyond it. Every other Claude Code call
   under a grant (a judge, a tool's model call, a compaction, a vision call) is one bounded
-  text call with its own reservation.
+  text call with its own reservation. The price of a call with several model requests uses the
+  long-context rate only when one of its requests was that long, not their sum.
 - **Models no granted Run can call are refused in the plan.** A granted candidate whose model
   has no price (no bound of a call's cost can be reserved), is not in the registry, or answers
   through a provider whose call cannot be bounded (the Codex CLI fallback) starts nothing:

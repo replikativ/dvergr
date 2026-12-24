@@ -688,6 +688,70 @@
                 (is (true? (:usage-settled response)))
                 (is (= [:settle cost (- 1000000M cost) 0M] ((juxt :outcome :settled :released :forfeited) c)))))))))))
 
+;; A call is charged what the CLI reports for all its requests: cache writes kept
+;; an hour at their own rate, requests a classifier stopped, other models; and a
+;; failed call no more than that.
+(def ^:private two-models-usage
+  {:claude-haiku-5-5 {:inputTokens 1000 :outputTokens 200 :cacheReadInputTokens 5000 :cacheCreationInputTokens 3000
+                      :cacheCreationEphemeral5mInputTokens 1000 :cacheCreationEphemeral1hInputTokens 2000 :costUSD 0.000775}
+   :claude-sonnet-5 {:inputTokens 100 :outputTokens 10 :costUSD 0.0003}})
+
+(deftest a-governed-claude-code-call-is-charged-what-the-cli-reports
+  (with-run {resource/microdollars 1000000M} list-price
+    (fn [room run-id]
+      (with-cli (json/write-value-as-string {:type "result" :result "ok" :total_cost_usd 0.001075
+                                             :usage {:input_tokens 1 :output_tokens 1} :modelUsage two-models-usage})
+        (fn [_]
+          (let [response (chat/chat [{:role "user" :content "hello"}] cli-call)
+                s (statement/statement room run-id)]
+            (is (= 1075 (:microdollars (:priced response))))
+            (is (= (- 1000000M 1075M) (left room run-id)))
+            (is (= 1075M (get-in s [:totals :charged]) (get-in s [:totals :charged-list])))))))))
+
+(deftest a-governed-claude-code-call-that-failed-is-charged-what-it-used
+  (doseq [[what result charged] [["requests a classifier stopped" {:subtype "success" :total_cost_usd 0.001075 :modelUsage two-models-usage} 1075M]
+                                 ["a request the API refused" {:subtype "success" :api_error_status 400
+                                                               :usage {:input_tokens 0 :output_tokens 0} :modelUsage {}} 0M]
+                                 ["a connection that broke" {:subtype "success" :api_error "connection_failed" :total_cost_usd 0
+                                                             :usage {:input_tokens 0 :output_tokens 0} :modelUsage {}} :bound]
+                                 ["a crash that reports zeros" {:subtype "error_during_execution" :total_cost_usd 0
+                                                                :usage {:input_tokens 0 :output_tokens 0}} :bound]
+                                 ["a failure without a usage" {:subtype "success"} :bound]]]
+    (testing what
+      (with-run {resource/microdollars 1000000M} list-price
+        (fn [room run-id]
+          (with-cli (json/write-value-as-string (merge {:type "result" :is_error true :result "API Error"} result))
+            (fn [_]
+              (is (thrown-with-msg? clojure.lang.ExceptionInfo #"claude CLI error"
+                                    (chat/chat [{:role "user" :content "hello"}] cli-call)))
+              (let [[c] (:calls (statement/statement room run-id))
+                    charged (if (= :bound charged) (:reserved c) charged)]
+                (is (pos? (:reserved c)))
+                (is (= 0M (:outstanding c)))
+                (is (= (- 1000000M charged) (left room run-id)))))))))))
+
+(deftest a-cancelled-governed-claude-code-call-forfeits-its-bound-and-ends-its-process
+  (with-run {resource/microdollars 1000000M} list-price
+    (fn [room run-id]
+      (with-cli nil
+        (fn [_]
+          (let [started (promise)
+                start-process @#'claude-code/start-process]
+            (with-redefs-fn {#'claude-code/build-command (constantly ["sh" "-c" "cat >/dev/null; exec sleep 30"])
+                             #'claude-code/start-process (fn [cmd] (let [process (start-process cmd)]
+                                                                     (deliver started process)
+                                                                     process))}
+              (fn []
+                (is (thrown? java.util.concurrent.CancellationException
+                             (chat/chat [{:role "user" :content "hello"}]
+                                        (assoc cli-call :cancel? #(realized? started)))))))
+            (is (realized? started))
+            (is (false? (.isAlive ^Process @started)))
+            (let [[c] (:calls (statement/statement room run-id))]
+              (is (= 0M (:outstanding c)))
+              (is (= (- 1000000M (:reserved c)) (left room run-id)))
+              (is (pos? (:reserved c))))))))))
+
 (deftest an-ungoverned-claude-code-text-call-is-unchanged
   (with-cli (result-line {:input_tokens 3 :output_tokens 2})
     (fn [cap]

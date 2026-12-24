@@ -730,8 +730,12 @@ registry's `:max-output`, or a lower requested `:max-tokens`), which the CLI is
 given as `CLAUDE_CODE_MAX_OUTPUT_TOKENS`, at the prices of the model its tokens
 are worth when the Run opted into list-price charging. A call refused before
 its process starts releases the reservation; a call that returns settles the
-usage the CLI reported and returns the rest; any other outcome forfeits it. The
-CLI's usage covers its internal retries; a cost beyond the bound is debited from
+usage the CLI reported and returns the rest, and so does a call that failed when
+the CLI's report counts all it used (the API answered with an error, or the
+model refused); any other outcome forfeits it. The usage is the CLI's
+`modelUsage`: every request it made for the call, retries included, by model. A
+request it made on another model than the one asked for costs what the CLI says
+it cost (`:other-models-microdollars`). A cost beyond the bound is debited from
 the wallet, what is left of it. Without `:execution-mode :text` a governed call
 is refused (`::claude-code/unbounded-cli-call`): the CLI's MCP agent mode takes
 up to 60 model turns in one call, and nothing pins the implicit mode's output

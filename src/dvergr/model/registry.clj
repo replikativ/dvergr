@@ -129,13 +129,11 @@
     :capabilities #{:tools :vision :streaming :system-prompt :cache-control}
     :context 200000
     :max-output 64000
-    ;; prompts up to 100,000 tokens; over that $0.50 / $2.50. The cache
-    ;; rates of the long band are not listed with it: they stand at the long
-    ;; input rate for reads and twice it for writes, which bounds them
+    ;; prompts up to 100,000 tokens; over that the long band (2026-12-24)
     :pricing {:input 0.10 :output 0.50 :cache-read 0.01 :cache-write 0.125 :cache-write-1h 0.20}
     :long-context {:above 100000
-                   :pricing {:input 0.50 :output 2.50 :cache-read 0.50
-                             :cache-write 1.0 :cache-write-1h 1.0}}
+                   :pricing {:input 0.50 :output 2.50 :cache-read 0.05
+                             :cache-write 0.625 :cache-write-1h 1.0}}
     :quirks {}}
 
    "claude-sonnet-5-5"

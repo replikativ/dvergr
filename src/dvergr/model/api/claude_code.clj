@@ -806,6 +806,14 @@
       (json/read-value line json/keyword-keys-object-mapper)
       (catch Exception _ nil))))
 
+(defn- request-start-tokens
+  "The input tokens of the model request `event` starts, cached ones included,
+   or nil when it starts none."
+  [event]
+  (when (and (= "stream_event" (:type event)) (= "message_start" (get-in event [:event :type])))
+    (let [usage (get-in event [:event :message :usage])]
+      (reduce + 0 (filter number? ((juxt :input_tokens :cache_read_input_tokens :cache_creation_input_tokens) usage))))))
+
 (defn- extract-text-delta [event]
   (when (= "stream_event" (:type event))
     (let [inner (:event event)]
@@ -822,16 +830,29 @@
         "content_block_delta" (:thinking delta)
         nil))))
 
-(defn- parse-result-usage [result-event]
-  (let [usage (:usage result-event)
-        input (or (:input_tokens usage) 0)
+(defn- model-usage-counts
+  "One model's entry of a result's `modelUsage` under the API's names, or nil
+   when it does not count both what went in and what came out."
+  [{:keys [inputTokens outputTokens cacheReadInputTokens cacheCreationInputTokens cacheCreationEphemeral1hInputTokens]}]
+  (when (and inputTokens outputTokens)
+    {:input_tokens inputTokens :output_tokens outputTokens
+     :cache_read_input_tokens (or cacheReadInputTokens 0)
+     :cache_creation_input_tokens (or cacheCreationInputTokens 0)
+     :cache_creation {:ephemeral_1h_input_tokens (or cacheCreationEphemeral1hInputTokens 0)}}))
+
+(defn- usage-counts
+  "The API usage `usage` under canonical keys, or nil when it is none."
+  [usage]
+  (let [input (or (:input_tokens usage) 0)
         output (or (:output_tokens usage) 0)
         cache-read (or (:cache_read_input_tokens usage) 0)
-        cache-creation (or (:cache_creation_input_tokens usage) 0)]
+        cache-creation (or (:cache_creation_input_tokens usage) 0)
+        hour (get-in usage [:cache_creation :ephemeral_1h_input_tokens])]
     ;; only fields this knows: a usage of nothing but unfamiliar fields is
     ;; no usage (nil), and one without `input_tokens` or `output_tokens` is
     ;; partial (it prices nothing under a grant: `dvergr.model.chat`)
     (when (and (map? usage)
+               (or (nil? hour) (nat-int? hour))
                (let [counts (vals (select-keys usage [:input_tokens :output_tokens
                                                       :cache_read_input_tokens :cache_creation_input_tokens]))]
                  (and (seq counts) (every? nat-int? counts))))
@@ -840,7 +861,55 @@
                                                :raw-input-tokens input)
         (contains? usage :output_tokens) (assoc :output-tokens output)
         (contains? usage :cache_read_input_tokens) (assoc :cache-read-tokens cache-read)
-        (contains? usage :cache_creation_input_tokens) (assoc :cache-creation-tokens cache-creation)))))
+        (contains? usage :cache_creation_input_tokens) (assoc :cache-creation-tokens cache-creation)
+        ;; an hour's writes cost more than five minutes'
+        (some-> hour pos?) (assoc :cache-write-1h-tokens hour)))))
+
+(defn- key-of-most-output [by-model]
+  (when (seq by-model)
+    (key (apply max-key #(or (:outputTokens (val %)) 0) by-model))))
+
+(defn- parse-result-usage
+  "What the call that ended with `result-event` used, for the price of the
+   model it asked for (`wanted`, as the CLI names it).
+
+   `modelUsage` counts every request of the process by model: one a safety
+   classifier stopped, one whose stream broke, one the CLI made again on
+   another model. `usage` leaves some of them out, so it counts only when the
+   CLI reports no `modelUsage`. What other models cost is what the CLI says
+   (`:other-models-microdollars`, at list price). A model whose tokens or cost
+   it does not say leaves the call without a known usage."
+  ([result-event] (parse-result-usage result-event nil))
+  ([{:keys [usage modelUsage]} wanted]
+   (let [by-model (update-keys (or modelUsage {}) name)
+         exact? (str/starts-with? (str wanted) "claude-")
+         main (cond (contains? by-model wanted) wanted
+                    exact? (some (fn [[k m]] (when (= wanted (:canonicalModel m)) k)) by-model)
+                    ;; a family alias: the CLI names what it served
+                    :else (key-of-most-output by-model))
+         counted (into {} (keep (fn [[k m]] (when-let [c (model-usage-counts m)] [k c]))) by-model)]
+     (if (empty? counted)
+       (usage-counts usage)
+       (let [others (dissoc by-model main)
+             costs (map :costUSD (vals others))]
+         ;; an entry of its own without counts is not a count of zero
+         (when (and (every? number? costs)
+                    (= (contains? by-model main) (contains? counted main)))
+           (cond-> (usage-counts (get counted main {:input_tokens 0 :output_tokens 0}))
+             (seq costs) (assoc :other-models-microdollars
+                                (Math/round (* 1e6 (double (reduce + costs))))))))))))
+
+(defn- every-request-counted?
+  "Does the failed `result-event` count all its call used? It does when the
+   API answered with an error status, which is not billed, and when a model's
+   answer was the failure (a refusal). After a connection that broke before
+   the answer, or a crash of the CLI, a request may be billed that it does not
+   count."
+  [{:keys [api_error api_error_status subtype total_cost_usd]}]
+  (or (number? api_error_status)
+      (and (not= "error_during_execution" subtype)
+           (nil? api_error)
+           (pos? (or total_cost_usd 0)))))
 
 (declare run-claude-streaming*)
 
@@ -909,6 +978,12 @@
         stderr-future (host-scope/submit! #(cli-process/read-bounded stderr-reader 2097152 (fn [] (terminate-process! process))))
         stdout-remaining (volatile! 16777216)
         thinking (StringBuilder.)
+        ;; the input of each model request the CLI made for this call
+        requests (volatile! [])
+        ;; a price band goes by one request, not by the sum of several
+        call-usage (fn [result-event]
+                     (cond-> (parse-result-usage result-event (resolve-cli-model (:model opts)))
+                       (< 1 (count @requests)) (some-> (assoc :largest-request-tokens (reduce max @requests)))))
         cancelled? (atom false)
         cancel? (:cancel? opts)
         owned-session? *owned-session?*
@@ -956,6 +1031,7 @@
                                (when (= "rate_limit_event" (:type event))
                                  (record-rate-limit! (:rate_limit_info event)))
                                (when event
+                                 (some->> (request-start-tokens event) (vswap! requests conj))
                                  (some->> (extract-thinking-delta event) (.append thinking))
                                  (when on-text
                                    (when-let [text (extract-text-delta event)]
@@ -975,8 +1051,10 @@
         ;; says the budget stopped it (`:budget-stopped?`).
         (when (and (:is_error result-event) (not= "error_max_budget_usd" (:subtype result-event)))
           (let [text (str (:result result-event))
-                data {:exit-code exit-code :subtype (:subtype result-event)
-                      :result text :stderr stderr}]
+                usage (call-usage result-event)
+                data (cond-> {:exit-code exit-code :subtype (:subtype result-event)
+                              :result text :stderr stderr}
+                       (and usage (every-request-counted? result-event)) (assoc :usage usage))]
             (throw (if (or (usage-limited?)
                            (re-find #"(?i)usage limit|hit your .*limit|rate limit" text))
                      (usage-limit-error (str "Claude subscription usage limit: " text) data)
@@ -995,7 +1073,7 @@
              {:content text
               :reasoning (not-empty (str/trim (str thinking)))
               :tool-calls tool-calls
-              :usage (parse-result-usage result-event)
+              :usage (call-usage result-event)
               :stop-reason (if (seq tool-calls) :tool-use :end-turn)}
               (= "error_max_budget_usd" (:subtype result-event))
               (assoc :content "" :tool-calls nil :stop-reason :budget :budget-stopped? true)
@@ -1071,7 +1149,12 @@
         (throw (ex-info (str "Claude Code CLI served " (str/join ", " (sort (:served parsed)))
                              " for " wanted)
                         {:status 502 ::model-mismatch true
-                         :wanted wanted :served (:served parsed)})))
+                         :wanted wanted :served (:served parsed)
+                         ;; it was answered, so it is paid
+                         :usage (:usage parsed)})))
+      (when (pos? (or (:other-models-microdollars (:usage parsed)) 0))
+        (log/warn :claude-code/other-models "The Claude Code CLI also called other models for this call; their cost is part of it" {:wanted wanted :served (:served parsed)
+                                                                                                                                    :microdollars (:other-models-microdollars (:usage parsed))}))
       (log/info :claude-code/chat-complete "Claude Code CLI chat complete" {:model (:model parsed)
                                                                             :usage (:usage parsed)
                                                                             :cost-usd (:cost-usd parsed)

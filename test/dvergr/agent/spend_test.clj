@@ -134,3 +134,25 @@
     (is (= (* 2 (:microdollars paid)) (:notional-microdollars (spend/total [paid sub])))
         "a mixed fold is worth the paid cost plus the subscription's list price")
     (is (= (:microdollars paid) (:microdollars (spend/total [paid sub]))))))
+
+(deftest what-other-models-cost-is-part-of-the-spend
+  (let [usage {:input-tokens 1000 :output-tokens 100 :other-models-microdollars 500}
+        alone (dissoc usage :other-models-microdollars)
+        cost #(:microdollars (spend/of-usage "claude-haiku-5-5" %))
+        sub (spend/of-usage "claude-code-haiku" usage)]
+    (is (= (+ 500 (cost alone)) (cost usage)))
+    (is (= [0 (cost usage)] ((juxt :microdollars :notional-microdollars) sub)))
+    (testing "also from a budget's natural units"
+      (is (= (cost usage) (:notional-microdollars (spend/of-budget "claude-code-haiku" {:used 0 :by-type usage})))))))
+
+(deftest a-price-band-goes-by-one-request
+  ;; Haiku 5.5 costs five times as much above 100,000 input tokens
+  (let [usage {:input-tokens 150000 :output-tokens 0}]
+    (is (= 75000 (:microdollars (spend/of-usage "claude-haiku-5-5" usage))))
+    (is (= 15000 (:microdollars (spend/of-usage "claude-haiku-5-5" (assoc usage :largest-request-tokens 60000))))
+        "three requests of 50,000")
+    (testing "a chat's steps are priced one by one, not by their sum"
+      (is (= 15000 (:notional-microdollars
+                    (spend/of-budget "claude-code-haiku"
+                                     {:used 0 :by-type usage
+                                      :by-model {"claude-code-haiku" {:used 0 :by-type usage :list-microdollars 15000}}})))))))

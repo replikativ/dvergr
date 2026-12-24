@@ -131,7 +131,7 @@
 
 (defn- budget-spend
   "The spend of one model's part of a chat budget (`of-budget`)."
-  [model {:keys [used by-type unreported-types unpriced?]}]
+  [model {:keys [used by-type unreported-types unpriced? list-microdollars]}]
   ;; a chat budget accounts uncached input under :input-tokens and cached
   ;; input apart (`dvergr.chat.agent`); a spend's input counts both
   ;; and the writes kept an hour apart from the other writes, a usage counts
@@ -142,7 +142,8 @@
         by-type (cond-> by-type (pos? cached) (update :input-tokens (fnil + 0) cached))
         by-type (apply dissoc by-type unreported-types)
         tokens (tokens-of by-type)
-        worth (when-not (seq unreported-types) (notional model by-type))
+        worth (when-not (seq unreported-types)
+                (or list-microdollars (notional model by-type)))
         one (cond-> {:microdollars (long (or used 0)) :tokens tokens
                      :priced? (and (not (seq unreported-types)) (not unpriced?))}
               worth (assoc :notional-microdollars worth))]

@@ -196,7 +196,7 @@
       (is (= {:above 200000 :pricing {:input 8.0 :output 20.0}} (band "gpt-6-sol"))))
     (testing "what models.dev leaves out stays, and not below the new base rates"
       (refresh! :anthropic {:claude-haiku-5-5 {:cost {:input 0.6 :output 2}}})
-      (is (= {:above 100000 :pricing {:input 0.6 :output 2.50 :cache-read 0.50 :cache-write 1.0 :cache-write-1h 1.0}}
+      (is (= {:above 100000 :pricing {:input 0.6 :output 2.50 :cache-read 0.05 :cache-write 0.625 :cache-write-1h 1.0}}
              (band "claude-haiku-5-5")))
       (refresh! :anthropic {:claude-haiku-5-5 {:name "No cost listed"}})
       (is (= {:input 0.6 :output 2.0} (:pricing (registry/get-model! "claude-haiku-5-5")))))))
