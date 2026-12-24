@@ -150,7 +150,7 @@
 (defn- names-in [{:keys [fs]} dir]
   (into #{} (comp (filter #(= :file (:type %))) (map :name)) (mfs/list-dir fs (if (= "" dir) "/" dir))))
 
-(def ^:private requirements-file #"(?i)([a-z0-9]+[-_])?requirements([-_.][a-z0-9_.-]+)?\.txt")
+(def ^:private requirements-file #"(?i)([a-z0-9]+[-_.])?requirements([-_.][a-z0-9_.-]+)?\.txt")
 
 (def ^:private declared
   ;; pyproject.toml -> its requirements

@@ -39,13 +39,13 @@
    :run! (fn [_ argv] (throw (ex-info "Nothing should run" {:argv argv})))})
 
 (deftest what-a-project-asks-for
-  (let [context (project {"/requirements.txt" "idna\n-e .\n" "/requirements-dev.txt" "pytest\n" "/deep" :dir "/deep/x.py" ""})
+  (let [context (project {"/requirements.txt" "idna\n-e .\n" "/dev.requirements.txt" "pytest\n" "/deep" :dir "/deep/x.py" ""})
         wants (#'packages/python-wants (assoc context :dir "/work/deep"))]
-    (is (= {"requirements.txt" "idna" "requirements-dev.txt" "pytest"} (:files wants)) "of the nearest directory above")
+    (is (= {"requirements.txt" "idna" "dev.requirements.txt" "pytest"} (:files wants)) "of the nearest directory above")
     (is (= "" (:dir wants)))
     (is (= (:key wants) (:key (#'packages/python-wants context))))
     (is (nil? (#'packages/node-wants context)))
-    (is (= ["The packages of this project are not installed. To install them, run: pip install -r requirements-dev.txt"]
+    (is (= ["The packages of this project are not installed. To install them, run: pip install -r dev.requirements.txt"]
            (packages/hints context (packages/installed context) ["python3"])))
     (is (nil? (packages/hints context (packages/installed context) ["sh"])))))
 
