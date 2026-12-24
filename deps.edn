@@ -97,7 +97,8 @@
         ;; physical workspace, for atomic commit/ref/application receipts.
         ;; 0.1.49+ verifies a checkpoint child by its snapshot config, which
         ;; Datahike 0.8.2035+ connections extend with runtime keys.
-        org.replikativ/geschichte  {:mvn/version "0.1.50"}
+        ;; 0.1.81 lists a directory with one read of the worktree, not one per entry.
+        org.replikativ/geschichte  {:mvn/version "0.1.81"}
 
         ;; rewrite-clj for structural editing
         rewrite-clj/rewrite-clj    {:mvn/version "1.1.48"}
