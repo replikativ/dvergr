@@ -1,56 +1,112 @@
 (ns dvergr.intake.jail
   "Real programs in the room shell, jailed: a command on the jail's list
-   (python3, node, pytest, …) runs under bubblewrap (muschel's
-   `SandboxedHost`) with the network unshared, only /usr and /etc visible
-   read-only, and cgroup limits, over a disk mirror of the room's worktree.
+   (python3, node, pytest, …) runs under bubblewrap with the network unshared,
+   an environment of its own, only /usr and /etc visible read-only, and cgroup
+   limits, over a disk mirror of the project it is started in.
 
-   The worktree stays the truth. It is virtual (a Geschichte repository, forked
-   with the room), and bubblewrap needs a real directory, so each spawn syncs
-   the worktree into the mirror first (changed files only), runs, then syncs
-   what the program changed back (written, created, deleted). A fork's shell
-   has its own host and so its own mirror.
+   A project is the repository mounted where the program starts
+   (`dvergr.sandbox.mounts/repository`), at the same path as in the shell, or else
+   the room's worktree, at /home/agent. The program sees no other mounted
+   repository.
+
+   The project stays the truth. It is virtual (a Geschichte repository, forked
+   with the room), and bubblewrap needs a real directory, so each spawn writes
+   what changed since the last one into the mirror first, runs, then brings what
+   the program changed back (written, created, deleted). A fork's shell has its
+   own mirrors.
+
+   What a build leaves behind stays in the mirror, for the next program, and is
+   not brought back: untracked files that a .gitignore names, and directories
+   such as node_modules, target or __pycache__ (`build-directories`).
 
    The mirror holds what a jailed program left there, and the syncs run outside
    the jail: they never follow a symbolic link, which may name any path of the
-   host. Links a program makes stay in the mirror, for the next program, and are
-   not synced.
+   host. Links a program makes stay in the mirror and are not synced.
 
    Enabled per daemon: `:shell {:jail {:commands [\"python3\" \"pytest\"]
-   :mem-max \"2G\" :tasks-max 256 :cpu-quota \"200%\"}}` in the config. A
-   jailed command is still inside the shell's `:process/run` effect; with no
-   network it cannot reach past the sandbox's HTTP boundary."
-  (:require [clojure.java.io :as io]
+   :mem-max \"2G\" :tasks-max 256 :cpu-quota \"200%\"}}` in the config, or per
+   room by a host (`register!`). A jailed command is still inside the shell's
+   `:process/run` effect; with no network it cannot reach past the sandbox's HTTP
+   boundary. Packages are installed in a step of their own, see
+   `dvergr.intake.packages`."
+  (:refer-clojure :exclude [run!])
+  (:require [babashka.process :as process]
+            [clojure.java.io :as io]
+            [clojure.java.shell :as shell]
             [clojure.string :as str]
+            [dvergr.agent.process :as dproc]
+            [dvergr.intake.packages :as packages]
+            [dvergr.sandbox.mounts :as mounts]
+            [geschichte.ignore :as ignore]
+            [geschichte.repo :as repo]
             [muschel.fs :as mfs]
             [muschel.host :as host]
-            [muschel.host.sandboxed :as sandboxed])
+            [replikativ.logging :as log])
   (:import [java.io File IOException]
            [java.nio.file FileVisitResult Files LinkOption NoSuchFileException OpenOption Path
             SimpleFileVisitor StandardOpenOption]
-           [java.nio.file.attribute BasicFileAttributes FileAttribute]
-           [java.security MessageDigest]))
+           [java.nio.file.attribute BasicFileAttributes FileAttribute PosixFilePermission]
+           [java.security MessageDigest]
+           [java.util Arrays]
+           [java.util.concurrent TimeUnit]))
 
 (def mount-at
-  "Where the worktree appears inside the jail."
+  "Where the room's worktree appears inside the jail."
   "/home/agent")
 
-(defn- sha [^bytes bs]
-  (let [md (MessageDigest/getInstance "SHA-256")]
-    (apply str (map #(format "%02x" %) (.digest md bs)))))
+(def default-timeout-ms (* 10 60 1000))
 
-(defn- virtual-files
-  "`{path bytes}` of every file in the virtual worktree `fs`, paths absolute
-   (`/src/a.py`)."
-  [fs]
-  (letfn [(walk [dir acc]
-            (reduce (fn [acc {:keys [name type]}]
-                      (let [p (str (if (= "/" dir) "" dir) "/" name)]
-                        (case type
-                          :dir (walk p acc)
-                          :file (assoc acc p (mfs/read-bytes fs p))
-                          acc)))
-                    acc (or (mfs/list-dir fs dir) [])))]
-    (walk "/" {})))
+(def build-directories
+  "Untracked directories of these names hold what tools can make again."
+  #{"node_modules" "target" "__pycache__" ".venv" ".pytest_cache" ".mypy_cache" ".ruff_cache"
+    ".hypothesis" ".tox" ".nox" ".cpcache" ".gradle"})
+
+(def ^:private max-file-bytes (* 10 1024 1024))
+(def ^:private max-written-bytes (* 64 1024 1024))
+(def ^:private max-written-files 5000)
+
+;; ---------------------------------------------------------------------------
+;; Which commands a room has
+
+(defonce ^:private providers (atom (sorted-map)))
+
+(defn register!
+  "Let a host decide what rooms may run. `f` gets `{:world :room-id :chat-ctx}` at
+   every use of a shell and answers nil or what `:shell {:jail …}` of the config
+   has, and also
+
+     :on-exit   a function called after each program with its `:command`, `:exit`,
+                `:duration-ms`, the `:system` it ran in, nil for the room's own
+                worktree, and the `:tree` that it left there: content ids by path
+
+   The first answer counts, and the config only when there is none. Returns `id`."
+  [id f]
+  (swap! providers assoc id f)
+  id)
+
+(defn unregister! [id] (swap! providers dissoc id) nil)
+
+(defn- bubblewrap? []
+  (try (zero? (:exit (shell/sh "bwrap" "--version"))) (catch IOException _ false)))
+
+(def ^:private available? (delay (bubblewrap?)))
+
+(defn settings
+  "What the room of `context` may run: the first answer of `register!`, else
+   `configured`. Nil for nothing, also where there is no bubblewrap."
+  [context configured]
+  (let [found (or (some (fn [[id f]]
+                          (try (f context)
+                               (catch Throwable t
+                                 (log/warn ::provider-failed {:provider id :error (ex-message t)})
+                                 ;; Never more than the host meant to allow.
+                                 {:commands []})))
+                        @providers)
+                  configured)]
+    (when (and (seq (:commands found)) @available?) found)))
+
+;; ---------------------------------------------------------------------------
+;; Files on disk, without following links
 
 (def ^:private no-follow
   (into-array LinkOption [LinkOption/NOFOLLOW_LINKS]))
@@ -65,37 +121,41 @@
 (defn- walk!
   "Visit what is under `root` without following links. `file!` gets each path
    that is no directory with its attributes, `leave!` each directory after its
-   content. What cannot be read is left out."
-  [^Path root file! leave!]
+   content. Goes into the directories that `enter?` accepts. What cannot be read
+   is left out."
+  [^Path root enter? file! leave!]
   (Files/walkFileTree
    root
    (proxy [SimpleFileVisitor] []
+     (preVisitDirectory [path _]
+       (if (or (= root path) (enter? path)) FileVisitResult/CONTINUE FileVisitResult/SKIP_SUBTREE))
      (visitFile [path attributes] (file! path attributes) FileVisitResult/CONTINUE)
      (visitFileFailed [_ _] FileVisitResult/CONTINUE)
      (postVisitDirectory [path _] (leave! path) FileVisitResult/CONTINUE))))
 
-(defn- disk-files
-  "`{path bytes}` of every regular file under `root`, paths absolute from it."
-  [^File root]
-  (let [base (.toPath root)
-        found (volatile! (transient {}))]
-    (walk! base
-           (fn [^Path path ^BasicFileAttributes attributes]
-             (when (.isRegularFile attributes)
-               (when-let [bs (try (with-open [in (Files/newInputStream path no-follow)] (.readAllBytes in))
-                                  (catch IOException _ nil))]
-                 (vswap! found assoc!
-                         (str "/" (str/join "/" (map str (.relativize base path)))) bs))))
-           (fn [_]))
-    (persistent! @found)))
-
 (defn- delete-tree! [^Path path]
-  (walk! path
+  (walk! path (constantly true)
          (fn [^Path file _] (Files/deleteIfExists file))
          (fn [^Path directory] (Files/deleteIfExists directory))))
 
+(defn- relative [^Path root ^Path path]
+  (str "/" (str/join "/" (map str (.relativize root path)))))
+
+(defn- signature
+  "What differs once a program has written the file, or nil if there is no such
+   regular file. A program cannot set the time of the last change."
+  [^Path path]
+  (try (let [{:strs [size ctime ino isRegularFile]}
+             (Files/readAttributes path "unix:size,ctime,ino,isRegularFile" ^"[Ljava.nio.file.LinkOption;" no-follow)]
+         (when isRegularFile [size (str ctime) ino]))
+       (catch IOException _ nil)))
+
+(defn- read-disk [^Path path]
+  (try (with-open [in (Files/newInputStream path no-follow)] (.readAllBytes in))
+       (catch IOException _ nil)))
+
 (defn- disk-path
-  "Where the file `p` of the worktree goes under `root`, below real directories
+  "Where the file `p` of the project goes under `root`, below real directories
    only: a link or a file in place of one is removed."
   ^Path [^File root p]
   (let [segments (remove str/blank? (str/split p #"/"))]
@@ -110,14 +170,103 @@
               (recur path more))
           path)))))
 
-(defn- write-disk! [root p ^bytes bs]
+(defn- write-disk! [root p ^bytes bs executable?]
   (let [path (disk-path root p)]
     (when-not (Files/isRegularFile path no-follow)
       (try (delete-tree! path) (catch NoSuchFileException _ nil)))
-    (Files/write path bs ^"[Ljava.nio.file.OpenOption;" write-options)))
+    (Files/write path bs ^"[Ljava.nio.file.OpenOption;" write-options)
+    (let [permissions (Files/getPosixFilePermissions path no-follow)
+          wanted (cond-> (disj (set permissions) PosixFilePermission/OWNER_EXECUTE)
+                   executable? (conj PosixFilePermission/OWNER_EXECUTE))]
+      (when (not= wanted (set permissions))
+        (Files/setPosixFilePermissions path wanted)))
+    path))
+
+(defn- executable? [^Path path]
+  (try (contains? (Files/getPosixFilePermissions path no-follow) PosixFilePermission/OWNER_EXECUTE)
+       (catch IOException _ false)))
+
+;; ---------------------------------------------------------------------------
+;; Files of a project
+
+(defn- sha [^bytes bs]
+  (apply str (map #(format "%02x" %) (.digest (MessageDigest/getInstance "SHA-256") bs))))
+
+(def ^:private executable-mode 33261)
+
+(defn- repository-tree
+  "`{path {:id :executable?}}` of the files in the worktree of `conn`, paths
+   absolute (`/src/a.py`), without reading them."
+  [conn]
+  (into {} (for [[path {:keys [content mode]}] (repo/tree conn :worktree)
+                 :when (#{33188 executable-mode} mode)]
+             [(str "/" path) {:id content :executable? (= executable-mode mode)}])))
+
+(defn- walked-tree
+  "The same for a filesystem that is no repository, by reading it. Leaves out
+   mounted repositories: they are projects of their own."
+  [fs]
+  (letfn [(walk [dir acc]
+            (reduce (fn [acc {:keys [name type]}]
+                      (let [p (str (if (= "/" dir) "" dir) "/" name)]
+                        (case type
+                          :dir (if (mounts/repository-at fs p) acc (walk p acc))
+                          :file (if-let [bs (mfs/read-bytes fs p)]
+                                  (assoc acc p {:id (sha bs)
+                                                :executable? (pos? (bit-and 64 (long (or (:perms-mode (mfs/stat fs p)) 0))))})
+                                  acc)
+                          acc)))
+                    acc (or (mfs/list-dir fs dir) [])))]
+    (walk "/" {})))
+
+(defn tree
+  "The files of a project, `{path {:id :executable?}}`. Equal ids are equal bytes."
+  [{:keys [fs conn]}]
+  (if conn (repository-tree conn) (walked-tree fs)))
+
+(defn- project-at
+  "The project that the shell's directory `dir` is in, and that directory in it."
+  [fs conn dir]
+  (let [dir (if (str/blank? dir) "/" dir)]
+    (if-let [{:keys [mount system filesystem] repository :conn} (mounts/repository-at fs dir)]
+      {:at mount :dir dir :fs filesystem :conn repository :rules-of repository :system system}
+      {:at mount-at :dir (str mount-at (when-not (= "/" dir) dir)) :fs fs :rules-of conn})))
+
+(defn- kept-out
+  "A predicate of untracked paths that a build made and that stay in the mirror."
+  [{:keys [rules-of]}]
+  (let [rules (if rules-of (ignore/rules rules-of) [])]
+    (fn [p]
+      (or (some build-directories (str/split p #"/"))
+          (ignore/ignored? rules (subs p 1))))))
+
+(defn- directories
+  "All directories that have one of `paths` in them."
+  [paths]
+  (into #{} (mapcat (fn [p] (take-while seq (iterate #(subs % 0 (max 0 (.lastIndexOf ^String % "/")))
+                                                     (subs p 0 (.lastIndexOf ^String p "/"))))))
+        paths))
+
+(defn- disk-files
+  "`{path signature}` of the regular files under `root` that are not kept out,
+   and all other paths there as `:others`."
+  [^File root tracked kept-out?]
+  (let [base (.toPath root) with-tracked (directories (keys tracked))
+        found (volatile! {}) others (volatile! #{})]
+    (walk! base
+           (fn [path] (let [p (relative base path)] (or (contains? with-tracked p) (not (kept-out? p)))))
+           (fn [^Path path ^BasicFileAttributes attributes]
+             (let [p (relative base path)]
+               (when (or (contains? tracked p) (not (kept-out? p)))
+                 (if-let [signature (when (.isRegularFile attributes) (signature path))]
+                   (vswap! found assoc p signature)
+                   (vswap! others conj p)))))
+           (fn [_]))
+    {:files @found :others @others}))
 
 (defn- ensure-virtual-dirs! [fs path]
-  (doseq [d (butlast (reductions #(str %1 "/" %2) "" (remove empty? (str/split path #"/"))))]
+  (doseq [d (butlast (reductions #(str %1 "/" %2) "" (remove empty? (str/split path #"/"))))
+          :when (seq d)]
     (when-not (mfs/exists? fs d) (mfs/mkdir fs d))))
 
 (defn- write-virtual! [fs path ^bytes bs]
@@ -126,71 +275,243 @@
     (.write out bs)))
 
 (defn sync-in!
-  "Make `root` hold the worktree `fs`: write files whose content differs,
-   delete files the worktree no longer has. Returns the digests now on disk,
-   the base the sync back compares against."
-  [fs ^java.io.File root]
+  "Make `root` hold the `project`: write files that differ, delete those that it
+   no longer has. `known` is what this returned for the same directory before,
+   `{path {:id :executable? :signature}}`, or nil."
+  [{:keys [fs] :as project} ^File root known]
   (.mkdirs root)
-  (let [want (virtual-files fs)
-        have (disk-files root)]
-    ;; First, since a file may be where the worktree has a directory now.
-    (doseq [p (keys have) :when (not (contains? want p))]
+  (let [want (tree project)
+        base (.toPath root)
+        there (fn [p] (signature (.resolve base (subs p 1))))]
+    ;; First, since a file may be where the project has a directory now.
+    (doseq [p (keys (:files (disk-files root want (kept-out project)))) :when (not (contains? want p))]
       (Files/deleteIfExists (disk-path root p)))
-    (doseq [[p bs] want
-            :when (not= (some-> (get have p) sha) (sha bs))]
-      (write-disk! root p bs))
-    (update-vals want sha)))
+    (into {}
+          (for [[p {:keys [executable?] :as entry}] want
+                :let [before (get known p)]]
+            [p (if (and before (= entry (dissoc before :signature)) (= (:signature before) (there p)))
+                 before
+                 (let [path (write-disk! root p (or (mfs/read-bytes fs p) (byte-array 0)) executable?)]
+                   (assoc entry :signature (signature path))))]))))
 
 (defn sync-out!
-  "Bring what a program changed under `root` back into the worktree `fs`:
-   files written or created since `base` (the digests `sync-in!` left) and
-   files deleted. Returns `{:written [paths] :deleted [paths]}`."
-  [fs ^java.io.File root base]
-  (let [now (disk-files root)
-        written (sort (for [[p bs] now :when (not= (get base p) (sha bs))] p))
+  "Bring what a program changed under `root` back into the `project`: files
+   written or created since `known`, the answer of `sync-in!`, and files deleted.
+   Returns their paths as `:written` and `:deleted`, and as `:left` those that are
+   too large or too many, or that the project does not take, `[path reason]`."
+  [{:keys [fs] :as project} ^File root known]
+  (let [base (.toPath root)
+        {:keys [files others]} (disk-files root known (kept-out project))
+        changed (sort-by key (remove (fn [[p signature]] (= signature (:signature (get known p)))) files))
         ;; A file that only cannot be read is still there.
-        there? (fn [p] (Files/isRegularFile (.resolve (.toPath root) (subs p 1)) no-follow))
-        deleted (sort (remove #(or (contains? now %) (there? %)) (keys base)))]
-    (doseq [p written] (write-virtual! fs p (get now p)))
-    (doseq [p deleted] (mfs/delete fs p))
-    {:written (vec written) :deleted (vec deleted)}))
+        deleted (sort (remove #(or (contains? files %) (Files/isRegularFile (.resolve base (subs ^String % 1)) no-follow)) (keys known)))
+        refuse (fn [e] (when-not (= :dvergr.sandbox.mounts/refused (:type (ex-data e))) (throw e)) "read-only")
+        result (reduce
+                (fn [{:keys [bytes] :as result} [p [size]]]
+                  (let [path (.resolve base (subs p 1))]
+                    (cond
+                      (< max-file-bytes size) (update result :left conj [p "larger than 10 MB"])
+                      (or (< max-written-bytes (+ bytes size)) (<= max-written-files (count (:written result))))
+                      (update result :left conj [p "too much written at once"])
+                      :else
+                      (if-let [bs (read-disk path)]
+                        (let [run? (executable? path) {was? :executable?} (get known p)
+                              same? (and (contains? known p) (Arrays/equals ^bytes bs ^bytes (mfs/read-bytes fs p)))]
+                          (if (and same? (= run? was?))
+                            result
+                            (try
+                              (when-not same? (write-virtual! fs p bs))
+                              (when (not= run? (boolean was?)) (mfs/chmod fs p (if run? 0755 0644)))
+                              (-> result (update :written conj p) (update :bytes + size))
+                              (catch clojure.lang.ExceptionInfo e (update result :left conj [p (refuse e)])))))
+                        result))))
+                {:written [] :deleted [] :left [] :bytes 0} changed)
+        result (reduce (fn [result p]
+                         (try (when (mfs/exists? fs p) (mfs/delete fs p))
+                              (update result :deleted conj p)
+                              (catch clojure.lang.ExceptionInfo e (update result :left conj [p (refuse e)]))))
+                       result deleted)]
+    (when (seq others) (log/debug ::not-synced {:paths (take 20 others)}))
+    (dissoc result :bytes)))
+
+;; ---------------------------------------------------------------------------
+;; Mirrors
+
+(defonce ^:private mirrors
+  ;; Canonical path -> its lock and what `sync-in!` knows of it. One for all
+  ;; shells over the same workspace.
+  (atom {}))
+
+(defn- mirror [^File directory]
+  (let [k (.getCanonicalPath directory)]
+    (get (swap! mirrors update k #(or % {:lock (Object.) :known (atom nil)})) k)))
+
+(def ^:private unused-ms (* 24 60 60 1000))
+
+(defn sweep!
+  "Delete the mirrors under `directory` that no program used for a day: those of
+   Runs that are over."
+  [^File directory]
+  (doseq [^File old (.listFiles directory)
+          :when (and (directory? (.toPath old))
+                     (< (.lastModified old) (- (System/currentTimeMillis) unused-ms)))
+          :let [prefix (str (.getCanonicalPath old) File/separator)
+                inside (filter #(str/starts-with? (key %) prefix) @mirrors)]]
+    (try
+      ((reduce (fn [f [_ {:keys [lock]}]] (fn [] (locking lock (f))))
+               (fn [] (delete-tree! (.toPath old))) inside))
+      (swap! mirrors #(apply dissoc % (map key inside)))
+      (catch IOException e (log/warn ::not-swept {:directory (str old) :error (ex-message e)})))))
+
+;; ---------------------------------------------------------------------------
+;; Running
+
+(def ^:private passed-on
+  "What a program gets of the shell's own variables, besides those that an
+   agent exported there."
+  #{"LANG" "LC_ALL" "TZ"})
+
+(defn- environment
+  "The variables of a program: never those of the daemon, which has keys in its."
+  [given installed]
+  (let [host (System/getenv)
+        chosen (into {} (remove (fn [[k v]] (and (= v (get host k)) (not (passed-on k))))) given)]
+    (merge {"TERM" "dumb" "NO_COLOR" "1"} ; an agent reads the output
+           (dissoc chosen "PATH" "HOME" "PWD" "OLDPWD")
+           {"PATH" "/usr/local/bin:/usr/bin:/bin" "HOME" "/tmp"}
+           (packages/environment installed (get chosen "PYTHONPATH")))))
+
+(defn- limits [{:keys [mem-max cpu-quota tasks-max]}]
+  (when (or mem-max cpu-quota tasks-max)
+    (concat ["systemd-run" "--user" "--scope" "--quiet"]
+            (when mem-max ["-p" (str "MemoryMax=" mem-max) "-p" "MemorySwapMax=0"])
+            (when cpu-quota ["-p" (str "CPUQuota=" cpu-quota)])
+            (when tasks-max ["-p" (str "TasksMax=" tasks-max)])
+            ["--"])))
+
+(defn command-line
+  "The bubblewrap call for `argv`. `:binds` are `[directory path]` pairs that can be
+   written, `:reads` more arguments for bubblewrap. There is no way to turn the
+   network on."
+  [{:keys [binds reads dir env] :as opts} argv]
+  (vec (concat (limits opts)
+               ["bwrap" "--unshare-all" "--die-with-parent" "--new-session" "--cap-drop" "ALL" "--clearenv"
+                "--ro-bind" "/usr" "/usr" "--ro-bind" "/etc" "/etc"
+                "--symlink" "usr/bin" "/bin" "--symlink" "usr/sbin" "/sbin"
+                "--symlink" "usr/lib" "/lib" "--symlink" "usr/lib64" "/lib64"
+                "--proc" "/proc" "--dev" "/dev" "--tmpfs" "/tmp"]
+               (mapcat (fn [[from to]] ["--bind" from to]) binds)
+               reads
+               (mapcat (fn [[k v]] ["--setenv" k v]) env)
+               ["--chdir" dir "--"]
+               argv)))
+
+(def ^:private outer-environment
+  "For bubblewrap and systemd-run themselves. A program can read that of the first
+   process in the jail, so it has nothing else in it."
+  (delay (into {"PATH" "/usr/local/bin:/usr/bin:/bin"}
+               (filter (comp #{"XDG_RUNTIME_DIR" "DBUS_SESSION_BUS_ADDRESS"} key)) (System/getenv))))
+
+(defn run!
+  "Run `argv` in a jail as `command-line` has it and wait for it. Returns the exit
+   code, 124 after `:timeout-ms`, 130 when the turn it is part of was stopped."
+  [{:keys [in out err timeout-ms] :as opts} argv]
+  (let [{:keys [^Process proc] :as running}
+        (process/process (cond-> {:cmd (command-line opts argv) :env @outer-environment}
+                           in (assoc :in in) out (assoc :out out) err (assoc :err err)))
+        turn dproc/*current-process*
+        until (+ (System/currentTimeMillis) (or timeout-ms default-timeout-ms))]
+    (loop []
+      (let [reason (cond (.waitFor proc 100 TimeUnit/MILLISECONDS) :done
+                         (< until (System/currentTimeMillis)) 124
+                         (and turn (dproc/aborted? turn)) 130)]
+        (case reason
+          nil (recur)
+          :done (:exit @running)
+          (do (process/destroy-tree running)
+              (.destroyForcibly proc)
+              ;; The output of what was killed is complete then.
+              @running
+              reason))))))
+
+(defn- say! [wrapped err & lines]
+  (when (and err (seq lines)) (host/-write-string! wrapped err (str (str/join "\n" lines) "\n"))))
+
+(defn- left-text [left]
+  (when (seq left)
+    (into ["Not kept in the workspace:"]
+          (concat (map (fn [[p reason]] (str "  " (subs p 1) " (" reason ")")) (take 10 left))
+                  (when (< 10 (count left)) [(str "  and " (- (count left) 10) " more")])))))
+
+(defn- spawn!
+  [wrapped fs conn ^File directory {:keys [timeout-ms on-exit] :as opts} {:keys [cmd args dir extra-env in out err]}]
+  (let [{:keys [at system dir] :as project} (project-at fs conn dir)
+        root (io/file directory (if system (str "projects/" (sha (.getBytes ^String system "UTF-8"))) "home/agent"))
+        {:keys [lock known]} (mirror root)
+        argv (packages/program (into [cmd] args))
+        start (System/currentTimeMillis)
+        jailed! (fn [more argv] (run! (merge (select-keys opts [:mem-max :cpu-quota :tasks-max]) more) argv))
+        context {:fs (:fs project) :at at :dir dir :opts opts :run! jailed!}
+        finish (fn [exit said]
+                 (apply say! wrapped err (concat (when-not (zero? exit) said)
+                                                 (when (= 124 exit) [(str "Stopped after " (quot (- (System/currentTimeMillis) start) 1000) " seconds.")])))
+                 exit)]
+    ;; One program at a time over a mirror: syncs must not interleave.
+    (locking lock
+      (.setLastModified directory start)
+      (if-let [{:keys [exit said]} (packages/handle! context argv out err)]
+        (finish exit said)
+        (let [_ (reset! known (sync-in! project root @known))
+              installed (packages/installed context)
+              exit (jailed! {:binds [[(str root) at]] :reads (packages/binds installed)
+                             :dir dir :env (environment extra-env installed)
+                             :in in :out out :err err :timeout-ms timeout-ms}
+                            argv)
+              {:keys [written left]} (sync-out! project root @known)
+              after (tree project)
+              back (set written)]
+        ;; What came back is known now, so that the next program need not write it.
+        ;; A file that somebody else changed meanwhile is not.
+          (reset! known (into {} (for [[p entry] after
+                                       :when (or (back p)
+                                                 (and (= entry (dissoc (get @known p) :signature))
+                                                      (not-any? #(= p (first %)) left)))
+                                       :let [signature (signature (.resolve (.toPath root) (subs p 1)))]
+                                       :when signature]
+                                   [p (assoc entry :signature signature)])))
+          (finish exit (packages/hints context installed argv))
+          (apply say! wrapped err (left-text left))
+          (when on-exit
+            (try (on-exit {:command (into [cmd] args) :exit exit :system system
+                           :duration-ms (- (System/currentTimeMillis) start)
+                           :tree (update-vals after :id)})
+                 (catch Exception e (log/warn ::on-exit-failed {:error (ex-message e)}))))
+          exit)))))
 
 (defn host
-  "A host for the builtin host's fallback: every spawn syncs the worktree `fs`
-   into `mirror` (a directory), runs under bubblewrap there with `opts`
-   (`:mem-max`, `:cpu-quota`, `:tasks-max`), and syncs changes back when the
-   program exits. Everything else is `wrapped`'s."
-  [wrapped fs ^java.io.File mirror opts]
-  (let [work (io/file mirror "home" "agent")
-        _ (.mkdirs work)
-        jailed (sandboxed/make (merge {:wrapped wrapped
-                                       :bind-root (.getCanonicalPath mirror)
-                                       :mounts [[mount-at "home/agent"]]
-                                       :net :off}
-                                      (select-keys opts [:mem-max :cpu-quota :tasks-max])))
-        lock (Object.)]
-    (reify host/Host
-      (-write-string!    [_ sink s]  (host/-write-string! wrapped sink s))
-      (-read-all-string  [_ source]  (host/-read-all-string wrapped source))
-      (-close!           [_ io]      (host/-close! wrapped io))
-      (-string-sink      [_]         (host/-string-sink wrapped))
-      (-sink->string     [_ sink]    (host/-sink->string wrapped sink))
-      (-string-source    [_ s]       (host/-string-source wrapped s))
-      (-open-file-sink   [_ p ap?]   (host/-open-file-sink wrapped p ap?))
-      (-open-file-source [_ p]       (host/-open-file-source wrapped p))
-      (-file-info        [_ p]       (host/-file-info wrapped p))
-      (-read-file        [_ p]       (host/-read-file wrapped p))
-      (-make-pipe        [_]         (host/-make-pipe wrapped))
-      (-async            [_ thunk]   (host/-async wrapped thunk))
-      (-await            [_ h]       (host/-await wrapped h))
-      (-spawn [_ {:keys [dir] :as spawn-opts}]
-        ;; one program at a time over a mirror: syncs must not interleave
-        (locking lock
-          (let [base (sync-in! fs work)
-                {:keys [wait] :as proc}
-                (host/-spawn jailed (-> spawn-opts
-                                        (dissoc :fs)
-                                        (assoc :dir (str mount-at (if (or (nil? dir) (= "/" dir)) "" dir)))))
-                exit (wait)]
-            (sync-out! fs work base)
-            (assoc proc :wait (constantly exit))))))))
+  "A host for the builtin host's fallback: every spawn is a program in the jail,
+   see the namespace. `fs` is the shell's filesystem, `conn` the repository of the
+   room's own worktree or nil, `directory` is for the mirrors, and `current` an atom
+   with the `settings` that hold now. Everything else is `wrapped`'s."
+  [wrapped fs conn ^File directory current]
+  (reify host/Host
+    (-write-string!    [_ sink s]  (host/-write-string! wrapped sink s))
+    (-read-all-string  [_ source]  (host/-read-all-string wrapped source))
+    (-close!           [_ io]      (host/-close! wrapped io))
+    (-string-sink      [_]         (host/-string-sink wrapped))
+    (-sink->string     [_ sink]    (host/-sink->string wrapped sink))
+    (-string-source    [_ s]       (host/-string-source wrapped s))
+    (-open-file-sink   [_ p ap?]   (host/-open-file-sink wrapped p ap?))
+    (-open-file-source [_ p]       (host/-open-file-source wrapped p))
+    (-file-info        [_ p]       (host/-file-info wrapped p))
+    (-read-file        [_ p]       (host/-read-file wrapped p))
+    (-make-pipe        [_]         (host/-make-pipe wrapped))
+    (-async            [_ thunk]   (host/-async wrapped thunk))
+    (-await            [_ h]       (host/-await wrapped h))
+    (-spawn [_ spawn-opts]
+      (let [opts (or @current (throw (ex-info "Programs are switched off in this room" {:type ::off})))
+            _ (when-not (.exists directory)
+                (some-> (.getParentFile directory) sweep!)
+                (.mkdirs directory))
+            exit (spawn! wrapped fs conn directory opts spawn-opts)]
+        {:handle nil :wait (constantly exit)}))))

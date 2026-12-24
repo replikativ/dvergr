@@ -269,20 +269,56 @@ The room shell runs muschel builtins over the virtual worktree; it has no networ
 programs, jailed:
 
 ```clojure
-:shell {:jail {:commands ["python3" "pytest"] :mem-max "2G" :tasks-max 256 :cpu-quota "200%"}}
+:shell {:jail {:commands ["python3" "pytest"] :mem-max "2G" :tasks-max 256 :cpu-quota "200%"
+               :timeout-ms 600000 :packages {}}}
 ```
 
-A listed command runs under bubblewrap (muschel's `SandboxedHost`): network unshared, PID
-namespace unshared, only `/usr` and `/etc` read-only, the worktree at `/home/agent`, cgroup
-limits through `systemd-run --user`. The worktree stays virtual (Geschichte, forked with the
-room); each spawn syncs it into a disk mirror under the state root (`jail/`, one per
-workspace, changed files only), runs, and syncs back what the program wrote, created or
-deleted (`dvergr.intake.jail`). A fork's shell has its own mirror. Without bubblewrap on the
-host, the setting is ignored and the commands stay unavailable. The program runs inside the
-shell's `:process/run` effect, and with no network cannot reach past the sandbox's HTTP
-boundary. One jailed program runs at a time per workspace.
-Symbolic links that a program makes stay in the mirror: the syncs do not follow them, since
-they run outside the jail, and do not bring them into the worktree.
+A host can decide per room instead, with `dvergr.intake.jail/register!`. It is asked at
+every command, so that a change holds from the next one on, and can have a function called
+after each program (`:on-exit`), with the exit code and the files that the program left.
+
+A listed command runs under bubblewrap: no network, no other processes, no capabilities,
+only `/usr` and `/etc` read-only, cgroup limits through `systemd-run --user`, and at most
+`:timeout-ms` (ten minutes). It gets variables that the agent exported in the shell and none
+of the daemon's, which has keys in its environment. Without bubblewrap on the host, the
+setting is ignored and the commands stay unavailable. The program runs inside the shell's
+`:process/run` effect, and with no network cannot reach past the sandbox's HTTP boundary.
+Bubblewrap shares the kernel with the host. It is for rooms whose members you trust.
+
+A program sees one project: the mounted repository that it is started in, at the path it has
+in the shell, or else the room's worktree, at `/home/agent`. The project stays virtual
+(Geschichte, forked with the room). Each spawn first writes the files that changed into a
+disk mirror under the state root (`jail/`, one per workspace), runs, and then brings back
+what the program wrote, created or deleted (`dvergr.intake.jail`). A fork's shell has its own
+mirrors, and mirrors that nobody used for a day are deleted. One program runs at a time per
+project and workspace.
+
+These stay in the mirror, where the next program finds them, and do not come back:
+
+- what a build makes: untracked files that a `.gitignore` names, and directories such as
+  `node_modules`, `target` and `__pycache__`;
+- symbolic links that a program makes. The syncs run outside the jail and do not follow them.
+
+Files over 10 MB, and more than 5,000 files or 64 MB from one program, do not come back
+either, nor does anything where the mount can only be read. The shell says which.
+
+#### Packages
+
+With `:packages {}` (which may name other `:hosts`), `pip install -r requirements.txt` and
+`npm install`, `npm install <name>` and `npm ci` work in that shell, as a step of their own
+(`dvergr.intake.packages`):
+
+- It sees the files that name the packages (`requirements*.txt`, `pyproject.toml`,
+  `package.json` and its lock file) and no others. It has no network either, only a proxy in
+  the daemon that connects to `pypi.org`, `files.pythonhosted.org` and `registry.npmjs.org`.
+- No code of a package runs in it: Python packages have to come as wheels, and npm does not
+  run their scripts. So packages that compile something when they are installed do not work.
+- For `pyproject.toml` it installs the dependencies and those of the extras and groups named
+  `dev` or `test`. The project itself needs no installation: its directory and its `src` are
+  on the path.
+- What is installed is kept under the state root (`packages/`) by a digest of what was asked
+  for. Every project that asks for the same can read it, and nobody can write to it. It is
+  deleted when nothing used it for a month.
 
 ## Room-scoping & fork isolation
 

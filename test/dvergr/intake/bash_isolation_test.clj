@@ -260,7 +260,7 @@
       (let [chat (chat-on (:ctx *room*))
             mirror (.toFile (java.nio.file.Files/createTempDirectory "dvergr-jail-" (make-array java.nio.file.attribute.FileAttribute 0)))
             ws (g/current-workspace (:ctx *room*))
-            h (b/make-host {:workspace ws :jail {:mirror mirror :commands ["python3"] :tasks-max 64}})
+            h (b/make-host {:workspace ws :jail {:mirror mirror :current (atom {:commands ["python3"] :tasks-max 64})}})
             run #(b/run chat % :host h)]
         (run "echo 'print(open(\"in.txt\").read().upper())' > up.py; echo hello > in.txt; echo gone > old.txt")
         (testing "a jailed program reads the worktree and its writes and deletes come back"

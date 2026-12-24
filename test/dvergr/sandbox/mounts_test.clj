@@ -7,6 +7,7 @@
             [dvergr.drive.core :as drive]
             [dvergr.drive.integration :as drive-integration]
             [dvergr.intake.bash :as bash]
+            [dvergr.intake.jail :as jail]
             [dvergr.principal :as principal]
             [dvergr.runtime.ctx :as rctx]
             [dvergr.sandbox :as sandbox]
@@ -16,6 +17,7 @@
             [dvergr.substrate.systems :as systems]
             [dvergr.system.db :as sdb]
             [dvergr.system.rooms :as srooms]
+            [dvergr.test-support :as ts]
             [dvergr.tools :as tools]
             [muschel.fs.disk :as fs.disk]
             [org.replikativ.spindel.core :as spindel]
@@ -492,3 +494,40 @@
                 (is (not (zero? (:exit (run "git add draft.md")))))
                 (reset! allowed? false)
                 (is (not (zero? (:exit (run "git log --oneline")))))))))))))
+
+(deftest programs-run-in-the-mounted-repository
+  (if-not @@#'jail/available?
+    (ts/skip! "no bubblewrap")
+    (with-world
+      (fn [{:keys [world]}]
+        (with-notes world
+          (fn [conn]
+            (repo/write! conn "a.txt" (.getBytes "a" "UTF-8"))
+            (let [run #(bash/run {:spindel-ctx world} %)
+                  allowed (atom {:commands ["python3"]})
+                  read-only? (atom false)
+                  ended (atom [])]
+              (jail/register! ::test (fn [_] (some-> @allowed (assoc :on-exit #(swap! ended conj %)))))
+              (try
+                (with-provider ::notes {:admit (fn [{:keys [action]}] (or (= :read action) (not @read-only?)))}
+                  (fn [_] {"/notes" (mounts/repository "notes-test" {:git-read? true})})
+                  (fn []
+                    (run "cd /notes")
+                    (let [{:keys [exit stdout stderr]} (run "python3 -c \"import os; print(os.getcwd(), os.listdir('/'), os.listdir('.')); open('b.txt','w').write('b')\"")]
+                      (is (zero? exit) stderr)
+                      (is (str/starts-with? stdout "/notes "))
+                      (is (str/includes? stdout "'a.txt'"))
+                      (is (not (str/includes? stdout "home")) "the room's own worktree is not there"))
+                    (is (= "b" (str/trim (:stdout (run "cat /notes/b.txt")))))
+                    (is (set/subset? #{"/a.txt" "/b.txt"} (set (keys (:tree (first @ended))))))
+                    (is (= (:content (get (repo/tree conn :worktree) "b.txt")) (get-in (first @ended) [:tree "/b.txt"])))
+                    (is (= "red" (str/trim (:stdout (run "python3 -c \"print('\\033[31mred\\033[0m')\"")))) "without colors")
+                    (testing "a repository that can only be read keeps nothing"
+                      (reset! read-only? true)
+                      (let [{:keys [stderr]} (run "python3 -c \"open('c.txt','w').write('c')\"")]
+                        (is (str/includes? stderr "c.txt (read-only)")))
+                      (is (not (contains? (repo/tree conn :worktree) "c.txt"))))
+                    (testing "what is allowed holds from the next command on"
+                      (reset! allowed {:commands []})
+                      (is (not (zero? (:exit (run "python3 -c 1"))))))))
+                (finally (jail/unregister! ::test))))))))))
