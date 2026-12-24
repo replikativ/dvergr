@@ -351,7 +351,15 @@
         (is (= #{["write_file" {:path "/wiki/a.md" :content "# A\n\nsecond"}]
                  ["shell" {:command ["ls" "-la"]}]}
                (set (map (juxt :name :input) tool-calls))))))
+    (testing "a call opened with a tag mixed from both formats"
+      ;; claude-code-haiku, 2026-12-24: the markup was posted as its answer
+      (doseq [[open close] [["invoke_tool" "invoke"] ["invoke_tool" "invoke_tool"] ["tool_use" "tool_use"] ["tool_call" "invoke"]]]
+        (is (= {:text "Reading." :calls [["shell" {:command "ls /docs"}]]}
+               (let [{:keys [text tool-calls]} (parse (str "Reading.\n<" open " name=\"shell\">\n<parameter name=\"command\">ls /docs</parameter>\n</" close ">"))]
+                 {:text text :calls (mapv (juxt :name :input) tool-calls)}))
+            open)))
     (testing "an unoffered tool is never called"
+      (is (nil? (:tool-calls (parse "<invoke_tool name=\"delete_everything\"></invoke_tool>"))))
       (is (nil? (:tool-calls (parse "<function_calls><invoke name=\"delete_everything\"></invoke></function_calls>")))))
     (testing "<tool_use> JSON keeps precedence"
       (is (= ["read_file"]
