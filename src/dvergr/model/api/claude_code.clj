@@ -70,6 +70,10 @@
   "The output token limit set for the CLI of a governed call
    (`CLAUDE_CODE_MAX_OUTPUT_TOKENS`, `dispatch-extent`), or nil."
   nil)
+(def ^:private ^:dynamic *request-extras*
+  "What the CLI merges into its API request (`CLAUDE_CODE_EXTRA_BODY`,
+   `text-tool-extras`), or nil."
+  nil)
 (defn- call-settings [] (or *call-settings* @settings))
 
 (defn configure!
@@ -129,6 +133,12 @@
       ;; a governed call's output limit, which the CLI applies to its request
       *max-output-tokens* (assoc "CLAUDE_CODE_MAX_OUTPUT_TOKENS" (str *max-output-tokens*)))))
 
+(defn- extras-environment
+  "`env` with what this call merges into the CLI's API request."
+  [env]
+  (cond-> env
+    *request-extras* (assoc "CLAUDE_CODE_EXTRA_BODY" (json/write-value-as-string *request-extras*))))
+
 (def ^:private cli-version*
   (memoize
    (fn [binary owned?]
@@ -163,7 +173,7 @@
   "Non-secret identity of the trusted CLI/text adapter. Credentials are never
    hashed or exported. Capture at admission and compare before each call."
   []
-  {:version 1 :mode :text :cli-version (cli-version true)
+  {:version 2 :mode :text :cli-version (cli-version true)
    :binary-id (hasch/uuid (cli-binary))
    :environment-id (hasch/uuid (select-keys (subscription-environment) ["CLAUDE_CONFIG_DIR"]))
    :settings-id (hasch/uuid (select-keys (call-settings) [:cli :system-note :stall-timeout-ms]))})
@@ -544,6 +554,8 @@
   {"claude-code-haiku"        "claude-haiku-5-5"
    "claude-code-sonnet"       "claude-sonnet-5-5"
    "claude-code-opus"         "claude-opus-5-5"
+   "claude-code-sonnet-5-6"   "claude-sonnet-5-6"
+   "claude-code-opus-5-6"     "claude-opus-5-6"
    "claude-sonnet-4-6"        "sonnet"
    "claude-opus-4-6"          "opus"
    "claude-haiku-4-5"         "haiku"
@@ -561,6 +573,21 @@
 ;; ============================================================================
 ;; Effort Mapping
 ;; ============================================================================
+
+(defn- text-tool-extras
+  "The request fields of a call whose tools are text. The model writes its
+   calls as text, so nothing but the model itself ends its turn, and it may go
+   on to write the results it expects and further calls from them. Only
+   dvergr writes results, in the next message, so a `<tool_result` in a
+   response is always invented: a stop sequence ends the response there. (The
+   parser drops that text anyway; this saves its cost, and the CLI still
+   reports the exact usage.) Exact models also return a summary of their
+   thinking (`:reasoning`); it changes neither how much they think nor the
+   price."
+  [opts]
+  (cond-> {:stop_sequences ["<tool_result" "</function_calls>"]}
+    (str/starts-with? (resolve-cli-model (:model opts)) "claude-")
+    (assoc :thinking {:type "adaptive" :display "summarized"})))
 
 (defn- resolve-effort [opts]
   (cond
@@ -733,11 +760,11 @@
     ;; A list-priced CLI agent must not inherit API billing settings.
     ;; Keep PATH for its executable and MCP relay (e.g. /usr/bin/env bb).
     (if (or *owned-session?* (::bounded-agent? (call-settings)))
-      (let [env (cond-> (subscription-environment)
+      (let [env (cond-> (extras-environment (subscription-environment))
                   (not *owned-session?*) (assoc "PATH" (or (System/getenv "PATH") "/usr/bin:/bin")))]
         (.clear (.environment pb))
         (.putAll (.environment pb) ^java.util.Map env))
-      (when-let [env (:env (call-settings))]
+      (when-let [env (not-empty (extras-environment (:env (call-settings))))]
         (.putAll (.environment pb) ^java.util.Map env)))
     (p/before-dispatch!)
     (try (.start pb)
@@ -782,6 +809,16 @@
     (let [inner (:event event)]
       (when (= "content_block_delta" (:type inner))
         (get-in inner [:delta :text])))))
+
+(defn- extract-thinking-delta
+  "The text of a thinking summary's delta; a new block starts a paragraph."
+  [event]
+  (when (= "stream_event" (:type event))
+    (let [{:keys [type delta content_block]} (:event event)]
+      (case type
+        "content_block_start" (when (= "thinking" (:type content_block)) "\n\n")
+        "content_block_delta" (:thinking delta)
+        nil))))
 
 (defn- parse-result-usage [result-event]
   (let [usage (:usage result-event)
@@ -833,7 +870,8 @@
                (not= (:expected-provider-policy opts) (execution-policy)))
       (throw (ex-info "Claude Code execution policy changed" {:type ::policy-drift})))
     (let [agent (agent-invocation opts)]
-      (try (run-claude-streaming* messages opts agent)
+      (try (binding [*request-extras* (when (and (seq (:tools opts)) (not agent)) (text-tool-extras opts))]
+             (run-claude-streaming* messages opts agent))
            (finally (some-> agent :token principal/revoke-run-token!))))))
 
 (defn- run-claude-streaming*
@@ -868,6 +906,7 @@
         ;; an I/O pump of the process, on the host executor (O1a)
         stderr-future (host-scope/submit! #(cli-process/read-bounded stderr-reader 2097152 (fn [] (terminate-process! process))))
         stdout-remaining (volatile! 16777216)
+        thinking (StringBuilder.)
         cancelled? (atom false)
         cancel? (:cancel? opts)
         owned-session? *owned-session?*
@@ -915,6 +954,7 @@
                                (when (= "rate_limit_event" (:type event))
                                  (record-rate-limit! (:rate_limit_info event)))
                                (when event
+                                 (some->> (extract-thinking-delta event) (.append thinking))
                                  (when on-text
                                    (when-let [text (extract-text-delta event)]
                                      (on-text text))))
@@ -951,6 +991,7 @@
                                             {:text raw-content :tool-calls nil})]
             (cond->
              {:content text
+              :reasoning (not-empty (str/trim (str thinking)))
               :tool-calls tool-calls
               :usage (parse-result-usage result-event)
               :stop-reason (if (seq tool-calls) :tool-use :end-turn)}

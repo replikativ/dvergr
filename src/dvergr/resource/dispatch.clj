@@ -422,7 +422,8 @@
   [{:keys [room wallet] :as payer} amount payers]
   (let [id (UUID/randomUUID)
         reservation (stable-id [:dvergr/reservation id])
-        record {:id id :wallet reservation :amount amount :payer payer
+        chain (funding-chain payer)
+        record {:id id :wallet reservation :amount amount :payer payer :chain chain
                 :facts *dispatch-facts* :reserved-at (java.util.Date.)
                 :reserve-command {:id (stable-id [:dvergr/reserve id]) :kind :grant
                                   :source (kontor/account-ref wallet)
@@ -432,7 +433,7 @@
     (open-dispatch-wallet! room
                            {:id reservation :purpose :reservation :name (str "dispatch " id)
                             :refund-to wallet})
-    (if-let [chain (funding-chain payer)]
+    (if chain
       (reserve-drawing! id payer amount chain)
       ;; a grant is a hard ceiling: the ledger refuses, atomically, the
       ;; reservation the wallet does not cover, so of calls made together
@@ -597,12 +598,16 @@
           (submit-dispatch-command! id key payer))
         ;; the bound was too low (zero, for a record that reserved nothing):
         ;; the provider was paid, so the rest of the cost comes from the
-        ;; paying wallet, what is left of it
+        ;; paying wallet, what is left of it, which first draws what it
+        ;; lacks from its funding chain, as a reservation does
         (let [excess (get-in r [:settlement :excess] 0M)]
           (when (and (:wallet payer) (pos? excess)
                      (not= :acknowledged (:excess-state (dispatch-record id))))
             (try
               (let [debit (locking (resource/wallet-lock (:wallet payer))
+                            (when-let [draws (some->> (:chain r)
+                                                      (#(resource/top-up! (:room payer) (:wallet payer) excess % [id :excess])))]
+                              (update-dispatch! id update :draws (fnil into []) draws))
                             (resource/debit-capped! payer (stable-id [:dvergr/settle-excess id]) excess))]
                 (update-dispatch! id assoc :excess-state :acknowledged
                                   :excess-paid (or (:charged debit) 0M)))

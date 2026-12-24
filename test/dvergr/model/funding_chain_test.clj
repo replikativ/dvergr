@@ -17,6 +17,7 @@
             [dvergr.resource.lifecycle-support :as support]
             [dvergr.resource.recovery :as recovery]
             [dvergr.resource.seal :as seal]
+            [dvergr.resource.statement :as statement]
             [dvergr.room.store :as store]
             [dvergr.room.store.datahike :as datahike-store]
             [dvergr.runtime.ctx :as rctx]
@@ -169,6 +170,26 @@
         (is (= :sealed (close! room run-id)))
         (is (= 8500M (md room pool)) "the close returned what the Run drew and did not spend")
         (is (= minted (+ (md room (root room)) (md room pool) 1500M)) "conserved: root, pool and what was spent")))))
+
+(deftest a-cost-beyond-its-bound-is-drawn-from-the-chain-too
+  ;; the wallet holds nothing beside its reservation, so the excess left it
+  ;; empty and ended the Run although its pool still had money
+  (with-room
+    (fn [room _ runs]
+      (let [pool (pool! room runs 10000M)
+            run-id (allocated-run! room runs {resource/microdollars 0M} (assoc governed :draw-from [pool]))]
+        (in-run room run-id
+                (fn []
+                  (dispatch! 4000M 4500M (fn [_] {:status 200}))
+                  (is (= [5500M 0M] [(md room pool) (md room run-id)]) "the pool paid the whole cost")
+                  (is (= 0M (get-in (statement/statement room run-id) [:totals :unpaid])))
+                  (is (false? (resource/spend-exhausted?)) "the Run goes on: its pool has money")
+                  (dispatch! 5500M 6000M (fn [_] {:status 200}))
+                  (is (= 0M (md room pool)))
+                  (is (= 500M (get-in (statement/statement room run-id) [:totals :unpaid]))
+                      "what no wallet covers stays unpaid")
+                  (is (true? (resource/spend-exhausted?)))))
+        (is (= :sealed (close! room run-id)))))))
 
 (deftest an-empty-pool-falls-back-to-the-room-root
   (with-room

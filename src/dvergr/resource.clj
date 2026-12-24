@@ -983,12 +983,16 @@
                          (debit-capped! payer id cost))))))
 
 (defn spend-exhausted?
-  "Is the wallet that would pay a charge made now spent? nil when no wallet
-   pays. For the consumers of a settled answer (`:usage-settled`), which
-   charge nothing but end a budget that is spent."
+  "Is the wallet that would pay a charge made now spent, and with it every
+   wallet of the funding chain it draws from (`allocate-run!` `:draw-from`)?
+   nil when no wallet pays. For the consumers of a settled answer
+   (`:usage-settled`), which charge nothing but end a budget that is spent."
   []
-  (when-let [payer (monetary-payer)]
-    (<= (wallet-left payer) 0M)))
+  (when-let [{:keys [room wallet]} (monetary-payer)]
+    (letfn [(spent? [w]
+              (and (<= (wallet-left {:room room :wallet w}) 0M)
+                   (every? spent? (wallet-funding-chain room w))))]
+      (spent? wallet))))
 
 (defn charge-usage!
   "Record one model call's provider `usage` under `model` in the bound

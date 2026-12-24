@@ -162,6 +162,31 @@
     :pricing {:input 4.0 :output 20.0 :cache-read 0.20 :cache-write 5.0 :cache-write-1h 8.0}
     :quirks {}}
 
+   ;; ── Claude 5.6 (list prices as 5.5: platform.claude.com/docs/en/about-claude/pricing, 2026-12-23)
+   "claude-sonnet-5-6"
+   {:id "claude-sonnet-5-6"
+    :reasoning-efforts ["low" "medium" "high" "xhigh" "max"]
+    :name "Claude Sonnet 5.6"
+    :provider :anthropic
+    :api-type :anthropic-messages
+    :capabilities #{:tools :vision :thinking :streaming :system-prompt :cache-control}
+    :context 1000000
+    :max-output 128000
+    :pricing {:input 2.0 :output 10.0 :cache-read 0.10 :cache-write 2.50 :cache-write-1h 4.0}
+    :quirks {}}
+
+   "claude-opus-5-6"
+   {:id "claude-opus-5-6"
+    :reasoning-efforts ["low" "medium" "high" "xhigh" "max"]
+    :name "Claude Opus 5.6"
+    :provider :anthropic
+    :api-type :anthropic-messages
+    :capabilities #{:tools :vision :thinking :streaming :system-prompt :cache-control}
+    :context 1000000
+    :max-output 128000
+    :pricing {:input 4.0 :output 20.0 :cache-read 0.20 :cache-write 5.0 :cache-write-1h 8.0}
+    :quirks {}}
+
 ;; Claude Code CLI models (via subscription)
    "claude-code-sonnet"
    {:id "claude-code-sonnet"
@@ -200,6 +225,32 @@
     :max-output 32000
     :pricing {:input 0 :output 0}
     :list-price-of "claude-haiku-5-5"  ;; the API model its tokens are worth (notional cost)
+    :quirks {}}
+
+   "claude-code-sonnet-5-6"
+   {:id "claude-code-sonnet-5-6"
+    :reasoning-efforts ["low" "medium" "high" "xhigh" "max"]
+    :name "Claude Sonnet 5.6 (Code CLI)"
+    :provider :claude-code
+    :api-type :claude-code-cli
+    :capabilities #{:tools :vision :system-prompt :thinking :streaming}
+    :context 200000
+    :max-output 32000
+    :pricing {:input 0 :output 0}  ;; subscription-based
+    :list-price-of "claude-sonnet-5-6"  ;; the API model its tokens are worth (notional cost)
+    :quirks {}}
+
+   "claude-code-opus-5-6"
+   {:id "claude-code-opus-5-6"
+    :reasoning-efforts ["low" "medium" "high" "xhigh" "max"]
+    :name "Claude Opus 5.6 (Code CLI)"
+    :provider :claude-code
+    :api-type :claude-code-cli
+    :capabilities #{:tools :vision :system-prompt :thinking :streaming}
+    :context 200000
+    :max-output 32000
+    :pricing {:input 0 :output 0}
+    :list-price-of "claude-opus-5-6"  ;; the API model its tokens are worth (notional cost)
     :quirks {}}
 
    ;; ── OpenAI GPT-5.6 ───────────────────────────────────────────────
