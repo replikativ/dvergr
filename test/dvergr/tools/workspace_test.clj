@@ -61,7 +61,7 @@
         (fs/delete-tree root)))))
 
 (def ^:private searched
-  {"/README.md" "needle" "/user.clj" "needle" "/code/a.clj" "needle" "/code/src/b.clj" "needle" "/doc/c.md" "other"})
+  {"/README.md" "needle" "/user.clj" "needle" "/code/a.clj" "needle" "/code/src/b.clj" "needle" "/notes/c.md" "other"})
 
 (defn- check-search
   "`found` answers the relative paths a tool names for its input."
@@ -76,7 +76,7 @@
       "**/*.clj"       #{"user.clj" "code/a.clj" "code/src/b.clj"}
       "code/**/b.clj"  #{"code/src/b.clj"}
       "code/**/a.clj"  #{"code/a.clj"}
-      "**/*.{md,clj}"  #{"README.md" "user.clj" "code/a.clj" "code/src/b.clj" "doc/c.md"}
+      "**/*.{md,clj}"  #{"README.md" "user.clj" "code/a.clj" "code/src/b.clj" "notes/c.md"}
       "nothing/*"      #{}))
   (testing "absolute patterns"
     (are [pattern paths] (= paths (found "glob" {:pattern (str root pattern)}))
@@ -88,7 +88,7 @@
   (let [child (virtual/make)
         filesystem (mount/make (virtual/make) {"/memories/m" child})
         _ (doseq [[path text] searched]
-            (doseq [dir ["/code" "/code/src" "/doc"] :when (not (mfs/exists? child dir))] (mfs/mkdir child dir))
+            (doseq [dir ["/code" "/code/src" "/notes"] :when (not (mfs/exists? child dir))] (mfs/mkdir child dir))
             (is (mfs/write-string! child path text false)))
         context (assoc (tools/make-context {:cwd "/memories/m" :principal principal/local-principal})
                        :filesystem filesystem)
