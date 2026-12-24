@@ -16,6 +16,7 @@
             [dvergr.io.archive :as archive]
             [org.replikativ.spindel.core :as spindel]
             [dvergr.sandbox.ns.doc :as doc]
+            [dvergr.sandbox.ns.fs :as sandbox-fs]
             [dvergr.media.doc :as media-doc]
             [dvergr.media.vision :as vision]
             [dvergr.sandbox.model-grant :as model-grant]
@@ -444,13 +445,15 @@
                                                 nil)
                                               (apply bb fa fb m) (rel fb)))))
         pred           (fn [bb] (fn [p] (fx effects :fs/stat {:path (str p)} #(bb (sr p)))))]
-    ;; The real babashka.fs SUBSET, every path clamped to base-path. Returns strings
-    ;; (not Path objects) so SCI agents get serialisable values. Content read/write
-    ;; is `slurp`/`spit` (below), as in real Clojure — NOT an fs fn.
+    ;; babashka.fs with every path clamped to base-path; `sandbox-fs/complete`
+    ;; adds the functions that need no file access of their own.
     (sci/add-namespace! sci-ctx 'babashka.fs
-                        {'list-dir           (fn [d & more]
-                                               (fx effects :fs/list {:path (str d)}
-                                                   #(into [] (keep rel) (apply fs/list-dir (sr d) more))))
+                        (sandbox-fs/complete
+                         (merge {'list-dir           (fn [d]
+                                                       (fx effects :fs/list {:path (str d)}
+                                                           #(into [] (keep rel) (fs/list-dir (sr d)))))
+                                 'executable?        (pred fs/executable?)
+                                 'writable?          (pred fs/writable?)
                          ;; 1-arg is pattern-only (root = workspace root) — the
                          ;; form an LLM reaches for, `(fs/glob "**/*.clj")`.
                          ;; babashka.fs/glob is root-first, so the raw 1-arg call
@@ -458,46 +461,45 @@
                          ;; and ≥0.14 (correctly) rejects it, so spell the arity
                          ;; out rather than rely on that leniency. (The virtual
                          ;; adapter below already carries the same 1-arg form.)
-                         'glob               (fn
-                                               ([pat] (fx effects :fs/list {:path "." :glob (str pat)}
-                                                          #(into [] (keep rel) (fs/glob (sr ".") pat))))
-                                               ([d pat & more] (fx effects :fs/list {:path (str d) :glob (str pat)}
-                                                                   #(into [] (keep rel) (apply fs/glob (sr d) pat more)))))
-                         'exists?            (pred fs/exists?)
-                         'directory?         (pred fs/directory?)
-                         'regular-file?      (pred fs/regular-file?)
-                         'sym-link?          (pred fs/sym-link?)
-                         'size               (pred fs/size)
-                         'last-modified-time (fn [p] (fx effects :fs/stat {:path (str p)}
-                                                         #(str (fs/last-modified-time (sr p)))))
-                         'create-dir         mkdir
-                         'create-dirs        mkdir
-                         'delete             (del fs/delete)
-                         'delete-if-exists   (del fs/delete-if-exists)
-                         'delete-tree        (let [d (del fs/delete-tree)]
-                                               (fn [p] (check-descendants! p) (d p)))
-                         'move               (cpmv :fs/move fs/move :move)
-                         'copy               (cpmv :fs/copy fs/copy)
-                         'copy-tree          (cpmv :fs/copy fs/copy-tree :copy)
-                         'parent             (fn [p] (some-> (bb-parent (sr p)) rel))
-                         'file-name          (fn [p] (str (fs/file-name p)))
-                         'absolutize         (fn [p] (rel (sr p)))
-                         'canonicalize       (fn [p] (rel (sr p)))})
-    (sci/add-namespace!
-     sci-ctx 'babashka.fs
-     (binary-fs-functions
-      effects
-      {:read! (fn [p]
-                (with-open [input (java.io.FileInputStream. ^File (sr p))]
-                  (binary/read-bounded input binary/max-bytes)))
-       :write! (fn [p data append?]
-                 (let [f (sr p)]
-                   (when-let [parent (bb-parent f)] (bb-create-dirs parent))
-                   (fs/write-bytes f data {:append append?})
-                   (rel f)))
-       :mkdir! (fn [p] (let [f (sr p)] (bb-create-dirs f) (rel f)))
-       :stat! (fn [p] (let [^File f (sr p)]
-                        (when (.exists f) {:type (if (.isDirectory f) :dir :file)})))}))
+                                 'glob               (fn
+                                                       ([pat] (fx effects :fs/list {:path "." :glob (str pat)}
+                                                                  #(into [] (keep rel) (fs/glob (sr ".") pat))))
+                                                       ([d pat & more] (fx effects :fs/list {:path (str d) :glob (str pat)}
+                                                                           #(into [] (keep rel) (apply fs/glob (sr d) pat more)))))
+                                 'exists?            (pred fs/exists?)
+                                 'directory?         (pred fs/directory?)
+                                 'regular-file?      (pred fs/regular-file?)
+                                 'sym-link?          (pred fs/sym-link?)
+                                 'size               (pred fs/size)
+                                 'last-modified-time (fn [p] (fx effects :fs/stat {:path (str p)}
+                                                                 #(str (fs/last-modified-time (sr p)))))
+                                 'create-dir         mkdir
+                                 'create-dirs        mkdir
+                                 'delete             (del fs/delete)
+                                 'delete-if-exists   (del fs/delete-if-exists)
+                                 'delete-tree        (let [d (del fs/delete-tree)]
+                                                       (fn [p] (check-descendants! p) (d p)))
+                                 'move               (cpmv :fs/move fs/move :move)
+                                 'copy               (cpmv :fs/copy fs/copy)
+                                 'copy-tree          (cpmv :fs/copy fs/copy-tree :copy)
+                                 'parent             (fn [p] (some-> (bb-parent (sr p)) rel))
+                                 'file-name          (fn [p] (str (fs/file-name p)))
+                                 'absolutize         (fn [p] (rel (sr p)))
+                                 'canonicalize       (fn [p] (rel (sr p)))}
+                                (binary-fs-functions
+                                 effects
+                                 {:read! (fn [p]
+                                           (with-open [input (java.io.FileInputStream. ^File (sr p))]
+                                             (binary/read-bounded input binary/max-bytes)))
+                                  :write! (fn [p data append?]
+                                            (let [f (sr p)]
+                                              (when-let [parent (bb-parent f)] (bb-create-dirs parent))
+                                              (fs/write-bytes f data {:append append?})
+                                              (rel f)))
+                                  :mkdir! (fn [p] (let [f (sr p)] (bb-create-dirs f) (rel f)))
+                                  :stat! (fn [p] (let [^File f (sr p)]
+                                                   (when (.exists f) {:type (if (.isDirectory f) :dir :file)})))}))
+                         {:cwd (fn [] (sr ".") ".")}))
     ;; File CONTENT I/O under the clojure.core names the model reaches for, sandboxed.
     ;; `add-namespace!`, not `merge-opts`: merge-opts re-creates clojure.core's
     ;; `global-hierarchy` and `*loaded-libs*` on every call.
@@ -578,18 +580,6 @@
       (-sandbox-relativize [_ path] (mfs/-sandbox-relativize (fs!) path))
       (-physical-path [_ path] (mfs/-physical-path (fs!) path)))))
 
-(defn- glob-regex [pattern]
-  (-> pattern
-      (str/replace "." "\\.")
-      (str/replace "**/" "\u0001")
-      (str/replace "**" "\u0002")
-      (str/replace "*" "\u0003")
-      (str/replace "?" "\u0004")
-      (str/replace "\u0001" "(?:.*/)?")
-      (str/replace "\u0002" ".*")
-      (str/replace "\u0003" "[^/]*")
-      (str/replace "\u0004" "[^/]")))
-
 (defn- add-virtual-fs-ns! [sci-ctx filesystem effects]
   (let [resolve! #(virtual-path filesystem %)
         ;; A recursive copy, move or delete takes everything under its root:
@@ -633,83 +623,128 @@
                        target))]
     (letfn [(stat-fx [f] (fn [p] (fx effects :fs/stat {:path (str p)} #(f p))))
             (write-fx [kind f] (fn [p] (fx effects kind {:path (str p)} #(f p))))
-            (glob-paths [directory pattern]
-              (let [root (resolve! directory)
-                    matcher (re-pattern (str "^" (glob-regex (str pattern)) "$"))
-                    prefix (str (str/replace root #"/$" "") "/")]
-                (->> (virtual-walk filesystem root)
-                     (remove #{root})
-                     (map #(if (str/starts-with? % prefix)
-                             (subs % (count prefix)) %))
-                     (filter #(re-matches matcher %))
-                     vec)))]
+            (existing! [path given]
+              (or (mfs/stat filesystem path)
+                  (throw (ex-info (str "No such file or directory: " given) {:path (str given)}))))
+            (list-paths [directory]
+              (let [path (resolve! directory)]
+                (when-not (= :dir (:type (existing! path directory)))
+                  (throw (ex-info (str "Not a directory: " directory) {:path (str directory)})))
+                (map (fn [e] [(str (str/replace path #"/$" "") "/" (:name e)) (= :dir (:type e)) (:name e)])
+                     (mfs/list-dir filesystem path))))
+            (glob-paths [directory pattern opts]
+              (let [root (str/replace (resolve! directory) #"/$" "")
+                    pattern (str pattern)]
+                (mapv #(relative (str root "/" %))
+                      (sandbox-fs/match-below
+                       (fn [below] (map (fn [[_ dir? name]] [name dir?]) (list-paths (str root "/" below))))
+                       (str "glob:" pattern) (sandbox-fs/glob-options pattern opts)))))
+            ;; Where a move or copy lands, by the library's rules: inside a target
+            ;; that is a directory, and over a file only when asked to.
+            (destination [source target given {:keys [replace-existing]}]
+              (let [target (if (= :dir (:type (mfs/stat filesystem target)))
+                             (str (str/replace target #"/$" "") "/" (last (str/split source #"/")))
+                             target)]
+                (when (and (mfs/stat filesystem target) (not replace-existing))
+                  (throw (ex-info (str "File exists: " (relative target)
+                                       ". Pass {:replace-existing true} to overwrite it.")
+                                  {:path (str given)})))
+                target))
+            (check-overwrites! [source target {:keys [replace-existing]}]
+              (when-not replace-existing
+                (doseq [p (virtual-walk filesystem source)
+                        :let [q (str target (subs p (count source)))]]
+                  (when (= :file (:type (mfs/stat filesystem q)))
+                    (throw (ex-info (str "File exists: " (relative q)
+                                         ". Pass {:replace-existing true} to overwrite files.")
+                                    {:path (relative q)}))))))]
       (sci/add-namespace!
        sci-ctx 'babashka.fs
-       {'list-dir (fn [directory & _]
-                    (fx effects :fs/list {:path (str directory)}
-                        #(let [path (resolve! directory)]
-                           (mapv (fn [e] (relative (str (str/replace path #"/$" "")
-                                                        "/" (:name e))))
-                                 (or (mfs/list-dir filesystem path) [])))))
-        'glob (fn
-                ([pattern] (fx effects :fs/list {:path "." :glob (str pattern)}
-                               #(glob-paths "." pattern)))
-                ([directory pattern & _] (fx effects :fs/list {:path (str directory) :glob (str pattern)}
-                                             #(glob-paths directory pattern))))
-        'exists? (stat-fx #(mfs/exists? filesystem (resolve! %)))
-        'directory? (stat-fx #(= :dir (:type (mfs/stat filesystem (resolve! %)))))
-        'regular-file? (stat-fx #(= :file (:type (mfs/stat filesystem (resolve! %)))))
-        'sym-link? (stat-fx #(= :symlink (:type (mfs/stat filesystem (resolve! %)))))
-        'size (stat-fx #(some-> (mfs/stat filesystem (resolve! %)) :size))
-        'last-modified-time (stat-fx #(str (or (:mtime-ms (mfs/stat filesystem (resolve! %))) 0)))
-        'create-dir (write-fx :fs/mkdir #(let [path (resolve! %)] (mfs/mkdir filesystem path) (relative path)))
-        'create-dirs (write-fx :fs/mkdir #(relative (virtual-mkdirs! filesystem (resolve! %))))
-        'delete (write-fx :fs/delete #(mfs/delete filesystem (resolve! %)))
-        'delete-if-exists (write-fx :fs/delete #(let [path (resolve! %)]
-                                                  (if (mfs/exists? filesystem path)
-                                                    (mfs/delete filesystem path) false)))
-        'delete-tree (write-fx :fs/delete #(let [path (resolve! %)]
-                                             (check-tree! path nil)
-                                             (delete-tree! path)))
-        'move (fn [source target & _]
-                (fx effects :fs/move {:src (str source) :dst (str target)}
-                    #(let [source (resolve! source) target (resolve! target)]
-                       (check-tree! source target)
-                       (mfs/rename filesystem source target)
-                       (relative target))))
-        'copy (fn [source target & _]
-                (fx effects :fs/copy {:src (str source) :dst (str target)}
-                    #(let [source (resolve! source) target (resolve! target)]
-                       (check-tree! source target)
-                       (relative (copy-tree! source target)))))
-        'copy-tree (fn [source target & _]
-                     (fx effects :fs/copy {:src (str source) :dst (str target)}
-                         #(let [source (resolve! source) target (resolve! target)]
-                            (check-tree! source target)
-                            (relative (copy-tree! source target)))))
-        'parent (fn [path] (let [path (resolve! path)]
-                             (when-not (= path "/") (relative (virtual-parent path)))))
-        'file-name #(last (str/split (str %) #"/"))
-        'absolutize #(relative (resolve! %))
-        'canonicalize #(relative (resolve! %))
-        'stat (stat-fx #(stat-map (resolve! %)))})
-      (sci/add-namespace!
-       sci-ctx 'babashka.fs
-       (binary-fs-functions
-        effects
-        {:read! (fn [p]
-                  (let [input (mfs/open-source filesystem (resolve! p))]
-                    (when-not (instance? InputStream input)
-                      (throw (ex-info "No such binary file" {:path (str p)})))
-                    (with-open [input ^InputStream input]
-                      (binary/read-bounded input binary/max-bytes))))
-         :write! (fn [p data append?]
-                   (let [path (resolve! p)]
-                     (virtual-mkdirs! filesystem (virtual-parent path))
-                     (virtual-write-bytes! filesystem path data append?)
-                     (relative path)))
-         :mkdir! (fn [p] (relative (virtual-mkdirs! filesystem (resolve! p))))
-         :stat! (fn [p] (mfs/stat filesystem (resolve! p)))}))
+       (sandbox-fs/complete
+        (merge
+         {'list-dir (fn [directory]
+                      (fx effects :fs/list {:path (str directory)}
+                          #(mapv (comp relative first) (list-paths directory))))
+          'glob (fn glob
+                  ([pattern] (glob "." pattern nil))
+                  ([directory pattern] (glob directory pattern nil))
+                  ([directory pattern opts]
+                   (fx effects :fs/list {:path (str directory) :glob (str pattern)}
+                       #(glob-paths directory pattern opts))))
+          'executable? (stat-fx #(let [{:keys [type perms-mode]} (mfs/stat filesystem (resolve! %))]
+                                   (or (= :dir type) (pos? (bit-and (long (or perms-mode 0)) 73)))))
+          'exists? (stat-fx #(mfs/exists? filesystem (resolve! %)))
+          'directory? (stat-fx #(= :dir (:type (mfs/stat filesystem (resolve! %)))))
+          'regular-file? (stat-fx #(= :file (:type (mfs/stat filesystem (resolve! %)))))
+          'sym-link? (stat-fx #(= :symlink (:type (mfs/stat filesystem (resolve! %)))))
+          'size (stat-fx #(:size (existing! (resolve! %) %)))
+          'last-modified-time
+          (stat-fx #(let [millis (:mtime-ms (existing! (resolve! %) %))]
+                      (if (pos? (long (or millis 0)))
+                        (str (java.nio.file.attribute.FileTime/fromMillis millis))
+                        (sandbox-fs/unavailable!
+                         'last-modified-time
+                         "Its files carry no modification time. See when a file last changed with (babashka.process/shell \"git log -1 -- FILE\")."))))
+          'create-dir (write-fx :fs/mkdir #(let [path (resolve! %)] (mfs/mkdir filesystem path) (relative path)))
+          'create-dirs (write-fx :fs/mkdir #(relative (virtual-mkdirs! filesystem (resolve! %))))
+          'delete (write-fx :fs/delete #(let [path (resolve! %)]
+                                          (existing! path %)
+                                          (mfs/delete filesystem path)))
+          'delete-if-exists (write-fx :fs/delete #(let [path (resolve! %)]
+                                                    (if (mfs/exists? filesystem path)
+                                                      (mfs/delete filesystem path) false)))
+          'delete-tree (write-fx :fs/delete #(let [path (resolve! %)]
+                                               (check-tree! path nil)
+                                               (delete-tree! path)))
+          'move (fn [source target & [opts]]
+                  (fx effects :fs/move {:src (str source) :dst (str target)}
+                      #(let [from (resolve! source)
+                             _ (existing! from source)
+                             to (destination from (resolve! target) target opts)]
+                         (check-tree! from to)
+                         (when-not (= from to)
+                           (when (mfs/stat filesystem to) (mfs/delete filesystem to))
+                           (mfs/rename filesystem from to))
+                         (relative to))))
+          'copy (fn [source target & [opts]]
+                  (fx effects :fs/copy {:src (str source) :dst (str target)}
+                      #(let [from (resolve! source)
+                             _ (existing! from source)
+                             to (destination from (resolve! target) target opts)]
+                         (check-tree! from to)
+                         (relative (copy-tree! from to)))))
+          'copy-tree (fn [source target & [opts]]
+                       (fx effects :fs/copy {:src (str source) :dst (str target)}
+                           #(let [from (resolve! source) to (resolve! target)]
+                              (doseq [[path given] [[from source] [to target]]
+                                      :let [stat (if (= path from) (existing! path given) (mfs/stat filesystem path))]]
+                                (when (and stat (not= :dir (:type stat)))
+                                  (throw (ex-info (str "Not a directory: " given) {:path (str given)}))))
+                              (check-tree! from to)
+                              (check-overwrites! from to opts)
+                              (relative (copy-tree! from to)))))
+          'parent (fn [path] (let [path (resolve! path)]
+                               (when-not (= path "/") (relative (virtual-parent path)))))
+          'file-name #(last (str/split (str %) #"/"))
+          'absolutize #(relative (resolve! %))
+          'canonicalize #(relative (resolve! %))
+          'stat (stat-fx #(stat-map (resolve! %)))}
+         (binary-fs-functions
+          effects
+          {:read! (fn [p]
+                    (let [input (mfs/open-source filesystem (resolve! p))]
+                      (when-not (instance? InputStream input)
+                        (throw (ex-info "No such binary file" {:path (str p)})))
+                      (with-open [input ^InputStream input]
+                        (binary/read-bounded input binary/max-bytes))))
+           :write! (fn [p data append?]
+                     (let [path (resolve! p)]
+                       (virtual-mkdirs! filesystem (virtual-parent path))
+                       (virtual-write-bytes! filesystem path data append?)
+                       (relative path)))
+           :mkdir! (fn [p] (relative (virtual-mkdirs! filesystem (resolve! p))))
+           :stat! (fn [p] (mfs/stat filesystem (resolve! p)))}))
+        {:cwd #(mfs/cwd filesystem)}))
       (sci/add-namespace!
        sci-ctx 'clojure.core
        {'slurp (fn [path & _]

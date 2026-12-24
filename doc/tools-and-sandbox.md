@@ -85,7 +85,14 @@ cancellable.
   fully-qualified or required and aliased as in babashka. The borrowed surfaces carry
   their real names, so the model's training transfers:
   - `babashka.fs` (path-clamped to the workspace; text I/O is `slurp`/`spit`,
-    binary I/O is `read-all-bytes`/`write-bytes`, ZIP extraction is `unzip`),
+    binary I/O is `read-all-bytes`/`write-bytes`). Every public of the library is
+    there, and `fs_parity_test` runs the same code through both. The differences:
+    paths and file times are strings; `**/` in a glob also matches the top folder;
+    `copy` takes whole folders; `walk-file-tree` passes `{:type …}` as attributes;
+    temporary files go to `tmp/` in the workspace; ZIP and GZIP are size-bounded.
+    What has no honest meaning in a workspace (`which`, `owner`, permissions, links,
+    `home`, and `last-modified-time` where files live in Git) throws and says what
+    to do instead,
     `babashka.http-client` (domain-gated), `babashka.process` (`shell`/`sh`, muschel-backed
     and jailed), `cheshire.core`, `clojure.data.xml` (XXE-safe), `datahike.api` (the real
     API on any conn, e.g. `dvergr.room/*kb*`; the agent aliases it `d` itself),

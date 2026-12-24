@@ -846,7 +846,7 @@
 ;; The borrowed surfaces are the REAL babashka/clojure namespaces (sandboxed) so
 ;; the model's training transfers; require + alias them as you would in babashka.
 (def ^:private ns-guide
-  {"babashka.fs" ["filesystem — the real babashka.fs API, path-clamped to the workspace. Content I/O is slurp/spit."
+  {"babashka.fs" ["filesystem — babashka.fs over the workspace. Paths and file times are strings; `**/` also matches the top folder; copy/move need {:replace-existing true} to overwrite; what cannot work here (which, owner, permissions, links) throws and says what to do instead. Content I/O is slurp/spit."
                   "(require '[babashka.fs :as fs]) (fs/list-dir \"src\")  (fs/glob \".\" \"**/*.clj\")  (slurp \"f.clj\")"]
    "babashka.http-client" ["outbound HTTP (domain-gated). Body is a RAW string — parse it yourself."
                            "(require '[babashka.http-client :as http]) (-> (http/get url) :body (cheshire.core/parse-string true))"]
