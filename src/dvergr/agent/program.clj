@@ -1119,11 +1119,34 @@
                             mode (assoc :execution-mode mode
                                         :expected-provider-policy (:provider-policy inputs)))}})))
 
+(def ^:private max-guidance
+  "Characters a host may hand over at one step: several messages of a person."
+  65536)
+
+(defn- take-guidance!
+  "What the person has added for `step`, or nil."
+  [{take! :take-guidance!} step]
+  (when-let [text (when take! (take! step))]
+    (when-not (and (string? text) (<= 1 (count text) max-guidance))
+      (throw (ex-info "Invalid guidance" {:type ::invalid-guidance})))
+    text))
+
+(defn- before-posting
+  "What a person added while the model wrote its last reply, as that model
+   reads it. The note is part of the message: a system message would leave its
+   place in the conversation with providers that keep one system prompt."
+  [text]
+  (str text "\n\n"
+       "<note>I added this while you were writing your last reply, which was held back: I have not seen it. "
+       "Only your next reply is posted, so it must stand alone and answer both my earlier request and what I added. "
+       "Repeat what your last reply answered, and leave out only what I changed or withdrew. "
+       "Do not mention this note.</note>"))
+
 (defn- bounded-exchange!
   "Host side of one step. Each charge uses the Run and absolute step,
    including after resume. A correction still needs a new admission."
   [{:keys [chat-ctx opts inputs specs provider-policy single-use? required-outputs
-           spend-wallet activity control-room rc]} model-step failure]
+           spend-wallet activity control-room rc max-model-steps]} model-step failure]
   (let [run-id (:run-id opts)]
     (when (and provider-policy (not= provider-policy (claude-code/execution-policy)))
       (throw (ex-info "Claude Code execution policy changed" {:type ::provider-policy-drift})))
@@ -1137,11 +1160,8 @@
                       (enter-candidate! rc)
                       ;; The host can steer only at a step boundary. Treat
                       ;; its input as a user message under normal admission.
-                      (when-let [take! (and (pos? model-step) (:take-guidance! rc))]
-                        (when-let [text (take! model-step)]
-                          (when-not (and (string? text) (<= 1 (count text) 4000))
-                            (throw (ex-info "Invalid guidance" {:type ::invalid-guidance})))
-                          (chat-context/add-message! chat-ctx {:role :user :content text})))
+                      (when-let [text (when (pos? model-step) (take-guidance! rc model-step))]
+                        (chat-context/add-message! chat-ctx {:role :user :content text}))
                       (chat-agent/run-agent-turn!
                        chat-ctx (cond-> (assoc opts :turn-number model-step)
                                   (:on-text rc)
@@ -1155,7 +1175,16 @@
           (do (vswap! activity #(-> % (assoc :outputs-nudged? true) (dissoc :silent?)))
               (chat-context/add-system-note! chat-ctx note :important? true)
               :continue)
-          outcome)))))
+          ;; What was added while the model wrote its answer belongs to this
+          ;; Run too, if it may take another step. Else the host keeps it.
+          (if-let [text (when (and (= :complete outcome)
+                                   (< (inc model-step) max-model-steps)
+                                   (not (chat-context/budget-exceeded? chat-ctx)))
+                          (take-guidance! rc (inc model-step)))]
+            (do (vswap! activity dissoc :silent?)
+                (chat-context/add-message! chat-ctx {:role :user :content (before-posting text)})
+                :continue)
+            outcome))))))
 
 (defn- execute-llm-program
   "Run the shared speaker in a child of the Run's task. The bounded
@@ -1182,7 +1211,8 @@
      (let [{:keys [chat-ctx posted opts activity] :as runtime}
            (try
              (host/blocking
-              (init-llm-runtime! control-room work-room run-id chat-id agent task rc limits budget-dollars spend-wallet))
+              (assoc (init-llm-runtime! control-room work-room run-id chat-id agent task rc limits budget-dollars spend-wallet)
+                     :max-model-steps max-model-steps))
              (catch Throwable t
                (rethrow-cancelled t)
                (throw (ex-info "LLM runtime initialization failed"
@@ -2571,8 +2601,10 @@
 
    Optional process-local host callbacks: `:on-text` takes a zero-based step
    and a provider text delta, `:take-guidance!` takes the next step number
-   after a tool exchange and returns nil or user text. Neither is inherited
-   by a child. Name both with operation/named for journaled hires.
+   and returns nil or user text. It is asked after a tool exchange, and once
+   the model has answered: text returned then readmits the Run for one
+   complete answer, unless its steps or budget are spent. Neither is
+   inherited by a child. Name both with operation/named for journaled hires.
 
    With `:op-id` in `opts` (an operation id, `dvergr.room.operation`) the
    Run is hired once per id in `room`'s control room: the first call
