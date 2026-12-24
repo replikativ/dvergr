@@ -49,6 +49,7 @@
             [muschel.core :as m]
             [clojure.java.shell]
             [muschel.env :as menv]
+            [muschel.fs :as mfs]
             [muschel.fs.disk :as fs.disk]
             [muschel.fs.mount :as fs.mount]
             [muschel.host.builtin :as hb]
@@ -484,6 +485,18 @@
 ;; ============================================================================
 ;; Public API
 ;; ============================================================================
+
+(defn read-file
+  "The bytes of `path` in the chat-ctx's filesystem, nil when there is no such
+   file. A relative path starts where the shell and the file tools start: in
+   the mount that is the room's working directory, else at `/`."
+  ^bytes [chat-ctx path]
+  (let [{:keys [fs] :as host} (get-or-create-host! chat-ctx)
+        path (str path)
+        dir (::initial-dir (meta host))]
+    (mfs/read-bytes fs (if (and dir (not (str/starts-with? path "/")))
+                         (str dir "/" path)
+                         path))))
 
 (defn check
   "Permit-check a bash source string against the default ruleset.

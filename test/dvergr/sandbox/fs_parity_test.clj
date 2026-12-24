@@ -51,7 +51,8 @@
   [ctx root code]
   (let [prefix (if root (str root "/") "")
         plain #(cond (instance? Path %) (str/replace-first (str %) prefix "")
-                     (string? %) (str/replace % prefix "")
+                     ;; a virtual workspace is the root directory itself
+                     (string? %) (if root (str/replace % prefix "") (str/replace-first % #"^/(?=.)" ""))
                      :else %)
         value (try (sci/eval-string* ctx (str "(require '[babashka.fs :as fs]) "
                                               (str/replace code "$" prefix)))

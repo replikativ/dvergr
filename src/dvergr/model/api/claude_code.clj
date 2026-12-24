@@ -395,8 +395,10 @@
          :input (or (:input parsed) {})}))))
 
 (def ^:private invoke-pattern
-  "An Anthropic-native call, `<invoke name=\"tool\">` with `<parameter>`s."
-  #"(?s)<invoke name=\"([^\"]+)\">(.*?)</invoke>")
+  "An Anthropic-native call, `<invoke name=\"tool\">` with `<parameter>`s.
+   Haiku also mixes it with the format the prompt asks for, and opens a call
+   as `<invoke_tool name=…>` or `<tool_use name=…>` that ends as `</invoke>`."
+  #"(?s)<(?:invoke|invoke_tool|tool_use|tool_call) name=\"([^\"]+)\">(.*?)</(?:invoke|invoke_tool|tool_use|tool_call)>")
 
 (def ^:private parameter-pattern
   #"(?s)<parameter name=\"([^\"]+)\">(.*?)</parameter>")
@@ -404,7 +406,7 @@
 (def ^:private invoke-markup-pattern
   "What an Anthropic-native call leaves in the text: its blocks and wrappers
    (models mix in `</tool_use>` closers)."
-  #"(?s)<invoke name=\"[^\"]+\">.*?</invoke>|</?function_calls>|</?tool_use>")
+  (re-pattern (str invoke-pattern "|</?function_calls>|</?tool_use>")))
 
 (defn- parameter-value
   "A parameter's text, one surrounding newline dropped; a JSON object or
