@@ -52,7 +52,7 @@ A headless experiment can provision a disposable managed workspace with
 `dvergr.catalog.workspace/ensure-workspace!` before forking.
 
 Other files appear on use: `transcripts/`, `mail/<account>/`, `exports/` (`attempt_export`),
-`workflow-promotions.edn`, `jail/`. Every Datahike store has its id in a file beside it,
+`workflow-promotions.edn`, `jail/`, `packages/`. Every Datahike store has its id in a file beside it,
 `<store>.id` (`dvergr.substrate.store-ids`). Konserve's store id is a logical id the caller
 chooses; dvergr records it once, when it creates the store, so it does not change when the
 directory moves. The `.nrepl-port` of an interactive REPL is at the project root, not in the

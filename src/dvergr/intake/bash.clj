@@ -370,16 +370,16 @@
                      filesystem)]
     (with-meta
       (hb/make {:fs filesystem
-                ;; `:jail {:mirror dir :commands [...] …}`: real programs, under
-                ;; bubblewrap over a mirror of the worktree (dvergr.intake.jail)
+                ;; `:jail {:mirror dir :current atom}`: real programs, under
+                ;; bubblewrap over a mirror of a project (dvergr.intake.jail)
                 :fallback-host (if jail
-                                 (jail/host
-                                  (host.jvm/make) filesystem (:mirror jail) jail)
+                                 (jail/host (host.jvm/make) filesystem (when (map? workspace) (:conn workspace))
+                                            (:mirror jail) (:current jail))
                                  (host.jvm/make))
                 ;; Git over the workspace's repository: muschel's builtin, locked
                 :builtins (cond-> builtins
                             (map? workspace) (assoc "git" (locked-git (:conn workspace))))
-                :fallback-allowlist (into (set fallback-allowlist) (:commands jail))})
+                :fallback-allowlist (into (set fallback-allowlist) (some-> (:current jail) deref :commands))})
       {::session-key (if (map? workspace) (:id workspace) (random-uuid))})))
 
 ;; A muschel session on Spindel: its env and job table live in world state
@@ -445,16 +445,13 @@
              (get-in (spindel/update-in-world! world (conj path :session) #(or % s))
                      (conj path :session))))))))
 
-(defn- jail-config
-  "The daemon's `:shell {:jail {...}}`, when set and bubblewrap is present,
-   with the workspace's mirror under the state root."
-  [workspace-key]
-  (when-let [cfg (try (get-in (cfg/config) [:shell :jail])
-                      (catch Throwable _ nil))]
-    (when (and (seq (:commands cfg))
-               (try (zero? (:exit (clojure.java.shell/sh "bwrap" "--version"))) (catch Throwable _ false)))
-      (assoc cfg :mirror (java.io.File. (str (paths/path "jail")
-                                             "/" (hash workspace-key)))))))
+(defn- with-programs
+  "The host `h` with the programs that the room may run now (`jail/settings`)."
+  [h context]
+  (let [found (jail/settings context (try (get-in (cfg/config) [:shell :jail]) (catch Throwable _ nil)))]
+    (reset! (::jail (meta h)) found)
+    (cond-> (assoc h :fallback-allowlist (into default-fallback-allowlist (:commands found)))
+      found (vary-meta assoc ::timeout-ms (or (:timeout-ms found) jail/default-timeout-ms)))))
 
 (defn get-or-create-host!
   "Return the chat-ctx's BuiltinHost for the current workspace,
@@ -470,12 +467,13 @@
             chat-id (:chat-id chat-ctx)
             path (host-path key chat-id)
             h (or (spindel/get-in-world world path)
-                  (let [jail (jail-config key)
-                        h (vary-meta (make-host (cond-> {:workspace ws}
-                                                  jail (assoc :jail jail)))
-                                     assoc ::mounts (atom {}))]
+                  (let [jail {:mirror (java.io.File. (str (paths/path "jail") "/" (hash key))) :current (atom nil)}
+                        h (vary-meta (make-host {:workspace ws :jail jail})
+                                     assoc ::mounts (atom {}) ::jail (:current jail))]
                     (get-in (spindel/update-in-world! world path #(or % h)) path)))
-            m (mounts/mounts world {:chat-ctx chat-ctx :room-id (:room-id chat-ctx)})]
+            context {:chat-ctx chat-ctx :room-id (:room-id chat-ctx)}
+            m (mounts/mounts world context)
+            h (with-programs h (assoc context :world world))]
         (when (instance? muschel.fs.mount.MountFS (:fs h))
           (mounts/sync! (:fs h) (::mounts (meta h)) m))
         (if-let [dir (mounts/initial-directory m)]
@@ -616,7 +614,8 @@
                    (default `m/allow-all-prompter`; pass
                    `m/deny-all-prompter` for safer policy)
      :timeout-ms   per-call wall-clock ceiling
-                   (default 60_000; agents shouldn't block longer)
+                   (default 60_000; agents shouldn't block longer. Where the
+                   room has programs, `dvergr.intake.jail`, it is theirs)
      :process      a `dvergr.agent.process` to honour for cancellation;
                    when aborted, the bash run interrupts at the next
                    safe point. Defaults to
@@ -634,10 +633,10 @@
   [chat-ctx cmd & {:keys [host max-out prompter timeout-ms process trace-full?]
                    :or {max-out      8000
                         prompter     m/allow-all-prompter
-                        timeout-ms   default-timeout-ms
                         process      dproc/*current-process*}}]
   (try
     (let [shell-host (or host (get-or-create-host! chat-ctx))
+          timeout-ms (or timeout-ms (::timeout-ms (meta shell-host)) default-timeout-ms)
           sess (if-let [session-key (::session-key (meta shell-host))]
                  (get-or-create-session! chat-ctx session-key (or (::initial-dir (meta shell-host)) "/"))
                  (msession/atom-session (make-sandboxed-env {:cwd "/"})))

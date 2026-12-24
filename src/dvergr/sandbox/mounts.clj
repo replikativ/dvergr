@@ -215,10 +215,12 @@
                                         :declared (if repository? :repository :system)})
       :else
       (let [workspace (when repository? (delay (repository-workspace w sid)))]
-        (->SystemFS sid
-                    (delay (if workspace (geschichte/filesystem @workspace) (drive-filesystem w sid)))
-                    {:world w :room-id room-id :mount mount-point :system sid}
-                    admit (when git-read? workspace))))))
+        (with-meta
+          (->SystemFS sid
+                      (delay (if workspace (geschichte/filesystem @workspace) (drive-filesystem w sid)))
+                      {:world w :room-id room-id :mount mount-point :system sid}
+                      admit (when git-read? workspace))
+          {:repository? (boolean repository?)})))))
 
 ;; ---------------------------------------------------------------------------
 ;; Providers' answers
@@ -364,6 +366,18 @@
       (when-not (mfs/cd! fs path)
         (throw (ex-info "Working directory is unavailable" {:mount path}))))
     fs))
+
+(defn repository-at
+  "The mounted repository that `path` of `filesystem` is in, once `admit` allows to
+   read it: `{:mount :system :filesystem}`, with its `:conn` where the mount allows
+   `:git-read?`. Nil if there is none."
+  [filesystem path]
+  (when (instance? muschel.fs.mount.MountFS filesystem)
+    (when-let [[mount-point child] (fs.mount/owning-mount filesystem path)]
+      (when (and (instance? SystemFS child) (:repository? (meta child)))
+        (admit! child :read "/")
+        (cond-> {:mount mount-point :system (:system child) :filesystem child}
+          (:git-workspace child) (assoc :conn (:conn @(:git-workspace child))))))))
 
 (defn owning-mount
   "`{:mount mount-point}` for the mount owning `path` in `filesystem`, with
