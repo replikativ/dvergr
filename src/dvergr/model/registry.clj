@@ -854,6 +854,41 @@
       (log/warn ::models-dev-fetch-failed "models.dev fetch failed" {:error (.getMessage t)})
       nil)))
 
+(defn- models-dev-id
+  "The model id of a decoded JSON key. A Fireworks id is a path, of which
+   `name` would keep only what follows the first slash."
+  [k]
+  (if (keyword? k) (subs (str k) 1) (str k)))
+
+(defn- models-dev-rates [cost]
+  (into {} (keep (fn [[k from]] (when-some [v (get cost from)] [k (double v)])))
+        {:input :input :output :output :cache-read :cache_read :cache-write :cache_write}))
+
+(defn- models-dev-band
+  "The `:long-context` band of a models.dev cost, or nil. The registry holds one
+   band, so several are taken as the first threshold at the highest rates: a
+   request may then be priced too high, never too low."
+  [cost]
+  (when-let [tiers (seq (filter #(and (= "context" (get-in % [:tier :type]))
+                                      (number? (get-in % [:tier :size])))
+                                (:tiers cost)))]
+    {:above (apply min (map #(get-in % [:tier :size]) tiers))
+     :pricing (apply merge-with max (map models-dev-rates tiers))}))
+
+(defn- overlay-prices
+  "`entry` with the prices `existing` has where models.dev lists none. A
+   built-in long band never ends up below the refreshed base rates."
+  [existing {:keys [pricing long-context] :as entry}]
+  (let [known (:pricing existing)
+        same? (= pricing (select-keys known (keys pricing)))
+        priced? (and (:input pricing) (:output pricing))
+        ;; Unchanged rates keep what only the registry declares, such as the
+        ;; one for an hour-long cache write.
+        pricing (if (and known (or same? (not priced?))) known pricing)
+        band (or long-context
+                 (some-> (:long-context existing) (update :pricing #(merge-with max pricing %))))]
+    (cond-> (assoc entry :pricing pricing) band (assoc :long-context band))))
+
 (defn- coerce-models-dev-model
   "Translate one models.dev model entry into the dvergr registry shape."
   [provider-id mid m]
@@ -870,8 +905,8 @@
                 (conj :vision)
                 true                 (conj :system-prompt)
                 (some? (:cache_read cost)) (conj :cache-control))]
-    (cond-> {:id (name mid)
-             :name (or (:name m) (name mid))
+    (cond-> {:id (models-dev-id mid)
+             :name (or (:name m) (models-dev-id mid))
              :provider provider-id
              :api-type (case provider-id
                          :anthropic :anthropic-messages
@@ -880,10 +915,8 @@
              :capabilities caps
              :context (:context limit)
              :max-output (:output limit)
-             :pricing (cond-> {:input  (:input cost)
-                               :output (:output cost)}
-                        (:cache_read cost)  (assoc :cache-read (:cache_read cost))
-                        (:cache_write cost) (assoc :cache-write (:cache_write cost)))}
+             :pricing (models-dev-rates cost)}
+      (models-dev-band cost) (assoc :long-context (models-dev-band cost))
       (seq reasoning-efforts) (assoc :reasoning-efforts reasoning-efforts))))
 
 (def ^:private models-dev-providers
@@ -896,8 +929,9 @@
    registry. Default: :anthropic and :openai.
 
    Hardcoded `default-models` is the offline fallback. Calling this
-   updates pricing + adds any newer models that have shipped since the
-   last release.
+   updates pricing, long-context bands included, and adds any newer models
+   that have shipped since the last release. A price models.dev does not list
+   stays as it was.
 
    Returns the number of models registered (or nil on network failure)."
   ([] (refresh-from-models-dev! #{:anthropic :openai}))
@@ -920,9 +954,32 @@
                     (merge (select-keys existing
                                         [:retired :successor :quirks :reasoning-efforts
                                          :default-reasoning-effort :instruction-role])
-                           entry)))
+                           (overlay-prices existing entry))))
            (swap! n inc)))
        @n))))
+
+(defn refresh-prices-from-models-dev!
+  "Take only the prices, long-context bands included, of the models the
+   registry already holds from <https://models.dev/api.json>. Limits,
+   capabilities and the set of models stay as declared, so a host can bill
+   current list prices without offering models nobody here has tried.
+
+   Returns the ids whose price changed (or nil on network failure)."
+  ([] (refresh-prices-from-models-dev! (set (keys models-dev-providers))))
+  ([providers]
+   (when-let [data (models-dev-fetch)]
+     (let [listed (into {} (for [provider providers
+                                 [mid m] (get-in data [(models-dev-providers provider) :models])]
+                             [[provider (models-dev-id mid)] (select-keys (coerce-models-dev-model provider mid m)
+                                                                          [:pricing :long-context])]))
+           reprice (fn [{:keys [id provider] :as model}]
+                     (if-let [entry (listed [provider id])]
+                       (merge model (overlay-prices model entry))
+                       model))
+           [before after] (swap-vals! registry (fn [models]
+                                                 (into (empty models) (map (fn [[id m]] [id (reprice m)])) models)))
+           prices (juxt :pricing :long-context)]
+       (set (for [[id m] after :when (not= (prices m) (prices (get before id)))] id))))))
 
 ;; ============================================================================
 ;; Aliases (convenience names)

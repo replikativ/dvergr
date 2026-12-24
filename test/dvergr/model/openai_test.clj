@@ -4,6 +4,7 @@
             [dvergr.model.api.openai :as openai]
             [dvergr.model.chat :as model-chat]
             [dvergr.model.gateway :as gateway]
+            [dvergr.model.pricing :as pricing]
             [dvergr.model.provider :as provider]
             [dvergr.model.providers :as providers]
             [dvergr.model.registry :as registry]
@@ -175,6 +176,51 @@
       (is (= {:chat-tools-need-effort-none? true} (:quirks model)))
       (is (= "gpt-5.6-sol" (registry/resolve-alias "gpt-5.6"))
           "aliases remain valid after overlay"))))
+
+(deftest models-dev-overlay-prices-long-prompts
+  (let [refresh! (fn [provider models]
+                   (with-redefs-fn {models-dev-fetch-var (constantly {provider {:models models}})}
+                     #(registry/refresh-from-models-dev! #{provider})))
+        tier (fn [size cost] (assoc cost :tier {:type "context" :size size}))
+        band #(:long-context (registry/get-model! %))]
+    (testing "the listed band is charged for the whole of a long request"
+      (refresh! :openai {:gpt-6-sol {:limit {:context 1050000}
+                                     :cost {:input 2 :output 10 :cache_read 0.2
+                                            :tiers [(tier 272000 {:input 4 :output 15 :cache_read 0.4})]}}})
+      (is (= {:above 272000 :pricing {:input 4.0 :output 15.0 :cache-read 0.4}} (band "gpt-6-sol")))
+      (is (= 2000000 (:microdollars (pricing/priced-usage "gpt-6-sol" {:input-tokens 500000}))))
+      (is (= 400000 (:microdollars (pricing/priced-usage "gpt-6-sol" {:input-tokens 200000})))))
+    (testing "several bands: never too low"
+      (refresh! :openai {:gpt-6-sol {:cost {:input 2 :output 10
+                                            :tiers [(tier 500000 {:input 8 :output 15}) (tier 200000 {:input 4 :output 20})]}}})
+      (is (= {:above 200000 :pricing {:input 8.0 :output 20.0}} (band "gpt-6-sol"))))
+    (testing "what models.dev leaves out stays, and not below the new base rates"
+      (refresh! :anthropic {:claude-haiku-5-5 {:cost {:input 0.6 :output 2}}})
+      (is (= {:above 100000 :pricing {:input 0.6 :output 2.50 :cache-read 0.50 :cache-write 1.0 :cache-write-1h 1.0}}
+             (band "claude-haiku-5-5")))
+      (refresh! :anthropic {:claude-haiku-5-5 {:name "No cost listed"}})
+      (is (= {:input 0.6 :output 2.0} (:pricing (registry/get-model! "claude-haiku-5-5")))))))
+
+(deftest prices-alone-can-be-refreshed
+  (registry/ensure-models-loaded!)
+  (let [before @registry/registry
+        refresh! #(with-redefs-fn {models-dev-fetch-var (constantly %)} registry/refresh-prices-from-models-dev!)
+        data {:openai {:models {:gpt-6-sol {:limit {:context 9 :output 9}
+                                            :cost {:input 3 :output 12 :cache_read 0.3
+                                                   :tiers [{:input 6 :output 18 :tier {:type "context" :size 272000}}]}}
+                                :gpt-99 {:cost {:input 1 :output 1}}}}
+              :fireworks-ai {:models {(keyword "accounts/fireworks/models/glm-5p3") {:cost {:input 1.5 :output 5}}}}}]
+    (is (= #{"gpt-6-sol" "accounts/fireworks/models/glm-5p3"} (refresh! data)))
+    (is (= #{} (refresh! data)) "nothing changed since")
+    (is (= (assoc (get before "gpt-6-sol")
+                  :pricing {:input 3.0 :output 12.0 :cache-read 0.3}
+                  :long-context {:above 272000 :pricing {:input 6.0 :output 18.0}})
+           (registry/get-model "gpt-6-sol")))
+    (is (= {:input 1.5 :output 5.0} (registry/pricing-of "accounts/fireworks/models/glm-5p3")))
+    (is (= (set (keys before)) (set (keys @registry/registry))) "no model is added")
+    (is (registry/models-loaded?))
+    (is (nil? (refresh! nil)) "no answer leaves the prices alone")
+    (is (= 3.0 (:input (registry/pricing-of "gpt-6-sol"))))))
 
 (defn- sse-body [events]
   (let [wire (str (str/join "" (map #(str "data: "

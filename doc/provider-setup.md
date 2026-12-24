@@ -275,6 +275,10 @@ snapshot. Built-in OpenAI rate fields are a separately documented dated
 snapshot in `model/registry.clj`; `resources/models.edn` is a distinct curated
 registry.
 
+`(registry/refresh-prices-from-models-dev!)` takes only the prices, for models the
+registry already holds. Both refreshes take a model's higher rates for long
+prompts too, and keep a declared price that models.dev doesn't list.
+
 **Vision models** carry `:vision` in `:capabilities`. Fireworks Kimi K3 and
 GLM 5.3 Flash accept image input. `dvergr.media.vision` (image describe/extract)
 selects per-call `:model`, then `DVERGR_VISION_MODEL`, then
