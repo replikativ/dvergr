@@ -444,6 +444,16 @@
                 (is (= "draft" (eval-in world interpreter "(slurp \"a.md\")")))
                 (is (= "draft" (eval-in world interpreter "(slurp (first (babashka.fs/list-dir \".\")))")))
                 (is (= "draft" (str/trim (:stdout (shell "cat a.md")))))
+                (testing "file functions answer with an absolute path when given one, as babashka.fs does"
+                  (is (= ["/notes/a.md"] (eval-in world interpreter "(mapv str (babashka.fs/glob \"/notes\" \"a*\"))")))
+                  (is (= ["a.md"] (eval-in world interpreter "(mapv str (babashka.fs/glob \".\" \"a*\"))")))
+                  (is (some #{"/notes/a.md"} (eval-in world interpreter "(mapv str (babashka.fs/list-dir \"/notes\"))")))
+                  (is (= "/notes/a.md" (eval-in world interpreter "(str (babashka.fs/absolutize \"a.md\"))")))
+                  (is (= "a.md" (eval-in world interpreter "(str (babashka.fs/relativize \"/notes\" (first (babashka.fs/glob \"/notes\" \"a*\"))))"))))
+                (testing "a document or image is read from the same directory"
+                  (is (= "draft" (some-> (bash/read-file {:spindel-ctx world} "a.md") (String. "UTF-8"))))
+                  (is (= "draft" (some-> (bash/read-file {:spindel-ctx world} "/notes/a.md") (String. "UTF-8"))))
+                  (is (nil? (bash/read-file {:spindel-ctx world} "own.md"))))
                 (is (= "the workspace's own" (eval-in world interpreter "(slurp \"/own.md\")")))
                 (is (zero? (:exit (shell "cd /"))))
                 (is (= "/" (str/trim (:stdout (shell "pwd")))))

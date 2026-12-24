@@ -600,6 +600,9 @@
                        (= cwd path) "."
                        (str/starts-with? path prefix) (subs path (count prefix))
                        :else path)))
+        ;; As in babashka.fs, a result is absolute when the path given was.
+        like (fn [given path]
+               (if (str/starts-with? (str given) "/") path (relative path)))
         stat-map (fn [path]
                    (when-let [stat (mfs/stat filesystem path)]
                      (assoc stat :path (relative path))))
@@ -635,7 +638,7 @@
             (glob-paths [directory pattern opts]
               (let [root (str/replace (resolve! directory) #"/$" "")
                     pattern (str pattern)]
-                (mapv #(relative (str root "/" %))
+                (mapv #(like directory (str root "/" %))
                       (sandbox-fs/match-below
                        (fn [below] (map (fn [[_ dir? name]] [name dir?]) (list-paths (str root "/" below))))
                        (str "glob:" pattern) (sandbox-fs/glob-options pattern opts)))))
@@ -664,7 +667,7 @@
         (merge
          {'list-dir (fn [directory]
                       (fx effects :fs/list {:path (str directory)}
-                          #(mapv (comp relative first) (list-paths directory))))
+                          #(mapv (comp (partial like directory) first) (list-paths directory))))
           'glob (fn glob
                   ([pattern] (glob "." pattern nil))
                   ([directory pattern] (glob directory pattern nil))
@@ -685,8 +688,8 @@
                         (sandbox-fs/unavailable!
                          'last-modified-time
                          "Its files carry no modification time. See when a file last changed with (babashka.process/shell \"git log -1 -- FILE\")."))))
-          'create-dir (write-fx :fs/mkdir #(let [path (resolve! %)] (mfs/mkdir filesystem path) (relative path)))
-          'create-dirs (write-fx :fs/mkdir #(relative (virtual-mkdirs! filesystem (resolve! %))))
+          'create-dir (write-fx :fs/mkdir #(let [path (resolve! %)] (mfs/mkdir filesystem path) (like % path)))
+          'create-dirs (write-fx :fs/mkdir #(like % (virtual-mkdirs! filesystem (resolve! %))))
           'delete (write-fx :fs/delete #(let [path (resolve! %)]
                                           (existing! path %)
                                           (mfs/delete filesystem path)))
@@ -705,14 +708,14 @@
                          (when-not (= from to)
                            (when (mfs/stat filesystem to) (mfs/delete filesystem to))
                            (mfs/rename filesystem from to))
-                         (relative to))))
+                         (like target to))))
           'copy (fn [source target & [opts]]
                   (fx effects :fs/copy {:src (str source) :dst (str target)}
                       #(let [from (resolve! source)
                              _ (existing! from source)
                              to (destination from (resolve! target) target opts)]
                          (check-tree! from to)
-                         (relative (copy-tree! from to)))))
+                         (like target (copy-tree! from to)))))
           'copy-tree (fn [source target & [opts]]
                        (fx effects :fs/copy {:src (str source) :dst (str target)}
                            #(let [from (resolve! source) to (resolve! target)]
@@ -722,12 +725,12 @@
                                   (throw (ex-info (str "Not a directory: " given) {:path (str given)}))))
                               (check-tree! from to)
                               (check-overwrites! from to opts)
-                              (relative (copy-tree! from to)))))
-          'parent (fn [path] (let [path (resolve! path)]
-                               (when-not (= path "/") (relative (virtual-parent path)))))
+                              (like target (copy-tree! from to)))))
+          'parent (fn [given] (let [path (resolve! given)]
+                                (when-not (= path "/") (like given (virtual-parent path)))))
           'file-name #(last (str/split (str %) #"/"))
-          'absolutize #(relative (resolve! %))
-          'canonicalize #(relative (resolve! %))
+          'absolutize #(resolve! %)
+          'canonicalize #(resolve! %)
           'stat (stat-fx #(stat-map (resolve! %)))}
          (binary-fs-functions
           effects
@@ -741,8 +744,8 @@
                      (let [path (resolve! p)]
                        (virtual-mkdirs! filesystem (virtual-parent path))
                        (virtual-write-bytes! filesystem path data append?)
-                       (relative path)))
-           :mkdir! (fn [p] (relative (virtual-mkdirs! filesystem (resolve! p))))
+                       (like p path)))
+           :mkdir! (fn [p] (like p (virtual-mkdirs! filesystem (resolve! p))))
            :stat! (fn [p] (mfs/stat filesystem (resolve! p)))}))
         {:cwd #(mfs/cwd filesystem)}))
       (sci/add-namespace!
@@ -1295,7 +1298,8 @@
 
    Paths resolve through the chat-ctx's muschel FS — the same
    filesystem the shell sees, so worktree files AND mounted drives
-   (e.g. /drive) both work. Bytes never enter the SCI sandbox; only
+   (e.g. /drive) both work, and a relative path starts in the same
+   directory. Bytes never enter the SCI sandbox; only
    extracted text / parsed data comes back.
 
    In the Run of a SCI program that declares models (`agent-program-ceiling`
@@ -1309,11 +1313,8 @@
    budget it is refused, and stops nothing."
   [sci-ctx chat-ctx & [effects agent-program-ceiling]]
   (let [read-bytes (fn [path]
-                     (let [host ((load/resolve! 'dvergr.intake.bash/get-or-create-host!)
-                                 chat-ctx)
-                           fs (:fs host)]
-                       (or (mfs/read-bytes fs path)
-                           (throw (ex-info (str "no such file: " path) {:path path})))))
+                     (or ((load/resolve! 'dvergr.intake.bash/read-file) chat-ctx path)
+                         (throw (ex-info (str "no such file: " path) {:path path}))))
         guess-mime (fn [path]
                      (let [p (str path)]
                        (cond
