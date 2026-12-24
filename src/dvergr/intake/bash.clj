@@ -676,8 +676,10 @@
                           (some->> permit :per-call
                                    (filter #(= :deny (:decision %)))
                                    first :reason))
-          stdout (String. ^bytes (out-bytes) "UTF-8")
-          stderr (String. ^bytes (err-bytes) "UTF-8")
+          ;; Some projects ask for colors even where nobody sees them.
+          text (fn [^bytes bs] (str/replace (String. bs "UTF-8") #"\u001b\[[0-9;]*m" ""))
+          stdout (text (out-bytes))
+          stderr (text (err-bytes))
           cut? (fn [s bs total] (or (> (count s) max-out) (> total (alength ^bytes bs))))
           clip (fn [s bs total]
                  (if (cut? s bs total)

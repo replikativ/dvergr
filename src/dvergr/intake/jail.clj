@@ -369,14 +369,15 @@
 (def ^:private passed-on
   "What a program gets of the shell's own variables, besides those that an
    agent exported there."
-  #{"LANG" "LC_ALL" "TZ" "TERM"})
+  #{"LANG" "LC_ALL" "TZ"})
 
 (defn- environment
   "The variables of a program: never those of the daemon, which has keys in its."
   [given installed]
   (let [host (System/getenv)
         chosen (into {} (remove (fn [[k v]] (and (= v (get host k)) (not (passed-on k))))) given)]
-    (merge (dissoc chosen "PATH" "HOME" "PWD" "OLDPWD")
+    (merge {"TERM" "dumb" "NO_COLOR" "1"} ; an agent reads the output
+           (dissoc chosen "PATH" "HOME" "PWD" "OLDPWD")
            {"PATH" "/usr/local/bin:/usr/bin:/bin" "HOME" "/tmp"}
            (packages/environment installed (get chosen "PYTHONPATH")))))
 

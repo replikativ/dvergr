@@ -521,6 +521,7 @@
                     (is (= "b" (str/trim (:stdout (run "cat /notes/b.txt")))))
                     (is (set/subset? #{"/a.txt" "/b.txt"} (set (keys (:tree (first @ended))))))
                     (is (= (:content (get (repo/tree conn :worktree) "b.txt")) (get-in (first @ended) [:tree "/b.txt"])))
+                    (is (= "red" (str/trim (:stdout (run "python3 -c \"print('\\033[31mred\\033[0m')\"")))) "without colors")
                     (testing "a repository that can only be read keeps nothing"
                       (reset! read-only? true)
                       (let [{:keys [stderr]} (run "python3 -c \"open('c.txt','w').write('c')\"")]

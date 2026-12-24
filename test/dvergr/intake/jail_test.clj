@@ -200,7 +200,7 @@
                   there (into {} (keep #(let [[k v] (str/split % #"=" 2)] (when v [k v]))) (str/split-lines printed))]
               (is (= "yes" (get there "MINE")))
               (is (= "/tmp" (get there "HOME")))
-              (is (= #{} (set (remove #{"PATH" "HOME" "PWD" "LANG" "LC_ALL" "TZ" "TERM" "SHLVL" "_" "XDG_RUNTIME_DIR" "DBUS_SESSION_BUS_ADDRESS"}
+              (is (= #{} (set (remove #{"PATH" "HOME" "PWD" "LANG" "LC_ALL" "TZ" "TERM" "NO_COLOR" "SHLVL" "_" "XDG_RUNTIME_DIR" "DBUS_SESSION_BUS_ADDRESS"}
                                       (filter there (keys given))))))))
           (testing "without a network"
             (is (= "lo" (str/trim (second (run "ls /sys/class/net 2>/dev/null || tail -n +3 /proc/net/dev | cut -d: -f1 | tr -d ' '"))))))
