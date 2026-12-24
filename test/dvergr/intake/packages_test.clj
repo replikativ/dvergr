@@ -50,15 +50,17 @@
     (is (nil? (packages/hints context (packages/installed context) ["sh"])))))
 
 (deftest installing-is-refused
-  (let [context (project {"/package.json" "{}" "/requirements.txt" "idna"})
-        exit #(:exit (packages/handle! context (packages/program %) nil nil))]
-    (testing "for what the project does not ask for, and for what is no name of a package"
-      (doseq [argv [["pip" "install" "requests"] ["pip3" "download" "idna"] ["python" "-m" "pip" "install" "idna"]
-                    ["npm" "install" "https://example.com/x.tgz"] ["npm" "install" "../x"] ["npm" "i" "git+ssh://x"]
-                    ["npm" "install" "x" "--registry=https://example.com"] ["npm" "ci"]]]
-        (is (= 2 (exit argv)) argv)))
-    (testing "where the room does not install packages"
-      (is (= 126 (:exit (packages/handle! (update context :opts dissoc :packages) ["npm" "install"] nil nil)))))
-    (testing "and other programs are left alone"
-      (is (nil? (exit ["npm" "test"])))
-      (is (nil? (exit ["python" "a.py"]))))))
+  ;; Also on a machine without Node.
+  (with-redefs [packages/version (constantly "1")]
+    (let [context (project {"/package.json" "{}" "/requirements.txt" "idna"})
+          exit #(:exit (packages/handle! context (packages/program %) nil nil))]
+      (testing "for what the project does not ask for, and for what is no name of a package"
+        (doseq [argv [["pip" "install" "requests"] ["pip3" "download" "idna"] ["python" "-m" "pip" "install" "idna"]
+                      ["npm" "install" "https://example.com/x.tgz"] ["npm" "install" "../x"] ["npm" "i" "git+ssh://x"]
+                      ["npm" "install" "x" "--registry=https://example.com"] ["npm" "ci"]]]
+          (is (= 2 (exit argv)) argv)))
+      (testing "where the room does not install packages"
+        (is (= 126 (:exit (packages/handle! (update context :opts dissoc :packages) ["npm" "install"] nil nil)))))
+      (testing "and other programs are left alone"
+        (is (nil? (exit ["npm" "test"])))
+        (is (nil? (exit ["python" "a.py"])))))))
