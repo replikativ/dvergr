@@ -599,18 +599,46 @@
                             (mfs/list-dir filesystem path)))))]
     (walk root)))
 
-(defn- workspace-glob [{:keys [filesystem cwd]} pattern]
-  (if filesystem
-    (let [root (tool-path {:filesystem filesystem :cwd cwd} ".")
-          prefix (str (str/replace root #"/$" "") "/")
-          matcher (.getPathMatcher (java.nio.file.FileSystems/getDefault)
-                                   (str "glob:" pattern))]
-      (->> (virtual-walk filesystem root)
-           (remove #{root})
-           (map #(if (str/starts-with? % prefix) (subs % (count prefix)) %))
-           (filter #(.matches matcher (java.nio.file.Paths/get % (make-array String 0))))
-           vec))
-    (fs/glob (require-host-cwd cwd) pattern)))
+(defn- split-glob
+  "`pattern` as [directory rest]: the leading directories it names literally,
+   and the glob to match below them."
+  [pattern]
+  (let [parts (str/split pattern #"(?<=/)" -1)
+        literal (take-while #(not (re-find #"[*?\[{\\]" %)) (butlast parts))]
+    [(str/replace (str/join literal) #"^(?:\./+)+" "")
+     (str/join (drop (count literal) parts))]))
+
+(defn- any-depth
+  "`**/` also stands for no directory, as in ripgrep and bash. Java globs
+   cannot nest groups, so what follows a `{` keeps Java's meaning."
+  [pattern]
+  (let [i (or (str/index-of pattern "{") (count pattern))]
+    (str (str/replace (subs pattern 0 i) #"(?<=^|/)\*\*/" "{,**/}")
+         (subs pattern i))))
+
+(defn- workspace-glob
+  "The paths below the workspace that match `pattern`, which is relative to
+   the working directory or absolute. Virtual paths come back in the form the
+   pattern has."
+  [{:keys [filesystem cwd] :as ctx} pattern]
+  (let [[dir pattern] (split-glob (str pattern))
+        pattern (any-depth pattern)]
+    (if filesystem
+      (let [root (tool-path ctx (if (= "" dir) "." dir))
+            prefix (str (str/replace root #"/$" "") "/")
+            matcher (.getPathMatcher (java.nio.file.FileSystems/getDefault)
+                                     (str "glob:" pattern))]
+        (->> (virtual-walk filesystem root)
+             (remove #{root})
+             (map #(subs % (count prefix)))
+             (filter #(.matches matcher (java.nio.file.Paths/get % (make-array String 0))))
+             (mapv #(str dir %))))
+      (let [root (if (= "" dir) (require-host-cwd cwd) (physical-path cwd dir))]
+        (if (fs/directory? root)
+          (fs/glob root pattern (cond-> {:recursive true}
+                                  (not (str/includes? pattern "**"))
+                                  (assoc :max-depth (count (str/split pattern #"/")))))
+          [])))))
 
 (def ^:private tool-effects
   "How each registry tool passes the effect boundary (`dvergr.effects`), so a
@@ -1016,12 +1044,14 @@
   :description "Find files matching a glob pattern. Returns a list of matching file paths."
   :parameters {:type "object"
                :properties {:pattern {:type "string"
-                                      :description "Glob pattern (e.g., '**/*.clj', 'src/*.md')"}}
+                                      :description "Glob pattern, relative to the working directory or absolute (e.g., '**/*.clj', 'src/*.md'). '**/' matches any number of directories, including none."}}
                :required ["pattern"]}
   :execute (fn [{:keys [pattern]} ctx]
              (let [matches (workspace-glob ctx pattern)]
                {:type :success
-                :content (str/join "\n" (map str matches))
+                :content (if (seq matches)
+                           (str/join "\n" (map str matches))
+                           (str "No files match " pattern))
                 :metadata {:count (count matches)
                            :pattern pattern}}))})
 
@@ -1046,7 +1076,11 @@
              (if filesystem
                (let [flags (if -i java.util.regex.Pattern/CASE_INSENSITIVE 0)
                      re (java.util.regex.Pattern/compile pattern flags)
-                     paths (workspace-glob ctx (or glob "**"))
+                     ;; As for ripgrep and host grep, a filter without a
+                     ;; directory applies to file names at any depth.
+                     paths (workspace-glob ctx (cond (nil? glob) "**"
+                                                     (str/includes? glob "/") glob
+                                                     :else (str "**/" glob)))
                      sensitive? #(try (ns-io/sensitive-path-policy (str %))
                                       false
                                       (catch clojure.lang.ExceptionInfo _ true))
