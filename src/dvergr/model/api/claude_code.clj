@@ -13,6 +13,12 @@
    text: definitions in the system prompt, `<tool_use>` blocks parsed from the
    response, of which only the opening run of calls executes.
 
+   Each text call is a fresh process that gets the whole conversation, so what
+   the CLI answers from is always dvergr's own history. What an earlier call
+   sent is read from Anthropic's prompt cache, not written again, because a
+   conversation is sent as one content block per step with a cache breakpoint
+   on the last (`conversation-blocks`).
+
    Under a model scope (a dispatch-governed Run, `dvergr.resource/model-scope`)
    a call that is no agent call runs in the explicit text mode
    (`:execution-mode :text`, also when its caller did not ask for it: a
@@ -74,6 +80,10 @@
   "What the CLI merges into its API request (`CLAUDE_CODE_EXTRA_BODY`,
    `text-tool-extras`), or nil."
   nil)
+(def ^:private ^:dynamic *cache-ttl*
+  "How long the CLI asks the prompt cache to keep what this call writes
+   (`CLAUDE_CODE_PROMPT_CACHE_TTL`), or nil for the CLI's own choice."
+  nil)
 (defn- call-settings [] (or *call-settings* @settings))
 
 (defn configure!
@@ -134,9 +144,11 @@
       *max-output-tokens* (assoc "CLAUDE_CODE_MAX_OUTPUT_TOKENS" (str *max-output-tokens*)))))
 
 (defn- extras-environment
-  "`env` with what this call merges into the CLI's API request."
+  "`env` with what this call merges into the CLI's API request and how long
+   its cache writes are kept."
   [env]
   (cond-> env
+    *cache-ttl* (assoc "CLAUDE_CODE_PROMPT_CACHE_TTL" *cache-ttl*)
     *request-extras* (assoc "CLAUDE_CODE_EXTRA_BODY" (json/write-value-as-string *request-extras*))))
 
 (def ^:private cli-version*
@@ -256,27 +268,61 @@
 ;; Message Formatting
 ;; ============================================================================
 
+(defn- system-message? [message] (= "system" (name (:role message))))
+(defn- assistant-message? [message] (= "assistant" (name (:role message))))
+
+(defn- message-text
+  "One message as the text a model reads it as."
+  [{:keys [role content] :as msg}]
+  (let [result (fn [id] (str "Human: <tool_result name=\"" (or id "unknown") "\">\n" content "\n</tool_result>"))]
+    (case (name role)
+      "user" (str "Human: " content)
+      "assistant" (str "Assistant: " content)
+      ;; a system note added while the conversation ran (`format-messages`)
+      "note" (str "System: " content)
+      "tool" (result (or (:tool-use-id msg) (:tool_call_id msg)))
+      "tool-result" (result (or (:tool-use-id msg) (:message/tool-use-id msg)))
+      (str (str/capitalize (name role)) ": " content))))
+
 (defn- format-conversation
   "Format a vector of messages into a conversation string for claude -p stdin.
    System messages are extracted separately for --system-prompt.
    Tool results are wrapped in <tool_result> blocks for natural round-trip."
   [messages]
-  (let [non-system (remove #(= "system" (name (:role %))) messages)]
+  (let [non-system (remove system-message? messages)]
     (if (= 1 (count non-system))
       (:content (first non-system))
-      (->> non-system
-           (map (fn [{:keys [role content] :as msg}]
-                  (case (name role)
-                    "user" (str "Human: " content)
-                    "assistant" (str "Assistant: " content)
-                    "tool" (str "Human: <tool_result name=\""
-                                (or (:tool-use-id msg) (:tool_call_id msg) "unknown")
-                                "\">\n" content "\n</tool_result>")
-                    "tool-result" (str "Human: <tool_result name=\""
-                                       (or (:tool-use-id msg) (:message/tool-use-id msg) "unknown")
-                                       "\">\n" content "\n</tool_result>")
-                    (str (str/capitalize (name role)) ": " content))))
-           (str/join "\n\n")))))
+      (str/join "\n\n" (map message-text non-system)))))
+
+(def ^:private cache-ttl
+  "The lifetime of a conversation's cache writes: an hour, what the CLI asks
+   for on a subscription, so a tool that runs for ten minutes does not cost the
+   whole conversation again. Set for the CLI too (`*cache-ttl*`): alone it
+   would drop to five minutes on usage credits, and the API refuses a longer
+   lifetime after a shorter one."
+  "1h")
+
+(defn- mark-cached
+  "`blocks` with a cache breakpoint on the last."
+  [blocks]
+  (assoc-in blocks [(dec (count blocks)) :cache_control] {:type "ephemeral" :ttl cache-ttl}))
+
+(defn- conversation-blocks
+  "The conversation as content blocks whose texts joined are its text: one for
+   each answer of the model and one for all that stands between two answers.
+
+   The API reads a cache up to the end of a block that an earlier call marked.
+   The CLI marks only an environment note it puts after the message, which the
+   next call has elsewhere, so without a mark of our own every call writes the
+   whole conversation again. The next call finds the mark at most 20 blocks
+   back, so a step's tool results, however many, are one block."
+  [messages]
+  (->> (remove system-message? messages)
+       (partition-by assistant-message?)
+       (map #(str/join "\n\n" (map message-text %)))
+       (map-indexed (fn [i text] {:type "text" :text (str (when (pos? i) "\n\n") text)}))
+       vec
+       mark-cached))
 
 (defn- image-input?
   [messages]
@@ -303,15 +349,16 @@
                              (into [{:type "text" :text "Human:\n"}]
                                    (image-content/anthropic content)))
                          [{:type "text"
-                           :text (str "\n" (name role) " "
+                           ;; a "note" is a system note (`format-messages`)
+                           :text (str "\n" ({"note" "system"} (name role) (name role)) " "
                                       (or (:tool-use-id message) (:tool_call_id message) "")
                                       ":\n" content "\n")}])))
                    messages))}})
 
-(defn- format-image-input
-  "`image-input-message` as the CLI's stream-json input line."
-  [messages]
-  (str (json/write-value-as-string (image-input-message messages)) "\n"))
+(defn- input-line
+  "`message` as the CLI's stream-json input."
+  [message]
+  (str (json/write-value-as-string message) "\n"))
 
 (defn- extract-system-prompt
   "Extract system prompt from messages or opts."
@@ -718,7 +765,7 @@
       (not agent) (conj "--safe-mode")
       agent (into ["--allowedTools" (str/join " " (:allowed agent))])
       system (into ["--system-prompt" system])
-      (:image-input? opts) (into ["--input-format" "stream-json"])
+      (:json-input? opts) (into ["--input-format" "stream-json"])
       effort (into ["--effort" effort])
       ;; a call that reserved its Run's whole grant (the agent mode): the
       ;; reservation is the ceiling the CLI enforces on its own cost
@@ -766,8 +813,11 @@
                   (not *owned-session?*) (assoc "PATH" (or (System/getenv "PATH") "/usr/bin:/bin")))]
         (.clear (.environment pb))
         (.putAll (.environment pb) ^java.util.Map env))
-      (when-let [env (not-empty (extras-environment (:env (call-settings))))]
-        (.putAll (.environment pb) ^java.util.Map env)))
+      (do
+        ;; it would override the lifetime this call sets
+        (when *cache-ttl* (.remove (.environment pb) "FORCE_PROMPT_CACHING_5M"))
+        (when-let [env (not-empty (extras-environment (:env (call-settings))))]
+          (.putAll (.environment pb) ^java.util.Map env))))
     (p/before-dispatch!)
     (try (.start pb)
          (catch java.io.IOException e
@@ -916,15 +966,26 @@
 (defn- text-call-input
   "What one CLI call of `messages` under `opts` sends: its stdin `:prompt`,
    its `:system` prompt (the tool definitions in it as text, unless `agent`
-   calls them over MCP, and the configured note) and whether it carries
-   images (`:images?`)."
+   calls them over MCP, and the configured note), and the stream-json
+   `:message` the prompt is, when it is one: a conversation that goes on (it
+   has several messages, or tools whose results will follow) is sent in blocks
+   the next call reads from the cache (`conversation-blocks`), one with images
+   as `image-input-message`. A single question is plain text."
   [messages opts agent]
   (let [images? (image-input? messages)
+        said (count (remove system-message? messages))
+        goes-on? (and (not agent)
+                      (or (< 1 said) (and (= 1 said) (seq (:tools opts)))))
         system-prompt (extract-system-prompt messages opts)
         tools-prompt (build-tools-prompt (when-not agent (:tools opts)))
-        note (:system-note (call-settings))]
-    {:images? images?
-     :prompt (if images? (format-image-input messages) (format-conversation messages))
+        note (:system-note (call-settings))
+        message (cond
+                  images? (cond-> (image-input-message messages)
+                            goes-on? (update-in [:message :content] mark-cached))
+                  goes-on? {:type "user" :message {:role "user" :content (conversation-blocks messages)}})]
+    {:message message
+     :cached? (boolean goes-on?)
+     :prompt (if message (input-line message) (format-conversation messages))
      :system (some->> [system-prompt tools-prompt (when note (str "\n\n" note))]
                       (remove nil?) seq (apply str) not-empty)}))
 
@@ -958,15 +1019,15 @@
                    (catch Throwable _ nil)))
         ;; without an agent the tool definitions go into the system prompt
         ;; as text
-        {images? :images? prompt :prompt effective-system :system} (text-call-input messages opts agent)
+        {:keys [message prompt cached?] effective-system :system} (text-call-input messages opts agent)
         tools (when-not agent (:tools opts))
         opts-with-system (cond-> opts
-                           images? (assoc :image-input? true)
+                           message (assoc :json-input? true)
                            effective-system (assoc :system effective-system)
                            agent (assoc :agent agent))
         cmd (build-command opts-with-system)
         _ (stage! :spawn-start {})
-        process (start-process cmd)
+        process (binding [*cache-ttl* (when cached? cache-ttl)] (start-process cmd))
         _ (stage! :spawned {:pid (.pid process)})
         stdin (.getOutputStream process)
         stdout-reader (BufferedReader. (InputStreamReader. (.getInputStream process) "UTF-8"))
@@ -1177,13 +1238,13 @@
       {:whole-grant? true :opts opts}
       (binding [*call-settings* (or *call-settings* @settings)]
         (let [opts (assoc opts :execution-mode :text)
-              {:keys [images? prompt system]} (text-call-input messages opts nil)
+              {:keys [message prompt system]} (text-call-input messages opts nil)
               limit (registry/max-output (:model opts))
               requested (:max-tokens opts)
             ;; the CLI caps each request's max_tokens at
             ;; CLAUDE_CODE_MAX_OUTPUT_TOKENS, which a lower value lowers
               max-output (if (and (pos-int? requested) (pos-int? limit) (< requested limit)) requested limit)]
-          {:body (if images? (image-input-message messages) {:prompt prompt :system system})
+          {:body (or message {:prompt prompt :system system})
            :body-bytes (+ (alength (.getBytes ^String (str prompt) "UTF-8"))
                           (alength (.getBytes ^String (str system) "UTF-8")))
            :max-output max-output
@@ -1201,9 +1262,18 @@
   (format-messages [_ messages _model]
     ;; Text-based: format as Human/Assistant conversation with <tool_result> blocks
     ;; This is used when building multi-turn conversations for claude -p stdin
-    (mapv (fn [msg]
+    (mapv (fn [msg started?]
             (let [role (:message/role msg)]
               (case role
+                ;; A note added while the conversation runs (a budget alert, a
+                ;; correction) stays where it was added: in the system prompt,
+                ;; which comes first, it would change the start of every later
+                ;; call, and the whole conversation would be written to the
+                ;; cache again. A summary stands for what came before, so it
+                ;; stays in the system prompt.
+                :system
+                {:role (if (and started? (not (:message/compacted? msg))) "note" "system")
+                 :content (:message/content msg)}
                 :tool-result
                 {:role "user"
                  :content (str "<tool_result name=\""
@@ -1226,7 +1296,8 @@
                 ;; Default
                 {:role (name role)
                  :content (:message/content msg)})))
-          messages)))
+          messages
+          (reductions #(or %1 (not= :system (:message/role %2))) false messages))))
 
 ;; ============================================================================
 ;; Constructors

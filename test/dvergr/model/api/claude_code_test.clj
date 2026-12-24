@@ -534,6 +534,102 @@
          (is (= 502 (:status (ex-data e))) "as a fault: retried, the cell runs again")))))
 
 ;; ---------------------------------------------------------------------------
+;; The prompt cache: what one call sent, the next one reads
+
+(def ^:private step-messages
+  [{:role "system" :content "Be brief."} {:role "user" :content "Fix it"}
+   {:role "assistant" :content "Looking"} {:role "tool" :tool-use-id "t1" :content "one \"two\""}
+   {:role "tool" :tool-use-id "t2" :content "three"}
+   {:role "assistant" :content "Done?"} {:role "user" :content "Yes"}])
+
+(def ^:private a-tool {:name "read" :description "d" :parameters {:type "object"}})
+
+(defn- call-input [messages opts] (@#'claude-code/text-call-input messages opts nil))
+
+(defn- sent-blocks [messages opts]
+  (get-in (json/read-value (:prompt (call-input messages opts)) json/keyword-keys-object-mapper) [:message :content]))
+
+(deftest a-call-begins-with-the-blocks-of-the-one-before-it
+  (let [opts {:tools [a-tool]}
+        texts (fn [n] (mapv :text (sent-blocks (take n step-messages) opts)))]
+    (testing "whole blocks, from the first call on"
+      (is (= (texts 2) (take 1 (texts 5)) (take 1 (texts 7))))
+      (is (= (texts 5) (take 3 (texts 7)))))
+    (testing "the texts joined are the conversation"
+      (is (= (@#'claude-code/format-conversation step-messages) (str/join (texts 7)))))
+    (testing "the last block, and only it, is marked for the cache"
+      (is (= [nil nil {:type "ephemeral" :ttl "1h"}] (map :cache_control (sent-blocks (take 5 step-messages) opts)))))
+    (testing "the results of one step are one block, however many: a mark is looked for 20 blocks back"
+      (is (= 3 (count (sent-blocks (concat (take 3 step-messages)
+                                           (for [i (range 40)] {:role "tool" :tool-use-id (str i) :content "x"}))
+                                   opts)))))
+    (testing "a changed history is sent as it is now"
+      (let [edited (assoc-in (vec step-messages) [3 :content] "pruned")]
+        (is (= (str/join (map :text (sent-blocks edited opts))) (@#'claude-code/format-conversation edited)))
+        (is (= (texts 2) (take 1 (map :text (sent-blocks edited opts)))) "what is before the change is read from the cache")))))
+
+(deftest a-single-question-stays-plain-text
+  (is (= {:message nil :cached? false :prompt "Fix it"}
+         (select-keys (call-input (take 2 step-messages) {}) [:message :cached? :prompt])))
+  (testing "an answered one goes on, also without tools"
+    (is (true? (:cached? (call-input step-messages {}))))))
+
+(deftest a-conversation-with-images-is-marked-too
+  (let [image {:type "image_url" :image_url {:url "data:image/png;base64,AA=="}}
+        messages [{:role "user" :content [{:type "text" :text "what?"} image]}
+                  {:role "assistant" :content "A dot"} {:role "user" :content "Sure?"}]
+        marks #(map :cache_control (get-in (call-input % {}) [:message :message :content]))]
+    (is (some? (last (marks messages))))
+    (is (every? nil? (butlast (marks messages))))
+    (is (every? nil? (marks (take 1 messages))) "a single question about an image is not")))
+
+(deftest a-note-added-while-the-conversation-runs-does-not-change-its-start
+  ;; in the system prompt, which comes first, it would have every later call
+  ;; write the whole conversation to the cache again
+  (let [format* #(dvergr.model.provider/format-messages (claude-code/create {}) % "claude-code-sonnet")
+        start [{:message/role :system :message/content "You are an agent."}
+               {:message/role :user :message/content "Fix it"}
+               {:message/role :assistant :message/content "Looking"}
+               {:message/role :user :message/content "Go on"}]
+        note {:message/role :system :message/content "BUDGET ALERT: 50% used"}
+        opts {:tools [a-tool]}
+        before (call-input (format* start) opts)
+        after (call-input (format* (conj start note)) opts)]
+    (is (= (:system before) (:system after)))
+    (is (= "\n\nHuman: Go on\n\nSystem: BUDGET ALERT: 50% used" (:text (peek (get-in after [:message :message :content])))))
+    (testing "a summary stands for what came before, and stays in the system prompt"
+      (let [input (call-input (format* (conj start (assoc note :message/compacted? true :message/content "Summary"))) opts)]
+        (is (str/starts-with? (:system input) "You are an agent.\nSummary"))
+        (is (= (:message before) (:message input)))))))
+
+(deftest the-cli-is-told-how-long-the-cache-is-kept
+  ;; its own breakpoints must not have a shorter lifetime than ours: the API
+  ;; refuses a longer one after a shorter one
+  (let [dir (doto (.getAbsoluteFile (java.io.File/createTempFile "cli-env" "")) (.delete) (.mkdirs))
+        script (doto (io/file dir "claude") (.createNewFile) (.setExecutable true))
+        before (claude-code/settings-snapshot)
+        call! (fn [messages opts]
+                (@#'claude-code/run-claude-streaming messages (merge {:model "claude-code-haiku"} opts))
+                [(str/trim (slurp (io/file dir "ttl"))) (slurp (io/file dir "args"))
+                 (slurp (io/file dir "stdin"))])]
+    (try
+      (spit script (str "#!/bin/sh\ncat > '" dir "/stdin'\necho \"$CLAUDE_CODE_PROMPT_CACHE_TTL\" > '" dir "/ttl'\n"
+                        "printf '%s\\n' \"$@\" > '" dir "/args'\nprintf '%s\\n' '" result-json "'\n"))
+      (claude-code/configure! {:cli (.getAbsolutePath script)})
+      (doseq [opts [{} {:execution-mode :text}]]
+        (let [[ttl args stdin] (call! step-messages opts)]
+          (is (= "1h" ttl))
+          (is (re-find #"--input-format\nstream-json" args))
+          (is (str/ends-with? stdin "\n"))
+          (is (= "user" (:type (json/read-value stdin json/keyword-keys-object-mapper)))))
+        (let [[ttl args stdin] (call! (take 2 step-messages) opts)]
+          (is (= ["" "Fix it"] [ttl stdin]) "a single question keeps the CLI's own choice")
+          (is (not (str/includes? args "--input-format")))))
+      (finally
+        (claude-code/restore-settings! before)
+        (run! #(.delete ^java.io.File %) (reverse (file-seq dir)))))))
+
+;; ---------------------------------------------------------------------------
 ;; What a call used: results as Claude Code 2.1.353 reports them
 
 (defn- model-usage [in read write-5m write-1h out usd]

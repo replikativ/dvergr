@@ -158,7 +158,10 @@ export FIREWORKS_BASE_URL=https://api.fireworks.ai/inference/v1 # optional
   `claude-code-sonnet-5-6` and `claude-code-opus-5-6` the 5.6 ones. Where
   tools are text, a stop sequence ends a response that goes on to invent a
   tool's result, and the model's summary of its thinking is kept as the
-  message's reasoning.
+  message's reasoning. Text calls keep what they write to the prompt cache for an
+  hour (dvergr sets `CLAUDE_CODE_PROMPT_CACHE_TTL` for the CLI process, which
+  needs Claude Code 2.1.242 or later): see
+  [Explicit Claude text execution](runs.md#explicit-claude-text-execution).
 - **Codex subscription** has **no API key**. Run `codex login` and choose
   **Sign in with ChatGPT**. For the default file-backed login, dvergr refreshes
   OAuth credentials inside its trusted host boundary and sends dvergr-owned
