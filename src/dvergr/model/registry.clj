@@ -364,6 +364,35 @@
     :pricing {:input 10.0 :output 50.0 :cache-read 1.0 :cache-write 12.50}
     :quirks {}}
 
+   ;; GPT-6.2, from the same page on 2026-12-24.
+   "gpt-6.2-sol"
+   {:id "gpt-6.2-sol"
+    :name "GPT-6.2 Sol"
+    :provider :openai
+    :api-type :openai-chat
+    :capabilities #{:tools :vision :thinking :streaming :system-prompt :cache-control}
+    :context 272000
+    :max-output 128000
+    :reasoning-efforts ["low" "medium" "high" "xhigh" "max"]
+    :default-reasoning-effort "low"
+    :instruction-role :developer
+    :pricing {:input 2.0 :output 10.0 :cache-read 0.10 :cache-write 2.50}
+    :quirks {}}
+
+   "gpt-6.2-astra"
+   {:id "gpt-6.2-astra"
+    :name "GPT-6.2 Astra"
+    :provider :openai
+    :api-type :openai-chat
+    :capabilities #{:tools :vision :thinking :streaming :system-prompt :cache-control}
+    :context 272000
+    :max-output 128000
+    :reasoning-efforts ["low" "medium" "high" "xhigh" "max"]
+    :default-reasoning-effort "medium"
+    :instruction-role :developer
+    :pricing {:input 8.0 :output 40.0 :cache-read 0.40 :cache-write 10.0}
+    :quirks {}}
+
    ;; ── OpenAI GPT-5.5 / 5.4 ─────────────────────────────────────────
    ;; GPT-5.5 has its own documented reasoning contract: medium is the default
    ;; and max is not supported. It does not inherit the GPT-5.6 Chat tool quirk.
@@ -488,7 +517,7 @@
     :context 272000
     :max-output 128000
     :pricing {:input 0 :output 0}
-    :list-price-of "gpt-6.1-sol"  ;; no API price for 6.2 yet; notional cost of the 6.1 model
+    :list-price-of "gpt-6.2-sol"  ;; the API model its tokens are worth (notional cost)
     :quirks {}}
 
    "codex-subscription-astra-6.2"
@@ -501,7 +530,7 @@
     :context 272000
     :max-output 128000
     :pricing {:input 0 :output 0}
-    :list-price-of "gpt-6-astra"  ;; no API price for 6.2 yet; notional cost of the 6 model
+    :list-price-of "gpt-6.2-astra"  ;; the API model its tokens are worth (notional cost)
     :quirks {}}
 
    "codex-subscription-luna-6"
