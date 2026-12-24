@@ -364,7 +364,9 @@
     :pricing {:input 10.0 :output 50.0 :cache-read 1.0 :cache-write 12.50}
     :quirks {}}
 
-   ;; GPT-6.2, from the same page on 2026-12-24.
+   ;; GPT-6.2 on 2026-12-24: Sol from the same page, Astra from models.dev. The
+   ;; page's standard table has moved on to Astra 6.3; its priority price for 6.2
+   ;; is three times this one, as for Sol.
    "gpt-6.2-sol"
    {:id "gpt-6.2-sol"
     :name "GPT-6.2 Sol"
