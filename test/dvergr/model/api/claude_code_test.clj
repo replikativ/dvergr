@@ -1,7 +1,7 @@
 (ns dvergr.model.api.claude-code-test
   (:require [clojure.java.io :as io]
             [clojure.string :as str]
-            [jsonista.core]
+            [jsonista.core :as json]
             [dvergr.mcp.server]
             [clojure.test :refer [deftest is testing use-fixtures]]
             [dvergr.model.api.claude-code :as claude-code]
@@ -426,6 +426,47 @@
                                          "<tool_use>\n{\"name\": \"submit\", \"input\": {\"sql\": \"SELECT 1\"}}\n</tool_use>"))]
     (is (= ["query"] (mapv :name tool-calls)))))
 
+(deftest a-text-tool-call-stops-before-inventing-its-result
+  ;; Sonnet went on for 32,000 tokens after its first call, writing results
+  ;; and further calls
+  (let [dir (doto (.getAbsoluteFile (java.io.File/createTempFile "extras" "")) (.delete) (.mkdirs))
+        script (doto (java.io.File. dir "claude") (.createNewFile) (.setExecutable true))
+        event #(json/write-value-as-string {:type "stream_event" :event %})
+        lines [(event {:type "content_block_start" :content_block {:type "thinking" :thinking ""}})
+               (event {:type "content_block_delta" :delta {:type "thinking_delta" :thinking "Look "}})
+               (event {:type "content_block_delta" :delta {:type "thinking_delta" :thinking "first."}})
+               (event {:type "content_block_delta" :delta {:type "text_delta" :text "ok"}})
+               (json/write-value-as-string {:type "result" :subtype "success" :result "ok"
+                                            :usage {:input_tokens 1 :output_tokens 1}
+                                            :modelUsage {"claude-haiku-5-5" {}}})]
+        before (claude-code/settings-snapshot)
+        call (fn [opts]
+               (let [r (deref (in-call-task #(@#'claude-code/run-claude-streaming [{:role :user :content "hi"}] opts))
+                              20000 ::timeout)
+                     body (slurp (java.io.File. dir "body"))]
+                 [r (when (seq body) (json/read-value body json/keyword-keys-object-mapper))]))
+        tools [{:name "look" :parameters {:type "object"}}]]
+    (try
+      (spit (java.io.File. dir "lines") (str (str/join "\n" lines) "\n"))
+      (spit script (str "#!/bin/sh\ncat >/dev/null\nprintf '%s' \"$CLAUDE_CODE_EXTRA_BODY\" > '" dir "/body'\ncat '" dir "/lines'\n"))
+      (claude-code/configure! {:cli (.getAbsolutePath script) :env nil})
+      (doseq [mode [nil :text]]
+        (testing (str "mode " mode)
+          (let [[response body] (call (cond-> {:model "claude-code-haiku" :tools tools} mode (assoc :execution-mode mode)))]
+            (is (some #{"<tool_result"} (:stop_sequences body)))
+            (is (= "summarized" (get-in body [:thinking :display])))
+            (is (= ["ok" "Look first."] ((juxt :content :reasoning) response)))
+            (is (= 1 (get-in response [:usage :output-tokens])) "its usage is still the reported one"))
+          (is (nil? (second (call (cond-> {:model "claude-code-haiku"} mode (assoc :execution-mode mode)))))
+              "a call without tools is sent as it is")))
+      (let [parsed (@#'claude-code/parse-tool-calls
+                    "<function_calls>\n<invoke name=\"look\"><parameter name=\"n\">1</parameter></invoke>\n" #{"look"})]
+        (is (= ["look"] (mapv :name (:tool-calls parsed))) "a native block cut at its closing tag still parses")
+        (is (= "" (:text parsed))))
+      (finally
+        (claude-code/restore-settings! before)
+        (run! #(.delete ^java.io.File %) (reverse (file-seq dir)))))))
+
 (deftest native-invoke-arguments-are-typed-by-the-tool-schema
   ;; BFCL: `<parameter name="n">5</parameter>` arrived as "5" and failed the
   ;; call's type check
@@ -463,7 +504,9 @@
   ;; a family alias moves to the CLI's latest model and mixes versions
   (doseq [[candidate exact] {"claude-code-haiku" "claude-haiku-5-5"
                              "claude-code-sonnet" "claude-sonnet-5-5"
-                             "claude-code-opus" "claude-opus-5-5"}]
+                             "claude-code-opus" "claude-opus-5-5"
+                             "claude-code-sonnet-5-6" "claude-sonnet-5-6"
+                             "claude-code-opus-5-6" "claude-opus-5-6"}]
     (let [command (#'claude-code/build-command {:model candidate})]
       (is (= exact (second (drop-while #(not= "--model" %) command))) candidate))))
 

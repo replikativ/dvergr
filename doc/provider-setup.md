@@ -153,7 +153,12 @@ export FIREWORKS_BASE_URL=https://api.fireworks.ai/inference/v1 # optional
   subscription (model pricing is `0`). Reports still price subscription models
   at list price: each one's registry entry names the API model its tokens are
   worth (`:list-price-of`, e.g. `claude-code-sonnet` → `claude-sonnet-5-5`), so a
-  subscription run compares with a paid one.
+  subscription run compares with a paid one. Ids name exact models:
+  `claude-code-haiku`, `-sonnet` and `-opus` are the 5.5 models,
+  `claude-code-sonnet-5-6` and `claude-code-opus-5-6` the 5.6 ones. Where
+  tools are text, a stop sequence ends a response that goes on to invent a
+  tool's result, and the model's summary of its thinking is kept as the
+  message's reasoning.
 - **Codex subscription** has **no API key**. Run `codex login` and choose
   **Sign in with ChatGPT**. For the default file-backed login, dvergr refreshes
   OAuth credentials inside its trusted host boundary and sends dvergr-owned
