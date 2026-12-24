@@ -452,6 +452,11 @@ refused (`::workspace/busy`); concurrency comes from holding more workspaces.
 `resume!` with `:workspace` continues a stopped Run there, with the session the
 workspace holds: the stopped Run's own session was discarded with its world.
 
+A session is copied from Run to Run. Values that are only memory, like a date, a
+seeded `Random` or a `StringWriter`, are copied with it. What cannot be copied, such
+as an open reader, ends with the Run that made it: the next Run finds a note in its
+place. It never fails the Run (`dvergr.sci.fork`).
+
 **Fast-forward.** One active Run per workspace means nothing else moves the
 workspace while its Run runs, so the merge has the workspace's head as its base.
 It is also checked. At the reservation the workspace's stores are branched and
