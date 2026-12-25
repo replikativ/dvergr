@@ -235,6 +235,7 @@
    [:settlement {:optional true} [:enum :automatic :review :discard]]
    [:role {:optional true} :keyword]
    [:workspace {:optional true} [:or :uuid [:= :default]]]
+   [:continue {:optional true} RunHandle]
    [:resources {:optional true}
     [:map-of {:min 1} [:or :string :keyword] [:and 'number? 'pos?]]]
    [:limits {:optional true}
@@ -607,7 +608,12 @@
                                                  (:resources opts)
                                                  (:money-governed? agent-program-ceiling)))))
                              (throw (ex-info
-                                     "Child program exceeds this sandbox's delegation ceiling"
+                                     (if (contains? (:funded-program-kinds agent-program-ceiling) kind)
+                                       (str "A model agent is hired with a grant from this Run's money (see dvergr.agent/balance): "
+                                            (if (:money-governed? agent-program-ceiling)
+                                              ":resources {\"microUSD\" 1000000M}, for a dollar"
+                                              ":resources {\"microUSD\" 1000000M \"model-dispatch\" 40M}, for a dollar and 40 calls"))
+                                       "Child program exceeds this sandbox's delegation ceiling")
                                      {:type ::program-ceiling-exceeded
                                       :agent-ref agent-ref
                                       :program-kind kind
@@ -642,9 +648,21 @@
                                                 (assoc opts :parent-run ambient-parent)
                                                 opts)
                                               (select-keys agent-program-ceiling [:experiment-capabilities :delegation-policy]))]
-                               (if-let [own-child! (:own-child! agent-program-ceiling)]
-                                 (own-child! admit-child!)
-                                 (admit-child!))))))
+                               (let [handle (if-let [own-child! (:own-child! agent-program-ceiling)]
+                                              (own-child! admit-child!)
+                                              (admit-child!))]
+                                 (when-let [hired! (:hired! agent-program-ceiling)] (hired! handle))
+                                 handle)))))
+        ;; An agent without tools can only talk: hired for work, it answers
+        ;; at once and its Run completes, which looks like success.
+        sandbox-make-agent
+        (fn [roster spec]
+          (when (and (= :llm (get-in spec [:program :kind] (get-in spec [:agent/program :kind])))
+                     (not-any? #(or (contains? spec %) (contains? (:roster/defaults roster) %)) [:tools :agent/tools]))
+            (throw (ex-info (str "A model agent names its :tools: :dev-toolbelt (files, shell and REPL), :readonly (without the file tools that write), "
+                                 "a set such as #{:shell :read-file}, or #{} for one that only answers")
+                            {:type ::tools-not-named :agent (or (:id spec) (:agent/id spec))})))
+          (make-agent* roster spec))
         run-experiment-fn
         (fn run-experiment-fn
           ([roster experiment] (run-experiment-fn roster experiment {}))
@@ -804,7 +822,7 @@
      sci-ctx 'dvergr.agent
      (doc/with-docs
        {'roster       (via-var make-roster*)
-        'make-agent   (via-var make-agent*)
+        'make-agent   sandbox-make-agent
         'revise-agent (via-var revise-agent*)
         'lookup       (via-var lookup-agent*)
         'ref          (via-var agent-ref*)
@@ -871,7 +889,7 @@
            experiment   [([spec]) "Create a portable full-factorial ExperimentDef. Requires a DatasetDef and a non-empty vector of AgentDefs; repetitions default to one. Candidates bind exact AgentDef content. Concurrency and admission ceilings remain host policy."]
            experiment-ref [([experiment]) "Return the stable logical/version/content reference for one exact ExperimentDef. Running and trusted scoring remain host-owned capabilities."]
            room-id      [([]) "Return the live identity of the current Room/world. In an isolated fork this is the child Room, not its parent."]
-           hire!        [([roster agent-ref opts]) "Durably start one owned AgentDef in the current Room: (dvergr.agent/hire! team :a {:task value :resources {\"microUSD\" 1000}}). Returns a RunHandle. The current Run remains responsible for the child even if the handle is ignored. opts: :task (required); :from (a keyword sender); :settlement (:automatic, :review or :discard); :resources, a MAP of resource coordinate → positive amount (e.g. {\"microUSD\" 1000}) split from the current Run/Room's conserved balance; :limits {:max-model-steps n :budget-dollars x}, which can only TIGHTEN the agent's own limits for this Run; :parent-run, the parent Run's uuid (defaults to the current Run and, when one is ambient, must equal it); :role, a keyword naming the part the child plays (:candidate, :judge, ...), which its spend is summed under (see `split`); :workspace, a workspace id or :default (the hired agent's default workspace in this Room, opened when it has none): the Run continues the agent's session and stores held there, and a completed Run moves the workspace forward (one Run at a time per workspace; settlement :automatic or :discard). Unknown keys are rejected."]
+           hire!        [([roster agent-ref opts]) "Durably start one owned AgentDef in the current Room: (dvergr.agent/hire! team :a {:task value :resources {\"microUSD\" 1000}}). Returns a RunHandle. The current Run remains responsible for the child even if the handle is ignored. opts: :task (required); :from (a keyword sender); :settlement (:automatic, :review or :discard); :resources, a MAP of resource coordinate → positive amount (e.g. {\"microUSD\" 1000}) split from the current Run/Room's conserved balance; :limits {:max-model-steps n :budget-dollars x}, which can only TIGHTEN the agent's own limits for this Run; :parent-run, the parent Run's uuid (defaults to the current Run and, when one is ambient, must equal it); :role, a keyword naming the part the child plays (:candidate, :judge, ...), which its spend is summed under (see `split`); :workspace, a workspace id or :default (the hired agent's default workspace in this Room, opened when it has none): the Run continues the agent's session and stores held there, and a completed Run moves the workspace forward (one Run at a time per workspace; settlement :automatic or :discard); :continue, the RunHandle of an ended Run of the same model agent: a follow-up. The agent keeps that conversation, :task is your next message, and it starts from your current files, as any hire without :workspace does. When a hired Run ends, you are told between your steps, with its answer; if you have nothing else to do, just reply, and you are asked again once it ended. Unknown keys are rejected."]
            evaluate     [([roster agent-def environment]) "One certified evaluation of `agent-def` (an AgentDef of `roster`, as `lookup` returns it) on `environment`, in a fork of the current world that is discarded afterwards, verified by an offered verifier. Returns a task of {:reward n :passed? bool :checks map :attempt uuid :value v}; usable inside task/spin bodies (await-all over several runs them in parallel). Unfunded candidates only (scripted, sci, echo); run paid ones with run-experiment!. A room runs at most 16 evaluations at once; the rest wait."]
            run-experiment! [([roster experiment] [roster experiment opts]) "Run a child experiment in forks of the current world, using only offered verifiers/setups. Returns a task of {:job uuid :status keyword :scorecard ScorecardDef (when completed) :error string}. A hired parent owns it even when ignored; cancellation joins cleanup before returning resources. opts: :parallelism (default 1), :resources (explicit aggregate grant covering every candidate/case/repetition). Paid cells require funded per-cell native-provider grants; CLI/relay execution is not admitted. Verifier scope follows recursive hires; an empty scope offers nothing."]
            invoke-experiment! [([ref roster opts]) "Invoke one exact host-offered experiment with bounded candidate revisions. The host fixes dataset, evaluator, setup and clean origin; opts cannot confer authority. The offered handler determines the result. No global fallback; an ambient Run and exact offered invocation ref are required."]

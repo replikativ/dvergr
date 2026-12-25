@@ -255,6 +255,80 @@
           (is (= 2 (session-value (ws/interpreter w) 'user/y)))))
       (finally (d/close-room! r)))))
 
+(defn- model-team []
+  (roster/make-agent
+   (roster/make-roster)
+   {:id :worker :tools #{} :model-policy {:provider :test :model "stub"}
+    :program {:kind :llm :max-model-steps 4 :auto-compact? false}}))
+
+(defn- said [ctx]
+  (into [] (comp (remove #(= :system (:message/role %))) (map (juxt :message/role :message/content))) (chat-context/get-messages ctx)))
+
+(deftest a-follow-up-continues-the-conversation-from-the-current-files
+  (let [r (room) seen (atom []) current (atom [])
+        ask! (fn [opts]
+               (let [h (spindel/with-world (:ctx r) (program/hire! r (model-team) :worker opts))]
+                 (is (= :completed (:run/status (spindel/with-world (:ctx r) @h))))
+                 h))]
+    (try
+      (with-redefs [providers/ensure-initialized! (constantly nil)
+                    chat-agent/run-agent-turn!
+                    (fn [ctx _]
+                      (swap! seen conj (said ctx))
+                      (swap! current conj (:value (sandbox/eval-code (chat-context/sci-context-in ctx (:spindel-ctx ctx)) "(slurp \"/out/value.edn\")")))
+                      (chat-context/add-message! ctx {:role :assistant :content "found one"})
+                      :complete)]
+        (let [first-run (ask! {:task "review" :settlement :discard})]
+          (files/seed! r {"/out/value.edn" "changed since"})
+          (ask! {:task "why?" :continue first-run})
+          (is (= [[:user "review"]] (first @seen)))
+          (is (= [[:user "review"] [:assistant "found one"]] (pop (second @seen))))
+          (is (re-find #"^why\\?" (second (peek (second @seen)))))
+          (is (= ["trunk" "changed since"] @current))
+          (testing "only its own agent, and only a Run"
+            (doseq [bad [(random-uuid) nil]]
+              (is (= ::program/invalid-continue
+                     (try (ask! {:task "x" :continue bad}) nil
+                          (catch clojure.lang.ExceptionInfo e (:type (ex-data e)))))))))) 
+      (finally (d/close-room! r)))))
+
+(deftest a-model-run-is-told-when-what-it-hired-ends
+  (doseq [read? [false true]]
+    (let [r (room) seen (atom [])
+          code (str "(require '[dvergr.agent :as agent])
+                     (def h (agent/hire! (agent/make-agent (agent/roster) {:id :helper :program {:kind :scripted :delay-ms 400 :reply :pong}}) :helper {:task :ping}))"
+                    (when read? "(deref (agent/result h) 20000 :late)"))]
+      (try
+        (with-redefs [providers/ensure-initialized! (constantly nil)
+                      chat-agent/run-agent-turn!
+                      (fn [ctx {:keys [turn-number]}]
+                        (when (zero? turn-number)
+                          (let [{:keys [error] :as v} (sandbox/eval-code (chat-context/sci-context-in ctx (:spindel-ctx ctx)) code)]
+                            (is (nil? error) (pr-str v))))
+                        (swap! seen conj (said ctx))
+                        (chat-context/add-message! ctx {:role :assistant :content (str "answer " turn-number)})
+                        :complete)]
+          (let [result (spindel/with-world (:ctx r) @(program/hire! r (model-team) :worker {:task "lead"}))]
+            (if read?
+              (is (= ["answer 0" 1] [(:run/value result) (count @seen)]) "a result it read is not told again")
+              (do (is (= ["answer 1" 2] [(:run/value result) (count @seen)]))
+                  (is (re-find #"(?s):?helper, Run .*completed.*pong" (second (peek (second @seen)))))))))
+        (finally (d/close-room! r))))))
+
+(deftest a-model-agent-names-its-tools
+  (let [r (room) error (atom nil)]
+    (try
+      (with-redefs [providers/ensure-initialized! (constantly nil)
+                    chat-agent/run-agent-turn!
+                    (fn [ctx _]
+                      (reset! error (sandbox/eval-code (chat-context/sci-context-in ctx (:spindel-ctx ctx))
+                                                       "(dvergr.agent/make-agent (dvergr.agent/roster) {:id :a :program {:kind :llm}})"))
+                      (chat-context/add-message! ctx {:role :assistant :content "done"})
+                      :complete)]
+        (spindel/with-world (:ctx r) @(program/hire! r (model-team) :worker {:task "hire"}))
+        (is (re-find #"names its :tools" (pr-str @error))))
+      (finally (d/close-room! r)))))
+
 (deftest sandbox-code-hires-into-a-workspace
   (let [r (room)
         child-def {:id :child :tools #{} :sandbox #{}

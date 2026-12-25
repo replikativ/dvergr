@@ -95,6 +95,11 @@
   (cond-> {:run-id run-id
            :control-room control-room
            :dispatch-owner (dispatch/make-dispatch-owner)
+           ;; the Runs its REPL hired that it has not read (`hired-note!`)
+           :hired (atom [])
+           ;; a model Run's messages after its last whole step, which its
+           ;; handle keeps for a follow-up (`hire!` `:continue`)
+           :conversation (atom nil)
            :metrics (atom nil)
            ;; LIFO; closed once the host finish runs them
            :cleanups (atom {:open? true :stack []})}
@@ -184,6 +189,8 @@
            ;; and a workspace's session outlives the Run.
            :own-child! (let [family (select-keys rc [:control-room :run-id])]
                          #(own-child! family %))}
+    ;; as above: the list, not the Run's context
+    (:hired rc) (assoc :hired! (let [hired (:hired rc)] #(swap! hired conj %)))
     (::model-grant rc) (assoc :model-grant (::model-grant rc))
     (contains? rc :experiment-capabilities)
     (assoc :experiment-capabilities (:experiment-capabilities rc))
@@ -393,7 +400,7 @@
 
 (declare ensure-owner-world!)
 
-(deftype RunHandle [id room-id ^java.lang.ref.WeakReference owner completion task ended execution]
+(deftype RunHandle [id room-id ^java.lang.ref.WeakReference owner completion task ended execution actor conversation]
   clojure.lang.ILookup
   (valAt [_ k]
     (case k
@@ -603,6 +610,12 @@
 (defn- initial-messages [instructions task]
   [{:role :system :content instructions}
    {:role :user :content (result-content task)}])
+
+(defn- follow-up
+  "`task` as the next message of a conversation whose Run has ended."
+  [task]
+  (str task "\n\n<note>Your REPL session is new. The files are your hirer's current ones: "
+       "what you wrote before is there only if it was merged.</note>"))
 
 (defn- output-options [agent]
   (when-let [limit (get-in agent [:agent/program :max-output-tokens])]
@@ -1093,8 +1106,13 @@
                                      :budget-dollars budget-dollars}))))
     (if resumed
       (chat-context/replace-messages! chat-ctx resumed)
-      (doseq [message (initial-messages instructions task)]
-        (chat-context/add-message! chat-ctx message)))
+      (let [[system user] (initial-messages instructions task)
+            before (remove #(= :system (:message/role %)) (::before rc))]
+        (chat-context/add-message! chat-ctx system)
+        ;; a follow-up: what was said before, under this Run's instructions
+        (when (seq before)
+          (chat-context/replace-messages! chat-ctx (into (vec (chat-context/get-messages chat-ctx)) before)))
+        (chat-context/add-message! chat-ctx (cond-> user (seq before) (update :content follow-up)))))
     ;; Pin the exchange inputs once. The dispatch and cancellation checks
     ;; themselves run on every entry, even when the Run resumes.
     (let [mode (get-in agent [:agent/program :execution-mode])
@@ -1144,6 +1162,62 @@
        "Repeat what your last reply answered, and leave out only what I changed or withdrew. "
        "Do not mention this note.</note>"))
 
+(def ^:private max-hired-answer
+  "Characters of a hired Run's answer in a note; its whole result stays
+   readable through its handle."
+  8000)
+
+(defn- hired-line
+  "What the hirer needs to know about a hired Run that ended with `result`."
+  [actor {:run/keys [id status settlement-status settlement-error value error reason world]}]
+  (let [answer (some-> (or value error reason) result-content)]
+    (str "## " (name actor) ", Run " id ": " (name status) "\n"
+         (cond
+           (= :merged settlement-status) "Its changes are merged into the world that hired it.\n"
+           (= :review settlement-status)
+           (str "Its changes are not merged" (when settlement-error (str " (" settlement-error ")")) ". They wait in its fork " world
+                ": look with (dvergr.room/review " world "), then (dvergr.room/merge! (dvergr.agent/room-id) " world ") or (dvergr.room/discard! " world ").\n")
+           settlement-status (str "Its changes are " (name settlement-status) ".\n"))
+         (when answer
+           (str "\n" (subs answer 0 (min max-hired-answer (count answer)))
+                (when (< max-hired-answer (count answer)) "\n[cut: read the whole with (dvergr.agent/result handle)]"))))))
+
+(defn- unread-hires!
+  "The handles of the Runs this Run hired and whose result it has not read."
+  [{:keys [hired control-room run-id]}]
+  (when (seq @hired)
+    (let [read (set (:run/caused-by (run/run control-room run-id)))]
+      (seq (swap! hired (fn [handles] (into [] (remove #(read (:run/id %))) handles)))))))
+
+(defn- hired-note!
+  "A note about the hired Runs that ended and whose result this Run has not
+   read, which then counts as read; nil when there are none. A cancelled Run
+   is left out: whoever cancelled it knows."
+  [{:keys [hired control-room run-id] :as rc}]
+  (when-let [ended (seq (filter #(realized? (.-ended ^RunHandle %)) (unread-hires! rc)))]
+    (let [ids (into #{} (map :run/id) ended)
+          told (remove #(= :cancelled (:run/status @(.-ended ^RunHandle %))) ended)]
+      (swap! hired (fn [handles] (into [] (remove (comp ids :run/id)) handles)))
+      (doseq [handle told] (run/record-cause! run-id (:run/id handle)))
+      (when (seq told)
+        (str "<note>Runs that you hired have ended.\n\n"
+             (str/join "\n\n" (map #(hired-line (.-actor ^RunHandle %) @(.-ended ^RunHandle %)) told))
+             "</note>")))))
+
+(defn- await-hired-note!
+  "Wait until a hired Run whose result is unread ends, and tell of it
+   (`hired-note!`); nil when none is left. Interrupted by a cancel."
+  [rc]
+  (loop []
+    (or (hired-note! rc)
+        (when (seq (unread-hires! rc))
+          (Thread/sleep 100)
+          (recur)))))
+
+(def ^:private held-back
+  (str "\n\n<note>Your last reply was held back, because Runs that you hired had not reported. Only your next reply is given, "
+       "so it must stand alone. If other hired Runs still work, just reply: you are told when they end.</note>"))
+
 (defn- bounded-exchange!
   "Host side of one step. Each charge uses the Run and absolute step,
    including after resume. A correction still needs a new admission."
@@ -1164,6 +1238,8 @@
                       ;; its input as a user message under normal admission.
                       (when-let [text (when (pos? model-step) (take-guidance! rc model-step))]
                         (chat-context/add-message! chat-ctx {:role :user :content text}))
+                      (when-let [note (hired-note! rc)]
+                        (chat-context/add-message! chat-ctx {:role :user :content note}))
                       (chat-agent/run-agent-turn!
                        chat-ctx (cond-> (assoc opts :turn-number model-step)
                                   (:on-text rc)
@@ -1237,7 +1313,15 @@
                   (rethrow-cancelled e)
                   {::step-error e}))
               disposition (turn-outcome/disposition outcome)
-              budget (host/blocking (chat-context/get-budget chat-ctx))]
+              budget (host/blocking (chat-context/get-budget chat-ctx))
+              _ (when-not (or (#{:cancelled :error} disposition) (::step-error (when (map? outcome) outcome)))
+                  (host/blocking (reset! (:conversation rc) (chat-context/get-messages chat-ctx))))
+              ;; An answer while hired Runs are unread is early: the Run
+              ;; sleeps, at no cost, until one ends, and then answers again.
+              hired-note (when (and (= :complete disposition)
+                                    (< (inc model-step) max-model-steps)
+                                    (not (host/blocking (chat-context/budget-exceeded? chat-ctx))))
+                           (host/cancellable (await-hired-note! rc)))]
           (update-llm-metrics!
            rc merge {:model-steps (inc model-step)
                      :usage (completed-model-step-usage budget disposition (cancel-requested? rc) @failure)})
@@ -1283,6 +1367,11 @@
                                    {:kind :model :cause diagnostic
                                     :reason reason :model-step model-step})
               (speaker/finish (program-result :failed nil reason diagnostic)))
+
+            hired-note
+            (do (vswap! activity dissoc :silent?)
+                (host/blocking (chat-context/add-message! chat-ctx {:role :user :content (str hired-note held-back)}))
+                (speaker/again text-cache))
 
             (= :complete disposition)
             (if-let [value (if (:silent? @activity) "" (host/blocking (last-assistant-content chat-ctx)))]
@@ -1740,7 +1829,7 @@
     (execute-agent-program control-room work-room run-id chat-id agent task trigger rc)))
 
 (def ^:private hire-option-keys
-  #{:task :from :parent-run :settlement :resources :limits :role :workspace})
+  #{:task :from :parent-run :settlement :resources :limits :role :workspace :continue})
 
 (defn- validate-program!
   [{:keys [kind delay-ms max-model-steps budget-dollars auto-compact? compact-tool-steps? compaction-model execution-mode single-use? provider-policy]
@@ -1846,6 +1935,16 @@
     (when-not (#{:automatic :discard} (:settlement opts :automatic))
       (throw (ex-info "A Run in a workspace settles :automatic (fast-forward) or :discard"
                       {:type ::invalid-workspace-settlement :settlement (:settlement opts)}))))
+  (when (contains? opts :continue)
+    (let [handle (:continue opts)
+          agent (roster/agent roster agent-ref)
+          refuse! #(throw (ex-info (str "hire! :continue " %) {:type ::invalid-continue :agent/id (:agent/id agent)}))]
+      (cond
+        (not (instance? RunHandle handle)) (refuse! "takes the RunHandle of the Run whose conversation goes on")
+        (not= :llm (get-in agent [:agent/program :kind])) (refuse! "needs a model agent: others have no conversation")
+        (not= (:agent/id agent) (.-actor ^RunHandle handle)) (refuse! (str "names a Run of " (.-actor ^RunHandle handle) ", not of this agent"))
+        (not (realized? (.-ended ^RunHandle handle))) (refuse! "names a Run that is still working: read its result first")
+        (empty? @(.-conversation ^RunHandle handle)) (refuse! "names a Run that ended before its model answered once"))))
   (when (and (some? resources)
              (not (and (map? resources)
                        (seq resources)
@@ -2324,7 +2423,7 @@
    checkpoint and its LLM loop continues from it. This entry point is
    deliberately absent from the SCI surface."
   [control-room world-parent roster agent-ref
-   {:keys [task from parent-run settlement resources limits role]
+   {:keys [task from parent-run settlement resources limits role continue]
     :or {from :repl settlement :automatic}
     :as raw-opts}
    prepare-world! & [protocol {preset-id :id deadline-nanos :deadline-nanos resume :resume
@@ -2493,6 +2592,7 @@
                :task task :trigger trigger :id id :chat-id chat-id
                :parent-run parent-run :resources resources
                :rc (cond-> (assoc rc :phase phase :deadline-at deadline-at)
+                     continue (assoc ::before @(.-conversation ^RunHandle continue))
                      (and (nil? protocol) (= :llm (get-in agent [:agent/program :kind])))
                      (assoc :provider-entered? (atom false)))
                :allocation-state allocation-state :limits limits
@@ -2515,7 +2615,7 @@
         ;; applied at once); its end is written once it joined (R9).
         (run/own! id started {:on-joined #(finish-run! ctx)})
         (host-scope/settle! #(finish-run! ctx)))
-      (RunHandle. id (:id admission-room) (some-> owner-world java.lang.ref.WeakReference.) completion started ended execution))))
+      (RunHandle. id (:id admission-room) (some-> owner-world java.lang.ref.WeakReference.) completion started ended execution actor (:conversation rc)))))
 
 (defn- reserve-workspace!
   "Reserve the workspace a hire names (`:workspace`, an id or `:default`)
