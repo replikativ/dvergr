@@ -78,7 +78,8 @@
 ;; An account is a room's. `slots` are the owner numbers charged to it: one for each
 ;; interpreter that is in use or whose values are. `limit` nil is the default. `settled` is
 ;; what was held after the last collection, garbage in it included unless it was a full one.
-;; `next-forced` is when a full one may be forced for it again, `full` whether the last left too much.
+;; `next-forced` is when a full one may be forced for it again. `full` is whether the last left too
+;; much; it stays until the next, or until the room holds clearly less than its limit.
 (defrecord ^:private Account [key slots limit settled next-forced full level running])
 
 (defn- account [key] (->Account key (atom #{}) (atom nil) (atom 0) (atom 0) (atom false) (atom :ok) (atom 0)))
@@ -192,7 +193,9 @@
           :let [held (held-by account) limit (limit-of account)
                 [was now] (swap-vals! (:level account) level held limit)]]
     (reset! settled held)
-    (when (<= held limit) (reset! full false))
+    ;; Stopped code leaves garbage, so a full room is just below its limit a moment later. Were it
+    ;; not full then, code could take more until the JVM collects.
+    (when (< held (* 0.7 limit)) (reset! full false))
     (when-not (= was now)
       (doseq [[id f] @listeners]
         (try (f {:world-token key :held held :limit limit :level now :was was})
@@ -287,6 +290,14 @@
       (reset! (:full account) (and (zero? (count-of :samples probe))
                                    (< (limit-of account) (held-by account)))))))
 
+(defn- due? [account] (pos? (- (System/nanoTime) (long @(:next-forced account)))))
+
+(defn- wait-until-due!
+  "Hold the evaluation until a collection may be forced for `account`, or its room holds less than its limit."
+  [account]
+  (while (and (not (due? account)) (< (limit-of account) (held-by account)))
+    (Thread/sleep 10)))
+
 (defn- recheck!
   "Stop the evaluation of `scope` when its room is confirmed to hold more than it may and the
    evaluation itself adds to that. So code can always run to free memory."
@@ -295,18 +306,21 @@
         limit (limit-of account)
         room-to-act (max megabyte (quot limit 64))
         adds? #(< (+ (long (aget scope 3)) room-to-act) (count-of :live slot))
-        held (held-by account)
-        due? (pos? (- (System/nanoTime) (long @(:next-forced account))))]
+        held (held-by account)]
     ;; What is held may be garbage. The JVM collects by itself before half of the heap is new,
     ;; so a collection is forced only to confirm what the last one left, or when there was none.
-    ;; Until the next one is due, code in a room that was found full adds nothing.
+    ;; Until the next one is due, code in a room that was found full and still is adds nothing,
+    ;; and code in a room that may be full waits.
     (when (and (< limit held) (adds?))
-      (when (or (and due? (< limit (long @(:settled account))))
-                (< (+ limit (quot (max-heap) 2)) held))
-        (collect! account slot limit))
+      (let [over? (< limit (long @(:settled account))) full? @(:full account)]
+        (cond
+          (< (+ limit (quot (max-heap) 2)) held) (collect! account slot limit)
+          (and over? full? (not (due? account))) nil
+          (or over? full?) (do (wait-until-due! account)
+                               (collect! account slot limit))))
       (when (and @(:full account) (adds?))
         (stop! ::limit "Memory limit reached." account)))
-    (when (and @short-of-heap due? (< (* 0.05 (max-heap)) held) (adds?)
+    (when (and @short-of-heap (due? account) (< (* 0.05 (max-heap)) held) (adds?)
                (= held (long (reduce max 0 (map held-by (filter #(pos? (long @(:running %))) (vals @accounts)))))))
       (collect! account slot 0)
       (when (and (heap-short?) (adds?))

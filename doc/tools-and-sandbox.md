@@ -221,7 +221,8 @@ forks and the Runs hired in it share one account.
   `(dvergr.room.capacity/on-level! key f)` tells the host, which can tell people.
   `(dvergr.room.capacity/status room)` and the `budget` tool answer at any time.
 - In a full room, code that takes more is stopped with an error that says so. Code that frees memory,
-  such as `(def big nil)`, still runs.
+  such as `(def big nil)`, still runs. Only a collection can confirm that a room is full, and
+  collections are rationed, so code that seems to go over the limit may wait some seconds for one.
 - When the whole heap is still 75 % full after a collection, the running room that holds most is
   stopped if it takes more. The last quarter is for what no room's account shows.
 

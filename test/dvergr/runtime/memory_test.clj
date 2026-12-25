@@ -78,15 +78,18 @@
           (let [results (doall (for [i (range 12)] (do (held room) (ev ctx (str "(def big" i " (vec (range 500000)))")))))]
             (is (every? :success (take 4 results)))
             (is (= [false ::memory/limit] ((juxt :success (comp :type :data :error)) (last results)))))
-          (is (< (* 64 mb) (held room) (* 90 mb))))
+          (is (< (* 40 mb) (held room) (* 80 mb))))
+        (testing "also when it goes on at once"
+          (dotimes [i 8] (ev ctx (str "(def more" i " (vec (range 500000)))")))
+          (is (< (* 40 mb) (held room) (* 80 mb))))
         (testing "the agent and the host are told"
-          (is (= :full (get-in (capacity/status room) [:heap :level])))
-          (is (= [:full :heap] ((juxt :level :capacity) (last @changes))))
+          (is (contains? #{:low :full} (get-in (capacity/status room) [:heap :level])))
+          (is (some #(= [:full :heap] ((juxt :level :capacity) %)) @changes))
           (let [answer (on-virtual #(tools/execute "clojure_eval" {:code "(+ 1 2)"} {:sci-ctx ctx :execution-ctx (:ctx room) :principal principal/local-principal}))]
             (is (str/starts-with? (:content answer) "=> 3") "small steps still work")
             (is (str/includes? (:content answer) "Memory: this room holds"))))
         (testing "freeing it is possible, and enough"
-          (is (:success (ev ctx "(do (def big0 nil) (def big1 nil) (def big2 nil) (def big3 nil) (def big4 nil) (def big5 nil))")))
+          (is (:success (ev ctx (str "(do" (apply str (for [[n k] {"big" 12 "more" 8} i (range k)] (str " (def " n i " nil)"))) ")"))))
           (is (< (held room) (* 20 mb)))
           (is (= :ok (get-in (capacity/status room) [:heap :level])))
           (is (= :ok (:level (last @changes))))
