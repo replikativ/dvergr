@@ -109,7 +109,7 @@
                       [:run/id :run/kind :run/room :run/actor :run/trigger
                        :run/parent :run/status :run/started-at
                        :run/ended-at :run/world :run/settlement-status
-                       :run/settlement-reason])
+                       :run/settlement-reason :run/settlement-error])
          (update :run/started-at portable-time)
          (update :run/ended-at portable-time))
       (seq causes)
@@ -320,7 +320,8 @@
                          (mapv #(select-keys % [:run/id :run/actor :run/status
                                                 :run/reason :run/error
                                                 :run/settlement-status
-                                                :run/settlement-reason])))
+                                                :run/settlement-reason
+                                                :run/settlement-error])))
            resources (resource-view room scope-run-id frontier-runs)
            preview-size (reduce + 0
                                 (map #(count (or (:message/content-preview %) ""))

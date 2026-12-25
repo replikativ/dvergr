@@ -126,3 +126,53 @@
       (is (nil? (d/close-room! parent)))
       (is (d/room-closed? (:work w)))
       (finally (d/close-room! parent)))))
+
+(defn- write! [room path text]
+  (spindel/with-world (:ctx room)
+    (fs/write-string! (workspace/filesystem (workspace/current-workspace (:ctx room))) path text false)))
+
+(defn- text [room path]
+  (spindel/with-world (:ctx room)
+    (slurp (fs/-open-source (workspace/filesystem (workspace/current-workspace (:ctx room))) path))))
+
+(deftest hired-work-lands-beside-what-its-hirer-is-writing
+  (with-parent
+    (fn [parent]
+      (let [lead (world/open! parent (random-uuid) :automatic)]
+        (try
+          (write! (:work lead) "/lead.txt" "one\n")
+          (let [helper (world/open! (:work lead) (random-uuid) :automatic)]
+            ;; both go on, the hirer in a file it had not committed
+            (write! (:work lead) "/lead.txt" "one\ntwo\n")
+            (write! (:work helper) "/helper.txt" "done")
+            (is (= {:status :merged} (world/settle! helper :completed))))
+          (is (= "one\ntwo\n" (text (:work lead) "/lead.txt")))
+          (is (= "done" (text (:work lead) "/helper.txt")))
+          (is (= {:status :merged} (world/settle! lead :completed)))
+          (is (= #{"old.txt" "keep.txt" "lead.txt" "helper.txt"} (set (keys (tree parent)))))
+          (finally (when-not (d/settlement (:work lead)) (d/discard (:work lead)))))))))
+
+(deftest a-run-that-leaves-a-fork-open-says-which
+  (with-parent
+    (fn [parent]
+      (let [lead (world/open! parent (random-uuid) :automatic)
+            helper (world/open! (:work lead) (random-uuid) :review)]
+        (try
+          (write! (:work helper) "/helper.txt" "done")
+          (is (= :review (:status (world/settle! helper :completed))))
+          (let [{:keys [status reason error]} (world/settle! lead :completed)]
+            (is (= [:review ::world/unsettled-forks] [status reason]))
+            (is (re-find (re-pattern (name (:id helper))) (ex-message error))))
+          ;; ending the lead's runtime discards what it left open
+          (finally
+            (loop [n 100]
+              (when (and (pos? n) (seq (d/unsettled-forks (:work lead)))) (Thread/sleep 50) (recur (dec n))))
+            (d/discard (:work lead))))))))
+
+(deftest an-explicit-merge-takes-uncommitted-files-along
+  (with-parent
+    (fn [parent]
+      (let [fork (d/fork-room parent {:isolation :ctx})]
+        (write! fork "/draft.txt" "draft")
+        (is (= parent (forks/merge-into! parent fork)))
+        (is (= "draft" (text parent "/draft.txt")))))))

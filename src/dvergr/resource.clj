@@ -86,7 +86,7 @@
   [room spec]
   (store/-install-resource-unit! (resource-store! room) spec))
 
-(declare funding-wallet)
+(declare funding-wallet top-up! wallet-funding-chain)
 
 (defn root-wallet
   "The root wallet of `room`'s control room (`dvergr.room.evidence`): mints,
@@ -105,6 +105,15 @@
 
 (defn run-balance [room run-id]
   (balance room (kontor/account-ref (run-wallet-id run-id))))
+
+(defn run-funds
+  "What Run `run-id` can spend or grant: its wallet's balance, and what the first
+   wallet that it draws from on demand holds (`allocate-run!` `:draw-from`), which
+   other Runs may draw from too."
+  [room run-id]
+  (let [source (first (wallet-funding-chain room (run-wallet-id run-id)))]
+    (cond-> (run-balance room run-id)
+      source (update microdollars (fnil + 0M) (get (balance room (kontor/account-ref source)) microdollars 0M)))))
 
 (defn run-wallet-balance
   "The balance of Run `run-id`'s wallet, or nil when the Run has none: its
@@ -480,6 +489,14 @@
                       {:type ::invalid-source :source source :room-id (:id room)})))
     wallet))
 
+(defn- cover-grant!
+  "A parent Run that draws its money on demand holds little of it. Draw what its
+   grant to a child lacks from its chain first, under the grant's id. Where no
+   wallet of the chain has it, the grant itself is refused."
+  [room parent-wallet resources grant-id]
+  (when-let [chain (when (pos? (get resources microdollars 0)) (wallet-funding-chain room parent-wallet))]
+    (top-up! room parent-wallet (get resources microdollars) chain [:dvergr/child-grant grant-id])))
+
 (defn allocate-run!
   "Atomically create `run-id`'s wallet and split `resources` from its immediate
    parent Run wallet, or for a top-level Run from the wallet its Room funds
@@ -599,7 +616,8 @@
                                      {:type ::run-terminal :run/id run-id :run/status (:run/status run)}))
 
                      :else
-                     (let [{:keys [funding]} (lifecycle/open-wallet! room (run-wallet-id run-id) parent-wallet)]
+                     (let [_ (when parent-run (cover-grant! room parent-wallet resources (:id transfer)))
+                           {:keys [funding]} (lifecycle/open-wallet! room (run-wallet-id run-id) parent-wallet)]
                        (lifecycle/fund! funding allocate!))))}))))
 
 (defn consume!
@@ -915,10 +933,22 @@
   "Does a child's grant `resources` fund provider calls: money to pay them
    and admissions to make them (doc/design/runs-as-worlds.md, Budgets as a
    tree)? A child so funded reserves each dispatch's cost from its own wallet
-   (`reserve-dispatch!`), so its parent's grant bounds what it can spend."
-  [resources]
-  (boolean (and (pos? (get resources microdollars 0))
-                (pos? (get resources model-dispatches 0)))))
+   (`reserve-dispatch!`), so its parent's grant bounds what it can spend.
+
+   Money alone does in a tree of `money-governed?` Runs: the child inherits
+   that policy (`allocate-run!`), so no call leaves without its cost reserved,
+   and an admission would bound nothing more."
+  ([resources] (funded-grant? resources false))
+  ([resources money-governed?]
+   (boolean (and (pos? (get resources microdollars 0))
+                 (or money-governed? (pos? (get resources model-dispatches 0)))))))
+
+(defn money-governed-run?
+  "Did Run `run-id` of control Room `room` opt into governance by money
+   (`run-dispatch-policy`)?"
+  [room run-id]
+  (boolean (and room run-id (satisfies? store/PResourceStore (evidence/store-of room))
+                (:money-governed? (run-dispatch-policy room run-id)))))
 
 (defn debit-capped!
   "Consume `cost` microdollars from `payer`'s wallet under debit `id`, or

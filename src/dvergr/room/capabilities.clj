@@ -42,7 +42,7 @@
     (authority/check-agent! definition options)
     (agent/check-speaker! (:agent/program definition) nil speaker-source)
     (when (and (= :llm (get-in definition [:agent/program :kind]))
-               (not (resource/funded-grant? resources)))
+               (not (resource/funded-grant? resources (resource/money-governed-run? control run))))
       (refuse! "A model worker needs dispatch admissions and microdollars"))
     {:agent (:agent/id definition)
      :revision (hasch/uuid [definition request policy])
@@ -54,7 +54,8 @@
                        result (await-child! control handle)]
                    (sci/portable-value!
                     (select-keys result [:run/id :run/status :run/reason :run/value
-                                         :run/world :run/settlement-status :run/settlement-reason])))))}))
+                                         :run/world :run/settlement-status :run/settlement-reason
+                                         :run/settlement-error])))))}))
 
 (defn- read-tool [control work run actor policy {:keys [tool session-id] :as spec}]
   (when-not (and (every? #{:tool :session-id} (keys spec)) (keyword? tool)

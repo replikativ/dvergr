@@ -108,7 +108,7 @@
   #{:run/roster :run/agent-version :run/program-kind
     :run/interpreter-version :run/agent-def-hash :run/chat-id
     :run/world :run/isolation :run/settlement-policy
-    :run/settlement-status :run/settlement-reason :run/role
+    :run/settlement-status :run/settlement-reason :run/settlement-error :run/role
     :run/job-offer :run/job-experiment})
 
 (defn- public-entry [entry]
@@ -682,7 +682,7 @@
   "End the live execution and persist its final/waiting projection. Idempotent
    after the live entry has gone. `:waiting` has no ended-at; terminal states do."
   ([run-id status] (finish! run-id status {}))
-  ([run-id status {:keys [reason error now settlement-status settlement-reason]}]
+  ([run-id status {:keys [reason error now settlement-status settlement-reason settlement-error]}]
    (when-not (contains? finish-statuses status)
      (throw (ex-info "Invalid run finish status"
                      {:type ::invalid-finish-status :status status :run-id run-id})))
@@ -702,6 +702,7 @@
                    reason (assoc :run/reason reason)
                    settlement-status (assoc :run/settlement-status settlement-status)
                    settlement-reason (assoc :run/settlement-reason settlement-reason)
+                   settlement-error (assoc :run/settlement-error settlement-error)
                    error (assoc :run/error (or (ex-message error) (str error))))]
          (when-let [room-store (:store entry)]
            (when-not (store/-store-run! room-store (:store-room-id entry) run)
@@ -774,7 +775,7 @@
    This two-phase boundary prevents Room teardown from closing the execution
    context between durable terminal persistence and Deferred publication."
   ([run-id status] (retain-finished! run-id status {}))
-  ([run-id status {:keys [reason error now settlement-status settlement-reason job-result]}]
+  ([run-id status {:keys [reason error now settlement-status settlement-reason settlement-error job-result]}]
    (when (and job-result (not (and (map? job-result)
                                    (every? #{:run/job-scorecard :run/job-result-state} (keys job-result)))))
      (throw (ex-info "Invalid native Job result fields" {:type ::invalid-job-result})))
@@ -803,6 +804,7 @@
                      reason (assoc :run/reason reason)
                      settlement-status (assoc :run/settlement-status settlement-status)
                      settlement-reason (assoc :run/settlement-reason settlement-reason)
+                     settlement-error (assoc :run/settlement-error settlement-error)
                      error (assoc :run/error (or (ex-message error) (str error)))
                      job-result (merge job-result))]
            (when-let [room-store (:store entry)]
@@ -872,7 +874,7 @@
                            :run/room (:id room)})))
         (if (and update? (not (update? existing)))
           existing
-          (let [updated (cond-> (assoc existing
+          (let [updated (cond-> (assoc (dissoc existing :run/settlement-error)
                                        :run/settlement-status status
                                        :run/updated-at (java.util.Date.))
                           reason (assoc :run/settlement-reason reason))]

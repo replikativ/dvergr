@@ -201,7 +201,7 @@
         leave-disc*     @(load/resolve! 'dvergr.discourse/leave)
         messages*       @(load/resolve! 'dvergr.discourse/messages)
         fork-room*      @(load/resolve! 'dvergr.discourse/fork-room)
-        merge-room*     @(load/resolve! 'dvergr.discourse/merge-room)
+        merge-fork*     @(load/resolve! 'dvergr.rooms.forks/merge-into!)
         discard-outcome* @(load/resolve! 'dvergr.discourse/discard-outcome)
         create-room!*   @(load/resolve! 'dvergr.rooms/create-room!)
         join-agent!*    @(load/resolve! 'dvergr.rooms/join-agent!)
@@ -349,7 +349,7 @@
                           (nil? parent) {:error (str "Room not found: " parent-ref)}
                           (nil? fork)   {:error (str "Room not found: " fork-ref)}
                           :else (let [result (try (spindel/with-world (:ctx fork)
-                                                    (merge-room* parent fork))
+                                                    (merge-fork* parent fork))
                                                   (catch clojure.lang.ExceptionInfo e
                                                     ;; a discard holds or settled the fork
                                                     (if (= :dvergr.discourse/already-settled (:type (ex-data e)))

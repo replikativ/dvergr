@@ -2278,7 +2278,7 @@ Note: changes take effect on the next agent restart or reload."
    (`:funded-program-kinds`, `resource/funded-grant?`)."
   [ceiling program-kind resources]
   (let [funded? (and (contains? (:funded-program-kinds ceiling) program-kind)
-                     (resource/funded-grant? resources))]
+                     (resource/funded-grant? resources (:money-governed? ceiling)))]
     (when-let [allowed (:program-kinds ceiling)]
       (when-not (or (contains? allowed program-kind) funded?)
         (throw (ex-info "Child program exceeds this execution's delegation authority"
@@ -2316,10 +2316,11 @@ Note: changes take effect on the next agent restart or reload."
         ;; inside a paid Run the child is funded from its wallet: its budget
         ;; and admissions for its model steps (`child-program-authority`)
         resources    (when (:funded-program-kinds agent-program-ceiling)
-                       {resource/microdollars
-                        (bigdec (Math/round (* 1e6 (double (or budget 0.50)))))
-                        resource/model-dispatches
-                        (bigdec (* delegate-dispatches-per-step default-delegate-model-steps))})]
+                       (cond-> {resource/microdollars
+                                (bigdec (Math/round (* 1e6 (double (or budget 0.50)))))}
+                         (not (:money-governed? agent-program-ceiling))
+                         (assoc resource/model-dispatches
+                                (bigdec (* delegate-dispatches-per-step default-delegate-model-steps)))))]
     (when-not (and room control-room)
       (throw (ex-info "Agent delegation requires a current discourse Room"
                       {:type ::no-delegation-room})))
@@ -2366,7 +2367,10 @@ Note: changes take effect on the next agent restart or reload."
           {:type :success
            :content (if (= :completed (:run/status result))
                       (str "Sub-agent (" profile-name ") result:\n\n"
-                           (:run/value result))
+                           (:run/value result)
+                           (when-let [error (:run/settlement-error result)]
+                             (str "\n\nIts changes did not reach your workspace: " error
+                                  " They are kept in its fork " (:run/world result) ".")))
                       (str "Sub-agent (" profile-name ") ended with status "
                            (name (:run/status result))))
            :metadata {:profile profile-name

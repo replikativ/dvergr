@@ -171,6 +171,8 @@
    ;; a SCI program declares (`:model-grant`).
            :funded-program-kinds #{:llm}
            :provider-effects? false
+           ;; then money alone funds a child (`resource/funded-grant?`)
+           :money-governed? (resource/money-governed-run? (:control-room rc) run-id)
            :parent-run run-id
            ;; Native, non-forking control owner of this Run. World ancestry
            ;; may lead to a clean fixture rather than this Room. This is
@@ -1950,7 +1952,7 @@
   result)
 
 (defn- settlement-result [run-world result]
-  (let [{:keys [status reason report]}
+  (let [{:keys [status reason report error]}
         (try
           (world/settle! run-world (:run/status result))
           (catch Throwable t
@@ -1964,9 +1966,12 @@
                             :run/settlement-reason reason)
                ;; what the settlement left outstanding (its runtime's close,
                ;; its stores' cleanup, its hook), when anything
-               report (assoc :run/settlement-report report))
+               report (assoc :run/settlement-report report)
+               ;; why the work did not land, for whoever hired the Run
+               error (assoc :run/settlement-error (ex-message error)))
      :finish-opts (cond-> {:settlement-status status}
-                    reason (assoc :settlement-reason reason))}))
+                    reason (assoc :settlement-reason reason)
+                    error (assoc :settlement-error (ex-message error)))}))
 
 (defn- allocate-wallet!
   "Both admission paths own a requested wallet until physical settlement,

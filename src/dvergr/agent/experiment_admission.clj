@@ -28,7 +28,7 @@
    A paid candidate (`roster/paid?`: an LLM program, or a SCI program that
    declares models) needs a funded per-cell grant and accounted providers."
   [team definition {:keys [parallelism resources] :or {parallelism 1 resources {}} :as opts}
-   {:keys [program-kinds funded-program-kinds funded-providers max-attempts max-parallelism]
+   {:keys [program-kinds funded-program-kinds funded-providers max-attempts max-parallelism money-governed?]
     :or {max-attempts 256 max-parallelism 16
          funded-providers #{:openai :anthropic :fireworks :codex-subscription}} :as authority}]
   (when (contains? authority :delegation-policy)
@@ -62,7 +62,7 @@
                     ;; a candidate that calls providers on its own account:
                     ;; an LLM program, or a SCI program granted models
                     paid? (roster/paid? agent)]]
-        (when (and paid? (not (resource/funded-grant? grant)))
+        (when (and paid? (not (resource/funded-grant? grant money-governed?)))
           (invalid! (if (= :llm kind)
                       "LLM candidate exceeds the delegation ceiling without funded per-cell resources"
                       "A program candidate that calls models exceeds the delegation ceiling without funded per-cell resources")
@@ -74,7 +74,7 @@
                         {:provider (first (remove #(contains? funded-providers %) providers))}))))
         (when (and program-kinds (not (contains? program-kinds kind))
                    (not (and (contains? funded-program-kinds kind)
-                             (resource/funded-grant? grant))))
+                             (resource/funded-grant? grant money-governed?))))
           (invalid! "A candidate exceeds this sandbox's delegation ceiling"
                     {:program-kind kind}))))
     (let [required (reduce (fn [total env]
