@@ -37,7 +37,9 @@
         ;; 0.15.60-replikativ.4 forks without redoing work per descriptor.
         ;; 0.15.60-replikativ.5 frees the values of dropped atoms without a fork and
         ;; returns results to the host without copying them.
-        org.replikativ/sci         {:mvn/version "0.15.60-replikativ.5"}
+        ;; 0.15.60-replikativ.6: `sci/release-dropped!` works right after a collection,
+        ;; which dvergr.runtime.memory needs.
+        org.replikativ/sci         {:mvn/version "0.15.60-replikativ.6"}
 
         ;; Dvergr uses the async sequence/CPS namespaces directly; keep this a
         ;; direct dependency instead of relying on Spindel's implementation deps.

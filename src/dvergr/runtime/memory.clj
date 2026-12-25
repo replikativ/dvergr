@@ -17,7 +17,8 @@
    writer, a task's own slices), and memory outside the heap."
   (:require [clojure.java.io :as io]
             [dvergr.runtime.ctx :as ctx]
-            [replikativ.logging :as log])
+            [replikativ.logging :as log]
+            [sci.core :as sci])
   (:import [java.lang.foreign Arena FunctionDescriptor Linker Linker$Option MemoryLayout MemorySegment SymbolLookup ValueLayout]
            [java.lang.invoke MethodHandle]
            [java.lang.management ManagementFactory MemoryType]
@@ -25,7 +26,8 @@
            [java.nio ByteOrder LongBuffer]
            [java.util WeakHashMap]
            [java.util.concurrent CompletableFuture Executor TimeUnit]
-           [javax.management NotificationEmitter NotificationListener]))
+           [javax.management NotificationEmitter NotificationListener]
+           [sci.impl.world DenseWorld]))
 
 (def ^:private owners 65536)
 (def ^:private probe "The owner of what `collect!` drops to see the collector report it." (dec owners))
@@ -247,21 +249,38 @@
   (charge! probe)
   (try (alength (byte-array (* 4 megabyte))) (finally (charge! slot))))
 
+(defn- collect-now!
+  "Force a collection from an evaluation charged to `slot` and wait, at most three seconds, until it is counted."
+  [slot]
+  (drop-probe! slot)
+  (System/gc)
+  (loop [n 0]
+    (when (and (< n 300) (pos? (count-of :samples probe)))
+      (Thread/sleep 10)
+      (recur (inc n))))
+  (settle!))
+
+(defn- release-dropped!
+  "The value of an atom lives in its interpreter, which lets go of it only after a collection found the
+   atom unreachable. Do that for the interpreters of `account`: the next collection frees the values."
+  [account]
+  (doseq [heap (locking slots
+                 (into [] (keep (fn [[heap [owner]]] (when (and (identical? owner account) (instance? DenseWorld heap)) heap)))
+                       slots))]
+    (sci/release-dropped! {:sci.impl/world heap})))
+
 (defn- collect!
-  "Force a collection from an evaluation charged to `slot` and wait, at most three seconds, until
-   it is counted. Only a counted one can find the room full. Nothing is forced while another
-   evaluation's collection has already brought it down to `enough`."
+  "Force a collection from an evaluation charged to `slot`, and a second one when the first leaves
+   more than `enough`, for the values of dropped atoms. Only a counted one can find the room full.
+   Nothing is forced while another evaluation's collection has already brought it down to `enough`."
   [account slot enough]
   (locking collecting
     (let [start (System/nanoTime)]
       (when (< (long enough) (held-by account))
-        (drop-probe! slot)
-        (System/gc)
-        (loop [n 0]
-          (when (and (< n 300) (pos? (count-of :samples probe)))
-            (Thread/sleep 10)
-            (recur (inc n))))
-        (settle!))
+        (collect-now! slot)
+        (when (< (long enough) (held-by account))
+          (release-dropped! account)
+          (collect-now! slot)))
       (let [now (System/nanoTime)]
         ;; at most a fifth of the time goes into forced collections, also on a large heap
         (reset! (:next-forced account) (+ now (max 1000000000 (* 4 (- now start))))))
