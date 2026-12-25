@@ -285,6 +285,12 @@ setting is ignored and the commands stay unavailable. The program runs inside th
 `:process/run` effect, and with no network cannot reach past the sandbox's HTTP boundary.
 Bubblewrap shares the kernel with the host. It is for rooms whose members you trust.
 
+A host that has something stronger, such as a virtual machine per room, names it with `:run`
+in what it registers. That function gets the arguments of `dvergr.intake.jail/run!`, the
+project's directory among them, and returns the exit code. Everything around it stays: which
+commands there are, the files that go in and come back, `:timeout-ms` and `:on-exit`. It
+works without bubblewrap, and keeping the program from the host is then its own job.
+
 A program sees one project: the mounted repository that it is started in, at the path it has
 in the shell, or else the room's worktree, at `/home/agent`. The project stays virtual
 (Geschichte, forked with the room). Each spawn first writes the files that changed into a

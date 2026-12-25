@@ -603,7 +603,7 @@
                     "         '[org.replikativ.spindel.core :refer [task await]]) "
                     "(def team (-> (agent/roster) "
                     "              (agent/make-agent {:id :pure :program {:kind :echo}}) "
-                    "              (agent/make-agent {:id :paid :program {:kind :llm} "
+                    "              (agent/make-agent {:id :paid :tools #{} :program {:kind :llm} "
                     "                                 :model-policy {:provider :test :model \"stub\"}}))) ")
             pure (spindel/with-world (:ctx room)
                    (sandbox/eval-code
@@ -816,7 +816,7 @@
    "(require '[dvergr.agent :as agent] "
    "         '[org.replikativ.spindel.core :refer [task await]]) "
    "(defn nested-experiment [kind verifier] "
-   "  (let [team (agent/make-agent (agent/roster) {:id :cell :program {:kind kind}}) "
+   "  (let [team (agent/make-agent (agent/roster) {:id :cell :tools #{} :program {:kind kind}}) "
    "        env (agent/environment {:id :nested/echo :task :work "
    "                                :verifier verifier "
    "                                :world {:isolation :ctx :settlement :discard}}) "

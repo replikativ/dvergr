@@ -328,6 +328,21 @@
 ;; Attenuation and recursive top-up
 ;; ---------------------------------------------------------------------------
 
+(deftest a-parent-that-draws-on-demand-grants-from-its-chain
+  (with-room
+    (fn [room _ runs]
+      (let [pool (pool! room runs 3000M)
+            parent (allocated-run! room runs {} (assoc governed :draw-from [pool]))
+            child (allocated-run! room runs parent {resource/microdollars 2000M} {})]
+        (is (= [2000M 0M 1000M] [(md room (resource/run-wallet-id child)) (md room (resource/run-wallet-id parent)) (md room pool)]))
+        (is (= 1000M (get (resource/run-funds room parent) resource/microdollars)) "what it can still grant")
+        (is (resource/money-governed-run? room child))
+        (is (resource/funded-grant? {resource/microdollars 1M} (resource/money-governed-run? room parent)))
+        (is (not (resource/funded-grant? {resource/microdollars 1M})) "without that policy a call needs an admission")
+        (is (refusal #(resource/allocate-run! room (start-run! room runs) parent {resource/microdollars 2000M} {}))
+            "more than its chain holds")
+        (is (= 1000M (+ (md room pool) (md room (resource/run-wallet-id parent)))) "a refused grant costs nothing")))))
+
 (deftest a-childs-chain-only-narrows-its-parents
   (with-room
     (fn [room _ runs]
