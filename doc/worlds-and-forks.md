@@ -360,7 +360,9 @@ never touches a store leaves no branch to settle or clean up:
   partially edited state, give each evaluation's world setup the same explicit
   Geschichte checkpoint origin. A resumed Run uses its captured store bases.
   See [Run checkpoints](runs.md). Workspace settlement requires a clean
-  parent. To publish a path inherited with uncommitted edits, commit the
+  parent. A Run's own world is made clean: what the Run has written so far is
+  committed ("Work so far") when it hires another Run and when hired work
+  merges, so a hirer can keep writing meanwhile. To publish a path inherited with uncommitted edits, commit the
   inherited work in the parent and use workspace settlement, which holds
   the parent workspace lock. A merge without that lock can publish disjoint
   changes. Settlement refuses paths whose inherited edits the parent discarded
@@ -550,13 +552,16 @@ child context, and live settlement capability come from the canonical handle
 once: failure or cancellation discards; `:deferred` holds the world until the
 host releases it; `:waiting` and `:review` retain it; `:discard` drops it;
 otherwise it merges. Automatic
-settlement drains the fork's work, refuses a dirty parent, commits pending
+settlement drains the fork's work, refuses a dirty parent (a parent that is
+itself a Run's world commits its files instead), commits pending
 workspace edits, and rechecks current merge permissions before adopting those
 commits. Binary contents, modes and deletions therefore settle with the Run,
 not just changes the agent explicitly committed. A pinned review-state merge
 keeps its separate guard: preparing different contents would invalidate its pin.
 A failed merge is ordinary review only while the canonical
-handle is still open. Failure after substrate mutation begins remains fenced
+handle is still open. The Run then says why in `:run/settlement-error`; with
+reason `:dvergr.agent.world/unsettled-forks` it left forks of its own neither
+merged nor discarded, and the message names them. Failure after substrate mutation begins remains fenced
 and registered as `:recovery-required` (`:settlement-incomplete`); it is not a
 fresh review/adoption capability. Fully merged substrate whose later cleanup
 fails remains `:merged` with reason `:settlement-cleanup-failed`.

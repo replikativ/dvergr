@@ -466,7 +466,7 @@
     :run/roster :run/agent-version :run/program-kind :run/interpreter-version
     :run/agent-def-hash :run/chat-id
     :run/world :run/isolation :run/settlement-policy
-    :run/settlement-status :run/settlement-reason
+    :run/settlement-status :run/settlement-reason :run/settlement-error
     :run/job-core-cleanup-ack :run/job-adapter-cleanup-ack :run/family-return-ack
     :run/job-offer :run/job-experiment :run/job-scorecard :run/job-result-state
     :run/status :run/created-at :run/started-at :run/updated-at :run/ended-at
@@ -552,6 +552,8 @@
     (assoc :run/settlement-status (:run/settlement-status run))
     (:run/settlement-reason run)
     (assoc :run/settlement-reason (:run/settlement-reason run))
+    (:run/settlement-error run)
+    (assoc :run/settlement-error (:run/settlement-error run))
     (:run/family-return-ack run) (assoc :run/family-return-ack (:run/family-return-ack run))
     (:run/job-core-cleanup-ack run) (assoc :run/job-core-cleanup-ack (:run/job-core-cleanup-ack run))
     (:run/job-adapter-cleanup-ack run) (assoc :run/job-adapter-cleanup-ack (:run/job-adapter-cleanup-ack run))
@@ -1018,6 +1020,9 @@
              {:db/id [:chat/id chat-id] :chat/updated-at touched-at}]
       (and release? (:run/checkpoint existing))
       (conj [:db/retract [:run/id (:run/id run)] :run/checkpoint (:run/checkpoint existing)])
+      ;; the last settlement's word stands: one that landed clears the refusal
+      (and (:run/settlement-error existing) (nil? (:run/settlement-error run)))
+      (conj [:db/retract [:run/id (:run/id run)] :run/settlement-error (:run/settlement-error existing)])
       (and release? (:run/conversation-ref existing))
       (conj [:db/retract [:run/id (:run/id run)] :run/conversation-ref (:run/conversation-ref existing)])
       release?

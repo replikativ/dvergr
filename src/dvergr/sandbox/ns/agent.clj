@@ -269,6 +269,7 @@
    [:run/settlement-policy {:optional true} :keyword]
    [:run/settlement-status {:optional true} :keyword]
    [:run/settlement-reason {:optional true} :keyword]
+   [:run/settlement-error {:optional true} :string]
    [:run/roster {:optional true} :keyword]
    [:run/agent-version {:optional true} PosInt]
    [:run/program-kind {:optional true} :keyword]
@@ -291,6 +292,7 @@
    [:run/world {:optional true} :keyword]
    [:run/settlement-status {:optional true} :keyword]
    [:run/settlement-reason {:optional true} :keyword]
+   [:run/settlement-error {:optional true} :string]
    [:run/caused-by {:optional true} [:set :uuid]]
    [:run/caused-by-count {:optional true} :int]
    [:run/caused-by-truncated? {:optional true} :boolean]
@@ -547,7 +549,7 @@
         result-spin*   (load/resolve! 'dvergr.agent.program/result)
         owned-result-spin* (load/resolve! 'dvergr.agent.program/owned-result)
         room-balance*  resource/balance
-        run-balance*   resource/run-balance
+        run-balance*   resource/run-funds
         room-lookup*   rreg/lookup
         start-experiment* (load/resolve! 'dvergr.agent.subexperiment/start!)
         invoke-experiment* invocations/invoke!
@@ -602,7 +604,8 @@
                                       (not (contains? allowed-kinds kind))
                                       (not (and (contains? (:funded-program-kinds agent-program-ceiling) kind)
                                                 (resource/funded-grant?
-                                                 (:resources opts)))))
+                                                 (:resources opts)
+                                                 (:money-governed? agent-program-ceiling)))))
                              (throw (ex-info
                                      "Child program exceeds this sandbox's delegation ceiling"
                                      {:type ::program-ceiling-exceeded
@@ -616,9 +619,9 @@
                            ;; The hirer's own model grant funds nothing here.
                            (when (and allowed-kinds
                                       (roster/granted-models definition)
-                                      (not (resource/funded-grant? (:resources opts))))
+                                      (not (resource/funded-grant? (:resources opts) (:money-governed? agent-program-ceiling))))
                              (throw (ex-info
-                                     "A child program that calls models needs a grant that funds them: microdollars and model dispatches"
+                                     "A child program that calls models needs a grant that funds them: \"microUSD\" and, unless its hirer is governed by money, \"model-dispatch\""
                                      {:type ::program-ceiling-exceeded
                                       :agent-ref agent-ref
                                       :program-kind kind
@@ -883,7 +886,7 @@
            split        [([resources shares]) "Divide a resource vector among roles: (dvergr.agent/split (dvergr.agent/balance) {:candidate 1/2 :judge 1/4}) returns {role grant}, each a :resources map for `hire!` with that :role. Shares are positive fractions summing to at most 1; amounts round down, and what is left stays with the current Run."]
            spend-by-role [([]) "What the current Run and its descendants consumed, summed by each Run's :role (:unassigned without one): {role resource-vector}, read from the ledger."]
            run-id       [([handle]) "Return the durable Run UUID represented by a RunHandle."]
-           result       [([handle]) "Observe completion through a deferred at the top level or a task inside a consuming Run. Await in a body or deref at the top level. Passive: cancelling the awaiting work never cancels the Run. On resolution the current Run records the child as a causal input. Resolves to the result map {:run/id uuid :run/status :completed|:waiting|:cancelled|:failed :run/value … :run/world … :run/settlement-status …} (plus :run/output/:run/reason/:run/error/:run/metrics as applicable)."]
+           result       [([handle]) "Observe completion through a deferred at the top level or a task inside a consuming Run. Await in a body or deref at the top level. Passive: cancelling the awaiting work never cancels the Run. On resolution the current Run records the child as a causal input. Resolves to the result map {:run/id uuid :run/status :completed|:waiting|:cancelled|:failed :run/value … :run/world … :run/settlement-status :merged|:review|:discarded} (:review with :run/settlement-error: its work did not land, and why) (plus :run/output/:run/reason/:run/error/:run/metrics as applicable)."]
            owned-result [([handle]) "A task (a child of the calling task) that awaits the Run's result and owns the Run: when it ends without the result (cancelled, or a race decided against it) the Run is cancelled. Resolves to the same map as `result`."]
            race-runs    [([& handles] [& handles-then-opts]) "A task of the first of the hired Runs to finish (its result map); the other Runs are cancelled. A trailing {:timeout-ms n} fails the race with {:type :race-timeout} after n ms, cancelling all of them. (:run/value @(dvergr.agent/race-runs a b))"]
            result-spin  [([handle]) "Compatibility alias for `result`. Cancelling this observer leaves the Run active."]

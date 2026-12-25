@@ -772,6 +772,11 @@
     :db/valueType :db.type/keyword
     :db/cardinality :db.cardinality/one}
 
+   {:db/ident :run/settlement-error
+    :db/valueType :db.type/string
+    :db/cardinality :db.cardinality/one
+    :db/doc "Why the Run's work did not land, as the refused settlement said it"}
+
    {:db/ident :run/checkpoint
     :db/valueType :db.type/string
     :db/cardinality :db.cardinality/one

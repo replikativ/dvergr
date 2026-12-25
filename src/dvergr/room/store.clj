@@ -605,7 +605,7 @@
     :run/status :run/created-at :run/started-at :run/updated-at :run/ended-at
     :run/reason :run/error
     :run/world :run/isolation :run/settlement-policy
-    :run/settlement-status :run/settlement-reason
+    :run/settlement-status :run/settlement-reason :run/settlement-error
     :run/job-core-cleanup-ack :run/job-adapter-cleanup-ack :run/family-return-ack
     :run/job-offer :run/job-experiment :run/job-scorecard :run/job-result-state
     :run/roster :run/agent-version :run/program-kind
