@@ -209,6 +209,31 @@ transaction: an I/O, permission or concurrent-change failure during writing can
 leave partial output. Use the room's proposal workflow for discardable changes.
 No host archive command, arbitrary Java access or VM is required.
 
+### Memory
+
+A room may hold a limited part of the server's heap. Memory is not spent like money: a value
+counts while something keeps it and is given back when nothing does. The sessions of a room, its
+forks and the Runs hired in it share one account.
+
+- The default limit is a quarter of the heap (`-Xmx`). A host sets another with
+  `(dvergr.room.capacity/set-limits! room {:heap bytes})` whenever it opens the room.
+- From 80 % of the limit on, every `clojure_eval` answer tells the agent what the room holds, and
+  `(dvergr.room.capacity/on-level! key f)` tells the host, which can tell people.
+  `(dvergr.room.capacity/status room)` and the `budget` tool answer at any time.
+- In a full room, code that takes more is stopped with an error that says so. Code that frees memory,
+  such as `(def big nil)`, still runs.
+- When the whole heap is 85 % full after a collection, the running room that holds most is stopped.
+
+The figures are estimates: a few percent off for tens of megabytes, unreliable below one. A value
+counts for the room whose code made it. A few things are not counted: the slices of agent tasks, what
+a database's own threads allocate, and memory outside the heap. One call that asks for more than the
+heap has left still fails with Java's `OutOfMemoryError`. Work that needs a hard limit belongs in a
+process of its own.
+
+Counting needs Linux on x86_64 or aarch64 and costs a few percent on code that allocates a lot. It uses the
+JVM's allocation sampler, which one agent at a time can hold: start with `-Ddvergr.memory=off` to
+profile allocations with another tool. Without it a warning is logged and nothing is limited.
+
 ### Safety boundaries
 
 - **Denied**: `eval` and `load-file` (and their `clojure.core/*` forms). `load-string`
@@ -222,7 +247,7 @@ No host archive command, arbitrary Java access or VM is required.
   response — so the agent uses keys it never sees (see
   [effects.md, Secrets at the boundary](effects.md#secrets-at-the-boundary)).
 - **Resource limits**: an `interrupt-fn` fires at every fn-body entry to honour
-  `Thread.interrupt()` (Esc / watchdog) and cap cumulative thread-allocated memory (default 4 GiB: allocation, garbage included, not retained memory; a runaway backstop, since 256 MiB killed real feed scans). A shell command's output is bounded as it is written (four times `:max-out` bytes kept, the rest counted and dropped), and an environment can bound what an attempt writes (`:world :effects {:quota-bytes n}`, doc/effects.md).
+  `Thread.interrupt()` (Esc / watchdog) and the room's memory limit (see [Memory](#memory)). A shell command's output is bounded as it is written (four times `:max-out` bytes kept, the rest counted and dropped), and an environment can bound what an attempt writes (`:world :effects {:quota-bytes n}`, doc/effects.md).
   Timeout is enforced by a watchdog thread plus a `future`/deref outer fence, so even a
   non-interruptible blocking syscall unblocks the caller.
 - **Databases follow the room's grants.** Sandbox code holds databases as handles

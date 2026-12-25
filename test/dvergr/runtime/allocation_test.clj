@@ -86,3 +86,11 @@
   (let [policy (allocation/interrupt-policy limit)]
     (is (nil? (allocation/call-with-scope
                (fn [] (dotimes [_ 100000] (policy))))))))
+
+(deftest a-virtual-thread-is-bounded-too
+  ;; Java does not count what a virtual thread allocates, and agent code runs on them
+  (let [policy (allocation/interrupt-policy limit) error (promise)]
+    (.start (Thread/ofVirtual)
+            #(deliver error (failure (fn [] (allocation/call-with-scope
+                                             (fn [] (dotimes [_ 100] (byte-array (* 1024 1024)) (checkpoints! policy))))))))
+    (is (< limit (:allocated-bytes (deref error 20000 {:allocated-bytes 0}))))))

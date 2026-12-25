@@ -4,7 +4,7 @@
   (:require [clojure.string :as str]
             [dvergr.sandbox :as sandbox]
             [dvergr.sandbox.retired :as retired]
-            [dvergr.runtime.allocation :as allocation]
+            [dvergr.sandbox.interpreters :as interpreters]
             [sci.core :as sci]
             [sci.ctx-store :as ctx-store]
             [org.replikativ.spindel.core :as spindel])
@@ -142,7 +142,8 @@
   ;; no inline turns (spec H2, Z#79): no other task's slice runs on the
   ;; program's thread
   (spindel/without-inline-turns (fn []
-                                  (allocation/call-with-scope
+                                  (sandbox/call-charged
+                                   interpreter (interpreters/world-of interpreter)
                                    (fn []
                                      (validate! program)
                                      (let [failure (atom nil)
