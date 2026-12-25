@@ -93,6 +93,25 @@
           (is (nil? (memory/notice (:ctx room)))))
         (finally (capacity/on-level! ::test nil))))))
 
+(deftest dropped-atoms-give-their-memory-back
+  (with-room [room :memory-atoms]
+    (capacity/set-limits! room {:heap (* 64 mb)})
+    (let [ctx (interpreter room)]
+      (testing "within one evaluation"
+        (let [{:keys [success error]} (ev ctx "(dotimes [i 40] (atom (vec (range 500000))))")]
+          (is success (pr-str error))))
+      (testing "from one evaluation to the next, in a session that never forks"
+        (is (= #{true} (set (mapv (fn [_] (:success (ev ctx "(def state (atom (vec (range 500000))))"))) (range 20)))))
+        (ev ctx "(def state nil)")
+        (held room)
+        (ev ctx "nil")
+        (is (< (held room) (* 8 mb))))
+      (testing "but atoms that are kept count"
+        (let [{:keys [success error]} (last (mapv #(do (held room) (ev ctx (str "(def kept" % " (atom (vec (range 500000))))")))
+                                                  (range 12)))]
+          (is (not success))
+          (is (= ::memory/limit (get-in error [:data :type])) (pr-str error)))))))
+
 (deftest a-fork-uses-the-memory-of-its-room
   (with-room [room :memory-fork]
     (with-room [other :memory-other]
