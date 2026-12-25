@@ -688,7 +688,7 @@
       (let [good (run-job {:workflow "wiki/v4" :room room :models ["claude-sonnet-4-5"]} caller)
             [merged] (op :review/list {:room room})]
         (is (= "completed" (:status good)) (pr-str good))
-        (is (= "merged" (:decision merged)))
+        (is (= "merged" (:decision merged)) (pr-str merged))
         (is (= @pages (catalog/read-tree r "/wiki")))
         (is (= :merged (:run/settlement-status (run/run r (java.util.UUID/fromString (:run merged))))))
         (reset! pages {"/wiki/index.md" "# Broken wiki without links or front matter"})
