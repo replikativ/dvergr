@@ -625,7 +625,7 @@
     (seq access)
     (str "\n\n<note>Handed to you: "
          (str/join "; " (for [[path mode] (sort access)]
-                          (str path (if (= :copy mode) " (your own copy: change it freely)" " (read only)"))))
+                          (str path (if (= :fork mode) " (your own fork: change it freely)" " (read only)"))))
          "</note>")))
 
 (defn- follow-up
@@ -1967,8 +1967,8 @@
       (throw (ex-info "A Run in a workspace settles :automatic (fast-forward) or :discard"
                       {:type ::invalid-workspace-settlement :settlement (:settlement opts)}))))
   (when (contains? opts :access)
-    (when-not (and (map? (:access opts)) (every? string? (keys (:access opts))) (every? #{:read :copy} (vals (:access opts))))
-      (throw (ex-info "hire! :access is a map of a mounted path to :read or :copy, such as {\"/memories/plans\" :read}"
+    (when-not (and (map? (:access opts)) (every? string? (keys (:access opts))) (every? #{:read :fork} (vals (:access opts))))
+      (throw (ex-info "hire! :access is a map of a mounted path to :read or :fork, such as {\"/memories/plans\" :read}"
                       {:type ::invalid-access :access (:access opts)}))))
   (when (contains? opts :continue)
     (let [handle (:continue opts)
@@ -2479,7 +2479,7 @@
     (let [mounted (set (keys (mounts/mounts (:ctx world-parent) {:room-id (room-context/room-system-id world-parent)})))
           held (when parent-run (:access (run/on-behalf-of control-room parent-run)))
           missing (remove mounted (keys access))
-          more (when (map? held) (for [[path mode] access :when (not (or (= mode (held path)) (= :copy (held path))))] path))]
+          more (when (map? held) (for [[path mode] access :when (not (or (= mode (held path)) (= :fork (held path))))] path))]
       (when (seq missing)
         (throw (ex-info (str "hire! :access names what is not mounted here: " (str/join ", " (sort missing))
                              ". Mounted: " (if (seq mounted) (str/join ", " (sort mounted)) "nothing"))
