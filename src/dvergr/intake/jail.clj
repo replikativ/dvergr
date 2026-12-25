@@ -78,6 +78,9 @@
      :on-exit   a function called after each program with its `:command`, `:exit`,
                 `:duration-ms`, the `:system` it ran in, nil for the room's own
                 worktree, and the `:tree` that it left there: content ids by path
+     :run       a function that runs the programs in place of `run!`, with its arguments
+                and answer, for example in a virtual machine. It needs no bubblewrap,
+                and it has to keep them from the host itself
 
    The first answer counts, and the config only when there is none. Returns `id`."
   [id f]
@@ -93,7 +96,7 @@
 
 (defn settings
   "What the room of `context` may run: the first answer of `register!`, else
-   `configured`. Nil for nothing, also where there is no bubblewrap."
+   `configured`. Nil for nothing, also where nothing can run it."
   [context configured]
   (let [found (or (some (fn [[id f]]
                           (try (f context)
@@ -103,7 +106,7 @@
                                  {:commands []})))
                         @providers)
                   configured)]
-    (when (and (seq (:commands found)) @available?) found)))
+    (when (and (seq (:commands found)) (or (:run found) @available?)) found)))
 
 ;; ---------------------------------------------------------------------------
 ;; Files on disk, without following links
@@ -450,7 +453,7 @@
         {:keys [lock known]} (mirror root)
         argv (packages/program (into [cmd] args))
         start (System/currentTimeMillis)
-        jailed! (fn [more argv] (run! (merge (select-keys opts [:mem-max :cpu-quota :tasks-max]) more) argv))
+        jailed! (fn [more argv] ((:run opts run!) (merge (select-keys opts [:mem-max :cpu-quota :tasks-max]) more) argv))
         context {:fs (:fs project) :at at :dir dir :opts opts :run! jailed!}
         finish (fn [exit said]
                  (apply say! wrapped err (concat (when-not (zero? exit) said)

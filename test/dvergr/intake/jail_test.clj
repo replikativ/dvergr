@@ -173,6 +173,27 @@
         [((:wait (host/-spawn host (merge {:cmd "sh" :args ["-c" script] :dir "/" :out out :err out} opts))))
          (host/-sink->string host out)]))))
 
+(deftest a-host-runs-the-programs-itself
+  (with-worktree
+    (fn [{:keys [fs] :as project} root _]
+      (write! fs "/in.txt" "one")
+      (let [asked (atom []) ended (atom [])
+            settings {:commands ["sh"] :mem-max "1G" :on-exit #(swap! ended conj (:exit %))
+                      :run (fn [{[[directory at]] :binds :as opts} argv]
+                             (swap! asked conj [at (:mem-max opts) argv])
+                             (spit (io/file directory "out.txt") (str (slurp (io/file directory "in.txt")) " two"))
+                             3)}
+            run (shell project root (atom settings))]
+        (testing "with the project's files, which come back, and its exit code"
+          (is (= 3 (first (run "make it"))))
+          (is (= [[jail/mount-at "1G" ["sh" "-c" "make it"]]] @asked))
+          (is (= "one two" (get (worktree project) "/out.txt")))
+          (is (= [3] @ended)))
+        (testing "also on a host without bubblewrap"
+          (with-redefs [jail/available? (delay false)]
+            (is (= settings (jail/settings {} settings)))
+            (is (nil? (jail/settings {} (dissoc settings :run))))))))))
+
 (deftest a-program-in-the-jail
   ;; Needs bubblewrap, and a machine that allows user namespaces.
   (if-not (jailed?)

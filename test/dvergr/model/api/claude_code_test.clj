@@ -264,8 +264,12 @@
                (mapv (juxt :name :input) tool-calls))))
       (is (= "cancel_pending_order"
              (-> (parse (str "```json\n" call "\n```")) :tool-calls first :name))))
+    (testing "half of the wrapper garbled or missing"
+      (doseq [text [(str "::tool_use\n" call "\n</tool_use>") (str "<tool_use>\n" call) (str call "\n</tool_use>")]]
+        (is (= "cancel_pending_order" (-> (parse text) :tool-calls first :name)) text)))
     (testing "everything else stays text"
       (doseq [text [(str "Here is the call: " call)
+                    (str "::tool_use is the marker: " call)
                     "{\"name\":\"delete_everything\",\"input\":{}}"
                     "{\"name\":\"cancel_pending_order\",\"input\":{},\"extra\":1}"
                     "{\"name\":\"cancel_pending_order\",\"input\":\"x\"}"

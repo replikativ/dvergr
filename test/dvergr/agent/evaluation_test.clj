@@ -247,7 +247,11 @@
   (let [room (test-room :evaluation-evidence)
         team (roster/make-agent (roster/make-roster)
                                 {:id :candidate :program {:kind :echo}})
-        env (definition :test/evidence {:world {:settlement :discard}})
+        ;; This is about the evidence, not the deadline: a slow machine must
+        ;; not reach the default limit of two seconds first.
+        env (definition :test/evidence
+              {:world {:settlement :discard}
+               :limits {:timeout-ms 60000 :cancel-timeout-ms 1000}})
         evaluator
         (evaluation/make-evaluator
          {:id :test/exact :version 1 :basis "test:v1"

@@ -7,7 +7,8 @@
    axis from execution, decided after the Run's task joined: a completed
    program may be merged, retained for review, or discarded without
    rewriting its execution outcome."
-  (:require [dvergr.agent.workspace :as workspace]
+  (:require [clojure.string :as str]
+            [dvergr.agent.workspace :as workspace]
             [dvergr.discourse :as d]
             [dvergr.resource :as resource]
             [dvergr.rooms.forks :as forks]
@@ -35,6 +36,7 @@
                      {:type ::invalid-settlement-policy
                       :policy policy
                       :allowed settlement-policies})))
+   (forks/checkpoint-run-world! parent)
    (let [fork! (if retain-construction!
                  #(d/fork-room-owned! %1 %2 retain-construction!) d/fork-room)
          ;; A Run world is an internal transaction, not a child
@@ -192,11 +194,17 @@
     (discarded world {:status :discarded :reason :policy})
 
     (= :review (:policy world))
-    (unsettled world {:status :review :reason :policy})
+    ;; a reviewer sees what its files hold, not only which ones changed
+    (do (forks/commit-workspace! (:work world) (str "Work of fork " (name (:id (:work world)))))
+        (unsettled world {:status :review :reason :policy}))
 
     :else
     (try
       (let [ws (:workspace world)]
+        (when-let [open (seq (d/unsettled-forks (:work world)))]
+          (throw (ex-info (str "Forks of this Run are neither merged nor discarded: "
+                               (str/join ", " (map (comp name :id) open)))
+                          {:type ::unsettled-forks :forks (mapv :id open)})))
         (d/merge-room (:parent world) (:work world)
                       (cond-> (forks/workspace-merge-guard (:parent world) (:work world))
                         ws (update :precheck (fn [precheck]
@@ -221,6 +229,7 @@
           (let [failure (settlement-failure world (case (:type (ex-data t))
                                                     ::systems/merge-base-lost ::systems/merge-base-lost
                                                     ::workspace/moved ::workspace/moved
+                                                    ::unsettled-forks ::unsettled-forks
                                                     :automatic-merge-failed)
                                             t)]
             (if (= :review (:status failure)) (unsettled world failure) failure)))))))

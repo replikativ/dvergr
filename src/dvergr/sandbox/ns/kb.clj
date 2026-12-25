@@ -201,8 +201,8 @@
         leave-disc*     @(load/resolve! 'dvergr.discourse/leave)
         messages*       @(load/resolve! 'dvergr.discourse/messages)
         fork-room*      @(load/resolve! 'dvergr.discourse/fork-room)
-        merge-room*     @(load/resolve! 'dvergr.discourse/merge-room)
-        discard-outcome* @(load/resolve! 'dvergr.discourse/discard-outcome)
+        merge-fork*     @(load/resolve! 'dvergr.rooms.forks/merge-into!)
+        discard-fork*   @(load/resolve! 'dvergr.rooms.forks/discard!)
         create-room!*   @(load/resolve! 'dvergr.rooms/create-room!)
         join-agent!*    @(load/resolve! 'dvergr.rooms/join-agent!)
         leave-agent!*   @(load/resolve! 'dvergr.rooms/leave-agent!)
@@ -349,7 +349,7 @@
                           (nil? parent) {:error (str "Room not found: " parent-ref)}
                           (nil? fork)   {:error (str "Room not found: " fork-ref)}
                           :else (let [result (try (spindel/with-world (:ctx fork)
-                                                    (merge-room* parent fork))
+                                                    (merge-fork* parent fork))
                                                   (catch clojure.lang.ExceptionInfo e
                                                     ;; a discard holds or settled the fork
                                                     (if (= :dvergr.discourse/already-settled (:type (ex-data e)))
@@ -363,16 +363,9 @@
                       (if-let [fork (spindel/with-world (selected-ctx)
                                       (resolve-room fork-ref))]
                         (let [snapshot (view fork)]
-                          (let [{:keys [outcome settlement in-progress?]}
-                                (spindel/with-world (:ctx fork)
-                                  (discard-outcome* fork))]
-                            ;; a merge holds or settled the fork: this
-                            ;; discard did nothing
-                            (if (and (= :lost outcome)
-                                     (or in-progress? (not= :discarded (:op settlement))))
-                              {:error (str "Fork " fork-ref (if in-progress? " is being " " was ")
-                                           (name (:op settlement)))}
-                              snapshot)))
+                          (let [{:keys [ok? error]} (spindel/with-world (:ctx fork) (discard-fork* fork))]
+                            ;; not when a merge holds or settled the fork
+                            (if (false? ok?) {:error error} snapshot)))
                         {:error (str "Room not found: " fork-ref)}))
         ;; Merge review — the per-system diff + tier the agent reads to decide.
         diff-fn     (fn [fork-ref]

@@ -4,7 +4,7 @@
    A Run is durable identity and correlation data. Live execution and
   cancellation handles remain private in this namespace and are never returned
    by snapshots, lifecycle events, or the Room store."
-  (:require [clojure.edn]
+  (:require [clojure.edn :as edn]
             [dvergr.chat.context :as chat-ctx]
             [dvergr.agent.run.family :as family]
             [org.replikativ.spindel.core :as spindel]
@@ -108,7 +108,7 @@
   #{:run/roster :run/agent-version :run/program-kind
     :run/interpreter-version :run/agent-def-hash :run/chat-id
     :run/world :run/isolation :run/settlement-policy
-    :run/settlement-status :run/settlement-reason :run/role
+    :run/settlement-status :run/settlement-reason :run/settlement-error :run/role :run/access
     :run/job-offer :run/job-experiment})
 
 (defn- public-entry [entry]
@@ -682,7 +682,7 @@
   "End the live execution and persist its final/waiting projection. Idempotent
    after the live entry has gone. `:waiting` has no ended-at; terminal states do."
   ([run-id status] (finish! run-id status {}))
-  ([run-id status {:keys [reason error now settlement-status settlement-reason]}]
+  ([run-id status {:keys [reason error now settlement-status settlement-reason settlement-error]}]
    (when-not (contains? finish-statuses status)
      (throw (ex-info "Invalid run finish status"
                      {:type ::invalid-finish-status :status status :run-id run-id})))
@@ -702,6 +702,7 @@
                    reason (assoc :run/reason reason)
                    settlement-status (assoc :run/settlement-status settlement-status)
                    settlement-reason (assoc :run/settlement-reason settlement-reason)
+                   settlement-error (assoc :run/settlement-error settlement-error)
                    error (assoc :run/error (or (ex-message error) (str error))))]
          (when-let [room-store (:store entry)]
            (when-not (store/-store-run! room-store (:store-room-id entry) run)
@@ -774,7 +775,7 @@
    This two-phase boundary prevents Room teardown from closing the execution
    context between durable terminal persistence and Deferred publication."
   ([run-id status] (retain-finished! run-id status {}))
-  ([run-id status {:keys [reason error now settlement-status settlement-reason job-result]}]
+  ([run-id status {:keys [reason error now settlement-status settlement-reason settlement-error job-result]}]
    (when (and job-result (not (and (map? job-result)
                                    (every? #{:run/job-scorecard :run/job-result-state} (keys job-result)))))
      (throw (ex-info "Invalid native Job result fields" {:type ::invalid-job-result})))
@@ -803,6 +804,7 @@
                      reason (assoc :run/reason reason)
                      settlement-status (assoc :run/settlement-status settlement-status)
                      settlement-reason (assoc :run/settlement-reason settlement-reason)
+                     settlement-error (assoc :run/settlement-error settlement-error)
                      error (assoc :run/error (or (ex-message error) (str error)))
                      job-result (merge job-result))]
            (when-let [room-store (:store entry)]
@@ -872,7 +874,7 @@
                            :run/room (:id room)})))
         (if (and update? (not (update? existing)))
           existing
-          (let [updated (cond-> (assoc existing
+          (let [updated (cond-> (assoc (dissoc existing :run/settlement-error)
                                        :run/settlement-status status
                                        :run/updated-at (java.util.Date.))
                           reason (assoc :run/settlement-reason reason))]
@@ -941,7 +943,7 @@
         (when-not existing
           (throw (ex-info "A search member is not a durable Run in this Room"
                           {:type ::run-not-found :run/id run-id :run/room (:id room)})))
-        (let [prior (some-> (:run/search existing) clojure.edn/read-string)]
+        (let [prior (some-> (:run/search existing) edn/read-string)]
           (when (and prior (not= (:search/id prior) (:search/id search)))
             (throw (ex-info "This Run is a member of another search"
                             {:type ::claimed-by-another-search :run/id run-id
@@ -990,7 +992,7 @@
                              :search/id (:search/id search) :claimed-by reserved}))))
         (doseq [[run-id search] records
                 :let [existing (get loaded run-id)
-                      prior (some-> (:run/search existing) clojure.edn/read-string)]]
+                      prior (some-> (:run/search existing) edn/read-string)]]
           (when-not existing
             (throw (ex-info "A search member is not a durable Run in this Room"
                             {:type ::run-not-found :run/id run-id :run/room (:id room)})))
@@ -1008,7 +1010,7 @@
 (defn search-record
   "The search record of durable `run` (`record-search!`), as data, or nil."
   [run]
-  (some-> (:run/search run) clojure.edn/read-string))
+  (some-> (:run/search run) edn/read-string))
 
 (defn live?
   "Whether Run `run-id` is live in this process: admitted here and its
@@ -1448,6 +1450,27 @@
   (when-let [room-store (evidence/store-of room)]
     (let [r (store/-load-run room-store (evidence/conversation-id room) run-id)]
       (when (and r (evidence/in-view? room r)) r))))
+
+(defn on-behalf-of
+  "Whose rights Run `run-id` of `room` may use, and which of them:
+   `{:run row :access access}`. `row` is the Run at the top of the chain of
+   hires, and `access` what was handed down it, `{mount-path :read|:fork}`
+   (`hire!` `:access`); `:all` for a Run that nobody hired. Nil unless every
+   Run of the chain is live. What a hired Run says about itself, its actor
+   and its sender, was chosen by its hirer and so gives no right. A host
+   decides by this in its mounts' `:admit`."
+  [room run-id]
+  (loop [id run-id seen #{} access :all]
+    (let [{:run/keys [status parent] handed :run/access :as row} (when (and (uuid? id) (not (seen id))) (run room id))]
+      (when (= :running status)
+        (if-not parent
+          {:run row :access access}
+          (let [handed (if handed (edn/read-string handed) {})]
+            (recur parent (conj seen id)
+                   (if (= :all access)
+                     handed
+                     (into {} (for [[path mode] access :when (handed path)]
+                                [path (if (= :fork mode (handed path)) :fork :read)]))))))))))
 
 (defn runs
   "List the durable Runs of `room`'s view from the evidence store of its

@@ -446,6 +446,16 @@
                                        {:type ::no-workspace :room (:id room)})))]
      (commit-paths-in-workspace! room workspace expected message opts))))
 
+(defn checkpoint-run-world!
+  "Commit what a Run has written so far in its own world. A Run world is one
+   Run's transaction whose files its settlement commits anyway, so doing it
+   earlier loses nothing, and the forks it hires start from, and merge into,
+   a committed base: a hirer may keep writing while others work for it. Every
+   other room keeps its uncommitted files to itself (nil)."
+  [room]
+  (when (:run-world? @(:meta room))
+    (commit-workspace! room "Work so far")))
+
 (defn- refuse-dirty-parent! [parent]
   (when-let [dirty (some-> (git/held-workspace (:ctx parent)) changed-paths)]
     (throw (ex-info (str "The parent " (name (:id parent)) " has uncommitted changes ("
@@ -512,6 +522,7 @@
 (defn- merge-opts [parent fork expect-state]
   {:workspace-lock (some-> (git/held-workspace (:ctx parent)) :conn git/workspace-lock)
    :precheck (fn []
+               (checkpoint-run-world! parent)
                (refuse-dirty-parent! parent)
                (if-let [{:keys [conn system] :as workspace} (git/held-workspace (:ctx fork))]
                  (locking (git/workspace-lock conn)
@@ -526,7 +537,8 @@
 
 (defn workspace-merge-guard
   "`discourse/merge-room` options for unpinned workspace settlement. Under the
-   parent lock, refuse a dirty parent. Under the stopped fork's workspace lock,
+   parent lock, commit what a Run world has written so far and refuse any
+   other dirty parent. Under the stopped fork's workspace lock,
    check inherited edits before committing its work for merge permission checks."
   [parent fork]
   (merge-opts parent fork nil))
@@ -561,6 +573,13 @@
         (when (and record (not= :merged (:run/settlement-status (agent-run/run record run-id))))
           (finish!)))
       (do (d/merge-room parent fork opts) (finish!)))))
+
+(defn merge-into!
+  "Merge `fork` with all its files, uncommitted ones included, into `parent`
+   and record it on the fork's Run. Returns `parent`; throws what refused it."
+  [parent fork]
+  (merge-review! parent fork (when-not (merge-recovery? fork) (merge-opts parent fork nil)) nil)
+  parent)
 
 (defn merge!
   "Merge a fork into its parent. With `:expect-state` verify the review state
