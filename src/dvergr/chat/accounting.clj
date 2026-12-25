@@ -130,6 +130,12 @@
         (cost (:cache-write-1h pricing (* 2 (:input pricing 0))))
         0)
 
+      ;; already money: what a provider's calls to other models cost
+      ;; (`dvergr.model.pricing`), nothing under a model that bills nothing
+      :other-models-microdollars
+      (let [{:keys [input output]} (band model)]
+        (if (and (zero? (or input 1)) (zero? (or output 1))) 0 (long amount)))
+
       ;; Static pricing for everything else
       (long (* amount (get-static-pricing resource-type))))))
 

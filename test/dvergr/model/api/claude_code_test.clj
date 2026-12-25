@@ -6,6 +6,7 @@
             [clojure.test :refer [deftest is testing use-fixtures]]
             [dvergr.model.api.claude-code :as claude-code]
             [dvergr.model.cli-process :as cli-process]
+            [dvergr.model.pricing :as pricing]
             [dvergr.model.provider]
             [dvergr.substrate.paths]
             [dvergr.model.subscription :as subscription]
@@ -535,3 +536,174 @@
                     nil (catch clojure.lang.ExceptionInfo e e))]
          (is (some? e) "the call fails instead of answering under the wrong model")
          (is (= 502 (:status (ex-data e))) "as a fault: retried, the cell runs again")))))
+
+;; ---------------------------------------------------------------------------
+;; The prompt cache: what one call sent, the next one reads
+
+(def ^:private step-messages
+  [{:role "system" :content "Be brief."} {:role "user" :content "Fix it"}
+   {:role "assistant" :content "Looking"} {:role "tool" :tool-use-id "t1" :content "one \"two\""}
+   {:role "tool" :tool-use-id "t2" :content "three"}
+   {:role "assistant" :content "Done?"} {:role "user" :content "Yes"}])
+
+(def ^:private a-tool {:name "read" :description "d" :parameters {:type "object"}})
+
+(defn- call-input [messages opts] (@#'claude-code/text-call-input messages opts nil))
+
+(defn- sent-blocks [messages opts]
+  (get-in (json/read-value (:prompt (call-input messages opts)) json/keyword-keys-object-mapper) [:message :content]))
+
+(deftest a-call-begins-with-the-blocks-of-the-one-before-it
+  (let [opts {:tools [a-tool]}
+        texts (fn [n] (mapv :text (sent-blocks (take n step-messages) opts)))]
+    (testing "whole blocks, from the first call on"
+      (is (= (texts 2) (take 1 (texts 5)) (take 1 (texts 7))))
+      (is (= (texts 5) (take 3 (texts 7)))))
+    (testing "the texts joined are the conversation"
+      (is (= (@#'claude-code/format-conversation step-messages) (str/join (texts 7)))))
+    (testing "the last block, and only it, is marked for the cache"
+      (is (= [nil nil {:type "ephemeral" :ttl "1h"}] (map :cache_control (sent-blocks (take 5 step-messages) opts)))))
+    (testing "the results of one step are one block, however many: a mark is looked for 20 blocks back"
+      (is (= 3 (count (sent-blocks (concat (take 3 step-messages)
+                                           (for [i (range 40)] {:role "tool" :tool-use-id (str i) :content "x"}))
+                                   opts)))))
+    (testing "a changed history is sent as it is now"
+      (let [edited (assoc-in (vec step-messages) [3 :content] "pruned")]
+        (is (= (str/join (map :text (sent-blocks edited opts))) (@#'claude-code/format-conversation edited)))
+        (is (= (texts 2) (take 1 (map :text (sent-blocks edited opts)))) "what is before the change is read from the cache")))))
+
+(deftest a-single-question-stays-plain-text
+  (is (= {:message nil :cached? false :prompt "Fix it"}
+         (select-keys (call-input (take 2 step-messages) {}) [:message :cached? :prompt])))
+  (testing "an answered one goes on, also without tools"
+    (is (true? (:cached? (call-input step-messages {}))))))
+
+(deftest a-conversation-with-images-is-marked-too
+  (let [image {:type "image_url" :image_url {:url "data:image/png;base64,AA=="}}
+        messages [{:role "user" :content [{:type "text" :text "what?"} image]}
+                  {:role "assistant" :content "A dot"} {:role "user" :content "Sure?"}]
+        marks #(map :cache_control (get-in (call-input % {}) [:message :message :content]))]
+    (is (some? (last (marks messages))))
+    (is (every? nil? (butlast (marks messages))))
+    (is (every? nil? (marks (take 1 messages))) "a single question about an image is not")))
+
+(deftest a-note-added-while-the-conversation-runs-does-not-change-its-start
+  ;; in the system prompt, which comes first, it would have every later call
+  ;; write the whole conversation to the cache again
+  (let [format* #(dvergr.model.provider/format-messages (claude-code/create {}) % "claude-code-sonnet")
+        start [{:message/role :system :message/content "You are an agent."}
+               {:message/role :user :message/content "Fix it"}
+               {:message/role :assistant :message/content "Looking"}
+               {:message/role :user :message/content "Go on"}]
+        note {:message/role :system :message/content "BUDGET ALERT: 50% used"}
+        opts {:tools [a-tool]}
+        before (call-input (format* start) opts)
+        after (call-input (format* (conj start note)) opts)]
+    (is (= (:system before) (:system after)))
+    (is (= "\n\nHuman: Go on\n\nSystem: BUDGET ALERT: 50% used" (:text (peek (get-in after [:message :message :content])))))
+    (testing "a summary stands for what came before, and stays in the system prompt"
+      (let [input (call-input (format* (conj start (assoc note :message/compacted? true :message/content "Summary"))) opts)]
+        (is (str/starts-with? (:system input) "You are an agent.\nSummary"))
+        (is (= (:message before) (:message input)))))))
+
+(deftest the-cli-is-told-how-long-the-cache-is-kept
+  ;; its own breakpoints must not have a shorter lifetime than ours: the API
+  ;; refuses a longer one after a shorter one
+  (let [dir (doto (.getAbsoluteFile (java.io.File/createTempFile "cli-env" "")) (.delete) (.mkdirs))
+        script (doto (io/file dir "claude") (.createNewFile) (.setExecutable true))
+        before (claude-code/settings-snapshot)
+        call! (fn [messages opts]
+                (@#'claude-code/run-claude-streaming messages (merge {:model "claude-code-haiku"} opts))
+                [(str/trim (slurp (io/file dir "ttl"))) (slurp (io/file dir "args"))
+                 (slurp (io/file dir "stdin"))])]
+    (try
+      (spit script (str "#!/bin/sh\ncat > '" dir "/stdin'\necho \"$CLAUDE_CODE_PROMPT_CACHE_TTL\" > '" dir "/ttl'\n"
+                        "printf '%s\\n' \"$@\" > '" dir "/args'\nprintf '%s\\n' '" result-json "'\n"))
+      (claude-code/configure! {:cli (.getAbsolutePath script)})
+      (doseq [opts [{} {:execution-mode :text}]]
+        (let [[ttl args stdin] (call! step-messages opts)]
+          (is (= "1h" ttl))
+          (is (re-find #"--input-format\nstream-json" args))
+          (is (str/ends-with? stdin "\n"))
+          (is (= "user" (:type (json/read-value stdin json/keyword-keys-object-mapper)))))
+        (let [[ttl args stdin] (call! (take 2 step-messages) opts)]
+          (is (= ["" "Fix it"] [ttl stdin]) "a single question keeps the CLI's own choice")
+          (is (not (str/includes? args "--input-format")))))
+      (finally
+        (claude-code/restore-settings! before)
+        (run! #(.delete ^java.io.File %) (reverse (file-seq dir)))))))
+
+;; ---------------------------------------------------------------------------
+;; What a call used: results as Claude Code 2.1.353 reports them
+
+(defn- model-usage [in read write-5m write-1h out usd]
+  {:inputTokens in :outputTokens out :cacheReadInputTokens read :cacheCreationInputTokens (+ write-5m write-1h)
+   :cacheCreationEphemeral5mInputTokens write-5m :cacheCreationEphemeral1hInputTokens write-1h :costUSD usd})
+
+(defn- used [result wanted] (@#'claude-code/parse-result-usage result wanted))
+
+(deftest a-call-costs-what-the-cli-says-it-costs
+  (doseq [[model usd usage] [["claude-sonnet-5-5" 0.00503 (model-usage 2 3714 0 1060 41 0.00503)]
+                             ["claude-opus-5-6" 0.00974 (model-usage 2 4388 0 1004 41 0.00974)]
+                             ["claude-opus-5-6" 0.00636 (model-usage 2 0 0 699 38 0.00636)]
+                             ["claude-haiku-5-5" 0.007619 (model-usage 3 150000 0 100 7 0.007619)]
+                             ["claude-haiku-5-5" 0.0937715 (model-usage 3 50 150000 0 7 0.0937715)]
+                             ["claude-haiku-5-5" 0.1500215 (model-usage 3 50 0 150000 7 0.1500215)]]
+          :let [priced (pricing/priced-usage model (used {:modelUsage {(keyword model) usage}} model))]]
+    (is (<= (abs (- (* 1e6 usd) (:microdollars priced))) 6) (str model " " usd))))
+
+(deftest every-request-of-a-call-is-counted
+  (testing "a classifier stopped the model twice, another model answered: `usage` has two of the three requests"
+    (let [usage (used {:usage {:input_tokens 4 :output_tokens 41 :cache_creation_input_tokens 10076}
+                       :total_cost_usd 0.060878
+                       :modelUsage {:claude-sonnet-5-6 (model-usage 4 0 0 10076 0 0.040312)
+                                    :claude-sonnet-5-5 (model-usage 2 0 0 5038 41 0.020566)}}
+                      "claude-sonnet-5-6")]
+      (is (= {:input-tokens 10080 :output-tokens 0 :cache-write-1h-tokens 10076 :other-models-microdollars 20566}
+             (select-keys usage [:input-tokens :output-tokens :cache-write-1h-tokens :other-models-microdollars])))
+      (is (= 60878 (:microdollars (pricing/priced-usage "claude-sonnet-5-6" usage))))
+      (is (= 0 (:microdollars (pricing/priced-usage "claude-code-sonnet-5-6" usage))) "a subscription is not billed for it")))
+  (testing "only another model answered"
+    (is (= {:input-tokens 0 :output-tokens 0 :other-models-microdollars 5}
+           (select-keys (used {:modelUsage {:claude-opus-5 (model-usage 1 0 0 0 1 0.000005)}} "claude-opus-5-5")
+                        [:input-tokens :output-tokens :other-models-microdollars]))))
+  (testing "a cost the CLI does not say leaves the usage unknown"
+    (is (nil? (used {:modelUsage {:claude-opus-5-5 (model-usage 1 0 0 0 1 0.1)
+                                  :claude-opus-5 (dissoc (model-usage 1 0 0 0 1 0) :costUSD)}} "claude-opus-5-5")))
+    (is (nil? (used {:modelUsage {:claude-opus-5-5 {:costUSD 0.1}
+                                  :claude-opus-5 (model-usage 1 0 0 0 1 0.1)}} "claude-opus-5-5"))))
+  (testing "a family alias is the model it was served as, a dated id the model it is"
+    (is (= 1 (:input-tokens (used {:modelUsage {:claude-sonnet-5-6 (model-usage 1 0 0 0 1 0.1)}} "sonnet"))))
+    (is (= 1 (:input-tokens (used {:modelUsage {:claude-haiku-5-5-20260901 (assoc (model-usage 1 0 0 0 1 0.1) :canonicalModel "claude-haiku-5-5")}}
+                                  "claude-haiku-5-5")))))
+  (testing "a CLI without `modelUsage`"
+    (is (= {:input-tokens 13 :cache-write-1h-tokens 10}
+           (select-keys (used {:usage {:input_tokens 3 :output_tokens 2 :cache_creation_input_tokens 10
+                                       :cache_creation {:ephemeral_1h_input_tokens 10}}} "claude-haiku-5-5")
+                        [:input-tokens :cache-write-1h-tokens])))))
+
+(defn- printing [& events]
+  ["sh" "-c" (str "cat >/dev/null; " (str/join "; " (map #(str "printf '%s\\n' '" (json/write-value-as-string %) "'") events)))])
+
+(deftest running-totals-are-not-added-up
+  ;; `modelUsage` runs over the whole process, `usage` over one turn
+  (let [result (fn [n] {:type "result" :result "ok" :usage {:input_tokens 3 :output_tokens 7}
+                        :modelUsage {:claude-haiku-5-5 (model-usage (* n 3) 0 0 0 (* n 7) 0.1)}})
+        start (fn [n] {:type "stream_event" :event {:type "message_start" :message {:usage {:input_tokens 3 :cache_read_input_tokens n}}}})
+        answer (run-with-command (printing (start 10) (result 1) (start 60000) (result 2)) {:model "claude-code-haiku"})]
+    (is (= [6 14] ((juxt :input-tokens :output-tokens) (:usage answer))))
+    (is (= 60003 (:largest-request-tokens (:usage answer))) "a price band goes by one request")
+    (is (nil? (:largest-request-tokens (:usage (run-with-command (printing (start 10) (result 1)) {:model "claude-code-haiku"})))))))
+
+(deftest a-failed-call-says-what-it-used
+  (let [failure (fn [m] (try (run-with-command (printing (merge {:type "result" :is_error true :result "API Error"} m))
+                                               {:model "claude-code-haiku"})
+                             (catch clojure.lang.ExceptionInfo e (ex-data e))))]
+    (is (= 7 (get-in (failure {:subtype "success" :total_cost_usd 0.1 :modelUsage {:claude-haiku-5-5 (model-usage 3 0 0 0 7 0.1)}}) [:usage :output-tokens])))
+    (is (= 0 (get-in (failure {:subtype "success" :api_error_status 429 :usage {:input_tokens 0 :output_tokens 0}}) [:usage :input-tokens]))
+        "the API refused it")
+    (is (nil? (:usage (failure {:subtype "success" :api_error "connection_failed" :total_cost_usd 0.1
+                                :modelUsage {:claude-haiku-5-5 (model-usage 3 0 0 0 7 0.1)}})))
+        "the request whose connection broke may be billed")
+    (is (nil? (:usage (failure {:subtype "error_during_execution" :total_cost_usd 0 :usage {:input_tokens 0 :output_tokens 0}})))
+        "after a crash zeros say nothing")))

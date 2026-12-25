@@ -196,7 +196,8 @@
    right before the transport starts, reports a transport that never started
    with `dvergr.resource.dispatch/dispatch-status!` `:refused`, and returns
    the provider's final usage of the whole call (`:usage`, nil when it
-   reported none)."
+   reported none). A call that fails after its provider reported what it used
+   throws with that `:usage` in its ex-data."
 
   (dispatch-extent [this messages opts]
     "What the one call of `messages` under `opts` sends, for its cost bound

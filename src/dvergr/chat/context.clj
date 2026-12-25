@@ -20,6 +20,7 @@
             [datahike.api :as dh]
             [dvergr.model.pricing :as pricing]
             [dvergr.model.provider :as provider]
+            [dvergr.model.registry :as registry]
             [dvergr.resource :as resource]))
 
 ;; ============================================================================
@@ -239,7 +240,7 @@
    default those with tokens). Returns `{part result}`."
   [chat-ctx model priced {:keys [settled? prompt-tokens parts]}]
   (into {}
-        (for [part [:cache-read :cache-write :cache-write-1h :input :output]
+        (for [part [:cache-read :cache-write :cache-write-1h :other-models :input :output]
               :let [{:keys [tokens microdollars]} (get-in priced [:components part])]
               :when (or (pos? (or tokens 0)) (contains? (set parts) part))]
           [part (account-tokens! chat-ctx (pricing/component-resource-types part)
@@ -277,6 +278,11 @@
    (`account-priced-usage!`)."
   [chat-ctx model {:keys [usage] :as response}]
   (mark-usage-incomplete! chat-ctx (when-not (provider/incomplete-usage? response) usage))
+  ;; what a subscription's answer is worth at list price is known per answer
+  ;; only: a price band goes by one request, not by the budget's sum
+  (when-let [worth (some->> (:list-price-of (registry/get-model model))
+                            (#(pricing/priced-usage % usage)) :microdollars)]
+    (swap! (selected chat-ctx :budget-signal) update-in [:by-model model :list-microdollars] (fnil + 0) worth))
   ;; the answer's one price (`dvergr.model.pricing`): carried from its
   ;; settlement, else priced once here; cached input (inside :input-tokens)
   ;; and the writes kept an hour at their own rates; an unpriced model's

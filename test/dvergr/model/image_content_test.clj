@@ -19,19 +19,20 @@
   (is (= (images/responses content)
          (:content (#'codex/response-message "user" content))))
   (is (thrown? clojure.lang.ExceptionInfo (#'codex/response-message "assistant" content)))
-  (let [event (json/read-value (#'claude/format-image-input
-                                [{:role :system :content "Private instructions"}
-                                 {:role :user :content content}])
+  (let [event (json/read-value (#'claude/input-line
+                                (#'claude/image-input-message
+                                 [{:role :system :content "Private instructions"}
+                                  {:role :user :content content}]))
                                json/keyword-keys-object-mapper)]
     (is (= "user" (:type event)))
     (is (= (images/anthropic content) (subvec (get-in event [:message :content]) 1)))
     (is (not (re-find #"Private instructions" (pr-str event)))))
-  (let [cmd (#'claude/build-command {:model "claude-code-haiku" :image-input? true})]
+  (let [cmd (#'claude/build-command {:model "claude-code-haiku" :json-input? true})]
     (is (= "stream-json" (second (drop-while #(not= "--input-format" %) cmd))))
     (is (= "" (second (drop-while #(not= "--tools" %) cmd)))))
   (doseq [message [{:role :system :content content} {:role :assistant :content content}
                    {:role :user :content {:type "image_url"}}]]
-    (is (thrown? clojure.lang.ExceptionInfo (#'claude/format-image-input [message])))))
+    (is (thrown? clojure.lang.ExceptionInfo (#'claude/image-input-message [message])))))
 
 (deftest malformed-or-implicit-image-access-is-refused
   (doseq [url ["https://example.com/private.png" "file:///etc/passwd"

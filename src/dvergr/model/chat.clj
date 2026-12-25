@@ -307,6 +307,28 @@
     (vreset! *refusal* true))
   (throw e))
 
+(defn- complete-usage?
+  "Does `usage` (a provider's reported usage under canonical keys) count
+   both the tokens that went in and those that came out?"
+  [usage]
+  (and (map? usage) (number? (:input-tokens usage)) (number? (:output-tokens usage))))
+
+(defn- settle-reported-failure!
+  "A governed direct call failed with `e` after its provider reported what it
+   used (`:usage` of its ex-data): settle that usage, as an answer's, and
+   rethrow. Without a complete usage its reservation stands for its cost
+   (`settle-failed-call!`)."
+  [model-id e]
+  (let [usage (:usage (ex-data e))
+        {:keys [priced? microdollars]} (when (complete-usage? usage)
+                                         (pricing/priced-usage (dispatch/charged-model model-id) usage))]
+    (if-not priced?
+      (settle-failed-call! e)
+      (do (dispatch/dispatch-status! :answered)
+          (binding [dispatch/*settled-usage* usage]
+            (dispatch/settle-dispatches! microdollars))
+          (throw e)))))
+
 (defn- settle-answer!
   "Settle the dispatches of a governed model call that answered `response`
    under `model-id`, once each: the answer's consumes its usage's cost, the
@@ -352,12 +374,6 @@
              :usage-forfeited (:usage response))
       (and paid? (some? cost)) (assoc :usage-settled true))))
 
-(defn- complete-usage?
-  "Does `usage` (a provider's reported usage under canonical keys) count
-   both the tokens that went in and those that came out?"
-  [usage]
-  (and (map? usage) (number? (:input-tokens usage)) (number? (:output-tokens usage))))
-
 (defn- governed-direct-chat
   "One call of a `p/BoundedDirectChat` provider (the Claude Code CLI in
    explicit text mode) under a model scope, accounted as one HTTP dispatch
@@ -365,7 +381,8 @@
    `dispatch/charged-model`'s prices) is reserved and its admission spent
    before the transport starts, which marks the dispatch entered; a call
    refused before that releases the reservation, one that returned settles
-   its reported usage, any other outcome forfeits it. A call without a bound
+   its reported usage, also one that failed and says what it used; any other
+   outcome forfeits it. A call without a bound
    of its own (the CLI's agent mode, `:whole-grant?`) reserves all its Run's
    wallet holds, so what it reports at the end is paid up to the grant and
    nothing else of the Run runs beside it. The provider gets that
@@ -417,7 +434,7 @@
                   ;; result with one of them, or with fields this does not
                   ;; know, prices nothing (its reservation stands)
                   (assoc answer :model model-id :usage-final? (complete-usage? (:usage answer))))))
-            (catch Throwable e (settle-failed-call! e)))
+            (catch Throwable e (settle-reported-failure! model-id e)))
           ;; The provider stopped on the ceiling it was given: its cost
           ;; reached the reservation. The usage it reports then leaves out
           ;; the response that crossed the ceiling (Claude Code's

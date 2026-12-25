@@ -735,12 +735,30 @@ registry's `:max-output`, or a lower requested `:max-tokens`), which the CLI is
 given as `CLAUDE_CODE_MAX_OUTPUT_TOKENS`, at the prices of the model its tokens
 are worth when the Run opted into list-price charging. A call refused before
 its process starts releases the reservation; a call that returns settles the
-usage the CLI reported and returns the rest; any other outcome forfeits it. The
-CLI's usage covers its internal retries; a cost beyond the bound is debited from
+usage the CLI reported and returns the rest, and so does a call that failed when
+the CLI's report counts all it used (the API answered with an error, or the
+model refused); any other outcome forfeits it. The usage is the CLI's
+`modelUsage`: every request it made for the call, retries included, by model. A
+request it made on another model than the one asked for costs what the CLI says
+it cost (`:other-models-microdollars`). A cost beyond the bound is debited from
 the wallet, what is left of it. Without `:execution-mode :text` a governed call
 is refused (`::claude-code/unbounded-cli-call`): the CLI's MCP agent mode takes
 up to 60 model turns in one call, and nothing pins the implicit mode's output
 limit.
+
+Every text call starts a new CLI process and gives it the whole conversation,
+so the CLI never answers from a history that differs from the Run's. A
+conversation that goes on (it has tools or several messages) is sent as one
+content block per answer and per everything between two answers, with a
+prompt-cache breakpoint on the last. The next call reads from the cache all that
+the two have in common and writes only what was added, also after a restart or in
+a fork, and an edited history is read up to the edit. A note the harness adds
+while a Run goes on (a budget alert, a correction) is sent where it was added,
+as `System: …`; in the system prompt it would change the start of every later
+call.
+
+Cache writes are kept for an hour and cost twice the input price, reads a tenth
+of it. The bound reserves the prompt at the price of a one-hour write.
 
 Explicit text execution currently requires Linux `setsid` and procfs. The CLI
 is a trusted inference executable, not an untrusted native-code sandbox. Its

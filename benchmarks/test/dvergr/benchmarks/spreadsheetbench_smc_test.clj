@@ -66,7 +66,9 @@
           best-of-n (success {:particles 4 :twist :none :reward :oracle :resample-threshold 0.0})]
       (testing (str k " answer cells, a single episode succeeds with probability " (Math/pow 0.5 k))
         (is (> steered best-of-n) (str "steered " steered "/" runs " vs best-of-4 " best-of-n "/" runs))
-        (is (>= steered (* 0.6 runs)) (str steered "/" runs)))
+        ;; Over 1000 searches steering succeeds in 72 % and best-of-4 in 40 %.
+        ;; Half is five standard deviations below the first.
+        (is (>= steered (* 0.5 runs)) (str steered "/" runs)))
       (testing "the search counts every particle's model calls"
         (let [out (smc/run task {:particles 4 :generate (coin-model cells) :max-turns (inc k)})]
           (is (= (* 4 (inc k)) (get-in out [:search :model-steps])))

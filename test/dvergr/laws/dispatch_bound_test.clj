@@ -59,8 +59,10 @@
       (is (= (+ (* 44096 5M) (* 8192 20M))
              (bound {:messages [{:role "user" :content [{:type "text" :text "m" :cache_control {:type "ephemeral"}}]}]})))
       (is (= (+ (* 44096 8M) (* 8192 20M)) (bound cached-body))))
-    (testing "a provider that writes caches on its own is bounded at the five-minute rate"
+    (testing "a provider that writes caches on its own is bounded at the five-minute rate, the Claude Code CLI at the hour's it asks for"
       (is (= (+ (* 44096 5M) (* 8192 20M))
+             (dispatch/dispatch-bound opus {:prompt "p"} 40000 8192 {:provider :codex-subscription})))
+      (is (= (+ (* 44096 8M) (* 8192 20M))
              (dispatch/dispatch-bound opus {:prompt "p"} 40000 8192 {:provider :claude-code}))))
     (testing "a service tier the registry does not price doubles it"
       (is (= (* 2 340224M) (bound {:messages [] :service_tier "priority"})))

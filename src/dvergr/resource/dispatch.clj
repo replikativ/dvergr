@@ -186,13 +186,14 @@
 (defn incurred-cache-writes
   "The cache-write rates a request to `provider` with `body` can be billed
    at. Anthropic's API writes a cache only where the request asks
-   (`requested-cache-writes`). Every other provider may write one on its own
-   (Codex's automatic caching, the Claude Code CLI, which sets its own
-   breakpoints) and reports it without a lifetime, so it is billed at the
-   five-minute rate (`dvergr.model.pricing/components`)."
+   (`requested-cache-writes`). The Claude Code CLI sets its own breakpoints,
+   for an hour on a subscription. Every other provider may write a cache on its
+   own (Codex's automatic caching) and reports it without a lifetime, so it is
+   billed at the five-minute rate (`dvergr.model.pricing/components`)."
   [provider body]
-  (if (= :anthropic provider)
-    (requested-cache-writes body)
+  (case provider
+    :anthropic (requested-cache-writes body)
+    :claude-code #{:cache-write :cache-write-1h}
     #{:cache-write}))
 
 (defn dispatch-bound
