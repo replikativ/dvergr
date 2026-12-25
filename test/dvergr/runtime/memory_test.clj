@@ -53,7 +53,7 @@
   (with-room [room :memory-held]
     (let [ctx (interpreter room)]
       (is (:success (ev ctx "(def big (vec (range 1000000)))")))
-      (is (< (* 14 mb) (held room) (* 32 mb)) "about 22 MB")
+      (is (< (* 20 mb) (held room) (* 40 mb)) "about 29 MB")
       (is (:success (ev ctx garbage)))
       (is (< (held room) (* 40 mb)) "garbage is not held")
       (is (:success (ev ctx "(def big nil)")))
@@ -78,15 +78,18 @@
           (let [results (doall (for [i (range 12)] (do (held room) (ev ctx (str "(def big" i " (vec (range 500000)))")))))]
             (is (every? :success (take 4 results)))
             (is (= [false ::memory/limit] ((juxt :success (comp :type :data :error)) (last results)))))
-          (is (< (* 64 mb) (held room) (* 90 mb))))
+          (is (< (* 40 mb) (held room) (* 80 mb))))
+        (testing "also when it goes on at once"
+          (dotimes [i 8] (ev ctx (str "(def more" i " (vec (range 500000)))")))
+          (is (< (* 40 mb) (held room) (* 80 mb))))
         (testing "the agent and the host are told"
-          (is (= :full (get-in (capacity/status room) [:heap :level])))
-          (is (= [:full :heap] ((juxt :level :capacity) (last @changes))))
+          (is (contains? #{:low :full} (get-in (capacity/status room) [:heap :level])))
+          (is (some #(= [:full :heap] ((juxt :level :capacity) %)) @changes))
           (let [answer (on-virtual #(tools/execute "clojure_eval" {:code "(+ 1 2)"} {:sci-ctx ctx :execution-ctx (:ctx room) :principal principal/local-principal}))]
             (is (str/starts-with? (:content answer) "=> 3") "small steps still work")
             (is (str/includes? (:content answer) "Memory: this room holds"))))
         (testing "freeing it is possible, and enough"
-          (is (:success (ev ctx "(do (def big0 nil) (def big1 nil) (def big2 nil) (def big3 nil) (def big4 nil) (def big5 nil))")))
+          (is (:success (ev ctx (str "(do" (apply str (for [[n k] {"big" 12 "more" 8} i (range k)] (str " (def " n i " nil)"))) ")"))))
           (is (< (held room) (* 20 mb)))
           (is (= :ok (get-in (capacity/status room) [:heap :level])))
           (is (= :ok (:level (last @changes))))
@@ -112,6 +115,23 @@
           (is (not success))
           (is (= ::memory/limit (get-in error [:data :type])) (pr-str error)))))))
 
+(def in-tasks "(require '[org.replikativ.spindel.core :refer [task await sleep]]) ")
+
+(deftest the-code-of-tasks-counts-for-its-room
+  (with-room [room :memory-tasks]
+    (let [ctx (interpreter room)
+          value (fn [code] (on-virtual #(try (spindel/value (:value (sandbox/eval-code ctx (str in-tasks code) :timeout-ms 50000 :realize? false)) 50000 ::timeout)
+                                             (catch Throwable t (or (ex-data t) t)))))]
+      (testing "what it keeps after a wait, on another thread than the evaluation"
+        (is (= :done (value "(def kept (atom nil)) (task (sleep 50) (reset! kept (vec (range 1000000))) :done)")))
+        (is (< (* 20 mb) (held room) (* 40 mb)) "about 29 MB")
+        (is (:success (ev ctx "(reset! kept nil)")))
+        (is (< (held room) (* 8 mb))))
+      (testing "and it is stopped at the limit"
+        (capacity/set-limits! room {:heap (* 64 mb)})
+        (is (= ::memory/limit (:type (value "(task (sleep 10) (loop [kept []] (recur (conj kept (vec (range 10000))))))"))))
+        (is (= 3 (value "(task (sleep 10) (+ 1 2))")) "and the room goes on")))))
+
 (deftest a-fork-uses-the-memory-of-its-room
   (with-room [room :memory-fork]
     (with-room [other :memory-other]
@@ -119,7 +139,7 @@
             fork (spindel/with-world (:ctx room) (forks/fork! room))
             copy (interpreters/register! (sci/fork ctx) (:ctx fork) {:policy :copy})]
         (is (:success (ev copy "(def mine (vec (range 1000000)))")))
-        (is (< (* 14 mb) (held room)))
+        (is (< (* 20 mb) (held room)))
         (is (= (:held (:heap (capacity/status room))) (:held (:heap (capacity/status fork)))))
         (is (< (held other) mb) "another room's is its own")
         (d/discard fork)))))

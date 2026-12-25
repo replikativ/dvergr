@@ -221,14 +221,16 @@ forks and the Runs hired in it share one account.
   `(dvergr.room.capacity/on-level! key f)` tells the host, which can tell people.
   `(dvergr.room.capacity/status room)` and the `budget` tool answer at any time.
 - In a full room, code that takes more is stopped with an error that says so. Code that frees memory,
-  such as `(def big nil)`, still runs.
+  such as `(def big nil)`, still runs. Only a collection can confirm that a room is full, and
+  collections are rationed, so code that seems to go over the limit may wait some seconds for one.
+  A sixteenth of the limit is always there for an evaluation, to free memory with.
 - When the whole heap is still 75 % full after a collection, the running room that holds most is
   stopped if it takes more. The last quarter is for what no room's account shows.
 
 The figures are estimates: a few percent off for tens of megabytes, unreliable below one. A value
 counts for the room whose code made it. What a dropped atom, delay or promise held is given back a
 little later than other values, but before code is stopped for it. An atom whose own value refers
-back to it counts until its interpreter goes away. A few things are not counted: the slices of agent tasks, what
+back to it counts until its interpreter goes away. A few things are not counted: what
 a database's own threads allocate, and memory outside the heap. One call that asks for more than the
 heap has left still fails with Java's `OutOfMemoryError`. Work that needs a hard limit belongs in a
 process of its own.

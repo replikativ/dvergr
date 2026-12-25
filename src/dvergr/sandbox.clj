@@ -280,8 +280,10 @@
       (if (spindel/in-run?)
         ;; a run's slice, maybe another task's running inline on this
         ;; thread: the thread's state (its interrupt flag, allocation scope,
-        ;; the evaluation's stop) is not its; only the slice budget applies
-        (spindel-sci/check-budget!)
+        ;; the evaluation's stop) is not its; the slice budget and the memory
+        ;; of the slice's own room apply (`charge-slice`)
+        (do (spindel-sci/check-budget!)
+            (memory/check!))
         (do
           (memory/check!)
           (try (limits)
@@ -386,6 +388,12 @@
   [{:keys [run-id regions budget-ms]}]
   (log/warn ::slice-abandoned "An agent task's SCI code ran past its slice budget and was aborted; finalizers of its open regions were skipped" {:run-id run-id :regions-abandoned regions :budget-ms budget-ms}))
 
+(defn- charge-slice
+  "spindel.sci `:around`: what an agent task's code allocates counts for the
+   room of the world it runs in, on whichever thread that is."
+  [world interpreter run]
+  (memory/call-charged (:sci.impl/world interpreter) world run))
+
 (defn create-interpreter
   "A fresh agent interpreter: a forkable SCI context (`:runtime-mode
    :forkable`) with dvergr's base classes, core shims, denials, the workspace
@@ -408,7 +416,8 @@
                        :features #{:clj}
                        :interrupt-fn (make-resource-limits)})
         ctx (spindel-sci/install! ctx {:slice-budget-ms *slice-budget-ms*
-                                       :on-abandon slice-abandoned!})]
+                                       :on-abandon slice-abandoned!
+                                       :around charge-slice})]
     (spindel-sci/set-resolver! ctx (interpreters/resolver (interpreters/key-of ctx)))
     (sci/merge-opts ctx {:namespaces {'clojure.test (sci-test/ctx-aware-test-namespace ctx)}
                          :fork-fns sci-test/clojure-test-fork-fns})
