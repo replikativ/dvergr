@@ -266,7 +266,7 @@
 (defn- claude-call-as-text?
   "A Claude tool call written as text instead of made: the reply opens with a
    `<tool_use>` / `<invoke>` tag, in any spelling a model mixes them into
-   (`<invoke/tool_use>`), or such a tag carries a `{\"name\": …}` call. Code
+   (`<invoke/tool_use>`, `<forge_tool_use>`, `<invoke-tool-placeholder>`), or such a tag carries a `{\"name\": …}` call. Code
    in fences or backticks is an example, not a call, and a reply that only
    names the tags is prose."
   [s]
@@ -280,7 +280,7 @@
                   (str/replace #"(?s)(?<!`)(`+)(?!`).+?(?<!`)\1(?!`)" "")
                   str/trim)]
     (boolean
-     (or (re-find #"^</?(?:tool_use|invoke[\w:]*)[\s>/]" prose)
+     (or (re-find #"^</?(?:[\w:-]*(?:tool_use|tool-use)[\w:-]*|invoke[\w:-]*)[\s>/]" prose)
          ;; `::` and `::tool_use {…`: a wrapper that Haiku garbled
          (re-find #"\A::(?:\s*\z|\s*tool_use\b)" prose)
          (re-find #"(?s)</?(?:tool_use|invoke)[^>]*>\s*\{\s*\"name\"" prose)))))

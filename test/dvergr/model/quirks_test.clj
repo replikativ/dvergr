@@ -40,6 +40,8 @@
     (testing "a wrapper with nothing in it, as Haiku sends in place of its first call"
       (is (quirks/code-fragment? "<invoke_file>\n<invoke_or_placeholder>\n</invoke_file>"))
       (is (quirks/code-fragment? "<invoke_placeholder>\n</invoke_placeholder>"))
+      (is (quirks/code-fragment? "<invoke-tool-placeholder>\n</invoke-tool-placeholder>"))
+      (is (quirks/code-fragment? "<forge_tool_use>\n<parameter name=\"name\">write_file</parameter>\n</invoke>"))
       (is (quirks/code-fragment? "::"))
       (is (quirks/code-fragment? "<invoke:write_file>\n<parameter name=\"path\">a.py</parameter>\n</invoke>"))
       (is (quirks/code-fragment? "::tool_use\n{\"name\": \"write_file\", \"input\": {"))
