@@ -41,6 +41,7 @@
       (is (quirks/code-fragment? "<invoke_file>\n<invoke_or_placeholder>\n</invoke_file>"))
       (is (quirks/code-fragment? "<invoke_placeholder>\n</invoke_placeholder>"))
       (is (quirks/code-fragment? "::"))
+      (is (quirks/code-fragment? "<invoke:write_file>\n<parameter name=\"path\">a.py</parameter>\n</invoke>"))
       (is (quirks/code-fragment? "::tool_use\n{\"name\": \"write_file\", \"input\": {"))
       (is (not (quirks/code-fragment? ":: is the scope operator in C++.")))
       (is (not (quirks/code-fragment? "Use ::keyword for a qualified one."))))
