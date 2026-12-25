@@ -53,7 +53,7 @@
   (with-room [room :memory-held]
     (let [ctx (interpreter room)]
       (is (:success (ev ctx "(def big (vec (range 1000000)))")))
-      (is (< (* 14 mb) (held room) (* 32 mb)) "about 22 MB")
+      (is (< (* 20 mb) (held room) (* 40 mb)) "about 29 MB")
       (is (:success (ev ctx garbage)))
       (is (< (held room) (* 40 mb)) "garbage is not held")
       (is (:success (ev ctx "(def big nil)")))
@@ -115,6 +115,23 @@
           (is (not success))
           (is (= ::memory/limit (get-in error [:data :type])) (pr-str error)))))))
 
+(def in-tasks "(require '[org.replikativ.spindel.core :refer [task await sleep]]) ")
+
+(deftest the-code-of-tasks-counts-for-its-room
+  (with-room [room :memory-tasks]
+    (let [ctx (interpreter room)
+          value (fn [code] (on-virtual #(try (spindel/value (:value (sandbox/eval-code ctx (str in-tasks code) :timeout-ms 50000 :realize? false)) 50000 ::timeout)
+                                             (catch Throwable t (or (ex-data t) t)))))]
+      (testing "what it keeps after a wait, on another thread than the evaluation"
+        (is (= :done (value "(def kept (atom nil)) (task (sleep 50) (reset! kept (vec (range 1000000))) :done)")))
+        (is (< (* 20 mb) (held room) (* 40 mb)) "about 29 MB")
+        (is (:success (ev ctx "(reset! kept nil)")))
+        (is (< (held room) (* 8 mb))))
+      (testing "and it is stopped at the limit"
+        (capacity/set-limits! room {:heap (* 64 mb)})
+        (is (= ::memory/limit (:type (value "(task (sleep 10) (loop [kept []] (recur (conj kept (vec (range 10000))))))"))))
+        (is (= 3 (value "(task (sleep 10) (+ 1 2))")) "and the room goes on")))))
+
 (deftest a-fork-uses-the-memory-of-its-room
   (with-room [room :memory-fork]
     (with-room [other :memory-other]
@@ -122,7 +139,7 @@
             fork (spindel/with-world (:ctx room) (forks/fork! room))
             copy (interpreters/register! (sci/fork ctx) (:ctx fork) {:policy :copy})]
         (is (:success (ev copy "(def mine (vec (range 1000000)))")))
-        (is (< (* 14 mb) (held room)))
+        (is (< (* 20 mb) (held room)))
         (is (= (:held (:heap (capacity/status room))) (:held (:heap (capacity/status fork)))))
         (is (< (held other) mb) "another room's is its own")
         (d/discard fork)))))

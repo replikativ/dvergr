@@ -14,18 +14,19 @@
    garbage, so nobody is stopped before a collection has settled them.
 
    Not counted: what other threads allocate for agent code (a database's
-   writer, a task's own slices), and memory outside the heap."
+   writer), and memory outside the heap."
   (:require [clojure.java.io :as io]
             [dvergr.runtime.ctx :as ctx]
             [replikativ.logging :as log]
             [sci.core :as sci])
   (:import [java.lang.foreign Arena FunctionDescriptor Linker Linker$Option MemoryLayout MemorySegment SymbolLookup ValueLayout]
-           [java.lang.invoke MethodHandle]
+           [java.lang.invoke MethodHandle MethodHandleProxies]
            [java.lang.management ManagementFactory MemoryType]
            [java.lang.ref Cleaner]
            [java.nio ByteOrder LongBuffer]
            [java.util WeakHashMap]
            [java.util.concurrent CompletableFuture Executor TimeUnit]
+           [java.util.function IntUnaryOperator]
            [javax.management NotificationEmitter NotificationListener]
            [sci.impl.world DenseWorld]))
 
@@ -57,7 +58,8 @@
             error (.invokeWithArguments ^MethodHandle (function "meter_start" 0) (object-array 0))]
         (when-not (zero? (long error))
           (throw (ex-info "The JVM refused the memory meter. A profiler may hold its allocation sampler." {:jvmti-error error})))
-        {:charge (function "meter_charge" 1)
+        {;; as an interface: twice for every slice of a task, and a handle called from Clojure is slow
+         :charge (MethodHandleProxies/asInterfaceInstance IntUnaryOperator (function "meter_charge" 1))
          :live (counts "meter_live") :total (counts "meter_total") :samples (counts "meter_samples")
          :source (.getString (.reinterpret (symbol! "meter_source") 65) 0)})
       (finally (.delete file)))))
@@ -236,7 +238,7 @@
 (def ^:private ^ThreadLocal current (ThreadLocal.)) ; [account slot next start calls]: HOST, never conveyed
 
 (defn- charge! [slot]
-  (.invokeWithArguments ^MethodHandle (:charge @meter) (object-array [(int slot)])))
+  (.applyAsInt ^IntUnaryOperator (:charge @meter) (int slot)))
 
 (defn- stop! [type message account]
   (let [{:keys [held limit]} (status-of account)]
@@ -245,6 +247,12 @@
                     {:type type :held-bytes held :limit-bytes limit}))))
 
 (defonce ^:private collecting (Object.))
+
+(defn- pause!
+  "Wait a moment. False when the thread was interrupted: it stays so, for whoever the interrupt is meant for."
+  []
+  (try (Thread/sleep 10) true
+       (catch InterruptedException _ (.interrupt (Thread/currentThread)) false)))
 
 (defn- drop-probe!
   "An object of its own frame, so that nothing on the stack keeps it."
@@ -258,8 +266,7 @@
   (drop-probe! slot)
   (System/gc)
   (loop [n 0]
-    (when (and (< n 300) (pos? (count-of :samples probe)))
-      (Thread/sleep 10)
+    (when (and (< n 300) (pos? (count-of :samples probe)) (pause!))
       (recur (inc n))))
   (settle!))
 
@@ -285,8 +292,9 @@
           (release-dropped! account)
           (collect-now! slot)))
       (let [now (System/nanoTime)]
-        ;; at most a fifth of the time goes into forced collections, also on a large heap
-        (reset! (:next-forced account) (+ now (max 1000000000 (* 4 (- now start))))))
+        ;; at most a fifth of the time goes into forced collections, unless one takes over a second;
+        ;; code may have to wait for the next, and an agent task's code within its slice budget
+        (reset! (:next-forced account) (+ now (min 5000000000 (max 1000000000 (* 4 (- now start)))))))
       (reset! (:full account) (and (zero? (count-of :samples probe))
                                    (< (limit-of account) (held-by account)))))))
 
@@ -295,30 +303,27 @@
 (defn- wait-until-due!
   "Hold the evaluation until a collection may be forced for `account`, or its room holds less than its limit."
   [account]
-  (while (and (not (due? account)) (< (limit-of account) (held-by account)))
-    (Thread/sleep 10)))
+  (while (and (not (due? account)) (< (limit-of account) (held-by account)) (pause!))))
 
 (defn- recheck!
-  "Stop the evaluation of `scope` when its room is confirmed to hold more than it may and the
-   evaluation itself adds to that. So code can always run to free memory."
+  "Stop the evaluation of `scope` when it needs memory and its room is confirmed to hold more than
+   it may. A sixteenth of the limit is always there for an evaluation, so code can run to free memory."
   [^objects scope]
   (let [account (aget scope 0) slot (aget scope 1)
         limit (limit-of account)
-        room-to-act (max megabyte (quot limit 64))
+        room-to-act (max megabyte (quot limit 16))
         adds? #(< (+ (long (aget scope 3)) room-to-act) (count-of :live slot))
         held (held-by account)]
     ;; What is held may be garbage. The JVM collects by itself before half of the heap is new,
     ;; so a collection is forced only to confirm what the last one left, or when there was none.
-    ;; Until the next one is due, code in a room that was found full and still is adds nothing,
-    ;; and code in a room that may be full waits.
+    ;; Until the next one is due, code in a room that may be full waits, once: then the room has
+    ;; room again, or the code is stopped, also when it only makes garbage.
     (when (and (< limit held) (adds?))
-      (let [over? (< limit (long @(:settled account))) full? @(:full account)]
-        (cond
-          (< (+ limit (quot (max-heap) 2)) held) (collect! account slot limit)
-          (and over? full? (not (due? account))) nil
-          (or over? full?) (do (wait-until-due! account)
-                               (collect! account slot limit))))
-      (when (and @(:full account) (adds?))
+      (let [far-over? (< (+ limit (quot (max-heap) 2)) held)]
+        (when (or far-over? @(:full account) (< limit (long @(:settled account))))
+          (when-not far-over? (wait-until-due! account))
+          (collect! account slot limit)))
+      (when @(:full account)
         (stop! ::limit "Memory limit reached." account)))
     (when (and @short-of-heap (due? account) (< (* 0.05 (max-heap)) held) (adds?)
                (= held (long (reduce max 0 (map held-by (filter #(pos? (long @(:running %))) (vals @accounts)))))))
