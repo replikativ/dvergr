@@ -612,6 +612,8 @@
     :run/interpreter-version :run/agent-def-hash :run/chat-id
     ;; the part the Run plays for its parent (dvergr.agent.budget)
     :run/role
+    ;; what its hirer handed to it, as EDN (dvergr.agent.run/on-behalf-of)
+    :run/access
     ;; resuming (dvergr.agent.checkpoint): the checkpoint the row holds, as
     ;; EDN, its conversation, the Run that continued from it, and on a
     ;; successor the Run it continues
@@ -624,7 +626,7 @@
    :run/created-at :run/started-at
    :run/world :run/isolation :run/settlement-policy
    :run/roster :run/agent-version :run/program-kind
-   :run/interpreter-version :run/agent-def-hash :run/chat-id :run/role
+   :run/interpreter-version :run/agent-def-hash :run/chat-id :run/role :run/access
    :run/job-offer :run/job-experiment :run/resumes])
 
 (defn validate-run!

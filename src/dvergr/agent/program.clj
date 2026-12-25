@@ -18,7 +18,8 @@
    starts (assembled prompt, tools, resolved model), which an experiment's
    resume compares per cell. `resume!` continues a stopped LLM Run from the
    checkpoint it wrote at its last turn gap (`dvergr.agent.checkpoint`)."
-  (:require [clojure.string :as str]
+  (:require [clojure.edn :as edn]
+            [clojure.string :as str]
             [dvergr.agent.roster :as roster]
             [dvergr.agent.sci-program :as sci-program]
             [dvergr.agent.authority :as delegation]
@@ -32,6 +33,7 @@
             [dvergr.room.run-traces :as run-traces]
             [dvergr.room.store.datahike :as store-dh]
             [dvergr.room.speaker :as speaker]
+            [dvergr.sandbox.mounts :as mounts]
             [dvergr.room.sci-speaker :as sci-speaker]
             [dvergr.agent.run :as run]
             [dvergr.agent.turn :as turn]
@@ -611,6 +613,16 @@
   [{:role :system :content instructions}
    {:role :user :content (result-content task)}])
 
+(defn- with-access
+  "`task` with what was handed over, as the hired model reads it."
+  [task access]
+  (cond-> task
+    (seq access)
+    (str "\n\n<note>Handed to you: "
+         (str/join "; " (for [[path mode] (sort access)]
+                          (str path (if (= :copy mode) " (your own copy: change it freely)" " (read only)"))))
+         "</note>")))
+
 (defn- follow-up
   "`task` as the next message of a conversation whose Run has ended."
   [task]
@@ -1112,7 +1124,8 @@
         ;; a follow-up: what was said before, under this Run's instructions
         (when (seq before)
           (chat-context/replace-messages! chat-ctx (into (vec (chat-context/get-messages chat-ctx)) before)))
-        (chat-context/add-message! chat-ctx (cond-> user (seq before) (update :content follow-up)))))
+        (chat-context/add-message! chat-ctx (-> (cond-> user (seq before) (update :content follow-up))
+                                                       (update :content with-access (::access rc))))))
     ;; Pin the exchange inputs once. The dispatch and cancellation checks
     ;; themselves run on every entry, even when the Run resumes.
     (let [mode (get-in agent [:agent/program :execution-mode])
@@ -1829,7 +1842,7 @@
     (execute-agent-program control-room work-room run-id chat-id agent task trigger rc)))
 
 (def ^:private hire-option-keys
-  #{:task :from :parent-run :settlement :resources :limits :role :workspace :continue})
+  #{:task :from :parent-run :settlement :resources :limits :role :workspace :continue :access})
 
 (defn- validate-program!
   [{:keys [kind delay-ms max-model-steps budget-dollars auto-compact? compact-tool-steps? compaction-model execution-mode single-use? provider-policy]
@@ -1935,6 +1948,10 @@
     (when-not (#{:automatic :discard} (:settlement opts :automatic))
       (throw (ex-info "A Run in a workspace settles :automatic (fast-forward) or :discard"
                       {:type ::invalid-workspace-settlement :settlement (:settlement opts)}))))
+  (when (contains? opts :access)
+    (when-not (and (map? (:access opts)) (every? string? (keys (:access opts))) (every? #{:read :copy} (vals (:access opts))))
+      (throw (ex-info "hire! :access is a map of a mounted path to :read or :copy, such as {\"/memories/plans\" :read}"
+                      {:type ::invalid-access :access (:access opts)}))))
   (when (contains? opts :continue)
     (let [handle (:continue opts)
           agent (roster/agent roster agent-ref)
@@ -2401,6 +2418,24 @@
                error)
       error)))
 
+(defn- check-access!
+  "A hire hands over only what its hirer has: paths mounted in the world the
+   Run forks, and, when the hirer was itself hired, what it was handed, not
+   more. Said at the hire, where it can be put right."
+  [control-room world-parent parent-run access]
+  (when (seq access)
+    (let [mounted (set (keys (mounts/mounts (:ctx world-parent) {:room-id (room-context/room-system-id world-parent)})))
+          held (when parent-run (:access (run/on-behalf-of control-room parent-run)))
+          missing (remove mounted (keys access))
+          more (when (map? held) (for [[path mode] access :when (not (or (= mode (held path)) (= :copy (held path))))] path))]
+      (when (seq missing)
+        (throw (ex-info (str "hire! :access names what is not mounted here: " (str/join ", " (sort missing))
+                             ". Mounted: " (if (seq mounted) (str/join ", " (sort mounted)) "nothing"))
+                        {:type ::access-not-mounted :paths (set missing)})))
+      (when (seq more)
+        (throw (ex-info (str "hire! :access hands over more than this Run was given: " (str/join ", " (sort more)))
+                        {:type ::access-exceeded :paths (set more)}))))))
+
 (defn- hire-prepared-unowned-in!
   "Host-only Run admission with a trusted fork-local world preparer.
 
@@ -2423,7 +2458,7 @@
    checkpoint and its LLM loop continues from it. This entry point is
    deliberately absent from the SCI surface."
   [control-room world-parent roster agent-ref
-   {:keys [task from parent-run settlement resources limits role continue]
+   {:keys [task from parent-run settlement resources limits role continue access]
     :or {from :repl settlement :automatic}
     :as raw-opts}
    prepare-world! & [protocol {preset-id :id deadline-nanos :deadline-nanos resume :resume
@@ -2449,6 +2484,7 @@
                      (= :llm (get-in agent [:agent/program :kind]))
                      (get-in agent [:agent/program :auto-compact?] true))
             (compaction-spec agent (resolve-model-spec agent) (:delegation-policy host-options)))
+        _ (check-access! control-room world-parent parent-run access)
         actor     (:agent/id agent)
         id        (or preset-id (random-uuid))
         admission-room (::hire-room host-options control-room)
@@ -2511,7 +2547,8 @@
                      (:roster/id roster) (assoc :run/roster (:roster/id roster))
                      ;; the part the Run plays for its parent, which its spend
                      ;; is summed under (`dvergr.agent.budget/spend-by-role`)
-                     role (assoc :run/role role))]
+                     role (assoc :run/role role)
+                     (seq access) (assoc :run/access (pr-str (into (sorted-map) access))))]
     ;; Reserve durable Run ownership before any trigger effect. Teardown either
     ;; fences us out here or includes this Run in its fixed drain set; it can
     ;; never miss an orphan trigger between posting and admission.
@@ -2592,6 +2629,7 @@
                :task task :trigger trigger :id id :chat-id chat-id
                :parent-run parent-run :resources resources
                :rc (cond-> (assoc rc :phase phase :deadline-at deadline-at)
+                     access (assoc ::access access)
                      continue (assoc ::before @(.-conversation ^RunHandle continue))
                      (and (nil? protocol) (= :llm (get-in agent [:agent/program :kind])))
                      (assoc :provider-entered? (atom false)))
@@ -2856,6 +2894,7 @@
                :settlement (:run/settlement-policy tail :automatic)}
         (:run/parent tail) (assoc :parent-run (:run/parent tail))
         (:run/role tail) (assoc :role (:run/role tail))
+        (:run/access tail) (assoc :access (edn/read-string (:run/access tail)))
         (contains? opts :workspace) (assoc :workspace (:workspace opts))
         ;; the limits the original hire set bind the whole chain
         (seq (:checkpoint/limits record)) (assoc :limits (:checkpoint/limits record))

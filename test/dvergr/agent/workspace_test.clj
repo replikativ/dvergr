@@ -23,7 +23,11 @@
             [dvergr.room.run-traces :as run-traces]
             [dvergr.room.store.memory :as memory]
             [dvergr.runtime.ctx :as rctx]
+            [dvergr.agent.run :as run]
             [dvergr.sandbox :as sandbox]
+            [dvergr.sandbox.mounts :as mounts]
+            [muschel.fs.disk :as disk]
+            [babashka.fs]
             [org.replikativ.spindel.core :as spindel]))
 
 (defn- room []
@@ -314,6 +318,36 @@
               (do (is (= ["answer 1" 2] [(:run/value result) (count @seen)]))
                   (is (re-find #"(?s):?helper, Run .*completed.*pong" (second (peek (second @seen)))))))))
         (finally (d/close-room! r))))))
+
+(deftest a-hire-hands-over-only-what-it-names
+  (let [r (room) seen (atom []) id ::plans
+        dir (str (babashka.fs/create-temp-dir))
+        hire (fn [parent access]
+               (program/hire! r (team {:kind :scripted :delay-ms 1000 :reply :ok}) :worker
+                              (cond-> {:task "x" :access access} parent (assoc :parent-run (:run/id parent)))))
+        behalf #(run/on-behalf-of r (:run/id %))
+        refused (fn [f] (try (f) nil (catch clojure.lang.ExceptionInfo e (:type (ex-data e)))))]
+    (mounts/register! id (constantly {"/m/plans" (mounts/shared (disk/make dir {:mount-at "/"}))
+                                      "/m/draft" (mounts/shared (disk/make dir {:mount-at "/"}))}))
+    (try
+      (spindel/with-world (:ctx r)
+        (let [top (program/hire! r (team {:kind :scripted :delay-ms 5000 :reply :ok}) :worker {:task "top"})
+              child (hire top {"/m/plans" :read "/m/draft" :copy})
+              grandchild (hire child {"/m/draft" :read})
+              bare (hire top {})]
+          (is (= :all (:access (behalf top))))
+          (is (= {"/m/plans" :read "/m/draft" :copy} (:access (behalf child))))
+          (is (= {"/m/draft" :read} (:access (behalf grandchild))))
+          (is (= {} (:access (behalf bare))))
+          (is (every? #(= (:run/id top) (:run/id (:run (behalf %)))) [top child grandchild bare]))
+          (is (= ::program/access-exceeded (refused #(hire child {"/m/plans" :copy}))))
+          (is (= ::program/access-exceeded (refused #(hire bare {"/m/plans" :read}))))
+          (is (= ::program/access-not-mounted (refused #(hire top {"/m/other" :read}))))
+          (is (= ::program/invalid-access (refused #(hire top {"/m/plans" :write}))))
+          (is (= [:completed :completed] (mapv #(:run/status @%) [child grandchild])))
+          (is (nil? (behalf child)) "nothing once it ended")
+          @top))
+      (finally (mounts/unregister! id) (d/close-room! r) (babashka.fs/delete-tree dir)))))
 
 (deftest a-model-agent-names-its-tools
   (let [r (room) error (atom nil)]

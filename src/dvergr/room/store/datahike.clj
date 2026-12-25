@@ -471,7 +471,7 @@
     :run/job-offer :run/job-experiment :run/job-scorecard :run/job-result-state
     :run/status :run/created-at :run/started-at :run/updated-at :run/ended-at
     :run/reason :run/error :run/checkpoint :run/conversation-ref :run/resumed-by :run/resumes
-    :run/search :run/role])
+    :run/search :run/role :run/access])
 
 (def ^:private attempt-pull-pattern
   '[:attempt/id :attempt/content-id :attempt/payload-ref :attempt/payload-blob
@@ -568,6 +568,7 @@
     (:run/resumes run) (assoc :run/resumes (:run/resumes run))
     (:run/search run) (assoc :run/search (:run/search run))
     (:run/role run) (assoc :run/role (:run/role run))
+    (:run/access run) (assoc :run/access (:run/access run))
     (:run/reason run)   (assoc :run/reason (:run/reason run))
     (:run/error run)    (assoc :run/error (str (:run/error run)))))
 

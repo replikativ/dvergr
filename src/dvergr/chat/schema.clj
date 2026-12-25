@@ -807,6 +807,11 @@
     :db/cardinality :db.cardinality/one
     :db/doc "The search this Run was a member of, EDN: its id and policy, the Run's weight and the decision on its world (dvergr.agent.search, doc/design/runs-as-worlds.md)"}
 
+   {:db/ident :run/access
+    :db/valueType :db.type/string
+    :db/cardinality :db.cardinality/one
+    :db/doc "What its hirer handed to this Run, EDN: {mount-path :read|:copy} (dvergr.agent.run/on-behalf-of)"}
+
    {:db/ident :run/role
     :db/valueType :db.type/keyword
     :db/cardinality :db.cardinality/one
