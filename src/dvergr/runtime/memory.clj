@@ -209,12 +209,17 @@
                            (.getUsed usage))))
      (max-heap)))
 
+(defn- heap-short?
+  "A quarter stays free for what is not charged to a room (see above)."
+  []
+  (< 0.75 (double (heap-share))))
+
 (defn- watch-collections! []
   (let [;; the collector reports what it freed a moment after it is done
         later (CompletableFuture/delayedExecutor 50 TimeUnit/MILLISECONDS)
         listener (reify NotificationListener
                    (handleNotification [_ _ _]
-                     (vreset! short-of-heap (< 0.85 (double (heap-share))))
+                     (vreset! short-of-heap (heap-short?))
                      (.execute ^Executor later settle!)))]
     (doseq [collector (ManagementFactory/getGarbageCollectorMXBeans) :when (instance? NotificationEmitter collector)]
       (.addNotificationListener ^NotificationEmitter collector listener nil nil))))
@@ -284,7 +289,7 @@
     (when (and @short-of-heap due? (< (* 0.05 (max-heap)) held) (adds?)
                (= held (long (reduce max 0 (map held-by (filter #(pos? (long @(:running %))) (vals @accounts)))))))
       (collect! account slot 0)
-      (when (and (< 0.85 (double (heap-share))) (adds?))
+      (when (and (heap-short?) (adds?))
         (stop! ::heap "The server is short of memory." account)))
     (aset scope 2 (num (+ (count-of :live slot) megabyte)))))
 

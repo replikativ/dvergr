@@ -222,7 +222,8 @@ forks and the Runs hired in it share one account.
   `(dvergr.room.capacity/status room)` and the `budget` tool answer at any time.
 - In a full room, code that takes more is stopped with an error that says so. Code that frees memory,
   such as `(def big nil)`, still runs.
-- When the whole heap is 85 % full after a collection, the running room that holds most is stopped.
+- When the whole heap is still 75 % full after a collection, the running room that holds most is
+  stopped if it takes more. The last quarter is for what no room's account shows.
 
 The figures are estimates: a few percent off for tens of megabytes, unreliable below one. A value
 counts for the room whose code made it. A few things are not counted: the slices of agent tasks, what

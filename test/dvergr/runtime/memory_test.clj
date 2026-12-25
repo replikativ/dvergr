@@ -113,3 +113,13 @@
     (is (= (* 10 mb) (get-in (capacity/status room) [:heap :limit])))
     (capacity/set-limits! room {:heap nil})
     (is (= (quot (.maxMemory (Runtime/getRuntime)) 4) (get-in (capacity/status room) [:heap :limit])))))
+
+(deftest the-estimate-is-close-for-objects-of-every-size
+  (doseq [size [24 1400 10000 300000]]
+    (with-room [room :memory-sizes]
+      (let [kept (object-array (quot 50000000 size))
+            real (* (alength kept) (bit-and (+ size 23) -8))] ; with header, aligned
+        (on-virtual #(memory/call-charged (Object.) (:ctx room)
+                                          (fn [] (dotimes [i (alength kept)] (aset kept i (byte-array size))))))
+        (is (< 0.75 (/ (held room) (double real)) 1.25) (str size " bytes each"))
+        (is (some? (aget kept 0)))))))
