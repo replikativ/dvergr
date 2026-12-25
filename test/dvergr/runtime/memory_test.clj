@@ -1,0 +1,125 @@
+(ns dvergr.runtime.memory-test
+  (:require [clojure.java.io :as io]
+            [clojure.string :as str]
+            [clojure.test :refer [deftest is testing]]
+            [dvergr.discourse :as d]
+            [dvergr.principal :as principal]
+            [dvergr.room.capacity :as capacity]
+            [dvergr.room.registry :as registry]
+            [dvergr.room.store.memory :as store]
+            [dvergr.rooms.forks :as forks]
+            [dvergr.runtime.ctx :as rctx]
+            [dvergr.runtime.memory :as memory]
+            [dvergr.sandbox :as sandbox]
+            [dvergr.sandbox.interpreters :as interpreters]
+            [dvergr.tools :as tools]
+            [org.replikativ.spindel.core :as spindel]
+            [sci.core :as sci]))
+
+(def mb 1048576)
+
+(deftest the-library-is-built-from-its-source
+  (is (memory/available?))
+  (is (= (memory/source-hash)
+         (format "%064x" (BigInteger. 1 (.digest (java.security.MessageDigest/getInstance "SHA-256")
+                                                 (.readAllBytes (io/input-stream "native/memory/meter.c"))))))
+      "run native/memory/build.sh"))
+
+(defn- on-virtual
+  "Where agent code runs."
+  [f]
+  (let [p (promise)]
+    (.start (Thread/ofVirtual) #(deliver p (try (f) (catch Throwable t t))))
+    (deref p 60000 ::timeout)))
+
+(defn- interpreter [room]
+  (interpreters/register! (sandbox/create-interpreter) (:ctx room) {:policy :copy}))
+
+(defn- ev [ctx code] (on-virtual #(sandbox/eval-code ctx code :timeout-ms 50000)))
+
+(defn- held [room]
+  (System/gc) (Thread/sleep 200)
+  (get-in (capacity/status room) [:heap :held]))
+
+(defmacro ^:private with-room [[room id] & body]
+  `(let [~room (d/make-room {:id ~id :ctx (rctx/world) :store (store/make)})]
+     (try (spindel/with-world (:ctx ~room) (registry/register! ~room))
+          ~@body
+          (finally (d/close-room! ~room)))))
+
+(def garbage "((fn f [i] (if (pos? i) (do (vec (range 100)) (recur (dec i))) :done)) 100000)")
+
+(deftest a-room-holds-what-its-code-keeps
+  (with-room [room :memory-held]
+    (let [ctx (interpreter room)]
+      (is (:success (ev ctx "(def big (vec (range 1000000)))")))
+      (is (< (* 14 mb) (held room) (* 32 mb)) "about 22 MB")
+      (is (:success (ev ctx garbage)))
+      (is (< (held room) (* 40 mb)) "garbage is not held")
+      (is (:success (ev ctx "(def big nil)")))
+      (is (< (held room) (* 8 mb)) "and what is let go of comes back"))))
+
+(deftest code-that-would-keep-too-much-is-stopped
+  (with-room [room :memory-limit]
+    (let [ctx (interpreter room) changes (atom [])]
+      (capacity/set-limits! room {:heap (* 64 mb)})
+      (capacity/on-level! ::test #(when (= (:id room) (:id (:room %))) (swap! changes conj %)))
+      (try
+        (testing "making garbage many times the limit is allowed"
+          (let [{:keys [success error]} (ev ctx garbage)]
+            (is success (pr-str error))))
+        (testing "a program that keeps more and more is stopped, and what it kept is free again"
+          (let [{:keys [success error]} (ev ctx "(loop [kept []] (recur (conj kept (vec (range 10000)))))")]
+            (is (not success))
+            (is (= ::memory/limit (get-in error [:data :type])) (pr-str error))
+            (is (str/includes? (:message error) "of 64 MB")))
+          (is (< (held room) (* 20 mb))))
+        (testing "so is a session that keeps more and more"
+          (let [results (doall (for [i (range 12)] (do (held room) (ev ctx (str "(def big" i " (vec (range 500000)))")))))]
+            (is (every? :success (take 4 results)))
+            (is (= [false ::memory/limit] ((juxt :success (comp :type :data :error)) (last results)))))
+          (is (< (* 64 mb) (held room) (* 90 mb))))
+        (testing "the agent and the host are told"
+          (is (= :full (get-in (capacity/status room) [:heap :level])))
+          (is (= [:full :heap] ((juxt :level :capacity) (last @changes))))
+          (let [answer (on-virtual #(tools/execute "clojure_eval" {:code "(+ 1 2)"} {:sci-ctx ctx :execution-ctx (:ctx room) :principal principal/local-principal}))]
+            (is (str/starts-with? (:content answer) "=> 3") "small steps still work")
+            (is (str/includes? (:content answer) "Memory: this room holds"))))
+        (testing "freeing it is possible, and enough"
+          (is (:success (ev ctx "(do (def big0 nil) (def big1 nil) (def big2 nil) (def big3 nil) (def big4 nil) (def big5 nil))")))
+          (is (< (held room) (* 20 mb)))
+          (is (= :ok (get-in (capacity/status room) [:heap :level])))
+          (is (= :ok (:level (last @changes))))
+          (is (nil? (memory/notice (:ctx room)))))
+        (finally (capacity/on-level! ::test nil))))))
+
+(deftest a-fork-uses-the-memory-of-its-room
+  (with-room [room :memory-fork]
+    (with-room [other :memory-other]
+      (let [ctx (interpreter room)
+            fork (spindel/with-world (:ctx room) (forks/fork! room))
+            copy (interpreters/register! (sci/fork ctx) (:ctx fork) {:policy :copy})]
+        (is (:success (ev copy "(def mine (vec (range 1000000)))")))
+        (is (< (* 14 mb) (held room)))
+        (is (= (:held (:heap (capacity/status room))) (:held (:heap (capacity/status fork)))))
+        (is (< (held other) mb) "another room's is its own")
+        (d/discard fork)))))
+
+(deftest a-limit-is-checked
+  (with-room [room :memory-arguments]
+    (is (thrown? clojure.lang.ExceptionInfo (capacity/set-limits! room {:heap 0})))
+    (is (thrown? clojure.lang.ExceptionInfo (capacity/set-limits! room {:disk 10})))
+    (capacity/set-limits! room {:heap (* 10 mb)})
+    (is (= (* 10 mb) (get-in (capacity/status room) [:heap :limit])))
+    (capacity/set-limits! room {:heap nil})
+    (is (= (quot (.maxMemory (Runtime/getRuntime)) 4) (get-in (capacity/status room) [:heap :limit])))))
+
+(deftest the-estimate-is-close-for-objects-of-every-size
+  (doseq [size [24 1400 10000 300000]]
+    (with-room [room :memory-sizes]
+      (let [kept (object-array (quot 50000000 size))
+            real (* (alength kept) (bit-and (+ size 23) -8))] ; with header, aligned
+        (on-virtual #(memory/call-charged (Object.) (:ctx room)
+                                          (fn [] (dotimes [i (alength kept)] (aset kept i (byte-array size))))))
+        (is (< 0.75 (/ (held room) (double real)) 1.25) (str size " bytes each"))
+        (is (some? (aget kept 0)))))))

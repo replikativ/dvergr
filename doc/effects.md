@@ -160,8 +160,9 @@ database creation/deletion. Eval metering: every eval
 reports thread CPU and wall time (`:meter`), and `clojure_eval` records it as an `:eval/run`
 receipt (recorded, not charged).
 
-The allocation backstop is separate from these receipts and from financial
-resource authority. `eval-code` and owned evaluation workers establish a fresh
+The room's memory limit ([tools-and-sandbox.md](tools-and-sandbox.md#memory)) and the
+allocation bound of one evaluation (`make-resource-limits` `:max-bytes`, which checkers use) are
+separate from these receipts and from financial resource authority. `eval-code` and owned evaluation workers establish a fresh
 HOST observation on the actual evaluator thread, including requested result
 realization. Portable program execution, checker workers and bootstrap loads use
 the same scope. Nested scopes restore their caller in

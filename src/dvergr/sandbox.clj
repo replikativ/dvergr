@@ -35,6 +35,7 @@
             [dvergr.effects :as effects]
             [dvergr.runtime.ctx :as runtime-ctx]
             [dvergr.runtime.allocation :as allocation]
+            [dvergr.runtime.memory :as memory]
             [dvergr.runtime.bounded-output :as output]
             [dvergr.runtime.preparation :as preparation]
             [dvergr.system.db :as sdb]
@@ -264,15 +265,16 @@
   (allocation/call-with-scope f))
 
 (defn make-resource-limits
-  "Return SCI's interruption/allocation callback. The default coarse backstop
-   is 4 GiB of cumulative allocation, not retained/peak memory. Owned evaluator
-   entries start fresh observations on their actual threads; callbacks carry
-   only policy across interpreter forks. Unscoped raw embedding keeps a
-   conservative cumulative fallback per physical thread, not per eval call.
+  "Return SCI's interruption/memory callback. It stops an evaluation whose
+   room keeps more heap than it may (`dvergr.runtime.memory`).
 
-   Options: :max-bytes (default 4 GiB). Custom callbacks and explicit nil in
-   create-base-ctx retain their existing behavior."
-  [& {:keys [max-bytes] :or {max-bytes (* 4 1024 1024 1024)}}]
+   `:max-bytes` also bounds what one evaluation allocates in all, garbage
+   included; the default is no such bound. Owned evaluator entries start fresh
+   observations on their actual threads; callbacks carry only policy across
+   interpreter forks. Unscoped raw embedding keeps a conservative cumulative
+   fallback per physical thread, not per eval call. Custom callbacks and
+   explicit nil in create-base-ctx retain their existing behavior."
+  [& {:keys [max-bytes]}]
   (let [limits (allocation/interrupt-policy max-bytes)]
     (fn []
       (if (spindel/in-run?)
@@ -281,6 +283,7 @@
         ;; the evaluation's stop) is not its; only the slice budget applies
         (spindel-sci/check-budget!)
         (do
+          (memory/check!)
           (try (limits)
                (catch clojure.lang.ExceptionInfo e
                  ;; it cleared the thread's flag: the evaluation stays stopped
@@ -308,7 +311,7 @@
    - Basic Java classes (Math, String, numeric wrappers, exception types, java.time, UUID,
      seeded Random and SplittableRandom)
    - Denies dangerous operations (eval, load-file, load-string)
-   - Cooperative interruption and a cumulative-allocation backstop
+   - Cooperative interruption and the room's memory limit
 
    Options:
      :resource-limits - result of (make-resource-limits ...) or nil to disable.
@@ -488,8 +491,15 @@
      (binding [*out* writer] (pr value))
      (snapshot))))
 
-(defn- eval-value! [sci-ctx code stdout stderr realize? output-limit]
-  (call-with-allocation-scope
+(defn call-charged
+  "Run `f`, which evaluates in `interpreter` on this thread, and charge what it
+   allocates to the room of `world` (`dvergr.runtime.memory`)."
+  [interpreter world f]
+  (memory/call-charged (:sci.impl/world interpreter) world #(call-with-allocation-scope f)))
+
+(defn- eval-value! [sci-ctx world code stdout stderr realize? output-limit]
+  (call-charged
+   sci-ctx world
    (fn []
      (sci-ctx-store/with-ctx sci-ctx
        (sci/binding [sci/out stdout sci/err stderr]
@@ -754,7 +764,7 @@
                           stdout stderr
                           (metered (fn []
                                      (try (spindel/with-world world
-                                            (eval-value! sci-ctx code (:writer stdout) (:writer stderr)
+                                            (eval-value! sci-ctx world code (:writer stdout) (:writer stderr)
                                                          realize? output-limit))
                                           (catch Throwable error
                                             (when (interrupted-cause? error) (observe! error))

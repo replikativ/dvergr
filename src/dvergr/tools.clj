@@ -10,6 +10,7 @@
             [dvergr.rooms.file-tx :as file-tx]
             [dvergr.rooms.file-source :as file-source]
             [dvergr.system.rooms :as srooms]
+            [dvergr.runtime.memory :as memory]
             [dvergr.runtime.ctx :as runtime-ctx]
             [dvergr.io.acquisition :as acquisition]
             [dvergr.agent.process :as proc]
@@ -1168,6 +1169,12 @@
          :metadata {:exception (class e)
                     :message (.getMessage e)}}))))
 
+(defn- with-memory-notice
+  "`result` of an evaluation, telling the agent when its room holds much of its memory."
+  [world result]
+  (let [notice (memory/notice world)]
+    (cond-> result (and notice (string? (:content result))) (update :content str "\n\n" notice))))
+
 (register!
  {:name "clojure_eval"
   :description "Evaluate Clojure code in the session's REPL environment.
@@ -1228,59 +1235,96 @@
                :required ["code"]}
   :execute (fn [{:keys [code]} {:keys [sci-ctx isolation eval-ns chat-ctx cancel?
                                        execution-ctx]}]
+             (with-memory-notice execution-ctx
               ;; Native mode: use real Clojure eval
-             (cond
-               (= :native isolation)
-               (native-eval code eval-ns)
+               (cond
+                 (= :native isolation)
+                 (native-eval code eval-ns)
 
                 ;; SCI + chat-ctx: the eval is a tracked process. The agent /
                 ;; user can issue
                 ;;   (directive! cctx pid {:type :abort})
                 ;; and the evaluation polls it. It runs inline: the host work
                 ;; of the turn's task (K4).
-               (and sci-ctx chat-ctx)
-               (let [desc     (str "clojure_eval: "
-                                   (let [c (clojure.string/trim code)]
-                                     (if (> (count c) 50)
-                                       (str (subs c 0 50) "…")
-                                       c)))
+                 (and sci-ctx chat-ctx)
+                 (let [desc     (str "clojure_eval: "
+                                     (let [c (clojure.string/trim code)]
+                                       (if (> (count c) 50)
+                                         (str (subs c 0 50) "…")
+                                         c)))
                      ;; the process's whole lifecycle runs no inline turns
                      ;; (spec H2, Z#79) and never waits unboundedly on the
                      ;; world: registration and completion are queued writes,
                      ;; status reads are bounded
-                     [p ok] (spindel/without-inline-turns (fn []
-                                                            (let [p (proc/register! chat-ctx {:description desc :grace-ms 30000})
-                                                                  proc-aborted? (fn []
-                                                                                  (or (and cancel? (cancel?))
-                                                                                      (try (preserving-interrupt #(proc/aborted? p 50))
-                                                                                           (catch Throwable _ false))))]
-                                                              [p (try (sandbox/eval-code sci-ctx code
-                                                                                         :timeout-ms @eval-timeout-ms
-                                                                                         :cancel? proc-aborted?
-                                                                                         :caller-cancelled? cancel?
-                                                                                         :execution-context execution-ctx)
-                                                                      (finally
+                       [p ok] (spindel/without-inline-turns (fn []
+                                                              (let [p (proc/register! chat-ctx {:description desc :grace-ms 30000})
+                                                                    proc-aborted? (fn []
+                                                                                    (or (and cancel? (cancel?))
+                                                                                        (try (preserving-interrupt #(proc/aborted? p 50))
+                                                                                             (catch Throwable _ false))))]
+                                                                [p (try (sandbox/eval-code sci-ctx code
+                                                                                           :timeout-ms @eval-timeout-ms
+                                                                                           :cancel? proc-aborted?
+                                                                                           :caller-cancelled? cancel?
+                                                                                           :execution-context execution-ctx)
+                                                                        (finally
                                          ;; the evaluation may end with its caller's
                                          ;; interruption set: it must reach the caller
-                                                                        (preserving-interrupt
-                                                                         #(try (when-not (proc/aborted? p 50) (proc/complete! p))
-                                                                               (catch Throwable _ nil)))))])))]
-                 (do
+                                                                          (preserving-interrupt
+                                                                           #(try (when-not (proc/aborted? p 50) (proc/complete! p))
+                                                                                 (catch Throwable _ nil)))))])))]
+                   (do
                    ;; the eval's CPU and wall time: a recorded resource
-                   (when-let [meter (:meter ok)]
-                     (effects/note! (constantly {:sink (:receipts chat-ctx)}) :eval/run meter))
-                   (cond
-                     (:success ok)
-                     {:type :success
-                      :content (str "=> " (pr-str (:value ok))
-                                    (when (not-empty (:stdout ok))
-                                      (str "\n\nOutput:\n" (:stdout ok))))
-                      :metadata {:value (:value ok)
-                                 :stdout (:stdout ok)
-                                 :stderr (:stderr ok)}}
+                     (when-let [meter (:meter ok)]
+                       (effects/note! (constantly {:sink (:receipts chat-ctx)}) :eval/run meter))
+                     (cond
+                       (:success ok)
+                       {:type :success
+                        :content (str "=> " (pr-str (:value ok))
+                                      (when (not-empty (:stdout ok))
+                                        (str "\n\nOutput:\n" (:stdout ok))))
+                        :metadata {:value (:value ok)
+                                   :stdout (:stdout ok)
+                                   :stderr (:stderr ok)}}
 
-                     :else
-                     (let [error (:error ok)
+                       :else
+                       (let [error (:error ok)
+                             stacktrace (:stacktrace error)
+                             stacktrace-str (when (seq stacktrace)
+                                              (str "\n\nStacktrace:\n"
+                                                   (clojure.string/join "\n"
+                                                                        (map (fn [{:keys [ns name line]}]
+                                                                               (str "  " (or ns "?") "/" (or name "?")
+                                                                                    (when line (str ":" line))))
+                                                                             (take 10 stacktrace)))))]
+                         {:type :error
+                          :error (:message error)
+                          :content (str "Evaluation error: " (:message error)
+                                        (when (str/includes? (str (:message error)) "dvergr.intake.web")
+                                          "\nFor a missing web helper, inspect (sandbox/doc 'babashka.http-client). Use http/get for known public URLs when permitted. A fetch does not provide a search engine.")
+                                        (when (:type error)
+                                          (str "\nType: " (:type error)))
+                                        stacktrace-str
+                                        (when (not-empty (:stdout ok))
+                                          (str "\n\nPartial output:\n" (:stdout ok))))
+                          :metadata error}))))
+
+                ;; SCI without chat-ctx (e.g. one-shot REPL): legacy path,
+                ;; same cancel-poll plumbing but no process registration.
+                 sci-ctx
+                 (let [result (sandbox/eval-code sci-ctx code
+                                                 :timeout-ms @eval-timeout-ms
+                                                 :cancel? cancel?
+                                                 :execution-context execution-ctx)]
+                   (if (:success result)
+                     {:type :success
+                      :content (str "=> " (pr-str (:value result))
+                                    (when (not-empty (:stdout result))
+                                      (str "\n\nOutput:\n" (:stdout result))))
+                      :metadata {:value (:value result)
+                                 :stdout (:stdout result)
+                                 :stderr (:stderr result)}}
+                     (let [error (:error result)
                            stacktrace (:stacktrace error)
                            stacktrace-str (when (seq stacktrace)
                                             (str "\n\nStacktrace:\n"
@@ -1292,52 +1336,16 @@
                        {:type :error
                         :error (:message error)
                         :content (str "Evaluation error: " (:message error)
-                                      (when (str/includes? (str (:message error)) "dvergr.intake.web")
-                                        "\nFor a missing web helper, inspect (sandbox/doc 'babashka.http-client). Use http/get for known public URLs when permitted. A fetch does not provide a search engine.")
                                       (when (:type error)
                                         (str "\nType: " (:type error)))
                                       stacktrace-str
-                                      (when (not-empty (:stdout ok))
-                                        (str "\n\nPartial output:\n" (:stdout ok))))
-                        :metadata error}))))
+                                      (when (not-empty (:stdout result))
+                                        (str "\n\nPartial output:\n" (:stdout result))))
+                        :metadata error})))
 
-                ;; SCI without chat-ctx (e.g. one-shot REPL): legacy path,
-                ;; same cancel-poll plumbing but no process registration.
-               sci-ctx
-               (let [result (sandbox/eval-code sci-ctx code
-                                               :timeout-ms @eval-timeout-ms
-                                               :cancel? cancel?
-                                               :execution-context execution-ctx)]
-                 (if (:success result)
-                   {:type :success
-                    :content (str "=> " (pr-str (:value result))
-                                  (when (not-empty (:stdout result))
-                                    (str "\n\nOutput:\n" (:stdout result))))
-                    :metadata {:value (:value result)
-                               :stdout (:stdout result)
-                               :stderr (:stderr result)}}
-                   (let [error (:error result)
-                         stacktrace (:stacktrace error)
-                         stacktrace-str (when (seq stacktrace)
-                                          (str "\n\nStacktrace:\n"
-                                               (clojure.string/join "\n"
-                                                                    (map (fn [{:keys [ns name line]}]
-                                                                           (str "  " (or ns "?") "/" (or name "?")
-                                                                                (when line (str ":" line))))
-                                                                         (take 10 stacktrace)))))]
-                     {:type :error
-                      :error (:message error)
-                      :content (str "Evaluation error: " (:message error)
-                                    (when (:type error)
-                                      (str "\nType: " (:type error)))
-                                    stacktrace-str
-                                    (when (not-empty (:stdout result))
-                                      (str "\n\nPartial output:\n" (:stdout result))))
-                      :metadata error})))
-
-               :else
-               {:type :error
-                :error "No evaluation context. Pass :sci-ctx or use :isolation :native."}))})
+                 :else
+                 {:type :error
+                  :error "No evaluation context. Pass :sci-ctx or use :isolation :native."})))})
 
 (register!
  {:name "shell"
@@ -2172,6 +2180,7 @@ Note: changes take effect on the next agent restart or reload."
 
    The response includes:
    - Monetary budget remaining
+   - Memory that this room holds, of what it may hold
    - Token usage (input/output)
    - Which constraints are tight (approaching limits)
    - Recommendations for budget-conscious operation
@@ -2193,7 +2202,7 @@ Note: changes take effect on the next agent restart or reload."
                                             :description "Estimated output tokens (for estimate)"}}
                :required []}
   :execute (fn [{:keys [operation model input_tokens output_tokens]}
-                {:keys [chat-ctx]}]
+                {:keys [chat-ctx execution-ctx]}]
              (if chat-ctx
                (try
                  ;; The chat context's budget, read where it is selected.
@@ -2205,7 +2214,8 @@ Note: changes take effect on the next agent restart or reload."
                    (case (or operation "check")
                      "check"
                      {:type :success
-                      :content (accounting/format-budget status)
+                      :content (str (accounting/format-budget status)
+                                    (some->> (memory/summary execution-ctx) (str "\n")))
                       :metadata {:status status}}
 
                      "breakdown"
