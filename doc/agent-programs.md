@@ -638,9 +638,10 @@ A model agent that hires others from its REPL gets this without asking for it:
   The handle keeps the conversation, in memory: it does not survive a restart.
 - **What it may use.** A mount whose host checks access, such as a Memory, is
   closed to a hired Run unless `:access {"/memories/plans" :read}` names it.
-  `:read` is read only. `:copy` also lets the Run change its own copy, which
-  settles as its files do. A hired Run hands on at most what it was handed. The
-  host reads this with `dvergr.agent.run/on-behalf-of` and enforces it.
+  `:read` is read only. `:fork` also lets the Run write, in its own fork, which
+  settles as its files do. Nothing is copied: both modes branch the mount when
+  the Run first touches it. A hired Run hands on at most what it was handed.
+  The host reads this with `dvergr.agent.run/on-behalf-of` and enforces it.
 
 Repeating the last three steps is a search over agents: hire some, score what
 they left, continue the good ones more often than the others.

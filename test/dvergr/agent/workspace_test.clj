@@ -362,15 +362,15 @@
     (try
       (spindel/with-world (:ctx r)
         (let [top (program/hire! r (team {:kind :scripted :delay-ms 5000 :reply :ok}) :worker {:task "top"})
-              child (hire top {"/m/plans" :read "/m/draft" :copy})
+              child (hire top {"/m/plans" :read "/m/draft" :fork})
               grandchild (hire child {"/m/draft" :read})
               bare (hire top {})]
           (is (= :all (:access (behalf top))))
-          (is (= {"/m/plans" :read "/m/draft" :copy} (:access (behalf child))))
+          (is (= {"/m/plans" :read "/m/draft" :fork} (:access (behalf child))))
           (is (= {"/m/draft" :read} (:access (behalf grandchild))))
           (is (= {} (:access (behalf bare))))
           (is (every? #(= (:run/id top) (:run/id (:run (behalf %)))) [top child grandchild bare]))
-          (is (= ::program/access-exceeded (refused #(hire child {"/m/plans" :copy}))))
+          (is (= ::program/access-exceeded (refused #(hire child {"/m/plans" :fork}))))
           (is (= ::program/access-exceeded (refused #(hire bare {"/m/plans" :read}))))
           (is (= ::program/access-not-mounted (refused #(hire top {"/m/other" :read}))))
           (is (= ::program/invalid-access (refused #(hire top {"/m/plans" :write}))))

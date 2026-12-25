@@ -810,7 +810,7 @@
    {:db/ident :run/access
     :db/valueType :db.type/string
     :db/cardinality :db.cardinality/one
-    :db/doc "What its hirer handed to this Run, EDN: {mount-path :read|:copy} (dvergr.agent.run/on-behalf-of)"}
+    :db/doc "What its hirer handed to this Run, EDN: {mount-path :read|:fork} (dvergr.agent.run/on-behalf-of)"}
 
    {:db/ident :run/role
     :db/valueType :db.type/keyword

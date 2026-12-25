@@ -1454,7 +1454,7 @@
 (defn on-behalf-of
   "Whose rights Run `run-id` of `room` may use, and which of them:
    `{:run row :access access}`. `row` is the Run at the top of the chain of
-   hires, and `access` what was handed down it, `{mount-path :read|:copy}`
+   hires, and `access` what was handed down it, `{mount-path :read|:fork}`
    (`hire!` `:access`); `:all` for a Run that nobody hired. Nil unless every
    Run of the chain is live. What a hired Run says about itself, its actor
    and its sender, was chosen by its hirer and so gives no right. A host
@@ -1470,7 +1470,7 @@
                    (if (= :all access)
                      handed
                      (into {} (for [[path mode] access :when (handed path)]
-                                [path (if (= :copy mode (handed path)) :copy :read)]))))))))))
+                                [path (if (= :fork mode (handed path)) :fork :read)]))))))))))
 
 (defn runs
   "List the durable Runs of `room`'s view from the evidence store of its
