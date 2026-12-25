@@ -38,7 +38,8 @@
 
 (defn- load-meter! []
   (let [resource (or (library) (throw (ex-info "There is no memory meter for this system" {})))
-        file (java.io.File/createTempFile "dvergr-memory" ".so")]
+        ;; `java.io.tmpdir` may be relative, and a library is loaded by its absolute path
+        file (.getAbsoluteFile (java.io.File/createTempFile "dvergr-memory" ".so"))]
     (try
       (with-open [in (io/input-stream resource)] (io/copy in file))
       (System/load (str file))
