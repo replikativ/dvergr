@@ -2555,7 +2555,7 @@
                             sci-ctx
                             (str "(require '[dvergr.agent :as agent]) "
                                  "(let [team (-> (agent/roster) "
-                                 "               (agent/make-agent " (pr-str {:id :child
+                                 "               (agent/make-agent " (pr-str {:id :child :tools #{}
                                                                               :model-policy {:provider :codex-subscription
                                                                                              :model "codex-subscription-sol"}
                                                                               :program {:kind :llm :max-model-steps 2
@@ -2613,7 +2613,7 @@
   ;; through the real model path: the gateway's egress is the only fake
   (let [[room conn] (resource-test-room :program-funded-egress)
         model "gpt-5.6-luna"
-        child {:id :child
+        child {:id :child :tools #{}
                :model-policy {:provider :openai :model model}
                :program {:kind :llm :max-model-steps 2 :auto-compact? false}}
         team (-> (roster/make-roster {:id :egress-team})

@@ -610,7 +610,7 @@
                                                  (:money-governed? agent-program-ceiling)))))
                              (throw (ex-info
                                      (if (contains? (:funded-program-kinds agent-program-ceiling) kind)
-                                       (str "A model agent is hired with a grant from this Run's money (see dvergr.agent/balance): "
+                                       (str "Without a grant a model agent exceeds this sandbox's delegation ceiling. Give it one from this Run's money (see dvergr.agent/balance): "
                                             (if (:money-governed? agent-program-ceiling)
                                               ":resources {\"microUSD\" 1000000M}, for a dollar"
                                               ":resources {\"microUSD\" 1000000M \"model-dispatch\" 40M}, for a dollar and 40 calls"))
@@ -658,7 +658,8 @@
         ;; at once and its Run completes, which looks like success.
         sandbox-make-agent
         (fn [roster spec]
-          (when (and (= :llm (get-in spec [:program :kind] (get-in spec [:agent/program :kind])))
+          (when (and (= :llm (:kind (or (:program spec) (:agent/program spec))))
+                     (not= :text (:execution-mode (or (:program spec) (:agent/program spec))))
                      (not-any? #(or (contains? spec %) (contains? (:roster/defaults roster) %)) [:tools :agent/tools]))
             (throw (ex-info (str "A model agent names its :tools: :dev-toolbelt (files, shell and REPL), :readonly (without the file tools that write), "
                                  "a set such as #{:shell :read-file}, or #{} for one that only answers")

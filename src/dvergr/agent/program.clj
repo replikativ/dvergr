@@ -1129,7 +1129,7 @@
         (when (seq before)
           (chat-context/replace-messages! chat-ctx (into (vec (chat-context/get-messages chat-ctx)) before)))
         (chat-context/add-message! chat-ctx (-> (cond-> user (seq before) (update :content follow-up))
-                                                       (update :content with-access (::access rc))))))
+                                                (update :content with-access (::access rc))))))
     ;; Pin the exchange inputs once. The dispatch and cancellation checks
     ;; themselves run on every entry, even when the Run resumes.
     (let [mode (get-in agent [:agent/program :execution-mode])

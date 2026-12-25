@@ -194,7 +194,9 @@
     (discarded world {:status :discarded :reason :policy})
 
     (= :review (:policy world))
-    (unsettled world {:status :review :reason :policy})
+    ;; a reviewer sees what its files hold, not only which ones changed
+    (do (forks/commit-workspace! (:work world) (str "Work of fork " (name (:id (:work world)))))
+        (unsettled world {:status :review :reason :policy}))
 
     :else
     (try

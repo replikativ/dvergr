@@ -264,7 +264,7 @@
 (deftest follow-ups-branch-from-the-files-of-a-run-that-waits-for-review
   (let [r (room) seen (atom [])
         go! (fn [opts]
-               (let [h (program/hire! r (model-team) :worker opts)] (is (= :completed (:run/status @h))) h))
+              (let [h (program/hire! r (model-team) :worker opts)] (is (= :completed (:run/status @h))) h))
         text (fn [r path] (get (files/read-tree r "/") path))]
     (try
       (with-redefs [providers/ensure-initialized! (constantly nil)
@@ -323,7 +323,7 @@
             (doseq [bad [(random-uuid) nil]]
               (is (= ::program/invalid-continue
                      (try (ask! {:task "x" :continue bad}) nil
-                          (catch clojure.lang.ExceptionInfo e (:type (ex-data e)))))))))) 
+                          (catch clojure.lang.ExceptionInfo e (:type (ex-data e))))))))))
       (finally (d/close-room! r)))))
 
 (deftest a-model-run-is-told-when-what-it-hired-ends
