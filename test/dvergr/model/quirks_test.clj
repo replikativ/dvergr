@@ -37,6 +37,13 @@
       (is (quirks/code-fragment? "<invoke/tool_use>\n{\"name\": \"clojure_eval\", \"input\": {\"code\": \"(slurp \\\"/inputs/brief.md\\\")\"}}\n</tool_use>"))
       (is (quirks/code-fragment? "<tool_use>\n{\"name\": \"read_file\"}\n</tool_use>"))
       (is (quirks/code-fragment? "<invoke name=\"clojure_eval\">")))
+    (testing "a wrapper with nothing in it, as Haiku sends in place of its first call"
+      (is (quirks/code-fragment? "<invoke_file>\n<invoke_or_placeholder>\n</invoke_file>"))
+      (is (quirks/code-fragment? "<invoke_placeholder>\n</invoke_placeholder>"))
+      (is (quirks/code-fragment? "::"))
+      (is (quirks/code-fragment? "::tool_use\n{\"name\": \"write_file\", \"input\": {"))
+      (is (not (quirks/code-fragment? ":: is the scope operator in C++.")))
+      (is (not (quirks/code-fragment? "Use ::keyword for a qualified one."))))
     (testing "prose that names the forms, or shows them as an example, is not a call"
       (is (not (quirks/code-fragment? "I used the tool_use protocol and invoked the checker.")))
       (is (not (quirks/code-fragment? "Use <tool_use> to wrap the payload.")))

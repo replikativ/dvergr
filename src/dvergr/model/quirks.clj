@@ -280,7 +280,9 @@
                   (str/replace #"(?s)(?<!`)(`+)(?!`).+?(?<!`)\1(?!`)" "")
                   str/trim)]
     (boolean
-     (or (re-find #"^</?(?:tool_use|invoke)[\s>/]" prose)
+     (or (re-find #"^</?(?:tool_use|invoke\w*)[\s>/]" prose)
+         ;; `::` and `::tool_use {…`: a wrapper that Haiku garbled
+         (re-find #"\A::(?:\s*\z|\s*tool_use\b)" prose)
          (re-find #"(?s)</?(?:tool_use|invoke)[^>]*>\s*\{\s*\"name\"" prose)))))
 
 (defn code-fragment?

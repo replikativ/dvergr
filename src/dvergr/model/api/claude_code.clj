@@ -370,8 +370,9 @@
   (str/replace text tool-result-pattern ""))
 
 (def ^:private bare-call-pattern
-  "A whole response that is only a JSON object, optionally fenced."
-  #"(?s)\A\s*(?:```(?:json)?\s*)?(\{.*\})\s*(?:```)?\s*\z")
+  "A whole response that is only a JSON object, optionally fenced, or with half
+   of its wrapper: Haiku opens a call as `::tool_use` and closes it as one."
+  #"(?s)\A\s*(?:```(?:json)?\s*|:{1,2}\s*tool_use\s*|<tool_use>\s*)?(\{.*\})\s*(?:```|</tool_use>)?\s*\z")
 
 (defn- bare-tool-call
   "Recover a tool call the model emitted without its <tool_use> wrapper.
