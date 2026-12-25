@@ -6,9 +6,10 @@
    one actor run concurrently and stay isolated; W4 a Run's authority never
    exceeds its workspace owner's and its initiator's; W5 interpreters never
    merge. Also what a session keeps across Runs: no earlier Run, no Var per
-   Run, its hierarchy; and a storeless Run's work database exists once the
+   Run, its hierarchy, and no reason to fail one; and a storeless Run's work database exists once the
    Run reads it."
-  (:require [clojure.test :refer [deftest is testing]]
+  (:require [clojure.string :as str]
+            [clojure.test :refer [deftest is testing]]
             [dvergr.agent.program :as program]
             [dvergr.agent.roster :as roster]
             [dvergr.agent.workspace :as ws]
@@ -434,6 +435,27 @@
           (testing "the session keeps no earlier Run: what a Run's sandbox holds (its context, its Room) does not lead to the session it forked"
             (is (rs/collected? earlier)))
           (is (= 6 (session-value (ws/interpreter w) 'user/x)))))
+      (finally (d/close-room! r)))))
+
+(deftest a-leftover-of-the-session-never-costs-the-run
+  (let [r (room)]
+    (try
+      (doseq [[made shown]
+              [["(doto (java.io.StringWriter.) (.write \"report\"))" "report"]
+               ["(atom (doto (java.io.StringWriter.) (.write \"report\")))" "report"]
+               ["(java.util.Date. 86400000)" "1970"]
+               ["(java.util.Random. 1)" "Random"]
+               ["(java.io.StringReader. \"open\")" "#<StringReader that ended with the Run that made it>"]
+               ["(re-matcher #\"a\" \"a\")" "#<Matcher that ended with the Run that made it>"]
+               ["(transient [])" "that ended with the Run that made it>"]]]
+        (testing made
+          (let [w (ws/open! r :worker)
+                run! (fn [body] (hire! r (sci (str "(defn main [_] " body ")")) {:task 1 :workspace (:workspace/id w)}))]
+            (is (= :completed (:run/status (run! (str "(intern 'user 'x " made ") (spit \"/out/value.edn\" \"done\") :ok")))))
+            (is (= "done" (file (ws/room-of w))) "the Run's files stay")
+            (is (str/includes? (str (:run/value (run! "(let [x @(resolve 'user/x)] (str (if (instance? clojure.lang.IDeref x) @x x)))"))) shown)
+                "the next Run finds the value, or what became of it")
+            (ws/discard! w))))
       (finally (d/close-room! r)))))
 
 (deftest a-session-keeps-its-hierarchy

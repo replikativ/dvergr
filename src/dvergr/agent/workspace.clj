@@ -30,10 +30,10 @@
             [dvergr.runtime.host :as host]
             [dvergr.sandbox :as sandbox]
             [dvergr.sandbox.interpreters :as interpreters]
+            [dvergr.sci.fork :as sci-fork]
             [dvergr.substrate.systems :as systems]
             [org.replikativ.spindel.core :as spindel]
-            [replikativ.logging :as log]
-            [sci.core :as sci]))
+            [replikativ.logging :as log]))
 
 ;; id → {:id :actor :room-id :world-id :key :capability-id :default? :authority
 ;;       :state :open :active nil | active}; an ended workspace leaves it
@@ -234,10 +234,11 @@
 (defn capture!
   "Snapshot the Run's session `interpreter` (in its world, after the Run's
    work joined and before its interpreter is released): what a completed
-   Run fast-forwards the workspace to."
+   Run fast-forwards the workspace to. A value in it that cannot be copied,
+   such as an open reader, ends with the Run (`dvergr.sci.fork/leave`)."
   [{:keys [snapshot]} interpreter]
   (when interpreter
-    (interpreters/retire-unregistered! (first (reset-vals! snapshot (sci/fork interpreter))))))
+    (interpreters/retire-unregistered! (first (reset-vals! snapshot (sci-fork/leave interpreter))))))
 
 (defn assert-fast-forward!
   "On the stopped Run world, before its stores merge: the workspace has not

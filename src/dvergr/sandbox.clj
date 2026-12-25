@@ -17,6 +17,7 @@
             [clojure.string :as str]
             [org.replikativ.spindel.core :as spindel]
             [dvergr.sci.clojure-test :as sci-test]
+            [dvergr.sci.fork :as sci-fork]
             [dvergr.sandbox.ns.intake :as ns-intake]
             [dvergr.sandbox.ns.codec :as ns-codec]
             [dvergr.sandbox.ns.dev :as ns-dev]
@@ -396,6 +397,7 @@
    budget (`*slice-budget-ms*`). Not registered: see `register-interpreter!`."
   []
   (let [ctx (sci/init {:runtime-mode :forkable
+                       :fork-fn sci-fork/fork-value
                        :classes base-classes
                        :deny '[eval load-file clojure.core/eval clojure.core/load-file]
                        :load-fn workspace/load-fn
