@@ -23,7 +23,11 @@
             [dvergr.room.run-traces :as run-traces]
             [dvergr.room.store.memory :as memory]
             [dvergr.runtime.ctx :as rctx]
+            [dvergr.agent.run :as run]
             [dvergr.sandbox :as sandbox]
+            [dvergr.sandbox.mounts :as mounts]
+            [muschel.fs.disk :as disk]
+            [babashka.fs]
             [org.replikativ.spindel.core :as spindel]))
 
 (defn- room []
@@ -253,6 +257,140 @@
                                                              {:task "count" :workspace (:workspace/id w)}))))))
           (is (= [nil 1] @seen) "the second Run sees the first's def")
           (is (= 2 (session-value (ws/interpreter w) 'user/y)))))
+      (finally (d/close-room! r)))))
+
+(declare said model-team)
+
+(deftest follow-ups-branch-from-the-files-of-a-run-that-waits-for-review
+  (let [r (room) seen (atom [])
+        go! (fn [opts]
+              (let [h (program/hire! r (model-team) :worker opts)] (is (= :completed (:run/status @h))) h))
+        text (fn [r path] (get (files/read-tree r "/") path))]
+    (try
+      (with-redefs [providers/ensure-initialized! (constantly nil)
+                    chat-agent/run-agent-turn!
+                    (fn [ctx _]
+                      (let [task (first (re-seq #"[a-z]+" (second (peek (said ctx)))))
+                            v (sandbox/eval-code (chat-context/sci-context-in ctx (:spindel-ctx ctx))
+                                                 (str "(let [old (try (slurp \"/log\") (catch Exception _ \"\"))] (spit \"/log\" (str old \"" task " \")) old)"))]
+                        (swap! seen conj [task (:value v)]))
+                      (chat-context/add-message! ctx {:role :assistant :content "done"})
+                      :complete)]
+        (spindel/with-world (:ctx r)
+          (let [a (go! {:task "one" :settlement :review})
+                b (go! {:task "two" :continue a :settlement :review})
+                c (go! {:task "three" :continue a})]
+            (is (= [["one" ""] ["two" "one "] ["three" "one "]] @seen) "each has its own copy of what the first left")
+            (is (= ["one " "one two "] (mapv #(program/read-file % "log") [a b])))
+            (is (= "one three " (text r "/log")) "it merges with what it started from")
+            (doseq [h [a b]] (d/discard (registry/lookup (:run/world @h))))
+            (is (= ::program/fork-not-open (try (program/read-file a "log") (catch clojure.lang.ExceptionInfo e (:type (ex-data e))))))
+            (go! {:task "four" :continue a})
+            (is (= ["four" "one three "] (peek @seen)) "nothing of it is left: the current files"))))
+      (finally (d/close-room! r)))))
+
+(defn- model-team []
+  (roster/make-agent
+   (roster/make-roster)
+   {:id :worker :tools #{} :model-policy {:provider :test :model "stub"}
+    :program {:kind :llm :max-model-steps 4 :auto-compact? false}}))
+
+(defn- said [ctx]
+  (into [] (comp (remove #(= :system (:message/role %))) (map (juxt :message/role :message/content))) (chat-context/get-messages ctx)))
+
+(deftest a-follow-up-continues-the-conversation-from-the-current-files
+  (let [r (room) seen (atom []) current (atom [])
+        ask! (fn [opts]
+               (let [h (spindel/with-world (:ctx r) (program/hire! r (model-team) :worker opts))]
+                 (is (= :completed (:run/status (spindel/with-world (:ctx r) @h))))
+                 h))]
+    (try
+      (with-redefs [providers/ensure-initialized! (constantly nil)
+                    chat-agent/run-agent-turn!
+                    (fn [ctx _]
+                      (swap! seen conj (said ctx))
+                      (swap! current conj (:value (sandbox/eval-code (chat-context/sci-context-in ctx (:spindel-ctx ctx)) "(slurp \"/out/value.edn\")")))
+                      (chat-context/add-message! ctx {:role :assistant :content "found one"})
+                      :complete)]
+        (let [first-run (ask! {:task "review" :settlement :discard})]
+          (files/seed! r {"/out/value.edn" "changed since"})
+          (ask! {:task "why?" :continue first-run})
+          (is (= [[:user "review"]] (first @seen)))
+          (is (= [[:user "review"] [:assistant "found one"]] (pop (second @seen))))
+          (is (re-find #"^why\\?" (second (peek (second @seen)))))
+          (is (= ["trunk" "changed since"] @current))
+          (testing "only its own agent, and only a Run"
+            (doseq [bad [(random-uuid) nil]]
+              (is (= ::program/invalid-continue
+                     (try (ask! {:task "x" :continue bad}) nil
+                          (catch clojure.lang.ExceptionInfo e (:type (ex-data e))))))))))
+      (finally (d/close-room! r)))))
+
+(deftest a-model-run-is-told-when-what-it-hired-ends
+  (doseq [read? [false true]]
+    (let [r (room) seen (atom [])
+          code (str "(require '[dvergr.agent :as agent])
+                     (def h (agent/hire! (agent/make-agent (agent/roster) {:id :helper :program {:kind :scripted :delay-ms 400 :reply :pong}}) :helper {:task :ping}))"
+                    (when read? "(deref (agent/result h) 20000 :late)"))]
+      (try
+        (with-redefs [providers/ensure-initialized! (constantly nil)
+                      chat-agent/run-agent-turn!
+                      (fn [ctx {:keys [turn-number]}]
+                        (when (zero? turn-number)
+                          (let [{:keys [error] :as v} (sandbox/eval-code (chat-context/sci-context-in ctx (:spindel-ctx ctx)) code)]
+                            (is (nil? error) (pr-str v))))
+                        (swap! seen conj (said ctx))
+                        (chat-context/add-message! ctx {:role :assistant :content (str "answer " turn-number)})
+                        :complete)]
+          (let [result (spindel/with-world (:ctx r) @(program/hire! r (model-team) :worker {:task "lead"}))]
+            (if read?
+              (is (= ["answer 0" 1] [(:run/value result) (count @seen)]) "a result it read is not told again")
+              (do (is (= ["answer 1" 2] [(:run/value result) (count @seen)]))
+                  (is (re-find #"(?s):?helper, Run .*completed.*pong" (second (peek (second @seen)))))))))
+        (finally (d/close-room! r))))))
+
+(deftest a-hire-hands-over-only-what-it-names
+  (let [r (room) seen (atom []) id ::plans
+        dir (str (babashka.fs/create-temp-dir))
+        hire (fn [parent access]
+               (program/hire! r (team {:kind :scripted :delay-ms 1000 :reply :ok}) :worker
+                              (cond-> {:task "x" :access access} parent (assoc :parent-run (:run/id parent)))))
+        behalf #(run/on-behalf-of r (:run/id %))
+        refused (fn [f] (try (f) nil (catch clojure.lang.ExceptionInfo e (:type (ex-data e)))))]
+    (mounts/register! id (constantly {"/m/plans" (mounts/shared (disk/make dir {:mount-at "/"}))
+                                      "/m/draft" (mounts/shared (disk/make dir {:mount-at "/"}))}))
+    (try
+      (spindel/with-world (:ctx r)
+        (let [top (program/hire! r (team {:kind :scripted :delay-ms 5000 :reply :ok}) :worker {:task "top"})
+              child (hire top {"/m/plans" :read "/m/draft" :copy})
+              grandchild (hire child {"/m/draft" :read})
+              bare (hire top {})]
+          (is (= :all (:access (behalf top))))
+          (is (= {"/m/plans" :read "/m/draft" :copy} (:access (behalf child))))
+          (is (= {"/m/draft" :read} (:access (behalf grandchild))))
+          (is (= {} (:access (behalf bare))))
+          (is (every? #(= (:run/id top) (:run/id (:run (behalf %)))) [top child grandchild bare]))
+          (is (= ::program/access-exceeded (refused #(hire child {"/m/plans" :copy}))))
+          (is (= ::program/access-exceeded (refused #(hire bare {"/m/plans" :read}))))
+          (is (= ::program/access-not-mounted (refused #(hire top {"/m/other" :read}))))
+          (is (= ::program/invalid-access (refused #(hire top {"/m/plans" :write}))))
+          (is (= [:completed :completed] (mapv #(:run/status @%) [child grandchild])))
+          (is (nil? (behalf child)) "nothing once it ended")
+          @top))
+      (finally (mounts/unregister! id) (d/close-room! r) (babashka.fs/delete-tree dir)))))
+
+(deftest a-model-agent-names-its-tools
+  (let [r (room) error (atom nil)]
+    (try
+      (with-redefs [providers/ensure-initialized! (constantly nil)
+                    chat-agent/run-agent-turn!
+                    (fn [ctx _]
+                      (reset! error (sandbox/eval-code (chat-context/sci-context-in ctx (:spindel-ctx ctx))
+                                                       "(dvergr.agent/make-agent (dvergr.agent/roster) {:id :a :program {:kind :llm}})"))
+                      (chat-context/add-message! ctx {:role :assistant :content "done"})
+                      :complete)]
+        (spindel/with-world (:ctx r) @(program/hire! r (model-team) :worker {:task "hire"}))
+        (is (re-find #"names its :tools" (pr-str @error))))
       (finally (d/close-room! r)))))
 
 (deftest sandbox-code-hires-into-a-workspace

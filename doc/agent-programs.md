@@ -604,6 +604,47 @@ ceiling, so changing interface cannot mint provider authority. A trusted
 top-level Participant/tool context may delegate an LLM child; a paid AgentDef
 Run must first receive an eventual Kontor-backed provider allocation.
 
+### Working with helpers
+
+A model agent that hires others from its REPL gets this without asking for it:
+
+```clojure
+(def team (agent/make-agent (agent/roster)
+            {:id :packer :prompt "…" :tools :dev-toolbelt
+             :model-policy {:provider :claude-code :model "claude-code-haiku"}
+             :program {:kind :llm :max-model-steps 40}}))
+(def grant {"microUSD" 500000M})
+(def a (agent/hire! team :packer {:task "Improve pack.py" :settlement :review :resources grant}))
+```
+
+- **Tools and money are named.** `make-agent` in the sandbox refuses a model
+  agent without `:tools` (`#{}` is one that only answers), and `hire!` one
+  without a grant, both saying what to write.
+- **News.** When a hired Run ends, its hirer is told between its model steps,
+  with the answer and what became of the changes. A hirer with nothing else to
+  do just answers. The answer is held back, the Run waits without cost, and it
+  answers again once a hired Run ended. A result it has read itself, with
+  `agent/result`, is not told again.
+- **Its own copy.** Each hired Run works in a fork of the hirer's files.
+  `:automatic` merges it at the end. `:review` keeps it: `(agent/read-file a
+  "pack.py")` reads it, `room/review` shows the changes, and `room/merge!` or
+  `room/discard!` decides. A hirer that answers while such forks are
+  undecided is asked once to decide them, since they keep its own work from
+  being merged.
+- **Follow-ups.** `(agent/hire! team :packer {:task "Why this order?" :continue a})`
+  goes on with the conversation of the ended Run `a`. While the work of `a`
+  waits, it also starts from the files `a` left, so two follow-ups of one Run
+  are two branches of it. Otherwise it starts from the hirer's current files.
+  The handle keeps the conversation, in memory: it does not survive a restart.
+- **What it may use.** A mount whose host checks access, such as a Memory, is
+  closed to a hired Run unless `:access {"/memories/plans" :read}` names it.
+  `:read` is read only. `:copy` also lets the Run change its own copy, which
+  settles as its files do. A hired Run hands on at most what it was handed. The
+  host reads this with `dvergr.agent.run/on-behalf-of` and enforces it.
+
+Repeating the last three steps is a search over agents: hire some, score what
+they left, continue the good ones more often than the others.
+
 ### Runs in a workspace
 
 A Run's interpreter belongs to its world, so on its own a Run starts from an

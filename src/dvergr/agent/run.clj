@@ -4,7 +4,7 @@
    A Run is durable identity and correlation data. Live execution and
   cancellation handles remain private in this namespace and are never returned
    by snapshots, lifecycle events, or the Room store."
-  (:require [clojure.edn]
+  (:require [clojure.edn :as edn]
             [dvergr.chat.context :as chat-ctx]
             [dvergr.agent.run.family :as family]
             [org.replikativ.spindel.core :as spindel]
@@ -108,7 +108,7 @@
   #{:run/roster :run/agent-version :run/program-kind
     :run/interpreter-version :run/agent-def-hash :run/chat-id
     :run/world :run/isolation :run/settlement-policy
-    :run/settlement-status :run/settlement-reason :run/settlement-error :run/role
+    :run/settlement-status :run/settlement-reason :run/settlement-error :run/role :run/access
     :run/job-offer :run/job-experiment})
 
 (defn- public-entry [entry]
@@ -943,7 +943,7 @@
         (when-not existing
           (throw (ex-info "A search member is not a durable Run in this Room"
                           {:type ::run-not-found :run/id run-id :run/room (:id room)})))
-        (let [prior (some-> (:run/search existing) clojure.edn/read-string)]
+        (let [prior (some-> (:run/search existing) edn/read-string)]
           (when (and prior (not= (:search/id prior) (:search/id search)))
             (throw (ex-info "This Run is a member of another search"
                             {:type ::claimed-by-another-search :run/id run-id
@@ -992,7 +992,7 @@
                              :search/id (:search/id search) :claimed-by reserved}))))
         (doseq [[run-id search] records
                 :let [existing (get loaded run-id)
-                      prior (some-> (:run/search existing) clojure.edn/read-string)]]
+                      prior (some-> (:run/search existing) edn/read-string)]]
           (when-not existing
             (throw (ex-info "A search member is not a durable Run in this Room"
                             {:type ::run-not-found :run/id run-id :run/room (:id room)})))
@@ -1010,7 +1010,7 @@
 (defn search-record
   "The search record of durable `run` (`record-search!`), as data, or nil."
   [run]
-  (some-> (:run/search run) clojure.edn/read-string))
+  (some-> (:run/search run) edn/read-string))
 
 (defn live?
   "Whether Run `run-id` is live in this process: admitted here and its
@@ -1450,6 +1450,27 @@
   (when-let [room-store (evidence/store-of room)]
     (let [r (store/-load-run room-store (evidence/conversation-id room) run-id)]
       (when (and r (evidence/in-view? room r)) r))))
+
+(defn on-behalf-of
+  "Whose rights Run `run-id` of `room` may use, and which of them:
+   `{:run row :access access}`. `row` is the Run at the top of the chain of
+   hires, and `access` what was handed down it, `{mount-path :read|:copy}`
+   (`hire!` `:access`); `:all` for a Run that nobody hired. Nil unless every
+   Run of the chain is live. What a hired Run says about itself, its actor
+   and its sender, was chosen by its hirer and so gives no right. A host
+   decides by this in its mounts' `:admit`."
+  [room run-id]
+  (loop [id run-id seen #{} access :all]
+    (let [{:run/keys [status parent] handed :run/access :as row} (when (and (uuid? id) (not (seen id))) (run room id))]
+      (when (= :running status)
+        (if-not parent
+          {:run row :access access}
+          (let [handed (if handed (edn/read-string handed) {})]
+            (recur parent (conj seen id)
+                   (if (= :all access)
+                     handed
+                     (into {} (for [[path mode] access :when (handed path)]
+                                [path (if (= :copy mode (handed path)) :copy :read)]))))))))))
 
 (defn runs
   "List the durable Runs of `room`'s view from the evidence store of its
