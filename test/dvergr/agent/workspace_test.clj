@@ -259,6 +259,36 @@
           (is (= 2 (session-value (ws/interpreter w) 'user/y)))))
       (finally (d/close-room! r)))))
 
+(declare said model-team)
+
+(deftest follow-ups-branch-from-the-files-of-a-run-that-waits-for-review
+  (let [r (room) seen (atom [])
+        go! (fn [opts]
+               (let [h (program/hire! r (model-team) :worker opts)] (is (= :completed (:run/status @h))) h))
+        text (fn [r path] (get (files/read-tree r "/") path))]
+    (try
+      (with-redefs [providers/ensure-initialized! (constantly nil)
+                    chat-agent/run-agent-turn!
+                    (fn [ctx _]
+                      (let [task (first (re-seq #"[a-z]+" (second (peek (said ctx)))))
+                            v (sandbox/eval-code (chat-context/sci-context-in ctx (:spindel-ctx ctx))
+                                                 (str "(let [old (try (slurp \"/log\") (catch Exception _ \"\"))] (spit \"/log\" (str old \"" task " \")) old)"))]
+                        (swap! seen conj [task (:value v)]))
+                      (chat-context/add-message! ctx {:role :assistant :content "done"})
+                      :complete)]
+        (spindel/with-world (:ctx r)
+          (let [a (go! {:task "one" :settlement :review})
+                b (go! {:task "two" :continue a :settlement :review})
+                c (go! {:task "three" :continue a})]
+            (is (= [["one" ""] ["two" "one "] ["three" "one "]] @seen) "each has its own copy of what the first left")
+            (is (= ["one " "one two "] (mapv #(program/read-file % "log") [a b])))
+            (is (= "one three " (text r "/log")) "it merges with what it started from")
+            (doseq [h [a b]] (d/discard (registry/lookup (:run/world @h))))
+            (is (= ::program/fork-not-open (try (program/read-file a "log") (catch clojure.lang.ExceptionInfo e (:type (ex-data e))))))
+            (go! {:task "four" :continue a})
+            (is (= ["four" "one three "] (peek @seen)) "nothing of it is left: the current files"))))
+      (finally (d/close-room! r)))))
+
 (defn- model-team []
   (roster/make-agent
    (roster/make-roster)

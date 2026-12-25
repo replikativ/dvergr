@@ -32,7 +32,9 @@
             [dvergr.agent.room-context :as room-context]
             [dvergr.room.run-traces :as run-traces]
             [dvergr.room.store.datahike :as store-dh]
+            [dvergr.room.registry :as rreg]
             [dvergr.room.speaker :as speaker]
+            [dvergr.rooms.forks :as forks]
             [dvergr.sandbox.mounts :as mounts]
             [dvergr.room.sci-speaker :as sci-speaker]
             [dvergr.agent.run :as run]
@@ -56,9 +58,12 @@
             [dvergr.room.store :as room-store]
             [dvergr.runtime.host :as host]
             [dvergr.runtime.host-scope :as host-scope]
+            [dvergr.substrate.geschichte :as gs]
+            [dvergr.substrate.systems :as systems]
             [dvergr.system.rooms :as system-rooms]
             [dvergr.tools :as tools]
             [hasch.core :as hasch]
+            [muschel.fs :as mfs]
             [org.replikativ.spindel.core :as spindel]
             [sci.interrupt :as interrupt]
             [replikativ.logging :as log])
@@ -626,8 +631,7 @@
 (defn- follow-up
   "`task` as the next message of a conversation whose Run has ended."
   [task]
-  (str task "\n\n<note>Your REPL session is new. The files are your hirer's current ones: "
-       "what you wrote before is there only if it was merged.</note>"))
+  (str task "\n\n<note>Your REPL session is new, and the files may have changed since: look before you rely on them.</note>"))
 
 (defn- output-options [agent]
   (when-let [limit (get-in agent [:agent/program :max-output-tokens])]
@@ -1227,8 +1231,17 @@
           (Thread/sleep 100)
           (recur)))))
 
+(defn- undecided-note
+  "A note naming the forks of `work-room` that are neither merged nor
+   discarded: the Run's own work cannot be merged over them."
+  [work-room]
+  (when-let [forks (seq (d/unsettled-forks work-room))]
+    (str "<note>These forks are neither merged nor discarded, and until they are your own work cannot be merged either: "
+         (str/join ", " (map (comp str :id) forks))
+         ". Decide each: (dvergr.room/merge! (dvergr.agent/room-id) fork) or (dvergr.room/discard! fork).</note>")))
+
 (def ^:private held-back
-  (str "\n\n<note>Your last reply was held back, because Runs that you hired had not reported. Only your next reply is given, "
+  (str "\n\n<note>Your last reply was held back for this. Only your next reply is given, "
        "so it must stand alone. If other hired Runs still work, just reply: you are told when they end.</note>"))
 
 (defn- bounded-exchange!
@@ -1329,18 +1342,23 @@
               budget (host/blocking (chat-context/get-budget chat-ctx))
               _ (when-not (or (#{:cancelled :error} disposition) (::step-error (when (map? outcome) outcome)))
                   (host/blocking (reset! (:conversation rc) (chat-context/get-messages chat-ctx))))
+              _ (update-llm-metrics!
+                 rc merge {:model-steps (inc model-step)
+                           :usage (completed-model-step-usage budget disposition (cancel-requested? rc) @failure)})
+              ;; posting the turn's rows is a durable write: host work
+              _ (host/blocking
+                 (turn/post-turn-activity! control-room (:agent/id agent) chat-ctx posted run-id trigger))
               ;; An answer while hired Runs are unread is early: the Run
               ;; sleeps, at no cost, until one ends, and then answers again.
+              ;; So is one that leaves their work undecided, said once.
               hired-note (when (and (= :complete disposition)
                                     (< (inc model-step) max-model-steps)
                                     (not (host/blocking (chat-context/budget-exceeded? chat-ctx))))
-                           (host/cancellable (await-hired-note! rc)))]
-          (update-llm-metrics!
-           rc merge {:model-steps (inc model-step)
-                     :usage (completed-model-step-usage budget disposition (cancel-requested? rc) @failure)})
-          ;; posting the turn's rows is a durable write: host work
-          (host/blocking
-           (turn/post-turn-activity! control-room (:agent/id agent) chat-ctx posted run-id trigger))
+                           (or (host/cancellable (await-hired-note! rc))
+                               (when-not (:forks-nudged? @activity)
+                                 (when-let [note (host/blocking (undecided-note work-room))]
+                                   (vswap! activity assoc :forks-nudged? true)
+                                   note))))]
           (cond
             (and (map? outcome) (contains? outcome ::step-error))
             (let [e (::step-error outcome)
@@ -2418,6 +2436,40 @@
                error)
       error)))
 
+(defn- open-fork
+  "The world of ended Run `handle` while it is neither merged nor discarded."
+  [^RunHandle handle]
+  (when (realized? (.-ended handle))
+    (when-let [fork (some-> (:run/world @(.-ended handle)) rreg/lookup)]
+      (when (= :open (d/fork-status fork)) fork))))
+
+(defn- continued-bases
+  "Where a follow-up of Run `handle` starts: the stores that Run changed, as it
+   left them, when its work still waits to be merged or discarded. Its files are
+   committed first. Everything else, and all of it once the work was merged or
+   discarded, is the hirer's."
+  [handle]
+  (when-let [fork (some-> handle open-fork)]
+    (forks/commit-workspace! fork (str "Work of fork " (name (:id fork))))
+    (let [{:keys [bases inexact]} (checkpoint/exact-bases (:ctx fork) (constantly nil))
+          changed (keys (systems/held (:ctx fork)))]
+      (when-let [lost (seq (select-keys inexact changed))]
+        (throw (ex-info "The work of the Run to continue cannot be copied" {:type ::not-continuable :systems (into {} lost)})))
+      (not-empty (select-keys bases changed)))))
+
+(defn read-file
+  "The text of `path` in the workspace of ended Run `handle`, as it left it,
+   while its work is neither merged nor discarded."
+  [handle path]
+  (let [fork (or (open-fork handle)
+                 (throw (ex-info "The Run's fork is not open: it still works, or was merged or discarded"
+                                 {:type ::fork-not-open :run/id (:run/id handle)})))
+        fs (gs/filesystem (gs/held-workspace (:ctx fork)))
+        path (if (str/starts-with? path "/") path (str "/" path))]
+    (when-not (mfs/exists? fs path)
+      (throw (ex-info (str "No file " path " in the fork") {:type ::no-file :path path})))
+    (mfs/read-file fs path)))
+
 (defn- check-access!
   "A hire hands over only what its hirer has: paths mounted in the world the
    Run forks, and, when the hirer was itself hired, what it was handed, not
@@ -2501,7 +2553,8 @@
                                           :workspace (::workspace host-options)
                                           :bases (or (:bases host-options)
                                                      (some-> (:checkpoints host-options)
-                                                             (update-vals #(hash-map :checkpoint %))))}
+                                                             (update-vals #(hash-map :checkpoint %)))
+                                                     (continued-bases continue))}
                                    parent-run
                                    (assoc :retain-construction!
                                           (fn [cleanup!]
