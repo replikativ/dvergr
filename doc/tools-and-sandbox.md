@@ -341,7 +341,8 @@ asked again at every connection and every few seconds of a long one:
 
 - `:packages?` lets programs read packages of PyPI and npm. They ask the proxy and it asks
   the registries, so programs send nothing but the names of packages. What it got is kept for
-  all under the state root (`downloads/`, 10 GB at most, the least recently used goes first).
+  all under the state root (`downloads/`, 10 GB and what is coming in, the least recently used
+  goes first).
 - `:hosts` are names that programs connect to on port 443, `*.example.com` for all below one,
   or `:any`. That is encrypted, and the proxy does not see into it. A program can send what
   it knows to any such name, so allow those that may have the content of the room.

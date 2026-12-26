@@ -26,7 +26,7 @@
   (:import [java.io File OutputStream]
            [java.net URI]
            [java.net.http HttpClient HttpClient$Redirect HttpRequest HttpResponse$BodyHandlers]
-           [java.nio.file CopyOption Files LinkOption StandardCopyOption]
+           [java.nio.file CopyOption Files LinkOption OpenOption StandardCopyOption]
            [java.nio.file.attribute FileAttribute]
            [java.security MessageDigest]))
 
@@ -275,7 +275,19 @@
             (finally (close!)))))
       (finally (delete-tree! sockets) (delete-tree! work)))))
 
+(def ^:private no-follow (into-array LinkOption [LinkOption/NOFOLLOW_LINKS]))
+
+(defn- read-installed
+  "The text of a file that the installing program wrote, nil for none. Not through a link, which could name any file
+   of this host."
+  [work name]
+  (let [path (.toPath (io/file work name))]
+    (when (and (Files/isRegularFile path no-follow) (< (Files/size path) (* 32 1024 1024)))
+      (slurp (Files/newInputStream path (into-array OpenOption [LinkOption/NOFOLLOW_LINKS]))))))
+
 (defn- keep! [^File from ^File to]
+  (when (and (.exists from) (not (Files/isDirectory (.toPath from) no-follow)))
+    (throw (ex-info "What was installed is not a directory" {:type ::not-installed :name (.getName from)})))
   (when-not (.exists to)
     (run! #(.mkdirs ^File %) [from (.getParentFile to)])
     (Files/move (.toPath from) (.toPath to) (into-array CopyOption [StandardCopyOption/ATOMIC_MOVE]))
@@ -331,7 +343,7 @@
                                               ["--ignore-scripts" "--no-audit" "--no-fund" "--loglevel=error"])}
                                out err
                                (fn [work]
-                                 (let [text #(let [file (io/file work %)] (when (.isFile file) (slurp file)))
+                                 (let [text #(read-installed work %)
                                        [package-now lock-now] (map text ["package.json" "package-lock.json"])
                                        now {:key (key-of :node (version "node" "--version") package-now lock-now)}]
                                    (keep! (io/file work "node_modules") (kept :node now))

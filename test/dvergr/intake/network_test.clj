@@ -12,16 +12,21 @@
            [java.nio.file.attribute FileAttribute]
            [java.util.concurrent Executors]))
 
-(defn- ask
-  "[status line, body] that the gate at `file` answers to `request`."
+(defn- raw
+  "All that the gate at `file` answers to `request`."
   [file request]
   (with-open [channel (SocketChannel/open StandardProtocolFamily/UNIX)]
     (.connect channel (UnixDomainSocketAddress/of (.toPath (io/file file))))
     (doto (Channels/newOutputStream channel) (.write (.getBytes ^String request "UTF-8")) .flush)
     (let [out (ByteArrayOutputStream.)]
       (io/copy (Channels/newInputStream channel) out)
-      (let [[head body] (str/split (.toString out "ISO-8859-1") #"\r\n\r\n" 2)]
-        [(first (str/split-lines head)) body]))))
+      (.toString out "ISO-8859-1"))))
+
+(defn- ask
+  "[status line, body]"
+  [file request]
+  (let [[head body] (str/split (raw file request) #"\r\n\r\n" 2)]
+    [(first (str/split-lines head)) body]))
 
 (defn- get! [file path & [accept]]
   (ask file (str "GET " path " HTTP/1.1\r\nHost: x\r\n" (when accept (str "Accept: " accept "\r\n")) "\r\n")))
@@ -72,7 +77,8 @@
           (is (str/ends-with? (first (ask file (str "CONNECT " host ":443 HTTP/1.1\r\n\r\n"))) "is not on the public internet") host)))
       (testing "and packages are only read, below the registries"
         (reset! policy {:packages? true})
-        (doseq [request ["PUT /left-pad" "POST /-/npm/v1/security/audits" "GET /-/pypi/files/../simple/" "GET /a?b=c"]]
+        (doseq [request ["PUT /left-pad" "POST /-/npm/v1/security/audits" "GET /-/pypi/files/../simple/" "GET /a?b=c" "GET /-/pypi/simple/" "GET /-/all"
+                         "GET /" "GET /-/pypi/files/packages/%2e%2e/x" "GET /x/-/%2E%2E%2Fx.tgz"]]
           (is (= "HTTP/1.1 404 Not Found" (first (ask file (str request " HTTP/1.1\r\n\r\n")))) request))
         (is (= [] @asked))))))
 
@@ -89,14 +95,14 @@
   (with-gate
     (fn [{:keys [file policy asked content base kept]}]
       (reset! policy {:packages? true})
-      (reset! content {"/simple/idna/" (str "<a href=\"" base "/files/ab/idna.whl#sha256=1\">") "/files/ab/idna.whl" "wheel" "/npm/x/-/x-1.tgz" "tar" "/npm/x" "{}"})
+      (reset! content {"/simple/idna/" (str "<a href=\"" base "/files/packages/ab/idna.whl#sha256=1\">") "/files/packages/ab/idna.whl" "wheel" "/npm/x/-/x-1.tgz" "tar" "/npm/x" "{}"})
       (testing "an index names files that come from here too"
-        (is (= ["HTTP/1.1 200 OK" "<a href=\"/-/pypi/files/ab/idna.whl#sha256=1\">"] (get! file "/-/pypi/simple/idna/" "text/html"))))
+        (is (= ["HTTP/1.1 200 OK" "<a href=\"/-/pypi/files/packages/ab/idna.whl#sha256=1\">"] (get! file "/-/pypi/simple/idna/" "text/html"))))
       (dotimes [_ 3]
-        (is (= "wheel" (second (get! file "/-/pypi/files/ab/idna.whl"))))
+        (is (= "wheel" (second (get! file "/-/pypi/files/packages/ab/idna.whl"))))
         (is (= "tar" (second (get! file "/x/-/x-1.tgz"))))
         (is (= "{}" (second (get! file "/x")))))
-      (is (= {"/simple/idna/" 1 "/files/ab/idna.whl" 1 "/npm/x/-/x-1.tgz" 1 "/npm/x" 1} (frequencies @asked)))
+      (is (= {"/simple/idna/" 1 "/files/packages/ab/idna.whl" 1 "/npm/x/-/x-1.tgz" 1 "/npm/x" 1} (frequencies @asked)))
       (testing "also for who asks a proxy for its own address"
         (is (= "{}" (second (get! file "http://127.0.0.1:8899/x")))))
       (testing "an index is asked for again later, a file is not"
@@ -142,6 +148,33 @@
         (testing "one that breaks off is not kept"
           (is (> 2000 (count (second (get! file "/b/-/b.tgz")))))
           (is (= 1 (count (.listFiles ^File kept)))))))))
+
+(deftest what-passes-through-a-gate-is-limited
+  (with-gate
+    (fn [{:keys [file policy content base]}]
+      (reset! policy {:packages? true})
+      (swap! content assoc "/npm/x/-/x.tgz" (apply str (repeat 50000 "x"))
+             "/npm/to" (fn [^HttpExchange x] (.set (.getResponseHeaders x) "Location" "/npm/x/-/x.tgz") (.sendResponseHeaders x 302 -1))
+             "/npm/away" (fn [^HttpExchange x] (.set (.getResponseHeaders x) "Location" (str base "/private")) (.sendResponseHeaders x 302 -1))
+             "/private" "secret"
+             "/npm/parts" (fn [^HttpExchange x] (.sendResponseHeaders x 200 0) (.write (.getResponseBody x) (.getBytes "some"))))
+      (testing "a registry leads elsewhere only within the registries"
+        (is (= 50000 (count (second (get! file "/to")))))
+        (is (= "HTTP/1.1 502 The registry did not give this" (first (get! file "/away")))))
+      (testing "one that does not say how much comes is passed on with its length"
+        (is (re-find #"(?s)Content-Length: 4\r\n.*some$" (raw file "GET /parts HTTP/1.1\r\n\r\n"))))
+      (let [small (io/file (.getParentFile ^File file) "small")
+            close! (network/open! {:socket small :policy #(deref policy) :limit 60000 :cache (network/open-cache {:directory (io/file (.getParentFile ^File file) "other") :registries [{:at "/" :from (str base "/npm/") :kind :npm}]})})]
+        (is (= [50000 0] (repeatedly 2 #(count (second (get! small "/x/-/x.tgz"))))) "packages count for the limit, also those that are kept")
+        (close!))))
+  (testing "the policy is asked again, and only what is allowed passes"
+    (let [allowed? (atom true) passes? (#'network/allowance (java.util.concurrent.atomic.AtomicLong. 100) #(deref allowed?))]
+      (with-redefs [network/look-again-ms 0]
+        (is (passes? 10))
+        (reset! allowed? false)
+        (is (not (passes? 10)))
+        (reset! allowed? true)
+        (is (not (passes? 100)))))))
 
 (deftest a-closed-gate
   (with-gate

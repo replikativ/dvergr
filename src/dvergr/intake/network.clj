@@ -31,6 +31,7 @@
            [java.security MessageDigest]
            [java.time Duration]
            [java.util HexFormat]
+           [java.util.concurrent Semaphore]
            [java.util.concurrent.atomic AtomicLong]))
 
 (def port 8899)
@@ -91,77 +92,118 @@
    {:at "/-/pypi/files/" :from "https://files.pythonhosted.org/" :kind :file}
    {:at "/" :from "https://registry.npmjs.org/" :kind :npm}])
 
+(def ^:private look-again-ms 3000)
 (def ^:private index-ms (* 5 60 1000))
-(def ^:private max-file-bytes (* 8 1024 1024 1024))
-(def ^:private max-index-bytes (* 256 1024 1024))
+(def ^:private max-file-bytes (* 4 1024 1024 1024))
+(def ^:private max-rewrite-bytes (* 32 1024 1024))
+(def ^:private abandoned-ms 10000)
 
 (defn open-cache
-  "What registries answered, in `:directory`, at most `:bytes` (10 GB). An index is asked for again after
-   five minutes, a file never: its name stands for its content."
+  "What registries answered, in `:directory`, at most `:bytes` (10 GB) and as much again while it comes in. An
+   index is asked for again after five minutes, a file never: its name stands for its content."
   [{:keys [directory bytes registries] :or {bytes (* 10 1024 1024 1024) registries registries}}]
   (let [directory (doto (io/file directory) .mkdirs)]
     (doseq [^File f (.listFiles directory) :when (str/ends-with? (.getName f) ".part")] (.delete f))
     {:directory directory :bytes bytes :registries registries :running (atom {})
-     :client (-> (HttpClient/newBuilder) (.connectTimeout (Duration/ofSeconds 20)) (.followRedirects HttpClient$Redirect/NORMAL) .build)}))
+     ;; bytes that come in now, and how many at once: those that are rewritten are in memory
+     :coming (AtomicLong.) :downloads (Semaphore. 32 true) :rewrites (Semaphore. 4 true)
+     :client (-> (HttpClient/newBuilder) (.connectTimeout (Duration/ofSeconds 20)) (.followRedirects HttpClient$Redirect/NEVER) .build)}))
 
 (def ^:private shared-cache (delay (open-cache {:directory (paths/path "downloads")})))
+
+(def ^:private package-paths
+  "What programs may ask a registry for, below its place: no lists of everything, and nothing but packages."
+  {:index #"[A-Za-z0-9._-]+/?"
+   :file #"packages/[A-Za-z0-9%._~+!/-]+"
+   :npm #"(@[A-Za-z0-9._~-]+(/|%2[fF]))?[A-Za-z0-9_~][A-Za-z0-9._~-]*(/-/[A-Za-z0-9%._~+-]+\.tgz|/[A-Za-z0-9._~+-]+)?"})
 
 (defn- wanted
   "What a request for `path` is in the registries: {:url :type :kept? :rewrite}, or nil."
   [{:keys [registries]} path accept]
-  (when (and (re-matches #"/[A-Za-z0-9@%._~+!/-]*" path) (not-any? #{"." ".."} (str/split path #"/")))
-    (when-let [{:keys [at from kind]} (first (filter #(str/starts-with? path (:at %)) registries))]
-      (let [json? (fn [type] (when (str/includes? (str accept) type) type))
-            url (str from (subs path (count at)))]
+  (when-let [{:keys [at from kind]} (first (filter #(str/starts-with? path (:at %)) registries))]
+    (let [below (subs path (count at)) url (str from below)
+          json? (fn [type] (when (str/includes? (str accept) type) type))]
+      (when (and (re-matches (package-paths kind) below)
+                 (not-any? #{"." ".."} (str/split (str/replace below #"(?i)%2e" ".") #"/|%2[fF]")))
         (case kind
           :file {:url url :type "application/octet-stream" :kept? true}
           :index {:url url :type (or (json? "application/vnd.pypi.simple.v1+json") "text/html")
                   :rewrite (let [files (first (filter #(= :file (:kind %)) registries))]
                              #(str/replace % (:from files) (:at files)))}
           ;; npm knows that addresses of its registry mean the one that it has
-          :npm (if (str/includes? path "/-/")
-                 {:url url :type "application/octet-stream" :kept? (str/ends-with? path ".tgz")}
+          :npm (if (str/includes? below "/-/")
+                 {:url url :type "application/octet-stream" :kept? true}
                  {:url url :type (or (json? "application/vnd.npm.install-v1+json") "application/json")}))))))
 
 (defn- make-room! [{:keys [^File directory bytes]}]
-  (let [files (sort-by second (for [^File f (.listFiles directory) :when (not (str/ends-with? (.getName f) ".part"))]
-                                [f (.lastModified f) (.length f)]))]
-    (loop [[[^File f _ size] & more] files total (reduce + (map peek files))]
-      (when (and f (< bytes total))
-        (.delete f)
-        (recur more (- total size))))))
+  (locking directory
+    (let [files (sort-by second (for [^File f (.listFiles directory) :when (not (str/ends-with? (.getName f) ".part"))]
+                                  [f (.lastModified f) (.length f)]))]
+      (loop [[[^File f _ size] & more] files total (reduce + (map peek files))]
+        (when (and f (< bytes total))
+          (recur more (if (.delete f) (- total size) total)))))))
+
+(defn- get!
+  "The answer to a request for `url`. It is led elsewhere only within the registries."
+  ^HttpResponse [{:keys [^HttpClient client registries]} url type]
+  (loop [url url n 0]
+    (let [request (-> (HttpRequest/newBuilder (URI. url)) (.header "Accept" type) (.header "User-Agent" "dvergr") (.timeout (Duration/ofSeconds 60)) .build)
+          ^HttpResponse response (.send client request (HttpResponse$BodyHandlers/ofInputStream))
+          to (when (#{301 302 303 307 308} (.statusCode response))
+               (when-let [^String location (.orElse (.firstValue (.headers response) "location") nil)] (str (.resolve (URI. url) location))))]
+      (if-not to
+        response
+        (do (.close ^InputStream (.body response))
+            (when-not (and (< n 3) (some #(str/starts-with? to (:from %)) registries))
+              (throw (IOException. (str "The registry leads to " to))))
+            (recur to (inc n)))))))
+
+(defn- receive!
+  "Write `in` to `out`, up to `limit` bytes, as long as somebody waits for it and there is room."
+  [{:keys [^AtomicLong coming bytes]} ^InputStream in ^OutputStream out limit readers]
+  (let [buffer (byte-array 65536)]
+    (loop [total 0 last-read (System/currentTimeMillis)]
+      (let [n (.read in buffer) now (System/currentTimeMillis) last-read (if (pos? @readers) now last-read)]
+        (if-not (pos? n)
+          total
+          (let [total (+ total n)]
+            (.addAndGet coming n)
+            (try
+              (when (< limit total) (throw (IOException. "This is larger than anything that is kept")))
+              (when (< bytes (.get coming)) (throw (IOException. "Too much is coming in")))
+              (when (< abandoned-ms (- now last-read)) (throw (IOException. "Nobody waits for this any more")))
+              (.write out buffer 0 n)
+              (catch Throwable t (.addAndGet coming (- total)) (throw t)))
+            (recur total last-read)))))))
 
 (defn- download!
   "Fetch `wanted` into `file`. `d` is what others see of it meanwhile: `:head`, a promise of
-   the {:status :length}, the `:part` that grows, and `:end`, a promise of :done or :failed."
-  [{:keys [^HttpClient client] :as cache} {:keys [url type rewrite]} ^File file {:keys [head ^File part end]}]
+   the {:status :length}, the `:part` that grows, `:end`, a promise of :done or :failed, and how many `:readers`
+   there are."
+  [{:keys [^AtomicLong coming] :as cache} {:keys [url type rewrite]} ^File file {:keys [head ^File part end readers]}]
   (try
-    (let [request (-> (HttpRequest/newBuilder (URI. url)) (.header "Accept" type) (.header "User-Agent" "dvergr") (.timeout (Duration/ofSeconds 60)) .build)
-          ^HttpResponse response (.send client request (HttpResponse$BodyHandlers/ofInputStream))
+    (let [response (get! cache url type)
           status (.statusCode response)
-          length (.orElse (.firstValueAsLong (.headers response) "content-length") -1)
-          limit (if rewrite max-index-bytes max-file-bytes)]
+          length (.orElse (.firstValueAsLong (.headers response) "content-length") -1)]
       (with-open [in ^InputStream (.body response)]
         (if (not= 200 status)
           (do (deliver head {:status (if (= 404 status) 404 502)}) (deliver end :failed))
-          (do
-            (with-open [out (io/output-stream part)]
-              ;; whoever hears of it opens the part, which exists from here on
-              (when-not rewrite (deliver head {:status 200 :length length}))
-              (let [buffer (byte-array 65536) text (when rewrite (ByteArrayOutputStream.))
-                    ^OutputStream to (or text out)]
-                (loop [total 0]
-                  (let [n (.read in buffer)]
-                    (when (pos? n)
-                      (when (< limit (+ total n)) (throw (IOException. "This is larger than anything that is kept")))
-                      (.write to buffer 0 n)
-                      (when-not text (.flush out))
-                      (recur (+ total n)))))
-                (when text (.write out (.getBytes ^String (rewrite (.toString ^ByteArrayOutputStream text "UTF-8")) "UTF-8")))))
-            (when (and (not rewrite) (<= 0 length) (not= length (.length part)))
-              (throw (IOException. "The registry did not send all of it")))
-            (Files/move (.toPath part) (.toPath file) (into-array CopyOption [StandardCopyOption/ATOMIC_MOVE StandardCopyOption/REPLACE_EXISTING]))
-            (when rewrite (deliver head {:status 200 :length (.length file)}))
+          (let [size (with-open [out (java.io.FileOutputStream. part)]
+                       ;; whoever hears of it opens the part, which exists from here on. Without a length nobody
+                       ;; could tell the end from a failure, so they hear of it when it is there
+                       (when (and (not rewrite) (<= 0 length)) (deliver head {:status 200 :length length}))
+                       (if rewrite
+                         (let [text (ByteArrayOutputStream.) n (receive! cache in text max-rewrite-bytes readers)]
+                           (.addAndGet coming (- n))
+                           (.write out (.getBytes ^String (rewrite (.toString text "UTF-8")) "UTF-8"))
+                           0)
+                         (receive! cache in out max-file-bytes readers)))]
+            (try
+              (when (and (not rewrite) (<= 0 length) (not= length size))
+                (throw (IOException. "The registry did not send all of it")))
+              (Files/move (.toPath part) (.toPath file) (into-array CopyOption [StandardCopyOption/ATOMIC_MOVE StandardCopyOption/REPLACE_EXISTING]))
+              (finally (.addAndGet coming (- size))))
+            (deliver head {:status 200 :length (.length file)})
             (deliver end :done)
             (make-room! cache)))))
     (catch Exception e
@@ -170,45 +212,65 @@
       (deliver end :failed))
     (finally (.delete part))))
 
+(defn- limited [^Semaphore permits f] (.acquire permits) (try (f) (finally (.release permits))))
+
 (defn- find!
   "An open file of what is `wanted` and what is known of it, see `download!`. One download serves everybody who
-   asks meanwhile."
-  [{:keys [^File directory running] :as cache} {:keys [url type kept?] :as wanted}]
+   asks meanwhile. `:done!` says that the caller waits for no more of it."
+  [{:keys [^File directory running downloads rewrites] :as cache} {:keys [url type kept? rewrite] :as wanted}]
   (let [k (.formatHex (HexFormat/of) (.digest (MessageDigest/getInstance "SHA-256") (.getBytes (str type " " url) "UTF-8")))
         file (io/file directory k)
-        kept (fn [] (when (and (.exists file) (or kept? (< (- (System/currentTimeMillis) (.lastModified file)) (long index-ms))))
+        there? (fn [] (and (.exists file) (or kept? (< (- (System/currentTimeMillis) (.lastModified file)) (long index-ms)))))
+        kept (fn [] (when (there?)
                       (try (let [open (RandomAccessFile. file "r")]
                              (when kept? (.setLastModified file (System/currentTimeMillis)))
-                             {:open open :status 200 :length (.length open)})
+                             {:open open :status 200 :length (.length open) :done! (fn [])})
                            (catch java.io.FileNotFoundException _))))]
     (or (kept)
-        (let [mine {:head (promise) :end (promise) :part (io/file directory (str (random-uuid) ".part"))}
-              found (get (swap! running #(if (get % k) % (assoc % k mine))) k)]
+        (let [mine {:head (promise) :end (promise) :readers (atom 0) :part (io/file directory (str (random-uuid) ".part"))}
+              {:keys [readers] :as found} (get (swap! running #(if (get % k) % (assoc % k mine))) k)
+              done! #(swap! readers dec)]
+          (swap! readers inc)
           (when (identical? mine found)
-            (Thread/startVirtualThread #(try (download! cache wanted file mine) (finally (swap! running dissoc k)))))
-          (let [{:keys [status] :as head} (deref (:head found) 90000 {:status 504})]
-            (if (not= 200 status)
-              head
-              ;; it has the name `part` until it is complete
-              (if-let [open (try (RandomAccessFile. ^File (:part found) "r") (catch java.io.FileNotFoundException _))]
-                (assoc head :open open :end (:end found))
-                (or (kept) {:status 502}))))))))
+            (Thread/startVirtualThread
+             #(try
+                ;; another may have ended between the look at the files and here
+                (if (there?)
+                  (do (deliver (:head mine) {:status 200 :length (.length file)}) (deliver (:end mine) :done))
+                  (limited (if rewrite rewrites downloads) (fn [] (download! cache wanted file mine))))
+                (finally (swap! running dissoc k)))))
+          (let [{:keys [status] :as head} (deref (:head found) 90000 {:status 504})
+                ;; it has the name `part` until it is complete
+                open (when (= 200 status) (try (RandomAccessFile. ^File (:part found) "r") (catch java.io.FileNotFoundException _)))]
+            (if open
+              (assoc head :open open :end (:end found) :done! done!)
+              (do (done!)
+                  (if (= 200 status) (or (kept) {:status 502}) head))))))))
+
+(defn- allowance
+  "A function that takes `n` bytes from `left` and says whether they may pass, asking `allowed?` every few seconds."
+  [^AtomicLong left allowed?]
+  (let [asked (volatile! (System/currentTimeMillis))]
+    (fn [n]
+      (and (<= 0 (.addAndGet left (- (long n))))
+           (let [now (System/currentTimeMillis)]
+             (or (< (- now (long @asked)) (long look-again-ms))
+                 (when (allowed?) (vreset! asked now) true)))))))
 
 (defn- follow!
-  "Write to `out` what is in the open file, and what still comes until `end`. Whether that was all."
-  [^RandomAccessFile open end ^OutputStream out]
+  "Write to `out` what is in the open file, and what still comes until `end`, while it `passes?`."
+  [^RandomAccessFile open end ^OutputStream out passes?]
   (let [buffer (byte-array 65536)]
     (loop []
       (let [ended (if end (deref end 0 nil) :done) n (.read open buffer)]
-        (cond (pos? n) (do (.write out buffer 0 n) (recur))
-              ended (= :done ended)
-              :else (do (Thread/sleep 20) (recur)))))))
+        (cond (pos? n) (when (passes? n) (.write out buffer 0 n) (recur))
+              (nil? ended) (do (Thread/sleep 20) (recur)))))))
 
 ;; ---------------------------------------------------------------------------
 ;; The proxy
 
 (def ^:private max-connections 128)
-(def ^:private look-again-ms 3000)
+(def ^:private silent-ms (* 10 60 1000))
 
 (defn- request
   "[method target headers] of an HTTP request, read up to the empty line after its headers."
@@ -231,17 +293,19 @@
   (answer! out (str "403 " reason) {"Connection" "close" "Content-Type" "text/plain" "Content-Length" (inc (count reason))} (str reason "\n")))
 
 (defn- pump
-  "Pass on what `in` has to `out` while that is `allowed?`."
-  [^InputStream in ^OutputStream out ^AtomicLong left allowed?]
+  "Pass on what `in` has to `out` while it `passes?`."
+  [^InputStream in ^OutputStream out passes?]
   (let [buffer (byte-array 65536)]
-    (loop [asked (System/currentTimeMillis)]
-      (let [n (.read in buffer) now (System/currentTimeMillis) again? (< look-again-ms (- now asked))]
-        (when (and (pos? n) (<= 0 (.addAndGet left (- n))) (or (not again?) (allowed?)))
-          (.write out buffer 0 n)
-          (.flush out)
-          (recur (if again? now asked)))))))
+    (loop []
+      (let [n (.read in buffer)]
+        (if (neg? n)
+          :end
+          (when (passes? n)
+            (.write out buffer 0 n)
+            (.flush out)
+            (recur)))))))
 
-(defn- tunnel! [{:keys [policy left]} ^InputStream in ^OutputStream out host]
+(defn- tunnel! [{:keys [policy left track! forget!]} ^InputStream in ^OutputStream out host]
   (let [allowed? #(names? (:hosts (policy)) host)
         addresses (when (allowed?) (resolve-host host))
         address (first (filter public? addresses))]
@@ -251,32 +315,41 @@
       (nil? address) (refuse! out (str host " is not on the public internet"))
       :else
       (with-open [socket (Socket.)]
-        ;; the address that was checked: the name may lead elsewhere the next time
-        (if-not (try (.connect socket (InetSocketAddress. ^InetAddress address 443) 20000) true (catch IOException _ false))
-          (answer! out (str "504 " host " does not answer") {"Connection" "close" "Content-Length" 0} "")
-          (do
-            (answer! out "200 Connection established" {} "")
-            (let [up (Thread/startVirtualThread
-                      #(try (pump in (.getOutputStream socket) left allowed?)
-                            (.shutdownOutput socket)
-                            (catch IOException _)))]
-              (try (pump (.getInputStream socket) out left allowed?)
-                   (finally (.close socket) (.interrupt up))))))))))
+        (when (track! socket)
+          (try
+            (.setSoTimeout socket silent-ms)
+            ;; the address that was checked: the name may lead elsewhere the next time
+            (if-not (try (.connect socket (InetSocketAddress. ^InetAddress address 443) 20000) true (catch IOException _ false))
+              (answer! out (str "504 " host " does not answer") {"Connection" "close" "Content-Length" 0} "")
+              (do
+                (answer! out "200 Connection established" {} "")
+                (Thread/startVirtualThread
+                 ;; the end of what the program says is passed on, anything else ends the connection
+                 #(if (= :end (try (pump in (.getOutputStream socket) (allowance left allowed?)) (catch IOException _)))
+                    (try (.shutdownOutput socket) (catch IOException _))
+                    (.close socket)))
+                (pump (.getInputStream socket) out (allowance left allowed?))))
+            (finally (forget! socket))))))))
 
-(defn- package! [{:keys [policy cache]} ^OutputStream out method path headers]
+(defn- package! [{:keys [policy cache left]} ^OutputStream out method path headers]
   (let [cache (if (delay? cache) @cache cache)
         wanted (when (#{"GET" "HEAD"} method) (wanted cache path (get headers "accept")))]
     (cond
       (not (:packages? (policy))) (refuse! out "Programs here may not get packages")
       (nil? wanted) (answer! out "404 Not Found" {"Connection" "close" "Content-Length" 0} "")
       :else
-      (let [{:keys [status length ^RandomAccessFile open end]} (find! cache wanted)]
+      (let [{:keys [status length ^RandomAccessFile open end done!]} (find! cache wanted)]
         (if (not= 200 status)
           (answer! out (case (int status) 404 "404 Not Found" 504 "504 The registry does not answer" "502 The registry did not give this")
                    {"Connection" "close" "Content-Length" 0} "")
-          (with-open [open open]
-            (answer! out "200 OK" (cond-> {"Connection" "close" "Content-Type" (:type wanted)} (<= 0 length) (assoc "Content-Length" length)) "")
-            (when-not (= "HEAD" method) (follow! open end out))))))))
+          (try
+            (with-open [open open]
+              ;; that may have taken a while
+              (if-not (:packages? (policy))
+                (refuse! out "Programs here may not get packages")
+                (do (answer! out "200 OK" {"Connection" "close" "Content-Type" (:type wanted) "Content-Length" length} "")
+                    (when-not (= "HEAD" method) (follow! open end out (allowance left #(:packages? (policy))))))))
+            (finally (done!))))))))
 
 (defn- serve! [gate ^SocketChannel channel]
   (let [in (Channels/newInputStream channel) out (Channels/newOutputStream channel)
@@ -294,11 +367,16 @@
 
 (defn open!
   "Open a gate at the Unix socket `:socket`, whose directory exists. `:policy` is a function of no arguments.
-   `:limit` bounds the bytes that go through its connections, `:cache` is another than that of this process.
+   `:limit` bounds the bytes that go through it, `:cache` is another than that of this process.
    Returns a function that closes it, with all connections."
   [{:keys [socket policy cache limit] :or {cache shared-cache limit Long/MAX_VALUE}}]
   (let [file (io/file socket) connections (atom #{}) server (ServerSocketChannel/open StandardProtocolFamily/UNIX)
-        gate {:policy #(try (policy) (catch Exception e (log/warn ::policy {:error (ex-message e)}) nil)) :cache cache :left (AtomicLong. limit)}
+        closed? (atom false)
+        ;; whichever comes second, this or the end of the gate, closes it
+        track! (fn [c] (swap! connections conj c) (if @closed? (do (.close ^Closeable c) nil) c))
+        forget! #(swap! connections disj %)
+        gate {:track! track! :forget! forget!
+              :policy #(try (policy) (catch Exception e (log/warn ::policy {:error (ex-message e)}) nil)) :cache cache :left (AtomicLong. limit)}
         close! (fn [^Closeable c] (try (.close c) (catch IOException _)))]
     (try
       (Files/deleteIfExists (.toPath file))
@@ -309,15 +387,16 @@
     (Thread/startVirtualThread
      #(try (while true
              (let [channel (.accept server)]
-               (if (<= max-connections (count (swap! connections conj channel)))
-                 (do (close! channel) (swap! connections disj channel))
+               (if (or (<= max-connections (count @connections)) (nil? (track! channel)))
+                 (close! channel)
                  (Thread/startVirtualThread
                   (fn [] (try (serve! gate channel)
                               (catch IOException _)
                               (catch Exception e (log/warn ::connection {:error (or (ex-message e) (str (class e)))}))
-                              (finally (close! channel) (swap! connections disj channel))))))))
+                              (finally (close! channel) (forget! channel))))))))
            (catch IOException _)))
     (fn []
+      (reset! closed? true)
       (close! server)
       (run! close! @connections)
       (Files/deleteIfExists (.toPath file))

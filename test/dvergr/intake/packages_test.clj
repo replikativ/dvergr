@@ -51,6 +51,14 @@
           (is (= "node_modules" (.getName node)) "Node packages find each other by this name")
           (is (= {"/packages/python" (str python) "/work/app/node_modules" (str node)}
                  (packages/directories (packages/installed context))))
+          (testing "unless it is a link to elsewhere, which is not followed either"
+            (let [work (doto (io/file directory "installing-2") .mkdirs) link (io/file work "python") secret (io/file directory "secret")]
+              (spit secret "secret")
+              (doseq [[^java.io.File l to] {link directory (io/file work "package.json") secret}]
+                (Files/createSymbolicLink (.toPath l) (.toPath ^java.io.File to) (make-array FileAttribute 0)))
+              (is (nil? (#'packages/read-installed work "package.json")))
+              (is (thrown? clojure.lang.ExceptionInfo (#'packages/keep! link (io/file directory "python-x"))))
+              (run! io/delete-file [link (io/file work "package.json") secret work])))
           (testing "and kept while it is used"
             (let [old (.getParentFile node)]
               (.setLastModified old 0)
