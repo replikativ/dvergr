@@ -56,7 +56,7 @@
                                                   {:at "/-/pypi/files/" :from (str base "/files/") :kind :file}
                                                   {:at "/" :from (str base "/npm/") :kind :npm}]})
           close! (network/open! {:socket file :policy #(deref policy) :cache cache})]
-      (try (f {:file file :policy policy :asked asked :content content :base base :kept (io/file directory "kept") :close! close!})
+      (try (f {:file file :policy policy :asked asked :content content :base base :kept (io/file directory "kept") :cache cache :close! close!})
            (finally (close!) (.stop server 0) (.shutdownNow threads)
                     (run! #(.delete ^File %) (reverse (file-seq directory))))))))
 
@@ -148,6 +148,44 @@
         (testing "one that breaks off is not kept"
           (is (> 2000 (count (second (get! file "/b/-/b.tgz")))))
           (is (= 1 (count (.listFiles ^File kept)))))))))
+
+(defn- soon? [f] (loop [n 0] (or (f) (and (< n 100) (do (Thread/sleep 50) (recur (inc n)))))))
+
+(deftest a-download-that-fails-holds-nothing
+  (with-gate
+    (fn [{:keys [file policy content cache close! kept]}]
+      (reset! policy {:packages? true})
+      (let [go (promise)
+            part (fn [length then] (fn [^HttpExchange x]
+                                     (.sendResponseHeaders x 200 length)
+                                     (doto (.getResponseBody x) (.write (.getBytes "some")) .flush)
+                                     (then)))
+            stalls #(deref go 20000 nil)
+            nothing-left? #(and (zero? (.get ^java.util.concurrent.atomic.AtomicLong (:coming cache))) (empty? @(:running cache))
+                                (= 32 (.availablePermits ^java.util.concurrent.Semaphore (:downloads cache)))
+                                (= 4 (.availablePermits ^java.util.concurrent.Semaphore (:rewrites cache))) (empty? (.listFiles ^File kept)))
+            timed (fn [f] (let [start (System/currentTimeMillis)] (f) (- (System/currentTimeMillis) start)))]
+        (swap! content assoc
+               "/npm/a/-/a.tgz" (part 2000 #(throw (java.io.IOException. "gone")))
+               "/npm/s/-/s.tgz" (part 2000 stalls) "/npm/t" (part 0 stalls) "/simple/i/" (part 0 stalls))
+        (testing "when it breaks off"
+          (get! file "/a/-/a.tgz")
+          (is (soon? nothing-left?)))
+        (testing "when the registry stops sending, and who waits hears of it"
+          (with-redefs [network/stalled-ms 500]
+            (is (> 10000 (timed #(is (= "some" (second (get! file "/s/-/s.tgz")))))))
+            (doseq [path ["/t" "/-/pypi/simple/i/"]]
+              (is (= "HTTP/1.1 502 The registry did not give this" (first (get! file path)))))
+            (is (soon? nothing-left?))))
+        (testing "when nobody waits any more, as at a gate that closes"
+          (with-redefs [network/abandoned-ms 500 network/look-again-ms 100]
+            (let [waiting (mapv #(future (try (get! file %) (catch java.io.IOException _))) ["/s/-/s.tgz" "/t"])]
+              (is (soon? #(= 2 (count @(:running cache)))))
+              (Thread/sleep 300)
+              (close!)
+              (run! #(is (not= :late (deref % 5000 :late))) waiting)
+              (is (soon? nothing-left?)))))
+        (deliver go true)))))
 
 (deftest what-passes-through-a-gate-is-limited
   (with-gate

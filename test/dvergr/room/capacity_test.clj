@@ -52,6 +52,22 @@
           (is (= [[:full :low :capacity-provided] [:ok :full :capacity-provided]] (rest @changes)) "each level once")
           (is (not (str/includes? (content) "Memory of programs")))
           (is (str/includes? (capacity/summary (:ctx room)) "Memory of programs: this room holds 10 MB of 100 MB"))))
+      (testing "a room that holds nothing any more is told so, and warned the next time"
+        (reset! changes [])
+        (hold! (:ctx room) 100)
+        (let [before @accounts]
+          (reset! broken? true) (capacity/measured! :programs (:ctx room)) (reset! broken? false)
+          (is (= 1 (count @changes)) "a provider that fails says nothing about it")
+          (reset! accounts {}) (capacity/measured! :programs (:ctx room))
+          (reset! accounts before) (capacity/measured! :programs (:ctx room)))
+        (is (= [[:full :ok] [:ok :full] [:full :ok]] (map pop @changes)))
+        (hold! (:ctx room) 10))
+      (testing "only the capacity that changed is measured"
+        (let [asked (atom 0)]
+          (capacity/provide! :other {:usage (fn [_] (swap! asked inc) nil) :set-limit! (fn [_ _]) :close! identity :name "Other" :advice ""})
+          (capacity/measured! :programs (:ctx room))
+          (capacity/provide! :other nil)
+          (is (zero? @asked))))
       (testing "a provider that fails hides its capacity and nothing else"
         (reset! broken? true)
         (is (nil? (shown room)))

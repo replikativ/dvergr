@@ -134,10 +134,12 @@
 (defn- recycle!
   "Owner numbers whose interpreter and values are all gone can be used again."
   []
-  (doseq [[account slot :as entry] @retired :when (zero? (count-of :samples slot))]
-    (swap! (:slots account) disj slot)
-    (swap! retired disj entry)
-    (swap! free-slots conj slot))
+  ;; two collections can be settled at a time, and a number that is freed twice may get two owners
+  (locking retired
+    (doseq [[account slot :as entry] @retired :when (zero? (count-of :samples slot))]
+      (swap! (:slots account) disj slot)
+      (swap! retired disj entry)
+      (swap! free-slots conj slot)))
   (swap! accounts (fn [m] (into {} (remove (fn [[_ a]] (and (empty? @(:slots a)) (nil? @(:limit a)) (zero? (long @(:running a)))))) m))))
 
 (defn- slot-of!

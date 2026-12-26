@@ -35,6 +35,7 @@
   (when (or (= :heap id) (not (keyword? id)))
     (throw (ex-info "Not a name for a capacity of a host" {:type ::id :capacity id})))
   (swap! providers #(if provider (assoc % id provider) (dissoc % id)))
+  (swap! levels (fn [m] (into {} (remove (fn [[[of] _]] (= id of))) m)))
   nil)
 
 (defn account
@@ -43,12 +44,18 @@
   [world]
   (some-> (memory/room-key world) str))
 
-(defn- provided [id {:keys [usage]} account]
+(defn- measure
+  "What `account` holds of a capacity, nil for nothing, or ::unknown when its provider fails."
+  [id {:keys [usage]} account]
   (try (when-let [{:keys [held limit] :as u} (usage account)]
          (when limit
            (assoc u :level (cond (<= limit held) :full (<= (* 0.8 limit) held) :low :else :ok))))
        (catch Throwable t
-         (log/warn ::provider "A capacity could not be measured" {:capacity id :error (ex-message t)}))))
+         (log/warn ::provider "A capacity could not be measured" {:capacity id :error (ex-message t)})
+         ::unknown)))
+
+(defn- provided [id provider account]
+  (let [m (measure id provider account)] (when-not (= ::unknown m) m)))
 
 (defn- status-in [world]
   (let [account (delay (account world))]
@@ -132,17 +139,22 @@
   "For the provider of the capacity `id`: what the room of `world` holds may have changed.
    Tells the listeners of `on-level!` when its level did."
   [id world]
-  (when-let [{:keys [level] :as now} (get (status-in world) id)]
-    (let [k [id (account world)] was (get (first (swap-vals! levels assoc k level)) k :ok)]
-      (when (not= was level)
-        (tell! (assoc now :capacity id :was was :world-token (memory/room-key world)) @listeners))))
+  (when-let [provider (@providers id)]
+    (when-let [account (account world)]
+      (let [m (measure id provider account)]
+        (when-not (= ::unknown m)
+          (let [{:keys [level] :as now} (or m {:held 0 :limit nil :level :ok})
+                k [id account]
+                was (get (first (swap-vals! levels #(if (= :ok level) (dissoc % k) (assoc % k level)))) k :ok)]
+            (when (not= was level)
+              (tell! (assoc now :capacity id :was was :world-token (memory/room-key world)) @listeners)))))))
   nil)
 
 (defn on-level!
   "Call `(f {:room :capacity :held :limit :level :was})` on a host thread when
    the level of a loaded room changes, for example to tell its people, and for `:heap`
    when it was measured again after its code ended near the limit. `:low` begins at
-   80 % of the limit. `key` names the listener; `f` nil removes it."
+   80 % of the limit. `:limit` is nil when the room holds nothing any more. `key` names the listener; `f` nil removes it."
   [key f]
   (swap! listeners #(if f (assoc % key f) (dissoc % key)))
   (memory/on-level! key (when f #(tell! (assoc % :capacity :heap) {key f}))))
