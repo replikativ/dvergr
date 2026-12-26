@@ -187,6 +187,60 @@
               (is (soon? nothing-left?)))))
         (deliver go true)))))
 
+(defn- open-request
+  "A connection that asked for `path` and reads nothing."
+  ^SocketChannel [^File file path]
+  (let [channel (SocketChannel/open StandardProtocolFamily/UNIX)]
+    (.connect channel (UnixDomainSocketAddress/of (.toPath file)))
+    (doto (Channels/newOutputStream channel) (.write (.getBytes (str "GET " path " HTTP/1.1\r\n\r\n"))) .flush)
+    channel))
+
+(deftest files-that-are-read-count
+  (with-gate
+    (fn [{:keys [policy content base] :as gate}]
+      (reset! policy {:packages? true})
+      ;; more than the buffers of a socket hold, so that who does not read keeps the gate waiting
+      (let [big 3000000 directory (.getParentFile ^File (:file gate)) kept (io/file directory "kept-2")
+            cache (network/open-cache {:directory kept :bytes (+ big 1000) :registries [{:at "/" :from (str base "/npm/") :kind :npm}]})
+            in-use #(.get ^java.util.concurrent.atomic.AtomicLong (:coming cache))
+            files [(io/file directory "one") (io/file directory "two")]
+            closes (mapv #(network/open! {:socket % :policy (fn [] @policy) :cache cache}) files)
+            [one two] files]
+        (doseq [n ["a" "b"]] (swap! content assoc (str "/npm/" n "/-/" n ".tgz") (apply str (repeat big n))))
+        (try
+          (is (= big (count (second (get! one "/a/-/a.tgz")))))
+          (is (soon? #(zero? (in-use))))
+          (let [readers [(open-request one "/a/-/a.tgz") (open-request two "/a/-/a.tgz")]]
+            (is (soon? #(= {2 1} (frequencies (vals @(:uses cache))))))
+            (is (= big (in-use)) "once for all who read it")
+            (is (= "HTTP/1.1 503 Too much at a time" (first (get! one "/a/-/a.tgz"))) "one gate cannot take all")
+            (testing "so nothing comes in that would not fit beside them"
+              (is (> big (count (str (second (get! two "/b/-/b.tgz")))))))
+            (run! #(.close ^SocketChannel %) readers)
+            (is (soon? #(and (zero? (in-use)) (empty? @(:uses cache))))))
+          (testing "and one who takes nothing is let go, also while it comes in"
+            (with-redefs [network/stalled-ms 500]
+              (with-open [_ (open-request one "/b/-/b.tgz") _ (open-request two "/a/-/a.tgz")]
+                (is (soon? #(pos? (in-use))))
+                (is (soon? #(and (zero? (in-use)) (empty? @(:uses cache))))))))
+          (finally (run! #(%) closes)))))))
+
+(deftest a-download-that-nobody-waits-for-does-not-begin
+  (with-gate
+    (fn [{:keys [file policy asked content cache]}]
+      (reset! policy {:packages? true})
+      (swap! content assoc "/npm/q/-/q.tgz" "q")
+      (let [permits ^java.util.concurrent.Semaphore (:downloads cache)]
+        (.acquire permits 32)
+        (with-redefs [network/head-ms 300]
+          (is (= "HTTP/1.1 504 The registry does not answer" (first (get! file "/q/-/q.tgz")))))
+        (is (soon? #(empty? @(:running cache))))
+        (.release permits 32)
+        (Thread/sleep 300)
+        (is (= [] @asked))
+        (is (= 32 (.availablePermits permits)))
+        (is (= "q" (second (get! file "/q/-/q.tgz"))) "and the next who asks gets it")))))
+
 (deftest what-passes-through-a-gate-is-limited
   (with-gate
     (fn [{:keys [file policy content base]}]

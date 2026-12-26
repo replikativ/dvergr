@@ -337,15 +337,17 @@ host registers as `:once`; a host without either installs none.
 A sandbox without a network can have one all the same: a Unix socket with a proxy of the
 daemon behind it, a gate (`dvergr.intake.network`). Dvergr installs packages through one, and
 a host can give one to the programs that it runs itself. What a gate allows is a policy,
-asked again at every connection and every few seconds of a long one:
+asked again at every connection, and before something passes one that is older than a few seconds
+(a connection that allows nothing any more may stay open, but nothing passes):
 
 - `:packages?` lets programs read packages of PyPI and npm. They ask the proxy and it asks
   the registries, so programs send nothing but the names of packages. What it got is kept for
-  all under the state root (`downloads/`, 10 GB and what is coming in, the least recently used
-  goes first).
+  all under the state root (`downloads/`, 10 GB and as much again of what is coming in or being read, the
+  least recently used goes first). One gate can read half of that at a time.
 - `:hosts` are names that programs connect to on port 443, `*.example.com` for all below one,
-  or `:any`. That is encrypted, and the proxy does not see into it. A program can send what
-  it knows to any such name, so allow those that may have the content of the room.
+  or `:any`. The proxy checks the name and its address and passes on every byte unseen. It does
+  not check that this is HTTPS, nor which service answers behind a shared address. A program can
+  send what it knows to any such name, so allow those that may have the content of the room.
 
 A gate never leads to the daemon's own computer, to private networks or to the metadata
 services of clouds, whatever the policy says. It resolves names itself and checks the

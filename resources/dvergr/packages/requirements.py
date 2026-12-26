@@ -2,7 +2,10 @@
 import sys
 import tomllib
 
-project = tomllib.load(sys.stdin.buffer)
+try:
+    project = tomllib.load(sys.stdin.buffer)
+except (tomllib.TOMLDecodeError, UnicodeDecodeError):
+    sys.exit(0)                # one with mistakes asks for nothing, which is an answer
 table = project.get("project", {})
 groups = project.get("dependency-groups", {})
 wanted = {"test", "tests", "testing", "dev"}

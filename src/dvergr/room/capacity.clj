@@ -34,8 +34,9 @@
   [id provider]
   (when (or (= :heap id) (not (keyword? id)))
     (throw (ex-info "Not a name for a capacity of a host" {:type ::id :capacity id})))
-  (swap! providers #(if provider (assoc % id provider) (dissoc % id)))
-  (swap! levels (fn [m] (into {} (remove (fn [[[of] _]] (= id of))) m)))
+  (locking levels
+    (swap! providers #(if provider (assoc % id provider) (dissoc % id)))
+    (swap! levels (fn [m] (into {} (remove (fn [[[of] _]] (= id of))) m))))
   nil)
 
 (defn account
@@ -145,8 +146,11 @@
         (when-not (= ::unknown m)
           (let [{:keys [level] :as now} (or m {:held 0 :limit nil :level :ok})
                 k [id account]
-                was (get (first (swap-vals! levels #(if (= :ok level) (dissoc % k) (assoc % k level)))) k :ok)]
-            (when (not= was level)
+                was (locking levels
+                      ;; what a provider said that is no longer there does not count
+                      (when (identical? provider (@providers id))
+                        (get (first (swap-vals! levels #(if (= :ok level) (dissoc % k) (assoc % k level)))) k :ok)))]
+            (when (and was (not= was level))
               (tell! (assoc now :capacity id :was was :world-token (memory/room-key world)) @listeners)))))))
   nil)
 

@@ -22,6 +22,18 @@
            (packages/hints context (packages/installed context) ["python3"])))
     (is (nil? (packages/hints context (packages/installed context) ["sh"])))))
 
+(deftest a-pyproject-that-could-not-be-read
+  (with-redefs [packages/version (constantly "1")]
+    (let [text (str "[project]\nname = \"x" (random-uuid) "\"") ran (atom 0)
+          context (fn [exit said] (assoc (project {"/pyproject.toml" text})
+                                         :run! (fn [{:keys [^java.io.OutputStream out]} _] (swap! ran inc) (.write out (.getBytes ^String said)) exit)))]
+      (is (:unread? (#'packages/python-wants (context 126 ""))))
+      (is (= 126 (:exit (packages/handle! (context 126 "") ["pip" "install" "-r" "requirements.txt"] nil nil))))
+      (is (= {"pyproject.txt" "idna"} (:files (#'packages/python-wants (context 0 "idna")))) "is read by the next that can")
+      (reset! ran 0)
+      (is (= {"pyproject.txt" "idna"} (:files (#'packages/python-wants (context 126 "")))))
+      (is (zero? @ran) "once"))))
+
 (deftest installing-is-refused
   ;; Also on a machine without Node.
   (with-redefs [packages/version (constantly "1")]

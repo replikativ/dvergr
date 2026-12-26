@@ -98,14 +98,17 @@
   ;; pyproject.toml -> its requirements
   (atom {}))
 
-(defn- pyproject-requirements [{:keys [run!]} text]
+(defn- pyproject-requirements
+  "What `text` asks for, or nil when nothing could read it now."
+  [{:keys [run!]} text]
   (or (get @declared text)
       (let [out (java.io.ByteArrayOutputStream.)
             exit (run! {:dir "/tmp" :env {"PATH" "/usr/bin:/bin"} :timeout-ms 20000
                         :in (io/input-stream (.getBytes ^String text "UTF-8")) :out out}
                        ["python3" "-c" (slurp (io/resource "dvergr/packages/requirements.py"))])
-            found (if (zero? exit) (str out) "")]
-        (swap! declared #(assoc (if (< (count %) 256) % {}) text found))
+            found (when (zero? exit) (str out))]
+        ;; the next may be able to: this is shared by all rooms
+        (when found (swap! declared #(assoc (if (< (count %) 256) % {}) text found)))
         found)))
 
 (defn- without-itself
@@ -117,19 +120,19 @@
 
 (defn- python-wants
   "`{:dir :files :key}` of the nearest directory that says which Python packages it
-   needs, or nil."
+   needs, or nil. `:unread?` says that its pyproject.toml could not be read now."
   [context]
   (some (fn [dir]
           (let [names (names-in context dir)
+                found (when (names "pyproject.toml")
+                        (pyproject-requirements context (str (text-of context (str dir "/pyproject.toml")))))
                 files (into (sorted-map)
                             (concat
                              (for [name names :when (re-matches requirements-file name)]
                                [name (without-itself (str (text-of context (str dir "/" name))))])
-                             (when (names "pyproject.toml")
-                               (let [found (pyproject-requirements context (str (text-of context (str dir "/pyproject.toml"))))]
-                                 (when-not (str/blank? found) [["pyproject.txt" found]])))))]
+                             (when-not (str/blank? found) [["pyproject.txt" found]])))]
             (when (or (seq files) (names "pyproject.toml"))
-              {:dir dir :files files :key (key-of :python (version "python3" "--version") files)})))
+              {:dir dir :files files :unread? (boolean (and (names "pyproject.toml") (nil? found))) :key (key-of :python (version "python3" "--version") files)})))
         (upwards context)))
 
 (defn- node-wants [context]
@@ -301,6 +304,7 @@
       (not (and (= "install" (first args))
                 (every? #(or (str/starts-with? % "-") (re-find #"\.txt$" %) (re-matches #"\.(\[[^\]]*\])?" %)) (rest args))))
       {:exit 2 :said ["Packages are those that the project asks for. Add them to requirements.txt or pyproject.toml, then run: pip install -r requirements.txt"]}
+      (:unread? wants) {:exit 126 :said ["The pyproject.toml of this project could not be read now. Try again."]}
       (empty? files) {:exit 2 :said ["There is no requirements.txt here, and no pyproject.toml with dependencies."]}
       :else
       (locking (lock-of directory)

@@ -62,6 +62,19 @@
           (reset! accounts before) (capacity/measured! :programs (:ctx room)))
         (is (= [[:full :ok] [:ok :full] [:full :ok]] (map pop @changes)))
         (hold! (:ctx room) 10))
+      (testing "a measurement that ends after its provider was removed changes nothing"
+        (let [asked (promise) go (promise) heard (atom 0)
+              provider {:usage (fn [_] (deliver asked true) (deref go 5000 nil) {:held 1 :limit 1}) :set-limit! (fn [_ _]) :close! identity :name "Slow" :advice ""}]
+          (capacity/on-level! ::slow #(when (= :slow (:capacity %)) (swap! heard inc)))
+          (capacity/provide! :slow provider)
+          (let [measuring (future (capacity/measured! :slow (:ctx room)))]
+            (deref asked 5000 nil)
+            (capacity/provide! :slow nil)
+            (deliver go true)
+            (deref measuring 5000 nil))
+          (capacity/on-level! ::slow nil)
+          (is (zero? @heard))
+          (is (not-any? #(= :slow (ffirst %)) @@#'capacity/levels))))
       (testing "only the capacity that changed is measured"
         (let [asked (atom 0)]
           (capacity/provide! :other {:usage (fn [_] (swap! asked inc) nil) :set-limit! (fn [_ _]) :close! identity :name "Other" :advice ""})
