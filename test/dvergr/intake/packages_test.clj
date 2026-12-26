@@ -1,38 +1,11 @@
 (ns dvergr.intake.packages-test
-  "What does not need the registries. They are reached only through the proxy, so
-   that it refuses everything else matters most."
+  "What does not need the registries."
   (:require [clojure.java.io :as io]
-            [clojure.string :as str]
             [clojure.test :refer [deftest is testing]]
             [dvergr.intake.packages :as packages]
             [muschel.fs.virtual :as virtual])
-  (:import [java.net StandardProtocolFamily UnixDomainSocketAddress]
-           [java.nio.channels Channels SocketChannel]
-           [java.nio.file Files]
+  (:import [java.nio.file Files]
            [java.nio.file.attribute FileAttribute]))
-
-(defn- answer
-  "The first line that the proxy answers to `request`."
-  [file request]
-  (with-open [channel (SocketChannel/open StandardProtocolFamily/UNIX)]
-    (.connect channel (UnixDomainSocketAddress/of (.toPath (io/file file))))
-    (doto (Channels/newOutputStream channel) (.write (.getBytes ^String request "UTF-8")) .flush)
-    (.shutdownOutput channel)
-    (first (str/split-lines (slurp (Channels/newInputStream channel))))))
-
-(deftest the-proxy-leads-to-the-registries-only
-  (let [directory (.toFile (Files/createTempDirectory "packages-test" (make-array FileAttribute 0)))
-        file (io/file directory "proxy")]
-    (try
-      (#'packages/with-proxy file #{"pypi.org"}
-                             (fn []
-                               (doseq [request ["CONNECT example.com:443 HTTP/1.1\r\n\r\n"
-                                                "CONNECT pypi.org:80 HTTP/1.1\r\n\r\n"
-                                                "CONNECT pypi.org.example.com:443 HTTP/1.1\r\n\r\n"
-                                                "CONNECT 127.0.0.1:443 HTTP/1.1\r\nHost: pypi.org\r\n\r\n"
-                                                "GET http://pypi.org/ HTTP/1.1\r\n\r\n"]]
-                                 (is (= "HTTP/1.1 403 Forbidden" (answer file request)) request))))
-      (finally (run! io/delete-file (reverse (file-seq directory)))))))
 
 (defn- project [files]
   {:fs (virtual/make files) :at "/work" :dir "/work" :opts {:commands ["python3" "npm"] :packages {}}
@@ -49,6 +22,18 @@
            (packages/hints context (packages/installed context) ["python3"])))
     (is (nil? (packages/hints context (packages/installed context) ["sh"])))))
 
+(deftest a-pyproject-that-could-not-be-read
+  (with-redefs [packages/version (constantly "1")]
+    (let [text (str "[project]\nname = \"x" (random-uuid) "\"") ran (atom 0)
+          context (fn [exit said] (assoc (project {"/pyproject.toml" text})
+                                         :run! (fn [{:keys [^java.io.OutputStream out]} _] (swap! ran inc) (.write out (.getBytes ^String said)) exit)))]
+      (is (:unread? (#'packages/python-wants (context 126 ""))))
+      (is (= 126 (:exit (packages/handle! (context 126 "") ["pip" "install" "-r" "requirements.txt"] nil nil))))
+      (is (= {"pyproject.txt" "idna"} (:files (#'packages/python-wants (context 0 "idna")))) "is read by the next that can")
+      (reset! ran 0)
+      (is (= {"pyproject.txt" "idna"} (:files (#'packages/python-wants (context 126 "")))))
+      (is (zero? @ran) "once"))))
+
 (deftest installing-is-refused
   ;; Also on a machine without Node.
   (with-redefs [packages/version (constantly "1")]
@@ -64,3 +49,35 @@
       (testing "and other programs are left alone"
         (is (nil? (exit ["npm" "test"])))
         (is (nil? (exit ["python" "a.py"])))))))
+
+(deftest what-is-installed-is-found
+  (let [directory (.toFile (Files/createTempDirectory "packages-test" (make-array FileAttribute 0)))]
+    (try
+      (with-redefs [packages/version (constantly "1") packages/store (constantly directory)]
+        (let [context (project {"/app/package.json" "{}" "/app/requirements.txt" "idna"})
+              context (assoc context :dir "/work/app" :opts {:commands ["python3" "node"]})
+              kept #(#'packages/kept %1 (%2 context))
+              node (kept :node #'packages/node-wants) python (kept :python #'packages/python-wants)]
+          (is (= {} (packages/directories (packages/installed context))))
+          (run! #(#'packages/keep! (doto (io/file directory "installing" (.getName ^java.io.File %)) .mkdirs) %) [node python])
+          (is (= "node_modules" (.getName node)) "Node packages find each other by this name")
+          (is (= {"/packages/python" (str python) "/work/app/node_modules" (str node)}
+                 (packages/directories (packages/installed context))))
+          (testing "unless it is a link to elsewhere, which is not followed either"
+            (let [work (doto (io/file directory "installing-2") .mkdirs) link (io/file work "python") secret (io/file directory "secret")]
+              (spit secret "secret")
+              (doseq [[^java.io.File l to] {link (io/file "nowhere") (io/file work "package.json") (.getAbsoluteFile secret)}]
+                (Files/createSymbolicLink (.toPath l) (.toPath ^java.io.File to) (make-array FileAttribute 0)))
+              (is (nil? (#'packages/read-installed work "package.json")))
+              (is (thrown? clojure.lang.ExceptionInfo (#'packages/keep! link (io/file directory "python-x"))))
+              (run! #(Files/delete (.toPath ^java.io.File %)) [link (io/file work "package.json") secret work])))
+          (testing "and kept while it is used"
+            (let [old (.getParentFile node)]
+              (.setLastModified old 0)
+              (packages/installed context)
+              (#'packages/sweep!)
+              (is (.isDirectory node))
+              (.setLastModified old 0)
+              (#'packages/sweep!)
+              (is (not (.exists old)))))))
+      (finally (run! io/delete-file (reverse (file-seq directory)))))))

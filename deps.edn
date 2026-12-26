@@ -93,7 +93,7 @@
         ;; muschel — bash → AST → safely runnable shell.
         ;; Its optional muschel.session.spindel targets the retired Spindel
         ;; runtime; Dvergr never loads it (muschel's own port owns it).
-        org.replikativ/muschel     {:mvn/version "0.2.21"
+        org.replikativ/muschel     {:mvn/version "0.2.23"
                                     :exclusions  [org.babashka/sci]}
 
         ;; Geschichte — authoritative virtual filesystem + Git compatibility.
