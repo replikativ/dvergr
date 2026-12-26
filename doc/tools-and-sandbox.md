@@ -328,8 +328,28 @@ commands there are, the files that go in and come back, `:timeout-ms` and `:on-e
 works without bubblewrap, and keeping the program from the host is then its own job.
 `:installed` tells it where the packages of the project are, `{path directory}`, to be read
 only, and `:background?` says that the shell does not wait for the program (`server &`), so
-that a machine that stays can leave it running. Installing packages stays a step of its own
-in bubblewrap (below), so a host without bubblewrap installs none.
+that a machine that stays can leave it running. Installing packages is a step of its own
+(below), for a program that sees nothing of the room. It runs in bubblewrap, or in what the
+host registers as `:once`; a host without either installs none.
+
+#### A way out for programs
+
+A sandbox without a network can have one all the same: a Unix socket with a proxy of the
+daemon behind it, a gate (`dvergr.intake.network`). Dvergr installs packages through one, and
+a host can give one to the programs that it runs itself. What a gate allows is a policy,
+asked again at every connection and every few seconds of a long one:
+
+- `:packages?` lets programs read packages of PyPI and npm. They ask the proxy and it asks
+  the registries, so programs send nothing but the names of packages. What it got is kept for
+  all under the state root (`downloads/`, 10 GB at most, the least recently used goes first).
+- `:hosts` are names that programs connect to on port 443, `*.example.com` for all below one,
+  or `:any`. That is encrypted, and the proxy does not see into it. A program can send what
+  it knows to any such name, so allow those that may have the content of the room.
+
+A gate never leads to the daemon's own computer, to private networks or to the metadata
+services of clouds, whatever the policy says. It resolves names itself and checks the
+addresses. These connections are not effects of the room: they pass the sandbox's HTTP
+boundary by, and nothing records or replays them.
 
 A program sees one project: the mounted repository that it is started in, at the path it has
 in the shell, or else the room's worktree, at `/home/agent`. The project stays virtual
@@ -355,8 +375,8 @@ With `:packages {}` (which may name other `:hosts`), `pip install -r requirement
 (`dvergr.intake.packages`):
 
 - It sees the files that name the packages (`requirements*.txt`, `pyproject.toml`,
-  `package.json` and its lock file) and no others. It has no network either, only a proxy in
-  the daemon that connects to `pypi.org`, `files.pythonhosted.org` and `registry.npmjs.org`.
+  `package.json` and its lock file) and no others. It has no network either, only a gate
+  (above) that leads to `pypi.org`, `files.pythonhosted.org` and `registry.npmjs.org`.
 - No code of a package runs in it: Python packages have to come as wheels, and npm does not
   run their scripts. So packages that compile something when they are installed do not work.
 - For `pyproject.toml` it installs the dependencies and those of the extras and groups named

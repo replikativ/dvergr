@@ -7,9 +7,9 @@
    code of a package runs in it: only wheels are installed, and no scripts of npm
    packages.
 
-   The network of that step is a proxy in this process. The step itself has none
-   either, only a Unix socket that leads there, and the proxy connects to
-   `default-hosts` or those of the setting `:packages {:hosts …}`.
+   The network of that step is a gate (`dvergr.intake.network`): the step has none
+   itself, only a Unix socket that leads to a proxy in this process. It gets packages from
+   there, and can connect to `default-hosts` or those of the setting `:packages {:hosts …}`.
 
    What is installed is kept once for all projects under the state root
    (`packages/`), by a digest of what was asked for, and programs can read it. It is
@@ -18,18 +18,17 @@
   (:require [clojure.java.io :as io]
             [clojure.java.shell :as shell]
             [clojure.string :as str]
+            [dvergr.intake.network :as network]
             [dvergr.substrate.paths :as paths]
             [jsonista.core :as json]
             [muschel.fs :as mfs]
             [replikativ.logging :as log])
-  (:import [java.io File InputStream OutputStream]
-           [java.net InetSocketAddress Socket StandardProtocolFamily URI UnixDomainSocketAddress]
+  (:import [java.io File OutputStream]
+           [java.net URI]
            [java.net.http HttpClient HttpClient$Redirect HttpRequest HttpResponse$BodyHandlers]
-           [java.nio.channels Channels ServerSocketChannel SocketChannel]
            [java.nio.file CopyOption Files LinkOption StandardCopyOption]
            [java.nio.file.attribute FileAttribute]
-           [java.security MessageDigest]
-           [java.util.concurrent.atomic AtomicLong]))
+           [java.security MessageDigest]))
 
 (def default-hosts
   "Where packages come from."
@@ -58,63 +57,6 @@
 
 (defn- temporary ^File [parent prefix]
   (.toFile (Files/createTempDirectory (.toPath (doto (io/file parent) .mkdirs)) prefix (make-array FileAttribute 0))))
-
-;; ---------------------------------------------------------------------------
-;; The way to the registries
-
-(defn- pump [^InputStream in ^OutputStream out ^AtomicLong left]
-  (let [buffer (byte-array 65536)]
-    (loop []
-      (let [n (.read in buffer)]
-        (when (and (pos? n) (<= 0 (.addAndGet left (- n))))
-          (.write out buffer 0 n)
-          (.flush out)
-          (recur))))))
-
-(defn- request-line
-  "The first line of an HTTP request, read up to the empty line after its headers."
-  [^InputStream in]
-  (loop [text (StringBuilder.)]
-    (let [c (.read in)]
-      (cond
-        (or (neg? c) (< 8192 (.length text))) nil
-        :else (do (.append text (char c))
-                  (if (str/ends-with? (str text) "\r\n\r\n") (first (str/split-lines (str text))) (recur text)))))))
-
-(defn- connect!
-  "Serve one connection: `CONNECT host:443` for one of `hosts`, nothing else."
-  [^SocketChannel channel hosts left]
-  (with-open [channel channel]
-    (let [in (Channels/newInputStream channel) out (Channels/newOutputStream channel)
-          answer! (fn [text] (.write out (.getBytes (str "HTTP/1.1 " text "\r\n\r\n") "UTF-8")) (.flush out))
-          [_ host] (some->> (request-line in) (re-matches #"CONNECT ([A-Za-z0-9.-]+):443 HTTP/1\.[01]"))]
-      (if-not (contains? hosts (some-> host str/lower-case))
-        (do (log/warn ::refused {:host host}) (answer! "403 Forbidden"))
-        (with-open [socket (Socket.)]
-          (.connect socket (InetSocketAddress. ^String host 443) 20000)
-          (answer! "200 Connection established")
-          (let [up (Thread/startVirtualThread
-                    #(try (pump in (.getOutputStream socket) left)
-                          (.shutdownOutput socket)
-                          (catch java.io.IOException _)))]
-            (try (pump (.getInputStream socket) out left)
-                 (finally (.close socket) (.interrupt up)))))))))
-
-(defn- with-proxy
-  "Call `f` while a proxy to `hosts` listens at the Unix socket `file`."
-  [^File file hosts f]
-  (let [left (AtomicLong. max-download-bytes)]
-    (with-open [server (ServerSocketChannel/open StandardProtocolFamily/UNIX)]
-      (.bind server (UnixDomainSocketAddress/of (.toPath file)))
-      (Thread/startVirtualThread
-       #(try (while true
-               (let [channel (.accept server)]
-                 (Thread/startVirtualThread
-                  (fn [] (try (connect! channel hosts left)
-                              (catch java.io.IOException _)
-                              (catch java.nio.channels.UnresolvedAddressException _))))))
-             (catch java.nio.channels.ClosedChannelException _)))
-      (f))))
 
 (defn- pip-wheel! ^File []
   (let [{:keys [name url sha256]} pip file (io/file (store) name)]
@@ -290,6 +232,13 @@
 ;; ---------------------------------------------------------------------------
 ;; Installing
 
+(defn- hosts [opts] (set (or (:hosts (:packages opts)) default-hosts)))
+
+(defn- default?
+  "Whether packages come from PyPI and npm, and not only from registries that the project names."
+  [hosts]
+  (every? hosts default-hosts))
+
 (defonce ^:private locks (atom {}))
 (defn- lock-of [k] (get (swap! locks update k #(or % (Object.))) k))
 
@@ -309,18 +258,21 @@
       (.mkdirs (io/file work "tmp"))
       (let [forward (if (= "npm" (first argv)) ["node" "/tools/forward.js"] ["python3" "/tools/forward.py"])]
         (doseq [name ["forward.py" "forward.js"]] (spit (io/file sockets name) (slurp (io/resource (str "dvergr/packages/" name)))))
-        (with-proxy (io/file sockets "proxy") (set (or (:hosts (:packages opts)) default-hosts))
-          (fn []
+        (let [hosts (hosts opts)
+              close! (network/open! {:socket (io/file sockets "proxy") :limit max-download-bytes
+                                     :policy (constantly {:packages? (default? hosts) :hosts hosts})})]
+          (try
             (let [exit (run! {:binds [[(str work) "/install"]]
-                              :reads (concat ["--ro-bind" (str sockets) "/tools"]
-                                             (mapcat (fn [[file path]] ["--ro-bind" (str file) path]) tools))
+                              :reads (into {(str sockets) "/tools"} tools)
                               :dir "/install" :out out :err err :timeout-ms (:timeout-ms opts)
-                              :env {"PATH" "/usr/local/bin:/usr/bin:/bin" "HOME" "/tmp" "TMPDIR" "/install/tmp"
-                                    "npm_config_cache" "/install/tmp/npm" "npm_config_update_notifier" "false"
-                                    "HTTPS_PROXY" "http://127.0.0.1:8899" "HTTP_PROXY" "http://127.0.0.1:8899"}}
+                              :env (cond-> (merge network/environment
+                                                  {"PATH" "/usr/local/bin:/usr/bin:/bin" "HOME" "/tmp" "TMPDIR" "/install/tmp"
+                                                   "npm_config_cache" "/install/tmp/npm" "npm_config_update_notifier" "false"})
+                                     (not (default? hosts)) (dissoc "npm_config_registry"))}
                              (into (conj forward "/tools/proxy") argv))]
               (when (zero? exit) (finish! work))
-              exit))))
+              exit)
+            (finally (close!)))))
       (finally (delete-tree! sockets) (delete-tree! work)))))
 
 (defn- keep! [^File from ^File to]
@@ -347,7 +299,8 @@
                                 :tools {(str wheel) (str "/wheels/" (.getName wheel))}
                                 :argv (concat ["python3" (str "/wheels/" (.getName wheel) "/pip") "install" "--isolated" "--quiet"
                                                "--disable-pip-version-check" "--no-input" "--no-cache-dir"
-                                               "--proxy" "http://127.0.0.1:8899" "--only-binary" ":all:" "--target" "/install/python"]
+                                               "--proxy" (network/environment "HTTPS_PROXY") "--only-binary" ":all:" "--target" "/install/python"]
+                                              (when (default? (hosts (:opts context))) ["--index-url" network/pypi-index])
                                               (mapcat (fn [name] ["-r" (str "wants/" name)]) (keys files)))}
                                out err (fn [work] (keep! (io/file work "python") directory)))]
             {:exit exit

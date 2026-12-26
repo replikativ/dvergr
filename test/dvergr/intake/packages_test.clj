@@ -1,38 +1,11 @@
 (ns dvergr.intake.packages-test
-  "What does not need the registries. They are reached only through the proxy, so
-   that it refuses everything else matters most."
+  "What does not need the registries."
   (:require [clojure.java.io :as io]
-            [clojure.string :as str]
             [clojure.test :refer [deftest is testing]]
             [dvergr.intake.packages :as packages]
             [muschel.fs.virtual :as virtual])
-  (:import [java.net StandardProtocolFamily UnixDomainSocketAddress]
-           [java.nio.channels Channels SocketChannel]
-           [java.nio.file Files]
+  (:import [java.nio.file Files]
            [java.nio.file.attribute FileAttribute]))
-
-(defn- answer
-  "The first line that the proxy answers to `request`."
-  [file request]
-  (with-open [channel (SocketChannel/open StandardProtocolFamily/UNIX)]
-    (.connect channel (UnixDomainSocketAddress/of (.toPath (io/file file))))
-    (doto (Channels/newOutputStream channel) (.write (.getBytes ^String request "UTF-8")) .flush)
-    (.shutdownOutput channel)
-    (first (str/split-lines (slurp (Channels/newInputStream channel))))))
-
-(deftest the-proxy-leads-to-the-registries-only
-  (let [directory (.toFile (Files/createTempDirectory "packages-test" (make-array FileAttribute 0)))
-        file (io/file directory "proxy")]
-    (try
-      (#'packages/with-proxy file #{"pypi.org"}
-                             (fn []
-                               (doseq [request ["CONNECT example.com:443 HTTP/1.1\r\n\r\n"
-                                                "CONNECT pypi.org:80 HTTP/1.1\r\n\r\n"
-                                                "CONNECT pypi.org.example.com:443 HTTP/1.1\r\n\r\n"
-                                                "CONNECT 127.0.0.1:443 HTTP/1.1\r\nHost: pypi.org\r\n\r\n"
-                                                "GET http://pypi.org/ HTTP/1.1\r\n\r\n"]]
-                                 (is (= "HTTP/1.1 403 Forbidden" (answer file request)) request))))
-      (finally (run! io/delete-file (reverse (file-seq directory)))))))
 
 (defn- project [files]
   {:fs (virtual/make files) :at "/work" :dir "/work" :opts {:commands ["python3" "npm"] :packages {}}

@@ -27,7 +27,7 @@
    :mem-max \"2G\" :tasks-max 256 :cpu-quota \"200%\"}}` in the config, or per
    room by a host (`register!`). A jailed command is still inside the shell's
    `:process/run` effect; with no network it cannot reach past the sandbox's HTTP
-   boundary. Packages are installed in a step of their own, see
+   boundary, unless a host's own `:run` gives it a gate (`dvergr.intake.network`). Packages are installed in a step of their own, see
    `dvergr.intake.packages`."
   (:refer-clojure :exclude [run!])
   (:require [babashka.process :as process]
@@ -84,8 +84,11 @@
                 and it has to keep them from the host itself. `:installed` has the
                 directories of packages that the program reads, {path directory},
                 and `:background?` is true for one that the shell does not wait for
-                (`server &`): then it may answer before the program is over.
-                Installing packages is still a step in bubblewrap
+                (`server &`): then it may answer before the program is over
+     :once      a function like `:run` for a program that is alone, such as one that installs
+                packages: it sees `:binds`, which it may write, `:reads`, {directory-or-file path},
+                and nothing of the room, and nothing of it stays. The Unix socket in its `:reads`
+                is its way out. Without it these run in bubblewrap
 
    The first answer counts, and the config only when there is none. Returns `id`."
   [id f]
@@ -399,9 +402,9 @@
 
 (defn command-line
   "The bubblewrap call for `argv`. `:binds` are `[directory path]` pairs that can be
-   written, `:reads` more arguments for bubblewrap. There is no way to turn the
-   network on."
-  [{:keys [binds reads dir env] :as opts} argv]
+   written, `:reads` those that can be read, `:more` arguments for bubblewrap. There is no
+   way to turn the network on."
+  [{:keys [binds reads more dir env] :as opts} argv]
   (vec (concat (limits opts)
                ["bwrap" "--unshare-all" "--die-with-parent" "--new-session" "--cap-drop" "ALL" "--clearenv"
                 "--ro-bind" "/usr" "/usr" "--ro-bind" "/etc" "/etc"
@@ -409,7 +412,8 @@
                 "--symlink" "usr/lib" "/lib" "--symlink" "usr/lib64" "/lib64"
                 "--proc" "/proc" "--dev" "/dev" "--tmpfs" "/tmp"]
                (mapcat (fn [[from to]] ["--bind" from to]) binds)
-               reads
+               (mapcat (fn [[from to]] ["--ro-bind" from to]) reads)
+               more
                (mapcat (fn [[k v]] ["--setenv" k v]) env)
                ["--chdir" dir "--"]
                argv)))
@@ -458,12 +462,13 @@
         {:keys [lock known]} (mirror root)
         argv (packages/program (into [cmd] args))
         start (System/currentTimeMillis)
-        opts (cond-> opts (not @available?) (dissoc :packages))
+        once (or (:once opts) (when @available? run!))
+        opts (cond-> opts (not once) (dissoc :packages))
         ;; bubblewrap ends a program with its command, so it is waited for
         background? (boolean (and background? (:run opts)))
         limited (fn [more] (merge (select-keys opts [:mem-max :cpu-quota :tasks-max]) more))
         context {:fs (:fs project) :at at :dir dir :opts opts
-                 :run! (fn [more argv] (if @available? (run! (limited more) argv) 126))}
+                 :run! (fn [more argv] (if once (once (limited more) argv) 126))}
         finish (fn [exit said]
                  (apply say! wrapped err (concat (when-not (zero? exit) said)
                                                  (when (= 124 exit) [(str "Stopped after " (quot (- (System/currentTimeMillis) start) 1000) " seconds.")])))
@@ -476,7 +481,7 @@
         (let [_ (reset! known (sync-in! project root @known))
               installed (packages/installed context)
               exit ((:run opts run!)
-                    (limited {:binds [[(str root) at]] :reads (packages/binds installed) :installed (packages/directories installed)
+                    (limited {:binds [[(str root) at]] :more (packages/binds installed) :installed (packages/directories installed)
                               :dir dir :env (environment extra-env installed)
                               :in in :out out :err err :timeout-ms timeout-ms :background? background?})
                     argv)

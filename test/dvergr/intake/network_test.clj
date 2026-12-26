@@ -1,0 +1,154 @@
+(ns dvergr.intake.network-test
+  "Gates against a registry of this test, without the internet."
+  (:require [clojure.java.io :as io]
+            [clojure.string :as str]
+            [clojure.test :refer [deftest is testing]]
+            [dvergr.intake.network :as network])
+  (:import [com.sun.net.httpserver HttpExchange HttpHandler HttpServer]
+           [java.io ByteArrayOutputStream File InputStream]
+           [java.net InetAddress InetSocketAddress NetworkInterface StandardProtocolFamily UnixDomainSocketAddress]
+           [java.nio.channels Channels SocketChannel]
+           [java.nio.file Files]
+           [java.nio.file.attribute FileAttribute]
+           [java.util.concurrent Executors]))
+
+(defn- ask
+  "[status line, body] that the gate at `file` answers to `request`."
+  [file request]
+  (with-open [channel (SocketChannel/open StandardProtocolFamily/UNIX)]
+    (.connect channel (UnixDomainSocketAddress/of (.toPath (io/file file))))
+    (doto (Channels/newOutputStream channel) (.write (.getBytes ^String request "UTF-8")) .flush)
+    (let [out (ByteArrayOutputStream.)]
+      (io/copy (Channels/newInputStream channel) out)
+      (let [[head body] (str/split (.toString out "ISO-8859-1") #"\r\n\r\n" 2)]
+        [(first (str/split-lines head)) body]))))
+
+(defn- get! [file path & [accept]]
+  (ask file (str "GET " path " HTTP/1.1\r\nHost: x\r\n" (when accept (str "Accept: " accept "\r\n")) "\r\n")))
+
+(defn- with-gate
+  "Call `f` with the socket of a gate, an atom with its policy, one with the requests that its registry got, and one
+   with what that answers, {path bytes-or-function}."
+  [f]
+  (let [directory (.toFile (Files/createTempDirectory "gate" (make-array FileAttribute 0)))
+        asked (atom []) content (atom {}) policy (atom {})
+        server (HttpServer/create (InetSocketAddress. (InetAddress/getLoopbackAddress) 0) 0)
+        base (str "http://127.0.0.1:" (.getPort (.getAddress server)))
+        threads (Executors/newCachedThreadPool)
+        file (io/file directory "proxy")]
+    (.setExecutor server threads)
+    (.createContext server "/" (reify HttpHandler
+                                 (handle [_ x]
+                                   (let [path (.getPath (.getRequestURI ^HttpExchange x)) c (get @content path)]
+                                     (swap! asked conj path)
+                                     (with-open [x ^HttpExchange x]
+                                       (cond (fn? c) (c x)
+                                             c (let [bs (.getBytes ^String c "UTF-8")] (.sendResponseHeaders x 200 (alength bs)) (.write (.getResponseBody x) bs))
+                                             :else (.sendResponseHeaders x 404 -1)))))))
+    (.start server)
+    (let [cache (network/open-cache {:directory (io/file directory "kept") :bytes 100000
+                                     :registries [{:at "/-/pypi/simple/" :from (str base "/simple/") :kind :index}
+                                                  {:at "/-/pypi/files/" :from (str base "/files/") :kind :file}
+                                                  {:at "/" :from (str base "/npm/") :kind :npm}]})
+          close! (network/open! {:socket file :policy #(deref policy) :cache cache})]
+      (try (f {:file file :policy policy :asked asked :content content :base base :kept (io/file directory "kept") :close! close!})
+           (finally (close!) (.stop server 0) (.shutdownNow threads)
+                    (run! #(.delete ^File %) (reverse (file-seq directory))))))))
+
+(deftest what-a-gate-refuses
+  (with-gate
+    (fn [{:keys [file policy asked]}]
+      (testing "without a policy"
+        (is (= "HTTP/1.1 403 Programs here may not connect to pypi.org" (first (ask file "CONNECT pypi.org:443 HTTP/1.1\r\n\r\n"))))
+        (is (= "HTTP/1.1 403 Programs here may not get packages" (first (get! file "/-/pypi/simple/idna/")))))
+      (testing "other names, ports and ways"
+        (reset! policy {:packages? true :hosts #{"pypi.org" "*.example.org"}})
+        (doseq [request ["CONNECT example.com:443" "CONNECT pypi.org:80" "CONNECT pypi.org.example.com:443" "CONNECT example.org:443"
+                         "CONNECT badexample.org:443" "CONNECT [::1]:443" "GET http://pypi.org/" "POST http://pypi.org/"]]
+          (is (str/starts-with? (first (ask file (str request " HTTP/1.1\r\nHost: pypi.org\r\n\r\n"))) "HTTP/1.1 403 ") request)))
+      (testing "this computer and private networks, also when any name is allowed"
+        (reset! policy {:hosts :any})
+        (doseq [host ["localhost" "127.0.0.1" "2130706433" "169.254.169.254" "10.0.0.1" "192.168.1.1" "0.0.0.0" "100.100.100.200"]]
+          (is (str/ends-with? (first (ask file (str "CONNECT " host ":443 HTTP/1.1\r\n\r\n"))) "is not on the public internet") host)))
+      (testing "and packages are only read, below the registries"
+        (reset! policy {:packages? true})
+        (doseq [request ["PUT /left-pad" "POST /-/npm/v1/security/audits" "GET /-/pypi/files/../simple/" "GET /a?b=c"]]
+          (is (= "HTTP/1.1 404 Not Found" (first (ask file (str request " HTTP/1.1\r\n\r\n")))) request))
+        (is (= [] @asked))))))
+
+(deftest public-addresses
+  (doseq [a ["127.0.0.1" "10.1.2.3" "172.16.0.1" "192.168.0.1" "169.254.169.254" "168.63.129.16" "100.64.0.1" "0.1.2.3" "224.0.0.1" "255.255.255.255"
+             "::1" "::" "fe80::1" "fc00::1" "fd00:ec2::254" "::ffff:127.0.0.1" "::ffff:10.0.0.1" "64:ff9b::7f00:1" "2002:7f00:1::" "2001::1" "ff02::1"]]
+    (is (not (network/public? (InetAddress/getByName a))) a))
+  (doseq [a ["1.1.1.1" "172.32.0.1" "100.63.0.1" "100.128.0.1" "2606:4700::1111"]]
+    (is (network/public? (InetAddress/getByName a)) a))
+  (doseq [i (enumeration-seq (NetworkInterface/getNetworkInterfaces)) a (enumeration-seq (.getInetAddresses ^NetworkInterface i))]
+    (is (not (network/public? a)) (str a))))
+
+(deftest packages-are-kept-once
+  (with-gate
+    (fn [{:keys [file policy asked content base kept]}]
+      (reset! policy {:packages? true})
+      (reset! content {"/simple/idna/" (str "<a href=\"" base "/files/ab/idna.whl#sha256=1\">") "/files/ab/idna.whl" "wheel" "/npm/x/-/x-1.tgz" "tar" "/npm/x" "{}"})
+      (testing "an index names files that come from here too"
+        (is (= ["HTTP/1.1 200 OK" "<a href=\"/-/pypi/files/ab/idna.whl#sha256=1\">"] (get! file "/-/pypi/simple/idna/" "text/html"))))
+      (dotimes [_ 3]
+        (is (= "wheel" (second (get! file "/-/pypi/files/ab/idna.whl"))))
+        (is (= "tar" (second (get! file "/x/-/x-1.tgz"))))
+        (is (= "{}" (second (get! file "/x")))))
+      (is (= {"/simple/idna/" 1 "/files/ab/idna.whl" 1 "/npm/x/-/x-1.tgz" 1 "/npm/x" 1} (frequencies @asked)))
+      (testing "also for who asks a proxy for its own address"
+        (is (= "{}" (second (get! file "http://127.0.0.1:8899/x")))))
+      (testing "an index is asked for again later, a file is not"
+        (doseq [^File f (.listFiles ^File kept)] (.setLastModified f 1000))
+        (get! file "/x") (get! file "/x/-/x-1.tgz")
+        (is (= {"/npm/x" 2 "/npm/x/-/x-1.tgz" 1} (select-keys (frequencies @asked) ["/npm/x" "/npm/x/-/x-1.tgz"]))))
+      (testing "what is not there is not kept"
+        (is (= "HTTP/1.1 404 Not Found" (first (get! file "/y"))))
+        (swap! content assoc "/npm/y" "now")
+        (is (= "now" (second (get! file "/y")))))
+      (testing "and the oldest make room"
+        (swap! content assoc "/npm/big/-/big.tgz" (apply str (repeat 99999 "b")))
+        (get! file "/big/-/big.tgz")
+        (Thread/sleep 100)
+        (is (>= 100000 (reduce + (map #(.length ^File %) (.listFiles ^File kept)))))))))
+
+(deftest one-download-serves-all-who-ask
+  (with-gate
+    (fn [{:keys [file policy asked content kept]}]
+      (reset! policy {:packages? true})
+      (let [go (promise) half (apply str (repeat 1000 "x"))]
+        (swap! content assoc
+               "/npm/a/-/a.tgz" (fn [^HttpExchange x]
+                                  (.sendResponseHeaders x 200 2000)
+                                  (doto (.getResponseBody x) (.write (.getBytes ^String half)) .flush)
+                                  (deref go 10000 nil)
+                                  (.write (.getResponseBody x) (.getBytes ^String half)))
+               "/npm/b/-/b.tgz" (fn [^HttpExchange x]
+                                  (.sendResponseHeaders x 200 2000)
+                                  (.write (.getResponseBody x) (.getBytes ^String half))
+                                  (throw (java.io.IOException. "gone"))))
+        (testing "what is there goes out before all is"
+          (with-open [channel (SocketChannel/open StandardProtocolFamily/UNIX)]
+            (.connect channel (UnixDomainSocketAddress/of (.toPath ^File file)))
+            (doto (Channels/newOutputStream channel) (.write (.getBytes "GET /a/-/a.tgz HTTP/1.1\r\n\r\n")) .flush)
+            (let [in ^InputStream (Channels/newInputStream channel)
+                  first-half (future (loop [text ""] (if (str/ends-with? text (str "\r\n\r\n" half)) :there (recur (str text (char (.read in)))))))]
+              (is (= :there (deref first-half 5000 :late)))
+              (let [others (doall (repeatedly 5 #(future (second (get! file "/a/-/a.tgz")))))]
+                (deliver go true)
+                (is (every? #(= (str half half) (deref % 5000 :late)) others)))))
+          (is (= ["/npm/a/-/a.tgz"] @asked)))
+        (testing "one that breaks off is not kept"
+          (is (> 2000 (count (second (get! file "/b/-/b.tgz")))))
+          (is (= 1 (count (.listFiles ^File kept)))))))))
+
+(deftest a-closed-gate
+  (with-gate
+    (fn [{:keys [file close!]}]
+      (with-open [channel (SocketChannel/open StandardProtocolFamily/UNIX)]
+        (.connect channel (UnixDomainSocketAddress/of (.toPath ^File file)))
+        (Thread/sleep 50)
+        (close!)
+        (is (= -1 (deref (future (.read ^InputStream (Channels/newInputStream channel))) 5000 :late)) "ends its connections"))
+      (is (not (.exists ^File file))))))
