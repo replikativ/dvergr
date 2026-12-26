@@ -80,7 +80,9 @@
                 worktree, and the `:tree` that it left there: content ids by path
      :run       a function that runs the programs in place of `run!`, with its arguments
                 and answer, for example in a virtual machine. It needs no bubblewrap,
-                and it has to keep them from the host itself
+                and it has to keep them from the host itself. `:installed` has the
+                directories of packages that the program reads, {path directory}.
+                Installing packages is still a step in bubblewrap
 
    The first answer counts, and the config only when there is none. Returns `id`."
   [id f]
@@ -453,8 +455,10 @@
         {:keys [lock known]} (mirror root)
         argv (packages/program (into [cmd] args))
         start (System/currentTimeMillis)
-        jailed! (fn [more argv] ((:run opts run!) (merge (select-keys opts [:mem-max :cpu-quota :tasks-max]) more) argv))
-        context {:fs (:fs project) :at at :dir dir :opts opts :run! jailed!}
+        opts (cond-> opts (not @available?) (dissoc :packages))
+        limited (fn [more] (merge (select-keys opts [:mem-max :cpu-quota :tasks-max]) more))
+        context {:fs (:fs project) :at at :dir dir :opts opts
+                 :run! (fn [more argv] (if @available? (run! (limited more) argv) 126))}
         finish (fn [exit said]
                  (apply say! wrapped err (concat (when-not (zero? exit) said)
                                                  (when (= 124 exit) [(str "Stopped after " (quot (- (System/currentTimeMillis) start) 1000) " seconds.")])))
@@ -466,10 +470,11 @@
         (finish exit said)
         (let [_ (reset! known (sync-in! project root @known))
               installed (packages/installed context)
-              exit (jailed! {:binds [[(str root) at]] :reads (packages/binds installed)
-                             :dir dir :env (environment extra-env installed)
-                             :in in :out out :err err :timeout-ms timeout-ms}
-                            argv)
+              exit ((:run opts run!)
+                    (limited {:binds [[(str root) at]] :reads (packages/binds installed) :installed (packages/directories installed)
+                              :dir dir :env (environment extra-env installed)
+                              :in in :out out :err err :timeout-ms timeout-ms})
+                    argv)
               {:keys [written left]} (sync-out! project root @known)
               after (tree project)
               back (set written)]

@@ -198,7 +198,17 @@
                :key (key-of :node (version "node" "--version") package lock)})))
         (upwards context)))
 
-(defn- kept ^File [kind {:keys [key]}] (io/file (store) (str (name kind) "-" key)))
+(defn- kept
+  "The directory of what is installed for `wants`. Node packages find each other through
+   the name of theirs."
+  ^File [kind {:keys [key]}]
+  (cond-> (io/file (store) (str (name kind) "-" key)) (= :node kind) (io/file "node_modules")))
+
+(defn- used!
+  "So that `sweep!` leaves what is `kept` here."
+  [^File directory]
+  (let [top (if (= "node_modules" (.getName directory)) (.getParentFile directory) directory)]
+    (.setLastModified top (System/currentTimeMillis))))
 
 ;; ---------------------------------------------------------------------------
 ;; For programs
@@ -223,7 +233,7 @@
                 (when wants
                   (let [directory (kept kind wants)]
                     (if (.isDirectory directory)
-                      (do (.setLastModified directory (System/currentTimeMillis))
+                      (do (used! directory)
                           {:directory directory :path path})
                       {:missing? true :files (keys (:files wants))
                        :any? (boolean (or (:package wants) (seq (:files wants))))}))))
@@ -239,6 +249,11 @@
    What they write is gone afterwards."
   (delay (try (zero? (:exit (shell/sh "bwrap" "--ro-bind" "/" "/" "--overlay-src" "/etc" "--tmp-overlay" "/mnt" "true")))
               (catch java.io.IOException _ false))))
+
+(defn directories
+  "Where a program finds what is installed, {path directory}."
+  [{:keys [python node]}]
+  (into {} (for [{:keys [directory path]} [python node] :when directory] [path (str directory)])))
 
 (defn binds
   "Arguments for bubblewrap."
@@ -310,9 +325,9 @@
 
 (defn- keep! [^File from ^File to]
   (when-not (.exists to)
-    (.mkdirs from)
+    (run! #(.mkdirs ^File %) [from (.getParentFile to)])
     (Files/move (.toPath from) (.toPath to) (into-array CopyOption [StandardCopyOption/ATOMIC_MOVE]))
-    (.setLastModified to (System/currentTimeMillis))))
+    (used! to)))
 
 (defn- pip! [context args out err]
   (let [{:keys [files] :as wants} (python-wants context)

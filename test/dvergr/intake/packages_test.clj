@@ -64,3 +64,27 @@
       (testing "and other programs are left alone"
         (is (nil? (exit ["npm" "test"])))
         (is (nil? (exit ["python" "a.py"])))))))
+
+(deftest what-is-installed-is-found
+  (let [directory (.toFile (Files/createTempDirectory "packages-test" (make-array FileAttribute 0)))]
+    (try
+      (with-redefs [packages/version (constantly "1") packages/store (constantly directory)]
+        (let [context (project {"/app/package.json" "{}" "/app/requirements.txt" "idna"})
+              context (assoc context :dir "/work/app" :opts {:commands ["python3" "node"]})
+              kept #(#'packages/kept %1 (%2 context))
+              node (kept :node #'packages/node-wants) python (kept :python #'packages/python-wants)]
+          (is (= {} (packages/directories (packages/installed context))))
+          (run! #(#'packages/keep! (doto (io/file directory "installing" (.getName ^java.io.File %)) .mkdirs) %) [node python])
+          (is (= "node_modules" (.getName node)) "Node packages find each other by this name")
+          (is (= {"/packages/python" (str python) "/work/app/node_modules" (str node)}
+                 (packages/directories (packages/installed context))))
+          (testing "and kept while it is used"
+            (let [old (.getParentFile node)]
+              (.setLastModified old 0)
+              (packages/installed context)
+              (#'packages/sweep!)
+              (is (.isDirectory node))
+              (.setLastModified old 0)
+              (#'packages/sweep!)
+              (is (not (.exists old)))))))
+      (finally (run! io/delete-file (reverse (file-seq directory)))))))
