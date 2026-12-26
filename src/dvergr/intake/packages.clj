@@ -286,7 +286,8 @@
       (slurp (Files/newInputStream path (into-array OpenOption [LinkOption/NOFOLLOW_LINKS]))))))
 
 (defn- keep! [^File from ^File to]
-  (when (and (.exists from) (not (Files/isDirectory (.toPath from) no-follow)))
+  ;; also a link that leads nowhere yet
+  (when (and (Files/exists (.toPath from) no-follow) (not (Files/isDirectory (.toPath from) no-follow)))
     (throw (ex-info "What was installed is not a directory" {:type ::not-installed :name (.getName from)})))
   (when-not (.exists to)
     (run! #(.mkdirs ^File %) [from (.getParentFile to)])
