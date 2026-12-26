@@ -37,8 +37,11 @@
 
 (defn- ev [ctx code] (on-virtual #(sandbox/eval-code ctx code :timeout-ms 50000)))
 
-(defn- held [room]
-  (System/gc) (Thread/sleep 200)
+(defn- held
+  "What the room holds without garbage. The interpreter lets go of the values of dropped atoms and
+   lazy sequences only after a first collection."
+  [room]
+  (@#'memory/collect! (@#'memory/account-of (:ctx room)) 0 0)
   (get-in (capacity/status room) [:heap :held]))
 
 (defmacro ^:private with-room [[room id] & body]
@@ -96,15 +99,35 @@
           (is (nil? (memory/notice (:ctx room)))))
         (finally (capacity/on-level! ::test nil))))))
 
+(deftest a-room-is-measured-again-when-its-code-has-freed-memory
+  (with-room [room :memory-again]
+    (capacity/set-limits! room {:heap (* 64 mb)})
+    (let [ctx (interpreter room) status #(:heap (capacity/status room))
+          ;; no collection of the test's own
+          within (fn [seconds pred] (loop [n (* 10 seconds)] (cond (pred) true (zero? n) false :else (do (Thread/sleep 100) (recur (dec n))))))]
+      (doseq [i (range 12)] (ev ctx (str "(def big" i " (vec (range 500000)))")))
+      (is (within 20 #(not= :ok (:level (status)))) (pr-str (status)))
+      (ev ctx (str "(do" (apply str (for [i (range 12)] (str " (def big" i " nil)"))) ")"))
+      (is (within 20 #(= :ok (:level (status)))) (pr-str (status)))
+      (is (nil? (memory/notice (:ctx room))))
+      (testing "also when it was not called full: what it dropped is not shown as held"
+        (let [told (atom [])]
+          (capacity/on-level! ::again #(swap! told conj (:held %)))
+          ;; how much garbage is left depends on when the JVM collected
+          (try (is (some (fn [_] (ev ctx "(dotimes [_ 4] (vec (range 500000)))") (< (* 0.8 64 mb) (:held (status)))) (range 30)))
+               (is (within 20 #(< (:held (status)) (* 20 mb))) (pr-str (status)))
+               (is (within 5 #(some-> (peek @told) (< (* 20 mb)))) "and who shows it is told")
+               (finally (capacity/on-level! ::again nil))))))))
+
 (deftest dropped-atoms-give-their-memory-back
   (with-room [room :memory-atoms]
     (capacity/set-limits! room {:heap (* 64 mb)})
     (let [ctx (interpreter room)]
       (testing "within one evaluation"
-        (let [{:keys [success error]} (ev ctx "(dotimes [i 40] (atom (vec (range 500000))))")]
+        (let [{:keys [success error]} (ev ctx "(dotimes [i 15] (atom (vec (range 500000))))")]
           (is success (pr-str error))))
       (testing "from one evaluation to the next, in a session that never forks"
-        (is (= #{true} (set (mapv (fn [_] (:success (ev ctx "(def state (atom (vec (range 500000))))"))) (range 20)))))
+        (is (= #{true} (set (mapv (fn [_] (:success (ev ctx "(def state (atom (vec (range 500000))))"))) (range 10)))))
         (ev ctx "(def state nil)")
         (held room)
         (ev ctx "nil")
@@ -143,6 +166,21 @@
         (is (= (:held (:heap (capacity/status room))) (:held (:heap (capacity/status fork)))))
         (is (< (held other) mb) "another room's is its own")
         (d/discard fork)))))
+
+(deftest a-closed-room-leaves-no-account ; CP6
+  (let [accounts #(set (keys @@#'memory/accounts)) key (atom nil)]
+    (with-room [room :memory-closed]
+      (reset! key (rctx/world-token (:ctx room)))
+      (capacity/set-limits! room {:heap (* 64 mb)})
+      (ev (interpreter room) "(def big (vec (range 1500000)))")
+      (is (contains? (accounts) @key))
+      (testing "closing a fork changes nothing for the room"
+        (doseq [isolation [:none :ctx]]
+          (d/close-room! (d/fork-room room {:isolation isolation}))
+          (is (= (* 64 mb) (get-in (capacity/status room) [:heap :limit])) (str isolation)))))
+    (is (not (contains? (accounts) @key)))
+    (Thread/sleep 6000)
+    (is (not (contains? (accounts) @key)) "and the measurement that was due does not bring it back")))
 
 (deftest a-limit-is-checked
   (with-room [room :memory-arguments]

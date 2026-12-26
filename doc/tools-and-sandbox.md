@@ -213,7 +213,8 @@ No host archive command, arbitrary Java access or VM is required.
 
 A room may hold a limited part of the server's heap. Memory is not spent like money: a value
 counts while something keeps it and is given back when nothing does. The sessions of a room, its
-forks and the Runs hired in it share one account.
+forks and the Runs hired in it share one account. The contracts are in
+[the specification](spec-v2.md#7a-capacities-added-2026-12-25).
 
 - The default limit is a quarter of the heap (`-Xmx`). A host sets another with
   `(dvergr.room.capacity/set-limits! room {:heap bytes})` whenever it opens the room.
@@ -228,7 +229,7 @@ forks and the Runs hired in it share one account.
   stopped if it takes more. The last quarter is for what no room's account shows.
 
 The figures are estimates: a few percent off for tens of megabytes, unreliable below one. A value
-counts for the room whose code made it. What a dropped atom, delay or promise held is given back a
+counts for the room whose code made it. What a dropped atom, delay, promise or lazy sequence held is given back a
 little later than other values, but before code is stopped for it. An atom whose own value refers
 back to it counts until its interpreter goes away. A few things are not counted: what
 a database's own threads allocate, and memory outside the heap. One call that asks for more than the

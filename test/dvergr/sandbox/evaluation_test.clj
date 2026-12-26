@@ -61,7 +61,7 @@
   (with-interpreter [w i]
     (let [r (ev i "(def unwound (atom false))
                    (def t (task (try (sleep 60000) (finally (reset! unwound true)))))
-                   @t" :timeout-ms 300)
+                   @t" :timeout-ms 1500)
           h (:value (ev i "t"))]
       (is (= "TimeoutException" (get-in r [:error :type])) (pr-str r))
       (is (true? (:partial? r)))
@@ -71,8 +71,11 @@
 (deftest a-cancel-stops-the-task-the-code-awaits
   (with-interpreter [w i]
     (let [cancel? (atom false)
-          f (future (ev i "(def t (task (sleep 60000))) @t" :cancel? #(deref cancel?)))]
-      (Thread/sleep 200)
+          f (future (ev i "(def t (task (sleep 60000))) @t" :cancel? #(deref cancel?)))
+          started? #(sci/eval-string* i "(boolean (some-> (resolve 't) bound?))")]
+      (loop [n 0] (when (and (< n 500) (not (started?))) (Thread/sleep 20) (recur (inc n))))
+      (is (started?))
+      (Thread/sleep 200) ; until it awaits
       (reset! cancel? true)
       (let [r (deref f 5000 ::stuck)]
         (is (= "CancellationException" (get-in r [:error :type])) (pr-str r))
