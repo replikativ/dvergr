@@ -229,7 +229,7 @@ forks and the Runs hired in it share one account. The contracts are in
   stopped if it takes more. The last quarter is for what no room's account shows.
 
 The figures are estimates: a few percent off for tens of megabytes, unreliable below one. A value
-counts for the room whose code made it. What a dropped atom, delay or promise held is given back a
+counts for the room whose code made it. What a dropped atom, delay, promise or lazy sequence held is given back a
 little later than other values, but before code is stopped for it. An atom whose own value refers
 back to it counts until its interpreter goes away. A few things are not counted: what
 a database's own threads allocate, and memory outside the heap. One call that asks for more than the

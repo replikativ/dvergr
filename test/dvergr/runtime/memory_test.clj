@@ -37,8 +37,11 @@
 
 (defn- ev [ctx code] (on-virtual #(sandbox/eval-code ctx code :timeout-ms 50000)))
 
-(defn- held [room]
-  (@#'memory/collect-now! 0)
+(defn- held
+  "What the room holds without garbage. The interpreter lets go of the values of dropped atoms and
+   lazy sequences only after a first collection."
+  [room]
+  (@#'memory/collect! (@#'memory/account-of (:ctx room)) 0 0)
   (get-in (capacity/status room) [:heap :held]))
 
 (defmacro ^:private with-room [[room id] & body]
@@ -57,7 +60,7 @@
       (is (:success (ev ctx garbage)))
       (is (< (held room) (* 40 mb)) "garbage is not held")
       (is (:success (ev ctx "(def big nil)")))
-      (is (< (held room) (* 12 mb)) "and what is let go of comes back"))))
+      (is (< (held room) (* 8 mb)) "and what is let go of comes back"))))
 
 (deftest code-that-would-keep-too-much-is-stopped
   (with-room [room :memory-limit]
@@ -110,7 +113,8 @@
       (testing "also when it was not called full: what it dropped is not shown as held"
         (let [told (atom [])]
           (capacity/on-level! ::again #(swap! told conj (:held %)))
-          (try (ev ctx "(dotimes [_ 8] (vec (range 500000)))")
+          ;; how much garbage is left depends on when the JVM collected
+          (try (is (some (fn [_] (ev ctx "(dotimes [_ 4] (vec (range 500000)))") (< (* 0.8 64 mb) (:held (status)))) (range 30)))
                (is (within 20 #(< (:held (status)) (* 20 mb))) (pr-str (status)))
                (is (within 5 #(some-> (peek @told) (< (* 20 mb)))) "and who shows it is told")
                (finally (capacity/on-level! ::again nil))))))))
