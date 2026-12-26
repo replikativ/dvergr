@@ -96,6 +96,18 @@
           (is (nil? (memory/notice (:ctx room)))))
         (finally (capacity/on-level! ::test nil))))))
 
+(deftest a-room-is-measured-again-when-its-code-has-freed-memory
+  (with-room [room :memory-again]
+    (capacity/set-limits! room {:heap (* 64 mb)})
+    (let [ctx (interpreter room) status #(:heap (capacity/status room))
+          ;; no collection of the test's own
+          within (fn [seconds pred] (loop [n (* 10 seconds)] (cond (pred) true (zero? n) false :else (do (Thread/sleep 100) (recur (dec n))))))]
+      (doseq [i (range 12)] (ev ctx (str "(def big" i " (vec (range 500000)))")))
+      (is (within 20 #(not= :ok (:level (status)))) (pr-str (status)))
+      (ev ctx (str "(do" (apply str (for [i (range 12)] (str " (def big" i " nil)"))) ")"))
+      (is (within 20 #(= :ok (:level (status)))) (pr-str (status)))
+      (is (nil? (memory/notice (:ctx room)))))))
+
 (deftest dropped-atoms-give-their-memory-back
   (with-room [room :memory-atoms]
     (capacity/set-limits! room {:heap (* 64 mb)})

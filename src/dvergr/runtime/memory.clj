@@ -82,9 +82,9 @@
 ;; what was held after the last collection, garbage in it included unless it was a full one.
 ;; `next-forced` is when a full one may be forced for it again. `full` is whether the last left too
 ;; much; it stays until the next, or until the room holds clearly less than its limit.
-(defrecord ^:private Account [key slots limit settled next-forced full level running])
+(defrecord ^:private Account [key slots limit settled next-forced full level running measuring])
 
-(defn- account [key] (->Account key (atom #{}) (atom nil) (atom 0) (atom 0) (atom false) (atom :ok) (atom 0)))
+(defn- account [key] (->Account key (atom #{}) (atom nil) (atom 0) (atom 0) (atom false) (atom :ok) (atom 0) (atom false)))
 (defonce ^:private accounts (atom {}))            ; {root world token account}
 (defonce ^:private free-slots (atom (into (sorted-set) (range 1 probe))))
 (defonce ^:private retired (atom #{}))            ; [account slot]: interpreter gone, values perhaps not
@@ -332,6 +332,19 @@
         (stop! ::heap "The server is short of memory." account)))
     (aset scope 2 (num (+ (count-of :live slot) megabyte)))))
 
+(defn- measure-again!
+  "Code that ends in a room that is not `:ok` may have let go of something. Without new allocations the
+   JVM may not collect for hours, and the room would be called full all that time. So collect once when
+   the next collection is due, unless other code runs then: that comes by here too."
+  [{:keys [level limit running measuring next-forced] :as account}]
+  (when (and (not= :ok @level) (compare-and-set! measuring false true))
+    (.execute ^Executor (CompletableFuture/delayedExecutor (max 100 (quot (- (long @next-forced) (System/nanoTime)) 1000000))
+                                                           TimeUnit/MILLISECONDS)
+              (fn []
+                (reset! measuring false)
+                (when (and (not= :ok @level) (zero? (long @running)))
+                  (collect! account 0 (long (* 0.7 (limit-of account)))))))))
+
 (defn check!
   "Called at every entry of interpreted code: stops an evaluation whose room keeps too much."
   []
@@ -358,7 +371,8 @@
         (finally
           (charge! (if previous (aget ^objects previous 1) 0))
           (if previous (.set current previous) (.remove current))
-          (swap! (:running account) dec))))
+          (swap! (:running account) dec)
+          (measure-again! account))))
     (f)))
 
 (defn allocated
