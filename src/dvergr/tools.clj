@@ -10,7 +10,7 @@
             [dvergr.rooms.file-tx :as file-tx]
             [dvergr.rooms.file-source :as file-source]
             [dvergr.system.rooms :as srooms]
-            [dvergr.runtime.memory :as memory]
+            [dvergr.room.capacity :as capacity]
             [dvergr.runtime.ctx :as runtime-ctx]
             [dvergr.io.acquisition :as acquisition]
             [dvergr.agent.process :as proc]
@@ -1172,7 +1172,7 @@
 (defn- with-memory-notice
   "`result` of an evaluation, telling the agent when its room holds much of its memory."
   [world result]
-  (let [notice (memory/notice world)]
+  (let [notice (capacity/notice world)]
     (cond-> result (and notice (string? (:content result))) (update :content str "\n\n" notice))))
 
 (register!
@@ -2215,7 +2215,7 @@ Note: changes take effect on the next agent restart or reload."
                      "check"
                      {:type :success
                       :content (str (accounting/format-budget status)
-                                    (some->> (memory/summary execution-ctx) (str "\n")))
+                                    (some->> (capacity/summary execution-ctx) (str "\n")))
                       :metadata {:status status}}
 
                      "breakdown"

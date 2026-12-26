@@ -236,6 +236,11 @@ a database's own threads allocate, and memory outside the heap. One call that as
 heap has left still fails with Java's `OutOfMemoryError`. Work that needs a hard limit belongs in a
 process of its own.
 
+A host can provide further capacities, for example what the programs of a room hold in processes of
+their own: `(dvergr.room.capacity/provide! :programs {:usage … :set-limit! … :close! … :name … :advice …})`.
+They get their limits through `set-limits!`, and `status`, `on-level!`, the `budget` tool and the warnings
+to agents show them beside `:heap`. The provider enforces the limit.
+
 Counting needs Linux on x86_64 or aarch64 and costs a few percent on code that allocates a lot. It uses the
 JVM's allocation sampler, which one agent at a time can hold: start with `-Ddvergr.memory=off` to
 profile allocations with another tool. Without it a warning is logged and nothing is limited.

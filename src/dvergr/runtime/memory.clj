@@ -101,8 +101,9 @@
 (defn- limit-of ^long [account] (long (or @(:limit account) (* default-share (max-heap)))))
 (defn- held-by ^long [account] (max 0 (long (reduce (fn [n slot] (+ (long n) (count-of :live slot))) 0 @(:slots account)))))
 
-(defn- key-of
-  "The token of the room's world that `world` descends from; nil for a world that dvergr did not make."
+(defn room-key
+  "The token of the room's world that `world` descends from, which names the accounts of the room; nil for
+   a world that dvergr did not make."
   [world]
   (when world
     (try (first (ctx/lineage-tokens world))
@@ -112,15 +113,18 @@
 (defn- account-of
   "The account of the room that `world` belongs to; nil for a world that dvergr did not make."
   [world]
-  (when-let [key (key-of world)]
+  (when-let [key (room-key world)]
     (get (swap! accounts #(if (% key) % (assoc % key (account key)))) key)))
 
-(defn close-account!
-  "Forget the account of a room that closes, and its limit (spec-v2 CP6). `world` is the room's own;
-   for the world of a fork nothing happens, as the account is its room's."
+(defn own-account?
+  "Whether `world` is a room's own, and not that of a fork, whose account is its room's."
   [world]
-  (when-let [key (key-of world)]
-    (when (= key (ctx/world-token world)) (swap! accounts dissoc key)))
+  (when-let [key (room-key world)] (= key (ctx/world-token world))))
+
+(defn close-account!
+  "Forget the account of a room that closes, and its limit (spec-v2 CP6). `world` is the room's own."
+  [world]
+  (swap! accounts dissoc (room-key world))
   nil)
 
 (defn- take-slot! []
