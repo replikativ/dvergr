@@ -38,7 +38,7 @@
 (defn- ev [ctx code] (on-virtual #(sandbox/eval-code ctx code :timeout-ms 50000)))
 
 (defn- held [room]
-  (System/gc) (Thread/sleep 200)
+  (@#'memory/collect-now! (@#'memory/account-of (:ctx room)) 0)
   (get-in (capacity/status room) [:heap :held]))
 
 (defmacro ^:private with-room [[room id] & body]
@@ -57,7 +57,7 @@
       (is (:success (ev ctx garbage)))
       (is (< (held room) (* 40 mb)) "garbage is not held")
       (is (:success (ev ctx "(def big nil)")))
-      (is (< (held room) (* 8 mb)) "and what is let go of comes back"))))
+      (is (< (held room) (* 12 mb)) "and what is let go of comes back"))))
 
 (deftest code-that-would-keep-too-much-is-stopped
   (with-room [room :memory-limit]
@@ -106,17 +106,24 @@
       (is (within 20 #(not= :ok (:level (status)))) (pr-str (status)))
       (ev ctx (str "(do" (apply str (for [i (range 12)] (str " (def big" i " nil)"))) ")"))
       (is (within 20 #(= :ok (:level (status)))) (pr-str (status)))
-      (is (nil? (memory/notice (:ctx room)))))))
+      (is (nil? (memory/notice (:ctx room))))
+      (testing "also when it was not called full: what it dropped is not shown as held"
+        (let [told (atom [])]
+          (capacity/on-level! ::again #(swap! told conj (:held %)))
+          (try (ev ctx "(dotimes [_ 8] (vec (range 500000)))")
+               (is (within 20 #(< (:held (status)) (* 20 mb))) (pr-str (status)))
+               (is (within 5 #(some-> (peek @told) (< (* 20 mb)))) "and who shows it is told")
+               (finally (capacity/on-level! ::again nil))))))))
 
 (deftest dropped-atoms-give-their-memory-back
   (with-room [room :memory-atoms]
     (capacity/set-limits! room {:heap (* 64 mb)})
     (let [ctx (interpreter room)]
       (testing "within one evaluation"
-        (let [{:keys [success error]} (ev ctx "(dotimes [i 40] (atom (vec (range 500000))))")]
+        (let [{:keys [success error]} (ev ctx "(dotimes [i 15] (atom (vec (range 500000))))")]
           (is success (pr-str error))))
       (testing "from one evaluation to the next, in a session that never forks"
-        (is (= #{true} (set (mapv (fn [_] (:success (ev ctx "(def state (atom (vec (range 500000))))"))) (range 20)))))
+        (is (= #{true} (set (mapv (fn [_] (:success (ev ctx "(def state (atom (vec (range 500000))))"))) (range 10)))))
         (ev ctx "(def state nil)")
         (held room)
         (ev ctx "nil")

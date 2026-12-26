@@ -36,8 +36,9 @@
 
 (defn on-level!
   "Call `(f {:room :capacity :held :limit :level :was})` on a host thread when
-   the level of a loaded room changes, for example to tell its people. `:low`
-   begins at 80 % of the limit. `key` names the listener; `f` nil removes it."
+   the level of a loaded room changes, for example to tell its people, and when
+   it was measured again after its code ended near the limit. `:low` begins at
+   80 % of the limit. `key` names the listener; `f` nil removes it."
   [key f]
   (memory/on-level! key (when f
                           (fn [{:keys [world-token] :as change}]

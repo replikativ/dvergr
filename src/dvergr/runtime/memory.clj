@@ -173,7 +173,8 @@
            "Let go of values you no longer need, for example (def big nil)."))))
 
 (defn on-level!
-  "Call `(f {:world-token :held :limit :level :was})` when a room's level changes, on a host thread.
+  "Call `(f {:world-token :held :limit :level :was})` when a room's level changes, on a host thread, and
+   when a room was measured again after its code ended near the limit; then `:was` may be the level.
    `key` names the listener; `f` nil removes it."
   [key f]
   (swap! listeners #(if f (assoc % key f) (dissoc % key)))
@@ -187,21 +188,23 @@
           (and (= :full was) (>= part 0.7)) :low
           :else :ok)))
 
+(defn- tell! [{:keys [key] :as account} was]
+  (doseq [[id f] @listeners]
+    (try (f (assoc (status-of account) :world-token key :was was))
+         (catch Throwable t (log/warn ::listener "A memory listener failed" {:listener id :error (ex-message t)})))))
+
 (defn- settle!
   "After a collection: what is counted now is really kept."
   []
   (recycle!)
-  (doseq [{:keys [key settled full] :as account} (vals @accounts)
+  (doseq [{:keys [settled full] :as account} (vals @accounts)
           :let [held (held-by account) limit (limit-of account)
                 [was now] (swap-vals! (:level account) level held limit)]]
     (reset! settled held)
     ;; Stopped code leaves garbage, so a full room is just below its limit a moment later. Were it
     ;; not full then, code could take more until the JVM collects.
     (when (< held (* 0.7 limit)) (reset! full false))
-    (when-not (= was now)
-      (doseq [[id f] @listeners]
-        (try (f {:world-token key :held held :limit limit :level now :was was})
-             (catch Throwable t (log/warn ::listener "A memory listener failed" {:listener id :error (ex-message t)})))))))
+    (when-not (= was now) (tell! account was))))
 
 ;; ---------------------------------------------------------------------------
 ;; Collections
@@ -261,13 +264,18 @@
   (try (alength (byte-array (* 4 megabyte))) (finally (charge! slot))))
 
 (defn- collect-now!
-  "Force a collection from an evaluation charged to `slot` and wait, at most three seconds, until it is counted."
-  [slot]
+  "Force a collection from an evaluation charged to `slot` and wait, at most three seconds, until it is counted.
+   The JVM reports what it freed one by one: first the probe has to be among it, then what `account` holds
+   has to stop falling."
+  [account slot]
   (drop-probe! slot)
   (System/gc)
   (loop [n 0]
     (when (and (< n 300) (pos? (count-of :samples probe)) (pause!))
       (recur (inc n))))
+  (loop [n 0 held (held-by account)]
+    (when (and (< n 100) (pause!) (< (held-by account) held))
+      (recur (inc n) (held-by account))))
   (settle!))
 
 (defn- release-dropped!
@@ -287,10 +295,10 @@
   (locking collecting
     (let [start (System/nanoTime)]
       (when (< (long enough) (held-by account))
-        (collect-now! slot)
+        (collect-now! account slot)
         (when (< (long enough) (held-by account))
           (release-dropped! account)
-          (collect-now! slot)))
+          (collect-now! account slot)))
       (let [now (System/nanoTime)]
         ;; at most a fifth of the time goes into forced collections, unless one takes over a second;
         ;; code may have to wait for the next, and an agent task's code within its slice budget
@@ -332,18 +340,24 @@
         (stop! ::heap "The server is short of memory." account)))
     (aset scope 2 (num (+ (count-of :live slot) megabyte)))))
 
+(defn- near-limit? [{:keys [level] :as account}]
+  (or (not= :ok @level) (<= (* 0.8 (limit-of account)) (held-by account))))
+
 (defn- measure-again!
-  "Code that ends in a room that is not `:ok` may have let go of something. Without new allocations the
-   JVM may not collect for hours, and the room would be called full all that time. So collect once when
-   the next collection is due, unless other code runs then: that comes by here too."
-  [{:keys [level limit running measuring next-forced] :as account}]
-  (when (and (not= :ok @level) (compare-and-set! measuring false true))
+  "Code that ends near the limit of its room may have let go of something. Without new allocations the
+   JVM may not collect for hours, and the room would be called full, or shown with garbage, all that
+   time. So collect once when the next collection is due, unless other code runs then: that comes by
+   here too."
+  [{:keys [level running measuring next-forced] :as account}]
+  (when (and (near-limit? account) (compare-and-set! measuring false true))
     (.execute ^Executor (CompletableFuture/delayedExecutor (max 100 (quot (- (long @next-forced) (System/nanoTime)) 1000000))
                                                            TimeUnit/MILLISECONDS)
               (fn []
                 (reset! measuring false)
-                (when (and (not= :ok @level) (zero? (long @running)))
-                  (collect! account 0 (long (* 0.7 (limit-of account)))))))))
+                (when (and (near-limit? account) (zero? (long @running)))
+                  (let [was @level]
+                    (collect! account 0 (long (* 0.7 (limit-of account))))
+                    (when (= was @level) (tell! account was))))))))
 
 (defn check!
   "Called at every entry of interpreted code: stops an evaluation whose room keeps too much."
