@@ -213,7 +213,8 @@ No host archive command, arbitrary Java access or VM is required.
 
 A room may hold a limited part of the server's heap. Memory is not spent like money: a value
 counts while something keeps it and is given back when nothing does. The sessions of a room, its
-forks and the Runs hired in it share one account.
+forks and the Runs hired in it share one account. The contracts are in
+[the specification](spec-v2.md#7a-capacities-added-2026-12-25).
 
 - The default limit is a quarter of the heap (`-Xmx`). A host sets another with
   `(dvergr.room.capacity/set-limits! room {:heap bytes})` whenever it opens the room.

@@ -79,3 +79,9 @@ API int meter_start(void) {
 
 /* Charge what the calling thread allocates to `owner` from now on. */
 API int meter_charge(int owner) { return (*ti)->SetThreadLocalStorage(ti, 0, (void *)(intptr_t)owner); }
+
+/* Count at once what collections so far have freed. Otherwise a thread of the JVM does it soon after.
+   Enabling the event again changes nothing, but the JVM first reports to us what is not reported yet. */
+API int meter_flush(void) {
+  return (*ti)->SetEventNotificationMode(ti, JVMTI_ENABLE, JVMTI_EVENT_OBJECT_FREE, 0);
+}

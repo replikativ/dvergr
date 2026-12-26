@@ -17,6 +17,7 @@
    writer), and memory outside the heap."
   (:require [clojure.java.io :as io]
             [dvergr.runtime.ctx :as ctx]
+            [dvergr.runtime.host-scope :as host-scope]
             [replikativ.logging :as log]
             [sci.core :as sci])
   (:import [java.lang.foreign Arena FunctionDescriptor Linker Linker$Option MemoryLayout MemorySegment SymbolLookup ValueLayout]
@@ -25,7 +26,6 @@
            [java.lang.ref Cleaner]
            [java.nio ByteOrder LongBuffer]
            [java.util WeakHashMap]
-           [java.util.concurrent CompletableFuture Executor TimeUnit]
            [java.util.function IntUnaryOperator]
            [javax.management NotificationEmitter NotificationListener]
            [sci.impl.world DenseWorld]))
@@ -60,6 +60,7 @@
           (throw (ex-info "The JVM refused the memory meter. A profiler may hold its allocation sampler." {:jvmti-error error})))
         {;; as an interface: twice for every slice of a task, and a handle called from Clojure is slow
          :charge (MethodHandleProxies/asInterfaceInstance IntUnaryOperator (function "meter_charge" 1))
+         :flush (function "meter_flush" 0)
          :live (counts "meter_live") :total (counts "meter_total") :samples (counts "meter_samples")
          :source (.getString (.reinterpret (symbol! "meter_source") 65) 0)})
       (finally (.delete file)))))
@@ -100,14 +101,27 @@
 (defn- limit-of ^long [account] (long (or @(:limit account) (* default-share (max-heap)))))
 (defn- held-by ^long [account] (max 0 (long (reduce (fn [n slot] (+ (long n) (count-of :live slot))) 0 @(:slots account)))))
 
+(defn- key-of
+  "The token of the room's world that `world` descends from; nil for a world that dvergr did not make."
+  [world]
+  (when world
+    (try (first (ctx/lineage-tokens world))
+         (catch clojure.lang.ExceptionInfo e
+           (when-not (= ::ctx/lineage-unknown (:type (ex-data e))) (throw e))))))
+
 (defn- account-of
   "The account of the room that `world` belongs to; nil for a world that dvergr did not make."
   [world]
-  (when-let [key (when world
-                   (try (first (ctx/lineage-tokens world))
-                        (catch clojure.lang.ExceptionInfo e
-                          (when-not (= ::ctx/lineage-unknown (:type (ex-data e))) (throw e)))))]
+  (when-let [key (key-of world)]
     (get (swap! accounts #(if (% key) % (assoc % key (account key)))) key)))
+
+(defn close-account!
+  "Forget the account of a room that closes, and its limit (spec-v2 CP6). `world` is the room's own;
+   for the world of a fork nothing happens, as the account is its room's."
+  [world]
+  (when-let [key (key-of world)]
+    (when (= key (ctx/world-token world)) (swap! accounts dissoc key)))
+  nil)
 
 (defn- take-slot! []
   (let [[old _] (swap-vals! free-slots #(disj % (first %)))]
@@ -194,8 +208,9 @@
          (catch Throwable t (log/warn ::listener "A memory listener failed" {:listener id :error (ex-message t)})))))
 
 (defn- settle!
-  "After a collection: what is counted now is really kept."
+  "After a collection: what is counted then is really kept."
   []
+  (.invokeWithArguments ^MethodHandle (:flush @meter) (object-array 0))
   (recycle!)
   (doseq [{:keys [settled full] :as account} (vals @accounts)
           :let [held (held-by account) limit (limit-of account)
@@ -226,12 +241,10 @@
   (< 0.75 (double (heap-share))))
 
 (defn- watch-collections! []
-  (let [;; the collector reports what it freed a moment after it is done
-        later (CompletableFuture/delayedExecutor 50 TimeUnit/MILLISECONDS)
-        listener (reify NotificationListener
+  (let [listener (reify NotificationListener
                    (handleNotification [_ _ _]
                      (vreset! short-of-heap (heap-short?))
-                     (.execute ^Executor later settle!)))]
+                     (host-scope/settle! settle!)))]
     (doseq [collector (ManagementFactory/getGarbageCollectorMXBeans) :when (instance? NotificationEmitter collector)]
       (.addNotificationListener ^NotificationEmitter collector listener nil nil))))
 
@@ -264,18 +277,10 @@
   (try (alength (byte-array (* 4 megabyte))) (finally (charge! slot))))
 
 (defn- collect-now!
-  "Force a collection from an evaluation charged to `slot` and wait, at most three seconds, until it is counted.
-   The JVM reports what it freed one by one: first the probe has to be among it, then what `account` holds
-   has to stop falling."
-  [account slot]
+  "Force a collection from an evaluation charged to `slot`, and count what it freed."
+  [slot]
   (drop-probe! slot)
   (System/gc)
-  (loop [n 0]
-    (when (and (< n 300) (pos? (count-of :samples probe)) (pause!))
-      (recur (inc n))))
-  (loop [n 0 held (held-by account)]
-    (when (and (< n 100) (pause!) (< (held-by account) held))
-      (recur (inc n) (held-by account))))
   (settle!))
 
 (defn- release-dropped!
@@ -295,10 +300,10 @@
   (locking collecting
     (let [start (System/nanoTime)]
       (when (< (long enough) (held-by account))
-        (collect-now! account slot)
+        (collect-now! slot)
         (when (< (long enough) (held-by account))
           (release-dropped! account)
-          (collect-now! account slot)))
+          (collect-now! slot)))
       (let [now (System/nanoTime)]
         ;; at most a fifth of the time goes into forced collections, unless one takes over a second;
         ;; code may have to wait for the next, and an agent task's code within its slice budget
@@ -346,18 +351,18 @@
 (defn- measure-again!
   "Code that ends near the limit of its room may have let go of something. Without new allocations the
    JVM may not collect for hours, and the room would be called full, or shown with garbage, all that
-   time. So collect once when the next collection is due, unless other code runs then: that comes by
-   here too."
-  [{:keys [level running measuring next-forced] :as account}]
+   time. So collect once when the next collection is due, unless other code runs then, which comes by
+   here too, or the room has closed. The meter's own work, not the room's (spec-v2 O1a)."
+  [{:keys [key level running measuring next-forced] :as account}]
   (when (and (near-limit? account) (compare-and-set! measuring false true))
-    (.execute ^Executor (CompletableFuture/delayedExecutor (max 100 (quot (- (long @next-forced) (System/nanoTime)) 1000000))
-                                                           TimeUnit/MILLISECONDS)
-              (fn []
-                (reset! measuring false)
-                (when (and (near-limit? account) (zero? (long @running)))
-                  (let [was @level]
-                    (collect! account 0 (long (* 0.7 (limit-of account))))
-                    (when (= was @level) (tell! account was))))))))
+    (host-scope/settle!
+     (fn []
+       (Thread/sleep (long (max 100 (quot (- (long @next-forced) (System/nanoTime)) 1000000))))
+       (reset! measuring false)
+       (when (and (identical? account (@accounts key)) (near-limit? account) (zero? (long @running)))
+         (let [was @level]
+           (collect! account 0 (long (* 0.7 (limit-of account))))
+           (when (= was @level) (tell! account was))))))))
 
 (defn check!
   "Called at every entry of interpreted code: stops an evaluation whose room keeps too much."

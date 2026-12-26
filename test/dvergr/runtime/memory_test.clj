@@ -38,7 +38,7 @@
 (defn- ev [ctx code] (on-virtual #(sandbox/eval-code ctx code :timeout-ms 50000)))
 
 (defn- held [room]
-  (@#'memory/collect-now! (@#'memory/account-of (:ctx room)) 0)
+  (@#'memory/collect-now! 0)
   (get-in (capacity/status room) [:heap :held]))
 
 (defmacro ^:private with-room [[room id] & body]
@@ -162,6 +162,21 @@
         (is (= (:held (:heap (capacity/status room))) (:held (:heap (capacity/status fork)))))
         (is (< (held other) mb) "another room's is its own")
         (d/discard fork)))))
+
+(deftest a-closed-room-leaves-no-account ; CP6
+  (let [accounts #(set (keys @@#'memory/accounts)) key (atom nil)]
+    (with-room [room :memory-closed]
+      (reset! key (rctx/world-token (:ctx room)))
+      (capacity/set-limits! room {:heap (* 64 mb)})
+      (ev (interpreter room) "(def big (vec (range 1500000)))")
+      (is (contains? (accounts) @key))
+      (testing "closing a fork changes nothing for the room"
+        (doseq [isolation [:none :ctx]]
+          (d/close-room! (d/fork-room room {:isolation isolation}))
+          (is (= (* 64 mb) (get-in (capacity/status room) [:heap :limit])) (str isolation)))))
+    (is (not (contains? (accounts) @key)))
+    (Thread/sleep 6000)
+    (is (not (contains? (accounts) @key)) "and the measurement that was due does not bring it back")))
 
 (deftest a-limit-is-checked
   (with-room [room :memory-arguments]

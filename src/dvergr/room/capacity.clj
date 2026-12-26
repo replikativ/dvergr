@@ -1,5 +1,5 @@
 (ns dvergr.room.capacity
-  "HOST: what a room may hold at a time.
+  "HOST: what a room may hold at a time (spec-v2 §7a).
 
    Money and dispatches are spent (`dvergr.resource`). A capacity is held and
    given back: it has a limit, no balance and no history. A room shares its
@@ -28,11 +28,15 @@
   (when (contains? limits :heap) (memory/set-limit! (:ctx room) (:heap limits)))
   nil)
 
+(defn- own-world?
+  "Not for a fork that works in its parent's world."
+  [room]
+  (not (identical? (:ctx room) (:ctx (some-> (:parent-id room) registry/lookup)))))
+
 (defn- room-of [world-token]
-  (first (registry/list-rooms
-          :where #(and (= world-token (ctx/world-token (:ctx %)))
-                       ;; not a fork that works in its parent's world
-                       (not (identical? (:ctx %) (:ctx (some-> (:parent-id %) registry/lookup))))))))
+  (first (registry/list-rooms :where #(and (= world-token (ctx/world-token (:ctx %))) (own-world? %)))))
+
+(registry/add-pre-unregister-hook! ::close #(when (own-world? %) (memory/close-account! (:ctx %))))
 
 (defn on-level!
   "Call `(f {:room :capacity :held :limit :level :was})` on a host thread when

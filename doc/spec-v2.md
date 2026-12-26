@@ -7,7 +7,7 @@ release, completion, join, seal, merge) are those of the spindel v2 spec
 (`spindel/docs/engine-spec.md`). This spec does not redefine them. "MUST" is normative; items
 marked **[Q n]** refer to the decisions of §14.
 
-Contracts are numbered (O, M, L, R, J, K, F, B, H, E, S); tests cite them. Each contract states what
+Contracts are numbered (O, M, L, R, J, K, F, B, CP, H, E, S); tests cite them. Each contract states what
 holds, not how it is implemented; the mechanism column of §12 records the one mechanism allowed.
 
 The [programmable rooms extension](room-programs.md) proposes RP1–RP6
@@ -47,6 +47,12 @@ No work runs unowned (no bare futures, executors or threads outside `offload`/`b
   world's processing thread and only hands work to this executor;
 - the **bus committer** (virtual threads, never interrupted, M1);
 - one **egress sender** per venue (ordered outbound sends).
+
+The memory meter (`dvergr.runtime.memory`, §7a) uses the host executor too. It counts for the whole
+process, so its work belongs to no room: it settles the counts after a collection of the JVM, and
+measures a room once more, within five seconds, after code ended near the limit. It keeps numbers,
+no room or world, and skips a room that has closed. The JVM calls it after a collection and when an
+interpreter has become unreachable.
 
 Periodic host work (mail sync, stream-stall detection) is an owned task with the engine's timer, not
 a scheduled thread.
@@ -217,7 +223,8 @@ room's world for daemon jobs), owned by the job owner's scope there [Q8b].
 
 **K1 One way to stop work.** Work stops by cancelling its owner (task cancel, room close, fork
 close). No cancellation flags, status atoms or interrupt fields; a status is derived from the
-task's completion (value, error, `::cancelled`).
+task's completion (value, error, `::cancelled`). A refusal is not a stop: code that asks for more
+money (B3) or capacity (CP4) than it may have gets an error, which it can handle, and its owner lives on.
 
 **K2 Structured children.** Work a task starts is its child (owned by its run scope) unless it is
 explicitly handed to another owner; a cancelled task's children are cancelled with it.
@@ -364,6 +371,37 @@ allocation (R11).
 
 ---
 
+## 7a. Capacities (added 2026-12-25)
+
+A budget is spent. A capacity, such as memory, is held for a time and given back. `dvergr.room.capacity`
+is its host interface; the one capacity so far is `:heap`.
+
+**CP1 Held, not spent.** A capacity has a limit and an amount held now. It has no balance and no
+history, and it is not in the ledger: nothing is granted, moved or returned (B2 does not apply).
+
+**CP2 One account per room.** A room, its forks and the Runs hired in it share the account of the
+room's world, found by lineage (O3). Forking gives nobody more. Budgets differ: a fork has a wallet of
+its own (B1).
+
+**CP3 Warned first.** From 80 % of the limit on, the agent is told with every evaluation and the host
+through `on-level!`. Anyone allowed to see the room can ask at any time what it holds.
+
+**CP4 At the limit, taking more is refused; giving back is not.** The refusal is an error of the
+evaluation that takes more, says what is held and what to do, and ends neither its task nor its room.
+It follows a measurement, never a mere suspicion, and there is always room for an evaluation that frees something.
+
+**CP5 Each capacity states how exact it is.** `:heap` is an estimate, a few percent off, of what
+interpreted code keeps ([what is not counted](tools-and-sandbox.md#memory)); where the JVM offers no
+meter it is not limited, and a warning says so. When the whole heap runs short, the running room that
+holds most is refused more, also below its limit. Work that needs a hard limit runs in a process of
+its own.
+
+**CP6 Limits come from the host and end with the room.** A limit lasts while the room is loaded; a
+host that lets people set limits keeps them and sets them when it opens the room. Code in a room
+cannot change them. Closing the room drops its account and its limit.
+
+---
+
 ## 8. Host and body
 
 **H1** World state: plain data only (O2).
@@ -411,6 +449,7 @@ in CI on every port step:
   under concurrent posters; once per reader; duplicate ids never appended twice.
 - **Budget conservation (B2):** the ledger's total is invariant over fork/merge/discard/resume
   sequences (property test).
+- **Capacities (CP1–CP6):** `dvergr.runtime.memory-test`.
 
 ---
 
@@ -423,6 +462,7 @@ in CI on every port step:
 | Native work | `offload`/`blocking` owned by a task (K4) | 5 owners: program supervisor FutureTasks, evaluation `start-task!`, invocation, `future-handle`, jobs `native-future` (+ tool futures, process latch) |
 | Message entry | `post!`/`post` (M10) | `bus/post!` bypass, `emit-reply!` without fence, `propose-merge!` direct post |
 | Dedup | message id at admission (M6) | the store-only dedup |
+| Memory that code keeps | the room's account (CP2) | the allocation cap of one evaluation, which counts garbage and stays for checkers only |
 | Read-ahead | per-participant marks set by the active handler (M5a) | a resume value threaded through every reply wrapper |
 | Host threads | the host executor, bus committer and egress senders (O1a) | settler pool, `native-executor`, `threads/future` sites, mail and watchdog scheduled threads |
 | Room teardown | close (L2) | merge/discard/rollback drains |
