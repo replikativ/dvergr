@@ -77,11 +77,14 @@
 
      :on-exit   a function called after each program with its `:command`, `:exit`,
                 `:duration-ms`, the `:system` it ran in, nil for the room's own
-                worktree, and the `:tree` that it left there: content ids by path
+                worktree, and the `:tree` that it left there: content ids by path.
+                `:background?` when it may go on
      :run       a function that runs the programs in place of `run!`, with its arguments
                 and answer, for example in a virtual machine. It needs no bubblewrap,
                 and it has to keep them from the host itself. `:installed` has the
-                directories of packages that the program reads, {path directory}.
+                directories of packages that the program reads, {path directory},
+                and `:background?` is true for one that the shell does not wait for
+                (`server &`): then it may answer before the program is over.
                 Installing packages is still a step in bubblewrap
 
    The first answer counts, and the config only when there is none. Returns `id`."
@@ -449,13 +452,15 @@
                   (when (< 10 (count left)) [(str "  and " (- (count left) 10) " more")])))))
 
 (defn- spawn!
-  [wrapped fs conn ^File directory {:keys [timeout-ms on-exit] :as opts} {:keys [cmd args dir extra-env in out err]}]
+  [wrapped fs conn ^File directory {:keys [timeout-ms on-exit] :as opts} {:keys [cmd args dir extra-env in out err background?]}]
   (let [{:keys [at system dir] :as project} (project-at fs conn dir)
         root (io/file directory (if system (str "projects/" (sha (.getBytes ^String system "UTF-8"))) "home/agent"))
         {:keys [lock known]} (mirror root)
         argv (packages/program (into [cmd] args))
         start (System/currentTimeMillis)
         opts (cond-> opts (not @available?) (dissoc :packages))
+        ;; bubblewrap ends a program with its command, so it is waited for
+        background? (boolean (and background? (:run opts)))
         limited (fn [more] (merge (select-keys opts [:mem-max :cpu-quota :tasks-max]) more))
         context {:fs (:fs project) :at at :dir dir :opts opts
                  :run! (fn [more argv] (if @available? (run! (limited more) argv) 126))}
@@ -473,7 +478,7 @@
               exit ((:run opts run!)
                     (limited {:binds [[(str root) at]] :reads (packages/binds installed) :installed (packages/directories installed)
                               :dir dir :env (environment extra-env installed)
-                              :in in :out out :err err :timeout-ms timeout-ms})
+                              :in in :out out :err err :timeout-ms timeout-ms :background? background?})
                     argv)
               {:keys [written left]} (sync-out! project root @known)
               after (tree project)
@@ -490,7 +495,7 @@
           (finish exit (packages/hints context installed argv))
           (apply say! wrapped err (left-text left))
           (when on-exit
-            (try (on-exit {:command (into [cmd] args) :exit exit :system system
+            (try (on-exit {:command (into [cmd] args) :exit exit :system system :background? background?
                            :duration-ms (- (System/currentTimeMillis) start)
                            :tree (update-vals after :id)})
                  (catch Exception e (log/warn ::on-exit-failed {:error (ex-message e)}))))

@@ -327,8 +327,9 @@ project's directory among them, and returns the exit code. Everything around it 
 commands there are, the files that go in and come back, `:timeout-ms` and `:on-exit`. It
 works without bubblewrap, and keeping the program from the host is then its own job.
 `:installed` tells it where the packages of the project are, `{path directory}`, to be read
-only. Installing them stays a step of its own in bubblewrap (below), so a host without
-bubblewrap installs none.
+only, and `:background?` says that the shell does not wait for the program (`server &`), so
+that a machine that stays can leave it running. Installing packages stays a step of its own
+in bubblewrap (below), so a host without bubblewrap installs none.
 
 A program sees one project: the mounted repository that it is started in, at the path it has
 in the shell, or else the room's worktree, at `/home/agent`. The project stays virtual

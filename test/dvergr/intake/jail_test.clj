@@ -189,6 +189,13 @@
           (is (= [[jail/mount-at "1G" ["sh" "-c" "make it"]]] @asked))
           (is (= "one two" (get (worktree project) "/out.txt")))
           (is (= [3] @ended)))
+        (testing "and it learns what the shell does not wait for"
+          (let [seen (atom [])
+                run (shell project root (atom {:commands ["sh"] :on-exit #(swap! seen conj (:background? %))
+                                               :run (fn [opts _] (swap! seen conj (:background? opts)) 0)}))]
+            (run "serve" :background? true)
+            (run "serve")
+            (is (= [true true false false] @seen))))
         (testing "also on a host without bubblewrap"
           (with-redefs [jail/available? (delay false)]
             (is (= settings (jail/settings {} settings)))
@@ -210,7 +217,7 @@
           (is (= "2" (str/trim (get (worktree project) "/count.txt"))))
           (testing "what ran is told, with the tree it left"
             (is (= [{:command ["sh" "-c" "wc -l < in.txt > count.txt"] :exit 0 :system nil}]
-                   (map #(dissoc % :tree :duration-ms) @ended)))
+                   (map #(dissoc % :tree :duration-ms :background?) @ended)))
             (is (= (update-vals (jail/tree (dissoc project :conn)) :id) (:tree (first @ended)))))
           (is (not= 0 (first (run (str "cat " secret)))))
           (is (= 0 (first (run (str "ln -s " secret " link")))))
