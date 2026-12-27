@@ -2513,17 +2513,24 @@
       (not-empty (select-keys bases changed)))))
 
 (defn read-file
-  "The text of `path` in the workspace of ended Run `handle`, as it left it,
-   while its work is neither merged nor discarded."
-  [handle path]
-  (let [fork (or (open-fork handle)
-                 (throw (ex-info "The Run's fork is not open: it still works, or was merged or discarded"
-                                 {:type ::fork-not-open :run/id (:run/id handle)})))
-        fs (gs/filesystem (gs/held-workspace (:ctx fork)))
-        path (if (str/starts-with? path "/") path (str "/" path))]
-    (when-not (mfs/exists? fs path)
-      (throw (ex-info (str "No file " path " in the fork") {:type ::no-file :path path})))
-    (mfs/read-file fs path)))
+  "The text in a Run's open review fork. A scoped SCI caller supplies the
+   live hirer's room and its direct child's durable Run row for mounts."
+  ([handle path] (read-file handle path nil nil))
+  ([handle path hirer row]
+   (let [fork (or (open-fork handle)
+                  (throw (ex-info "The Run's fork is not open: it still works, or was merged or discarded"
+                                  {:type ::fork-not-open :run/id (:run/id handle)})))
+         fs (gs/filesystem (gs/held-workspace (:ctx fork)))
+         path (if (str/starts-with? path "/") path (str "/" path))
+         text (if (and hirer (:run/access row))
+                (do
+                  (ensure-owner-world! handle)
+                  (when (and (= (:run/id row) (run-id handle)) (= (:run/world row) (:id fork))
+                             (= (:id hirer) (:parent-id fork)) (= :review (:run/settlement-status row)))
+                    (mounts/read-review-file fs (:ctx hirer) {:room-id (room-context/room-system-id hirer)}
+                                             (:ctx fork) (edn/read-string (:run/access row)) path)))
+                (when (mfs/exists? fs path) (mfs/read-file fs path)))]
+     (or text (throw (ex-info (str "No file " path " in the fork") {:type ::no-file :path path}))))))
 
 (defn- check-access!
   "A hire hands over only what its hirer has: paths mounted in the world the

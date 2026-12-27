@@ -463,54 +463,62 @@
                          "); commit or discard them before merging a fork into it")
                     {:type ::parent-dirty :parent (:id parent) :uncommitted dirty}))))
 
+(defn- pending-files [conn]
+  (let [entries (repo/status-entries conn)]
+    (when (seq entries)
+      (let [work (repo/worktree conn)
+            index (repo/index-tree conn)]
+        (vec (for [{:keys [path] :as e} (sort-by :path entries)]
+               {:path path :status e :worktree (get work path) :index (get index path)}))))))
+
 (defn uncommitted
-  "What `room`'s workspace holds that is not committed, exactly: one entry per
-   changed path from the repository's structured status (`repo/status-entries`;
-   no parsing of status lines), with the path's worktree and index entries
-   (content id and mode: a symbolic link by its target, an executable bit
-   too). Sorted by path; nil when clean or without a workspace."
+  "Changed paths of the selected workspace, with their status and worktree
+   and index entries (content id and mode). Sorted by path, nil when clean."
   [room]
-  (do
-    (when-let [{:keys [conn]} (git/held-workspace (:ctx room))]
-      (let [entries (repo/status-entries conn)]
-        (when (seq entries)
-          (let [work (repo/worktree conn)
-                index (repo/index-tree conn)]
-            (vec (for [{:keys [path] :as e} (sort-by :path entries)]
-                   {:path path :status e :worktree (get work path) :index (get index path)}))))))))
+  (some-> (git/held-workspace (:ctx room)) :conn pending-files))
+
+(defn- pending-repositories
+  "Other held repositories can commit on merge. A commit ID alone misses
+   these edits. Inspect only local handles, never branch a store to review it."
+  [fork]
+  (let [world (:ctx fork)
+        selected (:system (git/held-workspace world))]
+    (into (sorted-map)
+          (for [[sid system] (systems/held world)
+                :when (and (not (identical? system selected)) (= :geschichte (yp/system-type system)))
+                :let [files (pending-files (:conn (git/workspace-for-system! world system)))]
+                :when (seq files)]
+            [sid files]))))
+
+(defn- review-token [fork pending]
+  (let [dirty (uncommitted fork)
+        snapshots (into (sorted-map) (map (fn [[sid id]] [(str sid) (str id)]))
+                        (ygg/snapshot-ids (:ctx fork)))
+        base (cond-> snapshots dirty (assoc "workspace/uncommitted" dirty))]
+    (str (hasch/uuid (if (seq pending) [base pending] base)))))
 
 (defn state-token
-  "A content hash of `fork`'s state: its systems' snapshot ids (the layer's
-   `snapshot-ids`: a branched system's head, else the base recorded at the
-   fork) and what its uncommitted files hold (a merge commits them). It
-   changes whenever the fork does, so a merge can be pinned to the state that
-   was reviewed (the `room_merge` op's `expect-state`, `dvergr.ops`
-   `:room/merge`; `merge!` checks it again on the stopped fork). Host data:
-   also of a closed fork. nil for non-`:ctx` forks."
+  "Pin snapshots and pending file contents, paths and modes in the selected
+   workspace and every other held repository. Host data, also on a closed fork."
   [fork]
   (when (ctx-fork? fork)
-    (let [dirty (uncommitted fork)]
-      (str (hasch/uuid
-            (cond-> (into (sorted-map)
-                          (map (fn [[sid id]] [(str sid) (str id)]))
-                          (ygg/snapshot-ids (:ctx fork)))
-              dirty (assoc "workspace/uncommitted" dirty)))))))
+    (review-token fork (pending-repositories fork))))
 
 (defn review
-  "Everything a reviewer (agent or human) needs to decide a merge:
-   {:tier :trivial|:reviewable|:conflict :diff {system-id → delta} :conflicts [...]
-    :uncommitted [paths] :state token}. Uncommitted workspace files are not in
-   the diff yet (`merge!` commits them first), so they make a fork reviewable.
-   nil for non-`:ctx` forks."
+  "Classify a fork and pin the state seen. The diff covers commits. Other
+   repositories that still have edits report counts by system, never file
+   contents. A reviewer must inspect them through its own grants."
   [fork]
   (when (ctx-fork? fork)
-    (let [state (state-token fork)
+    (let [pending (pending-repositories fork)
+          state (review-token fork pending)
           diff (fork-diff fork)
           conf (fork-conflicts fork)
           uncommitted (workspace-changes fork)
           tier (classify diff conf)]
-      {:tier (if (and (= :trivial tier) (seq uncommitted)) :reviewable tier)
-       :diff diff :conflicts conf :uncommitted (vec uncommitted) :state state})))
+      (cond-> {:tier (if (and (= :trivial tier) (or (seq uncommitted) (seq pending))) :reviewable tier)
+               :diff diff :conflicts conf :uncommitted (vec uncommitted) :state state}
+        (seq pending) (assoc :pending-repositories (update-vals pending count))))))
 
 (defn- assert-state! [fork expect-state]
   (let [now (state-token fork)]
@@ -577,9 +585,10 @@
 (defn merge-into!
   "Merge `fork` with all its files, uncommitted ones included, into `parent`
    and record it on the fork's Run. Returns `parent`; throws what refused it."
-  [parent fork]
-  (merge-review! parent fork (when-not (merge-recovery? fork) (merge-opts parent fork nil)) nil)
-  parent)
+  ([parent fork] (merge-into! parent fork nil))
+  ([parent fork expect-state]
+   (merge-review! parent fork (when-not (merge-recovery? fork) (merge-opts parent fork expect-state)) nil)
+   parent))
 
 (defn merge!
   "Merge a fork into its parent. With `:expect-state` verify the review state

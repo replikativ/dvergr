@@ -885,9 +885,13 @@
         'inspect      (host-only "dvergr.agent/inspect" inspect-fn)
         'attempt-output attempt-output-fn
         'read-file    (fn [handle path]
-                        (when-let [scope (:parent-run agent-program-ceiling)]
-                          (require-scoped-run!* (control-room! (room!)) scope (run-id* handle)))
-                        ((load/resolve! 'dvergr.agent.program/read-file) handle path))
+                        (let [read* (load/resolve! 'dvergr.agent.program/read-file)]
+                          (if-let [scope (:parent-run agent-program-ceiling)]
+                            (let [hirer (room!)
+                                  row (require-scoped-run!* (control-room! hirer) scope (run-id* handle))]
+                              (spindel/with-world (:ctx hirer)
+                                (read* handle path hirer (when (= scope (:run/parent row)) row))))
+                            (read* handle path))))
         'cancel!      (host-only "dvergr.agent/cancel!"
                                  (gated effects (fn [handle] {:effect :run/cancel :resource {:run (str (or (:run/id handle) handle))}})
                                         cancel-fn))
@@ -930,7 +934,7 @@
            observe      [([handle-or-run-id]) "Read the current Room's durable Run projection for a RunHandle or UUID."]
            inspect      [([] [opts]) "Inspect the current Run and its structural descendants as one bounded snapshot of Runs, frontier, correlated messages, semantic activities, failures, and conserved balances. Inside a hired agent this cannot see parent or sibling Runs, and inspection without an ambient Run fails closed. A durable semantic receipt identifies the inspection. Options: :run-limit, :message-limit, :content-limit, :content-budget, :detail-limit."]
            attempt-output [([attempt-id] [attempt-id opts]) "Read deliberately published :agent/output from a certified Attempt in the current Run subtree. Private verifier evidence is never returned. opts: :path (map keys/vector indices, at most 16), :offset/:length for string chunks (UTF-16 units; length at most 16384). Maps/collections are bounded; select a smaller path if too large. Returns immutable Attempt identity and :output, with :next-offset for further string chunks. A successful child read records a causal input; missing scope/publication fails closed."]
-           read-file    [([handle path]) "The text of a file in the fork of an ended Run that you hired with :settlement :review, before you merge or discard it."]
+           read-file    [([handle path]) "The text of a file in the fork of an ended Run that you hired with :settlement :review, before you merge or discard it. For a repository handed to your direct child with :fork, use the absolute mounted path. You must still have read access."]
            cancel!      [([handle-or-run-id]) "Request cooperative cancellation of exactly one live Run. Returns true when the Run was found."]
            balance      [([]) "Return the conserved resource vector available to the current Run, or the Room root at top level."]
            split        [([resources shares]) "Divide a resource vector among roles: (dvergr.agent/split (dvergr.agent/balance) {:candidate 1/2 :judge 1/4}) returns {role grant}, each a :resources map for `hire!` with that :role. Shares are positive fractions summing to at most 1; amounts round down, and what is left stays with the current Run."]

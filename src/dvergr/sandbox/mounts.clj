@@ -380,6 +380,25 @@
         (throw (ex-info "Working directory is unavailable" {:mount path}))))
     fs))
 
+(defn read-review-file
+  "Read one file of a stopped child. Resolve the path as the live hirer sees
+   it and check its current read grant. A repository must have been handed
+   over to write and already branched by the child. Never give the caller
+   a filesystem, or run a provider as a finished Run."
+  [base parent context child access path]
+  (let [view (fs.mount/make base (mounts parent context))]
+    (if-let [[point mount] (fs.mount/owning-mount view path)]
+      (when (and (= :fork (get access point))
+                 (instance? SystemFS mount) (:repository? (meta mount)))
+        ;; Keep the hirer's admission callback and world. Only the bytes
+        ;; come from the child's held repository. MountFS rebases the path.
+        (when-let [system (get (systems/held child) (:system mount))]
+          (let [source (delay (spindel/with-world child
+                                (geschichte/filesystem (geschichte/workspace-for-system! child system))))
+                reviewed (assoc mount :resolved source :git-workspace nil)]
+            (mfs/read-file (fs.mount/make base {point reviewed}) path))))
+      (when (mfs/exists? base path) (mfs/read-file base path)))))
+
 (defn repository-at
   "The mounted repository that `path` of `filesystem` is in, once `admit` allows to
    read it: `{:mount :system :world :filesystem}`, with its `:conn` where the mount

@@ -354,6 +354,15 @@ room is refused while it has unsettled `:ctx` forks, unless the caller asks to d
 the parent, and the end of the parent's world, discard them. Daemon stop closes fork runtimes, returns
 their wallet remainders (B2) and leaves their branches to boot cleanup (F6a).
 
+**F12 Reviewing a helper's files.** The live hirer can read a named file in the open review
+fork of its ended direct child. For a mounted repository the child must have received
+`:fork` on that mount and already hold the repository. The hirer's current mount must admit
+the read. Reviewing does not open a new branch in the child. Pending edits in held repositories
+make the fork at least reviewable even when no commit changed. The review state covers these
+edits as well as the selected workspace and snapshot IDs. A merge with that state must refuse
+a changed fork before applying it. It does not reserve the parent or decide publication
+in a host application.
+
 ---
 
 ## 7. Budgets

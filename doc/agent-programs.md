@@ -643,6 +643,15 @@ A model agent that hires others from its REPL gets this without asking for it:
   `room/discard!` decides. A hirer that answers while such forks are
   undecided is asked once to decide them, since they keep its own work from
   being merged.
+- **Reviewing a mount.** After a direct child hired with `:settlement :review`
+  finishes, take `(def r (room/review fork))` with the result's `:run/world`
+  as `fork`. The committed diff can be empty while `:pending-repositories`
+  counts uncommitted files by system outside the selected workspace. Read
+  the expected files, for example `(agent/read-file a "/memories/plans/Rules.md")`.
+  That requires a repository handed over with `:fork` and current permission
+  to read the path. If satisfied, `(room/merge! (agent/room-id) fork (:state r))`
+  binds the decision to the version inspected. A changed fork needs a fresh
+  review. The two-argument form skips this check. Discard work you cannot verify.
 - **Follow-ups.** `(agent/hire! team :packer {:task "Why this order?" :continue a})`
   goes on with the conversation of the ended Run `a`. While the work of `a`
   waits, it also starts from the files `a` left, so two follow-ups of one Run

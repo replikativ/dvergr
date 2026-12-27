@@ -341,7 +341,9 @@
                            ;; forks its own room from its evaluation
                            (spindel/with-world (:ctx room)
                              (view (fork-room* room (merge {:isolation :ctx} opts))))))))
-        merge-fn    (fn [parent-ref fork-ref]
+        merge-fn    (fn [parent-ref fork-ref & states]
+                      (when (and (seq states) (not (and (= 1 (count states)) (string? (first states)))))
+                        (throw (ex-info "Pass the state string from review" {:type ::invalid-review-state})))
                       (host/refuse-in-body! "dvergr.room/merge!" {})
                       (let [[parent fork] (spindel/with-world (selected-ctx)
                                             [(resolve-room parent-ref) (resolve-room fork-ref)])]
@@ -349,7 +351,7 @@
                           (nil? parent) {:error (str "Room not found: " parent-ref)}
                           (nil? fork)   {:error (str "Room not found: " fork-ref)}
                           :else (let [result (try (spindel/with-world (:ctx fork)
-                                                    (merge-fork* parent fork))
+                                                    (merge-fork* parent fork (first states)))
                                                   (catch clojure.lang.ExceptionInfo e
                                                     ;; a discard holds or settled the fork
                                                     (if (= :dvergr.discourse/already-settled (:type (ex-data e)))
@@ -418,10 +420,10 @@
         leave!       [([ref who]) "Stop `who` (an agent id) receiving a room's messages."]
         delete!      [([ref]) "Delete a room: it is closed and archived, its history kept (an operator can unarchive or purge it). On a fork, prefer discard!."]
         fork!        [([ref] [ref opts]) "Branch a room into an ISOLATED copy — its own git repo AND database — so you can experiment freely. This is the safe way to attempt a substantial or risky change: fork, work, then merge! or discard!. Returns the fork, as a room map. `opts` defaults to {:isolation :ctx}; pass {:isolation :none} only for a message-only probe that shares the parent's state."]
-        merge!       [([parent fork]) "Collapse a fork's work (git + databases + messages) back into its parent — the other half of the fork→test→merge loop. `parent` and `fork` are each a slug, id or room map. Read `diff`/`review` first to judge it. Returns the PARENT room map, or {:error …} if either room is not found."]
+        merge!       [([parent fork] [parent fork state]) "Pass :state from review as the third argument to refuse a changed fork. Collapse a fork's work (git + databases + messages) back into its parent — the other half of the fork→test→merge loop. `parent` and `fork` are each a slug, id or room map. Read `diff`/`review` first to judge it. Returns the PARENT room map, or {:error …} if either room is not found."]
         discard!     [([fork]) "Throw a fork away, keeping the parent untouched. `fork` is a slug, id or room map. Returns the fork's room map, or {:error …} if it is not found."]
         diff         [([fork]) "What a fork CHANGED versus its parent — code and data — so you can judge it before merging."]
-        review       [([fork]) "The merge-review data for a fork, as {:tier :diff :conflicts}: `:tier` is how mergeable it is (:trivial/:reviewable/:conflict, see `classify`), `:diff` the per-system changes (as `diff`), `:conflicts` concurrent edits with the parent. Pure data — no agent is consulted; nil for a fork that is not isolated."]
+        review       [([fork]) "The merge-review data for a fork. Pass :state to merge! to require the reviewed version. :pending-repositories counts uncommitted files by system outside the selected workspace when present. `:tier` is how mergeable it is (:trivial/:reviewable/:conflict, see `classify`), `:diff` the per-system changes (as `diff`), `:conflicts` concurrent edits with the parent. Pure data — no agent is consulted; nil for a fork that is not isolated."]
         classify     [([diff conflicts]) "How mergeable a fork's diff is (its tier) — used to route it as a task vs a proposal."]
         forks        [([]) "Every fork of this room."]
         participants [([ref]) "Who is in a room (a slug, id or room map) — agents and humans, as a vector of ids; nil if the room is not found."]
