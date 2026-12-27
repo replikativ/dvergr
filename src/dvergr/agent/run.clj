@@ -579,7 +579,7 @@
                      ;; Never durable Run state.
                      :cancel-hooks (or (:cancel-hooks native-controls) {})
                      :own-child! (:own-child! native-controls)
-                     :model-inbox (:model-inbox native-controls)
+                     :run-inbox (:run-inbox native-controls)
                      :settlement-observer (:settlement-observer native-controls)
                      :world-finish (:world-finish native-controls)
                      ;; recorded in the evidence plane of the Room's control
@@ -1038,7 +1038,7 @@
     (check!)
     {:actor (get-in entry [:run :run/actor]) :check! check!}))
 
-(defn model-inbox
+(defn run-inbox
   "Host only. Resolve one hop under the current Run's original family
    owner. A caller cannot supply the source identity through a message."
   [room sender target]
@@ -1046,20 +1046,29 @@
         parent? (= :parent target)
         id (if parent? (get-in source [:run :run/parent]) target)
         dest (get @active id)]
-    (when-not (and (:model-inbox source) (:model-inbox dest)
+    (when-not (and (:run-inbox source) (:run-inbox dest)
                    (or parent? (= sender (get-in dest [:run :run/parent])))
                    (every? #(and (not (:joined? %)) (not (:ending? %))) [source dest]))
-      (throw (ex-info "Need a live model parent or direct model helper" {:type ::unavailable-recipient})))
+      (throw (ex-info "Need a live parent or direct helper with an inbox" {:type ::unavailable-recipient})))
     (effect-owner room sender)
     (effect-owner room id)
-    [id (:model-inbox source) (:model-inbox dest)]))
+    [id (:run-inbox source) (:run-inbox dest)]))
+
+(defn sci-inbox
+  "Resolve only the calling SCI Run's own live inbox."
+  [room id]
+  (effect-owner room id)
+  (let [box (:run-inbox (family-entry! room id))]
+    (when-not (and box (= :sci (:kind @box)))
+      (throw (ex-info "Expected an SCI Run" {:type ::no-sci-inbox})))
+    box))
 
 (defn parent-inbox
   "For a host wakeup after a child ends. No message or authority is transferred."
   [room parent]
   (when-let [entry (get @active parent)]
     (when (identical? (:ctx room) (:execution-context entry))
-      (:model-inbox entry))))
+      (:run-inbox entry))))
 
 (defn cancel-requested?
   "True when targeted cancellation has been requested for this live Run. The

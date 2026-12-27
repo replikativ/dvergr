@@ -210,15 +210,18 @@ ordinary allocation from the same grant source, by default asking for the sealed
 (`doc/runs.md`, "Resuming a Run"). A successor's authority is at most its predecessor's: no
 wider host capability scope, no later deadline.
 
-**R12 Live Run messages.** A model Run can address its direct model parent or an owned direct
-model child in the same live family. The runtime supplies the endpoints. A Run message is a
+**R12 Live Run messages.** A model or SCI Run can address its direct parent or an owned direct
+child with an inbox in the same live family. The runtime supplies the endpoints. A Run message is a
 `:run/message` effect recorded by `post!` at the private Run address (M1, M10). It grants no Room
 posting right, Memory, model access or credit. The post receipt attests to admission only.
-A note is offered between admitted model steps. A question waits at that boundary for one
-correlated reply from the parent or a bounded timeout. The model's step, spend, deadline and
+Model Runs receive notes between admitted steps and wait there for one correlated answer
+or a bounded timeout. An SCI Run observes its own bounded sequence by position (M3).
+Observers can race a message against a result without consuming either. The SCI program
+chooses when to wait. Its question stays open until the matching answer or Run end. The model's step, spend, deadline and
 cancellation limits still apply. No waiter or pending question is restored from the Room log.
-A parked coordinator wakes on messages and completed hires without claiming completion of a
-still-running helper. See `coordination-test` and
+A parked model coordinator wakes on messages, completed hires or a host signal to check
+for guidance. Only the host callback can supply guidance. An empty wakeup never buys a
+model step. Waking does not imply a child completed. See `coordination-test` and
 `program-test/a-helper-can-wake-and-hear-its-coordinator-before-it-finishes`.
 
 **J1 Jobs.** A job is a durable Run plus a process-local owner; finishing order and the two

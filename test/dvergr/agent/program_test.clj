@@ -2869,7 +2869,7 @@
                                  (assert (deref parent-waiting 20000 false))
                                  (is (uuid? (eval! ctx "(dvergr.agent/ask-parent! \"Need baseline\")"))))
                    [:lead 1] (let [question (second (re-find #":question-id #uuid \"([^\"]+)\""
-                                                              (str (last (@seen key)))))]
+                                                             (str (last (@seen key)))))]
                                (is (some? question))
                                (is (uuid? (eval! ctx (str "(agent/reply! h \"Baseline is 63\" #uuid \"" question "\")")))))
                    nil)
@@ -2887,7 +2887,7 @@
                       chat-agent/run-agent-turn! turn]
           (spindel/with-world (:ctx room)
             (let [h (program/hire-prepared-in! room room team :lead {:task "coordinate" :resources grant}
-                                                nil nil {:id lead})
+                                               nil nil {:id lead})
                   result (deref h 60000 nil)]
               (is (= :completed (:run/status result)) (pr-str (select-keys result [:run/status :run/error])))
               (is (= 1 (count (filter #(re-find #"Need baseline" (str %)) (@seen [:lead 1])))))
@@ -2895,6 +2895,58 @@
               (is (some #(re-find #"counted" (str %)) (@seen [:lead 2])))
               (is (= 1 (count (:run/caused-by (run/run room lead)))))
               (is (= 2 (count (filter #(and (= :_runs (:from %)) (= :_runs (:to %))) (d/log room)))))))))
+      (finally
+        (close-resource-test-room! room conn)
+        (dh/release conn)))))
+
+(deftest steering-wakes-a-coordinator-with-an-sci-helper
+  (let [[room conn] (resource-test-room :waiting-for-owner)
+        parked (promise)
+        signal (atom false)
+        guidance (atom nil)
+        seen (atom [])
+        team (roster/make-agent (roster/make-roster)
+                                {:id :lead :tools #{} :model-policy {:provider :test :model "stub"}
+                                 :program {:kind :llm :max-model-steps 4 :auto-compact? false}})
+        hire "(require '[dvergr.agent :as agent])
+              (def h (agent/hire! (agent/make-agent (agent/roster)
+                       {:id :worker :tools #{} :sandbox #{}
+                        :program {:kind :sci :entrypoint 'worker/main :timeout-ms 60000
+                                  :source \"(ns worker) (defn main [_] (:text @(dvergr.agent/message-at 0)))\"}})
+                       :worker {:task :count :settlement :discard}))"
+        turn (fn [ctx {:keys [turn-number]}]
+               (let [sci (chat-context/sci-context-in ctx (:spindel-ctx ctx))
+                     code (case turn-number
+                            0 hire
+                            1 "(agent/send! h \"received baseline\")"
+                            nil)]
+                 (swap! seen conj (mapv :message/content (chat-context/get-messages ctx)))
+                 (when code
+                   (when-let [err (:error (sandbox/eval-code sci code))]
+                     (throw (ex-info (pr-str err) {}))))
+                 (chat-context/add-message! ctx {:role :assistant :content "summary"})
+                 :complete))]
+    (try
+      (resource/install-unit! room {:symbol resource/model-dispatches :precision 0})
+      (let [grant {resource/microdollars 4000000M resource/model-dispatches 10M}]
+        (ts/mint! room {:id (random-uuid) :resources grant})
+        (with-redefs [providers/ensure-initialized! (constantly nil)
+                      chat-agent/run-agent-turn! turn]
+          (spindel/with-world (:ctx room)
+            (let [h (program/hire-prepared-in!
+                     room room team :lead {:task "coordinate" :resources grant} nil nil
+                     {:guidance-ready? signal
+                      :on-wait #(when % (deliver parked true))
+                      :take-guidance! (fn [_] (first (reset-vals! guidance nil)))})]
+              (is (= true (deref parked wait-ms false)))
+              (reset! guidance "Reviewed evidence ready")
+              (reset! signal true)
+              (let [result (deref h 60000 nil)]
+                (is (= :completed (:run/status result)) (pr-str (select-keys result [:run/status :run/error])))
+                (is (= 3 (count @seen)))
+                (is (= 1 (count (filter #(re-find #"Reviewed evidence ready" (str %)) (get @seen 1)))))
+                (is (some #(re-find #"received baseline" (str %)) (get @seen 2)))
+                (is (empty? (.getWatches signal))))))))
       (finally
         (close-resource-test-room! room conn)
         (dh/release conn)))))

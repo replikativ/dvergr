@@ -1,12 +1,15 @@
 (ns dvergr.agent.coordination
-  "Live coordination between adjacent model Runs. The control Room owns the
+  "Live coordination between adjacent SCI and model Runs. The control Room owns the
    messages. A Run owns its pending notes and wakeups."
   (:require [clojure.string :as str]
             [dvergr.discourse :as d]
+            [dvergr.runtime.host :as host]
             [replikativ.logging :as log]
             [org.replikativ.spindel.core :as sp]))
 
-(defn inbox [] (atom {:notes [] :received 0}))
+(defn inbox
+  ([] (inbox :llm))
+  ([kind] (atom {:kind kind :notes [] :received 0})))
 
 (defn- signal! [waiter]
   (when waiter
@@ -25,6 +28,29 @@
     (swap! box assoc :waiter h)
     h))
 
+(defn- position! [box world position]
+  ;; All observers of the next position share one wakeup. The engine
+  ;; source stays private, so an observer cannot deliver a forged message.
+  (locking box
+    (let [{:keys [kind notes next-message]} @box]
+      (when-not (and (= kind :sci) (nat-int? position) (<= position (count notes)) (< position 16))
+        (throw (ex-info "Expected an available SCI inbox position" {:type ::invalid-position})))
+      (if-let [note (get notes position)]
+        [note nil]
+        [nil (or next-message
+                 (let [h (sp/deferred world)]
+                   (swap! box assoc :next-message h)
+                   h))]))))
+
+(defn message-at
+  "Passive observation in the SCI Run's work world. Cancelling a reader
+   leaves the position and every other reader intact."
+  [box position]
+  (sp/task
+   (let [world (sp/current-world)
+         [note ready] (host/blocking (position! box world position))]
+     (or note (do (sp/await ready) (get (:notes @box) position))))))
+
 (defn- check-text! [text]
   (when-not (and (string? text) (not (str/blank? text)) (<= (count text) 1024))
     (throw (ex-info "Expected 1 to 1024 characters" {:type ::invalid-text}))))
@@ -36,18 +62,21 @@
         note (assoc body :message-id (:id msg))]
     ;; Serialize senders per recipient across group commit. A failed post
     ;; never makes the message available to a model.
-    (locking box
-      (when (>= (:received @box) 16)
-        (throw (ex-info "Run message limit reached" {:type ::full})))
-      (when reply-to
-        (let [{:keys [id parent answered?]} (:question @box)]
-          (when-not (and (= id reply-to) (= parent from-run) (not answered?))
-            (throw (ex-info "No such open question" {:type ::no-question})))))
-      (d/post! room msg)
-      (swap! box #(cond-> (-> % (update :notes conj note) (update :received inc))
-                    reply-to (assoc-in [:question :answered?] true))))
-    (let [{:keys [id ready]} (:question @box)]
-      (when (and reply-to (= reply-to id)) (signal! ready)))
+    (let [before
+          (locking box
+            (when (>= (:received @box) 16)
+              (throw (ex-info "Run message limit reached" {:type ::full})))
+            (when reply-to
+              (let [{:keys [id parent answered?]} (:question @box)]
+                (when-not (and (= id reply-to) (= parent from-run) (not answered?))
+                  (throw (ex-info "No such open question" {:type ::no-question})))))
+            (d/post! room msg)
+            (first (swap-vals! box #(cond-> (-> % (update :notes conj note) (update :received inc)
+                                                (dissoc :next-message))
+                                      (and reply-to (= :sci (:kind %))) (dissoc :question)
+                                      (and reply-to (= :llm (:kind %))) (assoc-in [:question :answered?] true)))))]
+      (when reply-to (signal! (get-in before [:question :ready])))
+      (signal! (:next-message before)))
     (wake! box)
     (:id msg)))
 
@@ -65,7 +94,7 @@
         (locking source
           (when (:question @source)
             (throw (ex-info "Already waiting for the parent" {:type ::already-waiting})))
-          (swap! source assoc :question {:id id :parent recipient :ready (sp/deferred)}))
+          (swap! source assoc :question {:id id :parent recipient :ready (when (= :llm (:kind @source)) (sp/deferred))}))
         (try
           (enqueue! room dest (assoc body :question-id id))
           id

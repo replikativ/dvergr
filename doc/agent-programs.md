@@ -658,6 +658,43 @@ A model agent that hires others from its REPL gets this without asking for it:
 Repeating the last three steps is a search over agents: hire some, score what
 they left, continue the good ones more often than the others.
 
+### Coordinating in SCI
+
+A pinned SCI Run can use the same family messages as an LLM Run.
+The SCI program chooses its own response to a question. Here `worker` is
+a live direct hire and the program expects a single question.
+
+```clojure
+(require '[dvergr.agent :as agent] '[org.replikativ.spindel.core :as sp])
+(let [event @(sp/task
+               (sp/await-any [(agent/message-at 0) (agent/result worker)]))]
+  (when (and (:question-id event) (= (agent/run-id worker) (:from-run event)))
+    (agent/reply! worker "63" (:question-id event)))
+  (:run/value @(agent/result worker)))
+```
+
+A position is zero-based. Observe the next position or revisit one already
+delivered, up to the inbox bound of sixteen. The returned task is passive.
+A cancelled observation does not advance a shared cursor, change the question
+or cancel a helper. Keep your own position, and advance it when you accept
+a message. For multiple helpers, dispatch by `:from-run` and keep the original
+handle for each one. Combine observations in tasks. Perform sends, replies
+and hires at the SCI entrypoint outside task and spin bodies.
+
+An SCI helper can ask with `agent/ask-parent!`. While waiting for the matching
+`:reply-to`, it can handle notes or other helpers. One question stays open
+until the answer or Run end, even if an individual wait times out. The SCI
+deadline bounds the whole program. A model helper still uses the automatic
+30-second wait and model step delivery. Neither kind can resume a live
+exchange after restart.
+
+A host can wake a model coordinator parked on its hires. Pass a per-Run
+`:guidance-ready?` atom and the existing `:take-guidance!` operation to
+`hire-prepared-in!`. Set the flag after committing the input. The callback
+supplies the text at the next boundary. Optional `:on-wait` receives true
+on parking and false on normal wake. Terminal status supersedes this
+projection on cancellation or failure.
+
 ### Runs in a workspace
 
 A Run's interpreter belongs to its world, so on its own a Run starts from an

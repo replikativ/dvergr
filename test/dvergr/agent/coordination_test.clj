@@ -46,12 +46,12 @@
 (deftest unrelated-runs-cannot-exchange-messages
   (let [room (d/make-room {:id :test-mail :ctx (rctx/world) :store (memory/make)})
         start (fn [] (:run/id (run/start! room :same (random-uuid) nil
-                                          {:native-controls {:model-inbox (c/inbox)}})))
+                                          {:native-controls {:run-inbox (c/inbox)}})))
         a (start) b (start)]
     (try
-      (is (thrown? Exception (run/model-inbox room a b)))
-      (is (thrown? Exception (run/model-inbox room a :parent)))
-      (is (thrown? Exception (run/model-inbox room a a)))
+      (is (thrown? Exception (run/run-inbox room a b)))
+      (is (thrown? Exception (run/run-inbox room a :parent)))
+      (is (thrown? Exception (run/run-inbox room a a)))
       (finally
         (run/finish! a :completed)
         (run/finish! b :completed)
@@ -70,4 +70,21 @@
             (is (= true (sp/value ready 5000 :stalled)))
             (c/finish-question! child)
             (is (re-find #"(?s)Working.*63" (c/take-note! child))))))
+      (finally (sp/release-world! w)))))
+
+(deftest sci-readers-share-a-position-without-consuming-it
+  (let [w (rctx/world) box (c/inbox :sci)]
+    (try
+      (sp/with-world w
+        (with-redefs [d/post! (fn [_ msg] msg)]
+          (let [a (c/message-at box 0)
+                b (c/message-at box 0)]
+            (is (= :timeout (sp/value (sp/timeout a 10 :timeout) 5000 :stalled)))
+            (is (nil? (c/take-note! box)))
+            (let [id (c/post! nil :a nil :b box :note "63" nil)
+                  first-message (sp/value b 5000 :stalled)]
+              (is (= {:from-run :a :to-run :b :message-id id :text "63"} first-message))
+              (is (= first-message (sp/value (c/message-at box 0) 5000 :stalled)))
+              (is (thrown? Exception (sp/value (c/message-at box 2) 5000 :stalled)))
+              (is (thrown? Exception (sp/value (c/message-at box -1) 5000 :stalled)))))))
       (finally (sp/release-world! w)))))

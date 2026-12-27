@@ -85,8 +85,9 @@
    to it gives stored program-candidate cells other inputs (they run again)
    and leaves the inputs ids of LLM and protocol cells as they are.
    2: a program that declares models calls them from its own code, on a
-   grant."
-  2)
+   grant.
+   3: SCI Runs participate in live family messaging."
+  3)
 
 (def ^:private default-max-model-steps 128)
 
@@ -113,7 +114,9 @@
            :cleanups (atom {:open? true :stack []})}
     deadline-nanos (assoc :deadline-nanos deadline-nanos)
     (:on-text host-options) (assoc :on-text (:on-text host-options))
-    (:take-guidance! host-options) (assoc :take-guidance! (:take-guidance! host-options))
+    (:on-wait host-options) (assoc :on-wait (:on-wait host-options))
+    (:take-guidance! host-options) (assoc :take-guidance! (:take-guidance! host-options)
+                                          :guidance-ready? (:guidance-ready? host-options))
     (:speaker-source host-options) (assoc :speaker-source (:speaker-source host-options))
     (contains? host-options :experiment-capabilities)
     (assoc :experiment-capabilities (:experiment-capabilities host-options))
@@ -462,7 +465,7 @@
 
 (defn send!
   "Post a short note to a Run's parent or a direct child handle. The UUID
-   acknowledges the post only. Delivery needs another admitted model step."
+   acknowledges the post only. A model reads it at an admitted step."
   [room sender recipient kind text question-id]
   (when (or (and (= :ask kind) (not= :parent recipient))
             (and (= :reply kind) (= :parent recipient)))
@@ -471,8 +474,13 @@
                  (= :parent recipient) :parent
                  (instance? RunHandle recipient) (run-id (ensure-owner-world! recipient))
                  :else (throw (ex-info "Expected :parent or a RunHandle" {:type ::invalid-recipient})))
-        [id source dest] (run/model-inbox room sender target)]
+        [id source dest] (run/run-inbox room sender target)]
     (coordination/post! (evidence/control-room room) sender source id dest kind text question-id)))
+
+(defn message-at
+  "A task of the calling SCI Run's work world, never an exposed delivery handle."
+  [room sender position]
+  (coordination/message-at (run/sci-inbox room sender) position))
 
 (defn execution
   "What the finish of the Run of `handle` acknowledged about its execution
@@ -1239,16 +1247,22 @@
 (defn- await-hired-note!
   "Park the model task between steps. A live message or the end of any
    direct hire wakes it. Waking does not consume a child result."
-  [{:keys [inbox] :as rc}]
+  [{:keys [inbox guidance-ready? on-wait] :as rc} step]
   (spindel/task
    (loop []
      (let [world (spindel/current-world)
            h (host/blocking (coordination/arm! inbox world))
            answer (host/blocking
-                   (or (coordination/take-note! inbox) (hired-note! rc)
+                   (or (when (and guidance-ready? (compare-and-set! guidance-ready? true false))
+                         (take-guidance! rc step))
+                       (coordination/take-note! inbox) (hired-note! rc)
                        (when (seq (unread-hires! rc)) ::wait)))]
        (if (= ::wait answer)
-         (do (spindel/await h) (recur))
+         (do
+           (when on-wait (host/blocking (on-wait true)))
+           (spindel/await h)
+           (when on-wait (host/blocking (on-wait false)))
+           (recur))
          (do (host/blocking (coordination/wake! inbox)) answer))))))
 
 (defn- undecided-note
@@ -1337,6 +1351,12 @@
      (let [{:keys [chat-ctx posted opts activity] :as runtime}
            (try
              (host/blocking
+              (when-let [signal (:guidance-ready? rc)]
+                ;; The flag covers steering before the waiter is armed. A
+                ;; wake alone cannot admit a call, only actual guidance can.
+                (add-watch signal run-id (fn [_ _ _ ready?]
+                                           (when ready? (coordination/wake! (:inbox rc)))))
+                (register-cleanup! rc #(remove-watch signal run-id)))
               (assoc (init-llm-runtime! control-room work-room run-id chat-id agent task rc limits budget-dollars spend-wallet)
                      :max-model-steps max-model-steps))
              (catch Throwable t
@@ -1385,7 +1405,7 @@
                                     (< (inc model-step) max-model-steps)
                                     (not (host/blocking (chat-context/budget-exceeded? chat-ctx))))
                            (or (if (seq @(:hired rc))
-                                 (spindel/await (await-hired-note! rc))
+                                 (spindel/await (await-hired-note! rc (inc model-step)))
                                  (coordination/take-note! (:inbox rc)))
                                (when-not (:forks-nudged? @activity)
                                  (when-let [note (host/blocking (undecided-note work-room))]
@@ -2603,8 +2623,8 @@
         _ (some-> (::workspace host-options) (workspace/attach-world! (:id run-world)))
         ;; the Run's family and its children are admitted where it was
         rc (cond-> (run-context admission-room id host-options)
-             (= :llm (get-in agent [:agent/program :kind]))
-             (assoc :inbox (coordination/inbox)))
+             (#{:llm :sci} (get-in agent [:agent/program :kind]))
+             (assoc :inbox (coordination/inbox (get-in agent [:agent/program :kind]))))
         dispose-world! #((if (= :deferred settlement) d/discard-deferred d/discard) work-room)
         ;; The handle's completion lives in the hiring world and is made
         ;; before admission: once the Run is admitted, nothing but its own end
@@ -2650,7 +2670,7 @@
                       (cond-> {:id id :kind :agent-task :provenance provenance
                                :native-controls
                                {:world-finish world-finish
-                                :model-inbox (:inbox rc)
+                                :run-inbox (:inbox rc)
                                 :work-room-meta (:meta work-room)
                                 :settlement-observer
                                 #(dispatch/dispatch-accounting-state (:dispatch-owner rc))}}
@@ -2804,6 +2824,8 @@
                (assoc :experiment-capability-kinds (into (sorted-set) (keys caps)))
                (:on-text host-options) (assoc :on-text (operation/identify :on-text (:on-text host-options)))
                (:take-guidance! host-options) (assoc :take-guidance! (operation/identify :take-guidance! (:take-guidance! host-options)))
+               (:on-wait host-options) (assoc :on-wait (operation/identify :on-wait (:on-wait host-options)))
+               (:guidance-ready? host-options) (assoc :guidance-ready? true)
                (contains? host-options :allocation) (assoc :allocation (:allocation host-options))
                (contains? host-options :operations) (assoc :operations (:operations host-options))
                (contains? host-options :checkpoints) (assoc :checkpoints (:checkpoints host-options))
@@ -2839,6 +2861,10 @@
    the model has answered: text returned then readmits the Run for one
    complete answer, unless its steps or budget are spent. Neither is
    inherited by a child. Name both with operation/named for journaled hires.
+   Optionally pass a fresh :guidance-ready? atom initialized to false.
+   Reset it to true after journaling guidance to wake a parked coordinator.
+   Only the callback can supply text. The flag carries no authority.
+   :on-wait observes parking for helpers (true) and waking (false).
 
    With `:op-id` in `opts` (an operation id, `dvergr.room.operation`) the
    Run is hired once per id in `room`'s control room: the first call

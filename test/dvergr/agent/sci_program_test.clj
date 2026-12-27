@@ -507,3 +507,42 @@
           (testing "a candidate that needs funding is refused: run-experiment! funds it"
             (is (= :dvergr.agent.experiment-admission/refused (get-in result [:run/value :paid]))))))
       (finally (discourse/close-room! room)))))
+
+(deftest sci-can-coordinate-a-helper-without-a-model
+  (let [room (discourse/make-room {:id :sci-mail :ctx (rctx/world) :store (memory/make)})
+        child (definition
+                "(require '[dvergr.agent :as a] '[org.replikativ.spindel.core :as sp])
+                (defn main [task]
+                  (let [q (a/ask-parent! task)
+                        progress @(a/message-at 0)
+                        answer @(sp/task (sp/await (a/message-at 1)))]
+                    (assert (= q (:reply-to answer)))
+                    (assert (= \"Working\" (:text progress)))
+                    (assert (= answer @(a/message-at 1)))
+                    (let [q2 (a/ask-parent! \"Confirm\")
+                          again @(a/message-at 2)]
+                      (assert (= q2 (:reply-to again)))
+                      [(:text answer) (:text again)])))")
+        parent (definition
+                 "(require '[dvergr.agent :as a] '[org.replikativ.spindel.core :as sp])
+                 (defn main [child]
+                   (let [team (a/make-agent (a/roster) {:id :counter :tools #{} :sandbox #{} :program child})
+                         h (a/hire! team :counter {:task \"Count?\" :settlement :discard})
+                         q @(a/message-at 0)]
+                     (assert (= (a/run-id h) (:from-run q)))
+                     (a/send! h \"Working\")
+                     (a/reply! h \"63\" (:question-id q))
+                     (let [q2 @(sp/task (sp/await (a/message-at 1)))]
+                       (assert (= \"Confirm\" (:text q2)))
+                       (a/reply! h \"Confirmed\" (:question-id q2)))
+                     (:run/value @(a/result h))))")]
+    (try
+      (spindel/with-world (:ctx room)
+        (registry/register! room)
+        (let [handle (program/hire-in! room room (team parent) :coordinator
+                                       {:task child :settlement :discard} {:delegation-policy policy})
+              result (deref handle 65000 nil)]
+          (is (= :completed (:run/status result)) (pr-str (select-keys result [:run/error :run/reason])))
+          (is (= ["63" "Confirmed"] (:run/value result)))
+          (is (= 1 (count (:run/caused-by (run/run room (program/run-id handle))))))))
+      (finally (discourse/close-room! room)))))

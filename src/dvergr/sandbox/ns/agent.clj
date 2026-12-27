@@ -849,6 +849,12 @@
         'experiment   (via-var make-experiment*)
         'experiment-ref (via-var experiment-ref*)
         'room-id      (fn [] (:id (room!)))
+        'message-at   (fn [position]
+                        (let [work (room!)]
+                          (when-not (identical? (:ctx work) (spindel/current-world))
+                            (throw (ex-info "Read messages in the Run's own world" {:type ::foreign-world})))
+                          ((load/resolve! 'dvergr.agent.program/message-at)
+                           (control-room! work) (:parent-run agent-program-ceiling) position)))
         'send!        (message-run :note)
         'ask-parent!  (partial (message-run :ask) :parent)
         'reply!       (message-run :reply)
@@ -910,9 +916,10 @@
            experiment   [([spec]) "Create a portable full-factorial ExperimentDef. Requires a DatasetDef and a non-empty vector of AgentDefs; repetitions default to one. Candidates bind exact AgentDef content. Concurrency and admission ceilings remain host policy."]
            experiment-ref [([experiment]) "Return the stable logical/version/content reference for one exact ExperimentDef. Running and trusted scoring remain host-owned capabilities."]
            room-id      [([]) "Return the live identity of the current Room/world. In an isolated fork this is the child Room, not its parent."]
-           ask-parent!  [([text]) "Ask the parent model a question. Returns the question UUID. The next model step waits up to 30 seconds for its reply. One outstanding question per helper."]
+           message-at   [([position]) "SCI Run only. A passive Spindel task for one zero-based inbox position. Await the next message or reread an earlier one. Replies carry :reply-to and questions :question-id."]
+           ask-parent!  [([text]) "Ask the parent a question. Returns the question UUID. The next model step waits up to 30 seconds. SCI programs choose their own wait via message-at. One outstanding question per helper."]
            reply!       [([handle text question-id]) "Reply to a live direct helper's open question UUID. A stale or duplicate reply is refused."]
-           send!        [([to text]) "Send up to 1024 characters to :parent or a direct model helper's handle. Returns a message UUID, not an acknowledgement of processing. The recipient sees it at a model boundary if it has steps and funds. Never block on a helper that needs your reply."]
+           send!        [([to text]) "Send up to 1024 characters to :parent or a direct SCI or model helper's handle. Returns the post UUID. SCI observes messages by position and a model receives them between admitted steps. Never block on a helper that needs your reply."]
            hire!        [([roster agent-ref opts]) "Durably start one owned AgentDef in the current Room: (dvergr.agent/hire! team :a {:task value :resources {\"microUSD\" 1000}}). Returns a RunHandle. The current Run remains responsible for the child even if the handle is ignored. opts: :task (required); :from (a keyword sender); :settlement (:automatic, :review or :discard); :resources, a MAP of resource coordinate → positive amount (e.g. {\"microUSD\" 1000}) split from the current Run/Room's conserved balance; :limits {:max-model-steps n :budget-dollars x}, which can only TIGHTEN the agent's own limits for this Run; :parent-run, the parent Run's uuid (defaults to the current Run and, when one is ambient, must equal it); :role, a keyword naming the part the child plays (:candidate, :judge, ...), which its spend is summed under (see `split`); :workspace, a workspace id or :default (the hired agent's default workspace in this Room, opened when it has none): the Run continues the agent's session and stores held there, and a completed Run moves the workspace forward (one Run at a time per workspace; settlement :automatic or :discard); :continue, the RunHandle of an ended Run of the same model agent: a follow-up. The agent keeps that conversation and :task is your next message. If that Run's work still waits (it settled :review), the follow-up starts from the files it left, else from your current ones. Several follow-ups of one Run branch from it, each with its own copy; :access, what it may use of the mounts you have, such as {\"/memories/plans\" :read \"/memories/draft\" :fork}: :read is read only, :fork also lets it write, in its own fork, which reaches yours when it settles :automatic and vanishes with :discard. It gets nothing you do not name. When a hired Run ends, you are told between your steps, with its answer; if you have nothing else to do, just reply, and you are asked again once it ended. Unknown keys are rejected."]
            evaluate     [([roster agent-def environment]) "One certified evaluation of `agent-def` (an AgentDef of `roster`, as `lookup` returns it) on `environment`, in a fork of the current world that is discarded afterwards, verified by an offered verifier. Returns a task of {:reward n :passed? bool :checks map :attempt uuid :value v}; usable inside task/spin bodies (await-all over several runs them in parallel). Unfunded candidates only (scripted, sci, echo); run paid ones with run-experiment!. A room runs at most 16 evaluations at once; the rest wait."]
            run-experiment! [([roster experiment] [roster experiment opts]) "Run a child experiment in forks of the current world, using only offered verifiers/setups. Returns a task of {:job uuid :status keyword :scorecard ScorecardDef (when completed) :error string}. A hired parent owns it even when ignored; cancellation joins cleanup before returning resources. opts: :parallelism (default 1), :resources (explicit aggregate grant covering every candidate/case/repetition). Paid cells require funded per-cell native-provider grants; CLI/relay execution is not admitted. Verifier scope follows recursive hires; an empty scope offers nothing."]
@@ -948,6 +955,7 @@
           'experiment      [:=> [:cat ExperimentSpec] ExperimentDef]
           'experiment-ref  [:=> [:cat ExperimentDef] ExperimentRef]
           'room-id         [:=> [:cat] :keyword]
+          'message-at      [:=> [:cat :int] :any]
           'ask-parent!     [:=> [:cat :string] :uuid]
           'reply!          [:=> [:cat RunHandle :string :uuid] :uuid]
           'send!           [:=> [:cat [:or [:= :parent] RunHandle] :string] :uuid]
