@@ -52,27 +52,15 @@
 
 (def garbage "((fn f [i] (if (pos? i) (do (vec (range 100)) (recur (dec i))) :done)) 100000)")
 
-(defn- counted
-  "{owner-number [live ever-allocated samples]} of the room, in bytes."
-  [room]
-  (into {} (for [slot @(:slots (@#'memory/account-of (:ctx room)))]
-             [slot (mapv #(@#'memory/count-of % slot) [:live :total :samples])])))
-
 (deftest a-room-holds-what-its-code-keeps
   (with-room [room :memory-held]
-    (let [ctx (interpreter room) steps (atom [])
-          held (fn [step] (let [n (held room)] (swap! steps conj [step n (counted room)]) n))
-          ;; now and then up to 21 MB more are counted on CI, on main too: this says since which step, and whether they stay
-          report #(do (Thread/sleep 1000) (held :later) (pr-str @steps))
-          below (fn [step limit] (let [n (held step)] (or (< n limit) (do (println "Held too much:" (report)) false))))]
-      (held :start)
+    (let [ctx (interpreter room)]
       (is (:success (ev ctx "(def big (vec (range 1000000)))")))
-      (is (below :big (* 40 mb)) "about 29 MB")
-      (is (< (* 20 mb) (second (peek @steps))))
+      (is (< (* 20 mb) (held room) (* 40 mb)) "about 29 MB")
       (is (:success (ev ctx garbage)))
-      (is (below :garbage (* 40 mb)) "garbage is not held")
+      (is (< (held room) (* 40 mb)) "garbage is not held")
       (is (:success (ev ctx "(def big nil)")))
-      (is (below :dropped (* 8 mb)) "and what is let go of comes back"))))
+      (is (< (held room) (* 4 mb)) "and what is let go of comes back, also what the garbage was found by"))))
 
 (deftest code-that-would-keep-too-much-is-stopped
   (with-room [room :memory-limit]
