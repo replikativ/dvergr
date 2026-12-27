@@ -50,8 +50,7 @@
 (defn match-below
   "Paths below a root that match `pattern`, relative to that root. `children`
    maps a relative path (\"\" is the root) to `[name directory?]` pairs. Hidden
-   paths and what lies below them need `:hidden`. As in the library, only a
-   recursive match reports directories."
+   paths and what lies below them need `:hidden`."
   [children pattern {:keys [hidden recursive max-depth]}]
   (let [matches? (matcher pattern)]
     (letfn [(below [parent depth]
@@ -59,8 +58,7 @@
                 (mapcat (fn [[name dir?]]
                           (when (or hidden (not (hidden? name)))
                             (let [path (if (= "" parent) name (str parent "/" name))]
-                              (concat (when (and (or recursive (not dir?) (= depth max-depth)) (matches? path))
-                                        [path])
+                              (concat (when (matches? path) [path])
                                       (when (and dir? recursive) (below path (inc depth)))))))
                         (children parent))))]
       (vec (below "" 1)))))
@@ -88,6 +86,8 @@
      'posix-file-permissions permissions 'set-posix-file-permissions permissions
      'posix->str permissions 'str->posix permissions
      'owner "Files have no owner here. The author of a change is in Git: (babashka.process/shell \"git log -- FILE\")."
+     'touch "File times cannot be set here. Make an empty file with create-file."
+     'read-link "Where one link leads is not available. canonicalize follows all of them; for one, use (babashka.process/shell \"readlink LINK\")."
      'creation-time "Creation times are not kept here. See when a file appeared with (babashka.process/shell \"git log -- FILE\")."
      'create-link "Hard links are not available. Use copy."
      'create-sym-link "Links cannot be created here. Use copy, or refer to the original path."
@@ -125,6 +125,7 @@
      'normalize (string fs/normalize)
      'relativize (string fs/relativize)
      'unixify (string fs/unixify)
+     'root (fn [f] (some-> (fs/root f) str))
      'components (fn [f] (map str (fs/components f)))
      'split-paths (fn [joined] (mapv str (fs/split-paths joined)))
      'split-ext fs/split-ext
@@ -213,6 +214,10 @@
                                          (InputStreamReader. (ByteArrayInputStream. (read-bytes path))
                                                              (charset (:charset opts))))]
                        (vec (line-seq reader))))
+        text (fn [path opts] (String. ^bytes (read-bytes path) (charset (:charset opts))))
+        write-text (fn [path content opts]
+                     (write-bytes path (.getBytes (str content) (charset (:charset opts))) {:append (boolean (:append opts))})
+                     (str path))
         write-lines (fn [path lines opts]
                       (write-bytes path
                                    (.getBytes (str/join (map #(str % "\n") lines)) (charset (:charset opts)))
@@ -266,6 +271,10 @@
      'walk-file-tree (fn [root opts] (walk-tree base (str root) opts))
      'read-all-lines (fn ([path] (read-lines path nil))
                        ([path opts] (read-lines path opts)))
+     'slurp (fn ([path] (text path nil))
+              ([path opts] (text path opts)))
+     'spit (fn ([path content] (write-text path content nil))
+             ([path content opts] (write-text path content opts)))
      'write-lines (fn ([path lines] (write-lines path lines nil))
                     ([path lines opts] (write-lines path lines opts)))
      'update-file (fn [path f & xs]
