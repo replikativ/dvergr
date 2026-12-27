@@ -1,21 +1,21 @@
 {:paths ["src" "resources"]
 
- :deps {org.clojure/clojure       {:mvn/version "1.12.5"}
+ :deps {org.clojure/clojure       {:mvn/version "1.12.8"}
 
         ;; HTTP client for provider APIs
         org.babashka/http-client   {:mvn/version "0.4.27"}
         ;; document processing (dvergr.media.doc — pdf text extraction)
-        org.apache.pdfbox/pdfbox   {:mvn/version "3.0.3"}
-        org.jsoup/jsoup           {:mvn/version "1.22.1"}
+        org.apache.pdfbox/pdfbox   {:mvn/version "3.0.8"}
+        org.jsoup/jsoup           {:mvn/version "1.24.1"}
 
         ;; JSON encoding/decoding
-        metosin/jsonista           {:mvn/version "0.3.8"}
+        metosin/jsonista           {:mvn/version "1.1.1"}
 
         ;; Schema validation
-        metosin/malli              {:mvn/version "0.16.4"}
+        metosin/malli              {:mvn/version "0.20.4"}
 
         ;; File system utilities
-        babashka/fs                {:mvn/version "0.5.21"}
+        babashka/fs                {:mvn/version "0.5.35"}
 
         ;; Async utilities
         org.clojure/core.async     {:mvn/version "1.9.865"}
@@ -87,7 +87,7 @@
         ;; d3bd13cc (#121): on Spindel 6d1210d3; a parked inference's cancel.
         ;; deps/sp-facade: on spindel feat/sp-facade (with-world).
         ;; foerster engine-v2 with #126 merged: on spindel's 0.2 API (5cf3670b).
-        org.replikativ/foerster    {:mvn/version "0.2.154"
+        org.replikativ/foerster    {:mvn/version "0.2.171"
                                     :exclusions [org.replikativ/spindel]}
 
         ;; muschel — bash → AST → safely runnable shell.
@@ -104,24 +104,24 @@
         ;; 0.1.49+ verifies a checkpoint child by its snapshot config, which
         ;; Datahike 0.8.2035+ connections extend with runtime keys.
         ;; 0.1.81 lists a directory with one read of the worktree, not one per entry.
-        org.replikativ/geschichte  {:mvn/version "0.1.81"}
+        org.replikativ/geschichte  {:mvn/version "0.1.97"}
 
         ;; rewrite-clj for structural editing
-        rewrite-clj/rewrite-clj    {:mvn/version "1.1.48"}
+        rewrite-clj/rewrite-clj    {:mvn/version "1.3.59"}
 
         ;; Datahike — persistent Datalog storage
         ;; Keep the direct dependency current: Dvergr uses Datahike's API and
         ;; transaction predicates itself, not merely through Geschichte.
         ;; 0.8.1958 maintains the reverse schema incrementally (#1196): a new
         ;; database installs dvergr's full schema in linear time.
-        org.replikativ/datahike    {:mvn/version "0.8.2039"}
+        org.replikativ/datahike    {:mvn/version "0.8.2074"}
         ;; 0.1.37 provides conserved resource vectors, durable receipts, and
         ;; mandatory Datahike invariants for Run resource delegation.
         ;; 0.1.38 settles a world's book by replay (ADR-172, `kontor.settlement`):
         ;; the room's :book system (dvergr.substrate.kontor-book).
         ;; 0.1.40 exposes canonical resource account identities without loading
         ;; database initialization into model/gateway-only clients.
-        org.replikativ/kontor      {:mvn/version "0.1.40"}
+        org.replikativ/kontor      {:mvn/version "0.1.43"}
 
         ;; Yggdrasil — CoW branching for git and Datahike
         ;; 0.3.46 merges a diverged Geschichte overlay three-way (#24): a fork
@@ -138,7 +138,7 @@
                                     :exclusions  [org.babashka/sci]}
 
         ;; Scriptum — CoW Lucene indices for fulltext search
-        org.replikativ/scriptum    {:mvn/version "0.1.32"
+        org.replikativ/scriptum    {:mvn/version "0.1.34"
                                     :exclusions [org.replikativ/yggdrasil]}
 
         ;; Briefkasten (local IMAP mirror) is OPTIONAL — it backs dvergr.intake.mail
@@ -150,17 +150,17 @@
         org.replikativ/hasch       {:mvn/version "0.4.105"}
         ;; Dvergr's drive blob store uses Konserve directly. Keep this aligned
         ;; with Datahike rather than relying on Datahike's transitive API.
-        org.replikativ/konserve    {:mvn/version "0.9.424"}
+        org.replikativ/konserve    {:mvn/version "0.9.427"}
 
         ;; tools.analyzer for code indexing
-        org.clojure/tools.analyzer.jvm {:mvn/version "1.3.3"}
+        org.clojure/tools.analyzer.jvm {:mvn/version "1.3.4"}
 
         ;; (dvergr.intake.mail's deps — clojure-mail + briefkasten — are OPTIONAL,
         ;; in the :dev/:test/:cli aliases; see the note above. postal was a
         ;; dead dep and has been dropped entirely.)
 
         ;; http-kit: the MCP Streamable HTTP transport (dvergr.mcp.http)
-        http-kit/http-kit          {:mvn/version "2.8.0"}
+        http-kit/http-kit          {:mvn/version "2.9.0"}
 
         ;; Hiccup: the SCI sandbox's dev ns (and its allowlist) and
         ;; dvergr.web.apps' escaping.
@@ -175,7 +175,7 @@
         ;; katzen.schema.* and dvergr binds them (dvergr.kb.schema,
         ;; dvergr.code.index). katzen core is zero-dep; the datahike backend
         ;; reuses dvergr's datahike.
-        org.replikativ/katzen      {:mvn/version "0.1.11"}}
+        org.replikativ/katzen      {:mvn/version "0.1.12"}}
 
  :aliases
  ;; :dev, :test, :benchmarks, :repl and :cli cap the heap, so those JVMs
@@ -185,15 +185,15 @@
  {:dev  {:extra-paths ["dev" "test" "src-clients"
                        "benchmarks/src" "benchmarks/resources" "benchmarks/test"]
          :jvm-opts    ["-Xmx3g"]
-         :extra-deps  {nrepl/nrepl          {:mvn/version "1.3.0"}
-                       cider/cider-nrepl    {:mvn/version "0.50.2"}
-                       clj-kondo/clj-kondo  {:mvn/version "2026.04.15"}
+         :extra-deps  {nrepl/nrepl          {:mvn/version "1.8.0"}
+                       cider/cider-nrepl    {:mvn/version "0.65.1"}
+                       clj-kondo/clj-kondo  {:mvn/version "2026.12.07"}
                        io.forward/clojure-mail {:mvn/version "1.0.8"} ; mail intake
-                       org.replikativ/briefkasten {:mvn/version "0.1.2"} ; briefkasten (mail)
-                       org.replikativ/pg-datahike {:mvn/version "0.1.319"}
-                       org.xerial/sqlite-jdbc {:mvn/version "3.50.3.0"}
-                       org.replikativ/rechentafel {:mvn/version "0.1.11"} ; SpreadsheetBench
-                       org.apache.poi/poi-ooxml {:mvn/version "5.5.1"} org.apache.poi/poi-ooxml-full {:mvn/version "5.5.1"}}}
+                       org.replikativ/briefkasten {:mvn/version "0.1.3"} ; briefkasten (mail)
+                       org.replikativ/pg-datahike {:mvn/version "0.1.464"}
+                       org.xerial/sqlite-jdbc {:mvn/version "3.55.0.0"}
+                       org.replikativ/rechentafel {:mvn/version "0.1.12"} ; SpreadsheetBench
+                       org.apache.poi/poi-ooxml {:mvn/version "6.0.1"} org.apache.poi/poi-ooxml-full {:mvn/version "6.0.1"}}}
 
   ;; The benchmark providers (benchmarks/, their own artefact) are tested
   ;; with the rest: they are the widest integration test of the evaluation path.
@@ -202,12 +202,12 @@
          :extra-deps  {lambdaisland/kaocha {:mvn/version "1.91.1392"}
                        lambdaisland/kaocha-junit-xml {:mvn/version "1.17.101"} ; CI: test results and split timings
                        io.forward/clojure-mail {:mvn/version "1.0.8"} ; mail intake
-                       org.replikativ/briefkasten {:mvn/version "0.1.2"} ; briefkasten (mail)
-                       org.replikativ/pg-datahike {:mvn/version "0.1.319"}
-                       org.xerial/sqlite-jdbc {:mvn/version "3.50.3.0"}
-                       org.replikativ/rechentafel {:mvn/version "0.1.11"} ; SpreadsheetBench
-                       org.apache.poi/poi-ooxml {:mvn/version "5.5.1"} org.apache.poi/poi-ooxml-full {:mvn/version "5.5.1"}
-                       org.clojure/test.check {:mvn/version "1.1.1"}} ; laws (effects algebra)
+                       org.replikativ/briefkasten {:mvn/version "0.1.3"} ; briefkasten (mail)
+                       org.replikativ/pg-datahike {:mvn/version "0.1.464"}
+                       org.xerial/sqlite-jdbc {:mvn/version "3.55.0.0"}
+                       org.replikativ/rechentafel {:mvn/version "0.1.12"} ; SpreadsheetBench
+                       org.apache.poi/poi-ooxml {:mvn/version "6.0.1"} org.apache.poi/poi-ooxml-full {:mvn/version "6.0.1"}
+                       org.clojure/test.check {:mvn/version "1.1.3"}} ; laws (effects algebra)
          ;; State touched from another world (e.g. a control room's context)
          ;; fails the test instead of warning; see spindel's missing-state-mode.
          ;; Tests' temporary files go to target/test-tmp, emptied after the run
@@ -227,10 +227,10 @@
   :benchmarks {:extra-paths ["benchmarks/src" "benchmarks/resources"]
                :jvm-opts ["-Xmx3g"]
                ;; BIRD: SQLite (the gold) and SQL over Datahike
-               :extra-deps {org.replikativ/pg-datahike {:mvn/version "0.1.319"}
-                            org.xerial/sqlite-jdbc {:mvn/version "3.50.3.0"}
-                       org.replikativ/rechentafel {:mvn/version "0.1.11"} ; SpreadsheetBench
-                       org.apache.poi/poi-ooxml {:mvn/version "5.5.1"} org.apache.poi/poi-ooxml-full {:mvn/version "5.5.1"}}}
+               :extra-deps {org.replikativ/pg-datahike {:mvn/version "0.1.464"}
+                            org.xerial/sqlite-jdbc {:mvn/version "3.55.0.0"}
+                       org.replikativ/rechentafel {:mvn/version "0.1.12"} ; SpreadsheetBench
+                       org.apache.poi/poi-ooxml {:mvn/version "6.0.1"} org.apache.poi/poi-ooxml-full {:mvn/version "6.0.1"}}}
 
   :repl {:jvm-opts ["-Xmx3g"]
          :main-opts ["-m" "nrepl.cmdline"
@@ -260,10 +260,10 @@
   ;; Equivalent to running dvergr.cli.main/-main directly (see that ns
   ;; for flags: -p/--port, --mcp, --help).
   :cli {:extra-paths ["src-clients"]
-        :extra-deps  {org.clojure/tools.cli      {:mvn/version "1.1.230"}  ; dvergr.cli.main
+        :extra-deps  {org.clojure/tools.cli      {:mvn/version "1.4.256"}  ; dvergr.cli.main
                       io.forward/clojure-mail    {:mvn/version "1.0.8"}    ; mail intake
-                      org.replikativ/briefkasten {:mvn/version "0.1.2"} ; briefkasten (mail)
-                      nrepl/nrepl                {:mvn/version "1.3.0"}}
+                      org.replikativ/briefkasten {:mvn/version "0.1.3"} ; briefkasten (mail)
+                      nrepl/nrepl                {:mvn/version "1.8.0"}}
         :jvm-opts    ["-Xmx4g" "--enable-native-access=ALL-UNNAMED"]
         :main-opts   ["-m" "dvergr.cli.main"]}
 
@@ -286,6 +286,6 @@
   ;;   clj -T:build jar       — library jar + pom (org.replikativ/dvergr)
   ;;   clj -T:build install   — install the library jar to ~/.m2
   ;;   clj -T:build deploy    — deploy to Clojars (needs CLOJARS_USERNAME/PASSWORD)
-  :build {:deps {io.github.clojure/tools.build {:mvn/version "0.10.5"}
-                 slipset/deps-deploy           {:mvn/version "0.2.2"}}
+  :build {:deps {io.github.clojure/tools.build {:mvn/version "0.10.14"}
+                 slipset/deps-deploy           {:mvn/version "0.2.5"}}
           :ns-default build}}}
