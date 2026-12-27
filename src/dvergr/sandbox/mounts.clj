@@ -345,11 +345,22 @@
       (swap! owned assoc path child)))
   mount-fs)
 
-(defn initial-directory [m]
+(defn initial-directory
+  "A fork inherits the room's mounts but may have narrower grants. Start
+   in its own workspace when it cannot enter the suggested directory.
+   The mount itself still checks admission on every explicit operation."
+  [m]
   (let [[path & more] (keep (fn [[path fs]] (when (::working-directory? (meta fs)) path)) m)]
     (when more
       (throw (ex-info "Multiple mounts request the working directory" {:type ::ambiguous-directory})))
-    path))
+    (when path
+      (try
+        (admit! (get m path) :read "/")
+        path
+        (catch clojure.lang.ExceptionInfo e
+          (let [{:keys [muschel/denied reason]} (ex-data e)]
+            (when-not (or denied (= :denied reason))
+              (throw e))))))))
 
 (defn filesystem
   "World `w`'s agent filesystem for `workspace`: its Geschichte filesystem

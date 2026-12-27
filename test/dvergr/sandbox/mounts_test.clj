@@ -461,6 +461,35 @@
                 (is (= "/" (str/trim (:stdout (shell "pwd")))))
                 (is (= "draft" (:content (tools/execute "read_file" {:path "a.md"} ctx))))))))))))
 
+(deftest a-fork-can-start-without-its-parents-project
+  (with-world
+    (fn [{:keys [world]}]
+      (with-notes world
+        (fn [_]
+          (let [refusal (atom :denied)]
+            (with-provider ::notes
+              {:admit (fn [{w :world}]
+                        (or (identical? w world)
+                            (when-let [reason @refusal]
+                              (throw (ex-info "No project access" {:reason reason})))))}
+              (fn [_] {"/notes" (mounts/repository "notes-test" {:working-directory? true})})
+              (fn []
+                (is (= "/notes" (:cwd (tool-context world))))
+                (let [fork (systems/fork! world {})
+                      child (:world fork)]
+                  (try
+                    (let [interpreter (sci child)]
+                      (is (= "the workspace's own" (eval-in child interpreter "(slurp \"own.md\")")))
+                      (is (thrown-with-msg? clojure.lang.ExceptionInfo #"No project access"
+                                            (eval-in child interpreter "(slurp \"/notes/a.md\")"))))
+                    (reset! refusal nil)
+                    (is (nil? (mounts/initial-directory (mounts/mounts child {}))))
+                    (reset! refusal :provider-error)
+                    (is (thrown-with-msg? clojure.lang.ExceptionInfo #"No project access"
+                                          (mounts/initial-directory (mounts/mounts child {}))))
+                    (is (= "/notes" (:cwd (tool-context world))))
+                    (finally (ygg/discard! fork {:deadline-ms 10000}))))))))))))
+
 (deftest conflicting-working-directories-fail-before-use
   (with-world
     (fn [{:keys [world]}]
