@@ -829,7 +829,9 @@
     (git-arg-refused! (str "git path outside the workspace: " path) {:path path}))
   path)
 
-(defn- sensitive-name? [path]
+(defn sensitive-name?
+  "Whether the file tools refuse `path` (`sensitive-path-policy`)."
+  [path]
   (try (sensitive-path-policy (str path)) false
        (catch clojure.lang.ExceptionInfo _ true)))
 
