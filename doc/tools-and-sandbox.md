@@ -236,6 +236,11 @@ a database's own threads allocate, and memory outside the heap. One call that as
 heap has left still fails with Java's `OutOfMemoryError`. Work that needs a hard limit belongs in a
 process of its own.
 
+A host can provide further capacities, for example what the programs of a room hold in processes of
+their own: `(dvergr.room.capacity/provide! :programs {:usage … :set-limit! … :close! … :name … :advice …})`.
+They get their limits through `set-limits!`, and `status`, `on-level!`, the `budget` tool and the warnings
+to agents show them beside `:heap`. The provider enforces the limit.
+
 Counting needs Linux on x86_64 or aarch64 and costs a few percent on code that allocates a lot. It uses the
 JVM's allocation sampler, which one agent at a time can hold: start with `-Ddvergr.memory=off` to
 profile allocations with another tool. Without it a warning is logged and nothing is limited.
@@ -321,6 +326,33 @@ in what it registers. That function gets the arguments of `dvergr.intake.jail/ru
 project's directory among them, and returns the exit code. Everything around it stays: which
 commands there are, the files that go in and come back, `:timeout-ms` and `:on-exit`. It
 works without bubblewrap, and keeping the program from the host is then its own job.
+`:installed` tells it where the packages of the project are, `{path directory}`, to be read
+only, and `:background?` says that the shell does not wait for the program (`server &`), so
+that a machine that stays can leave it running. Installing packages is a step of its own
+(below), for a program that sees nothing of the room. It runs in bubblewrap, or in what the
+host registers as `:once`; a host without either installs none.
+
+#### A way out for programs
+
+A sandbox without a network can have one all the same: a Unix socket with a proxy of the
+daemon behind it, a gate (`dvergr.intake.network`). Dvergr installs packages through one, and
+a host can give one to the programs that it runs itself. What a gate allows is a policy,
+asked again at every connection, and before something passes one that is older than a few seconds
+(a connection that allows nothing any more may stay open, but nothing passes):
+
+- `:packages?` lets programs read packages of PyPI and npm. They ask the proxy and it asks
+  the registries, so programs send nothing but the names of packages. What it got is kept for
+  all under the state root (`downloads/`, 10 GB and as much again of what is coming in or being read, the
+  least recently used goes first). One gate can read half of that at a time.
+- `:hosts` are names that programs connect to on port 443, `*.example.com` for all below one,
+  or `:any`. The proxy checks the name and its address and passes on every byte unseen. It does
+  not check that this is HTTPS, nor which service answers behind a shared address. A program can
+  send what it knows to any such name, so allow those that may have the content of the room.
+
+A gate never leads to the daemon's own computer, to private networks or to the metadata
+services of clouds, whatever the policy says. It resolves names itself and checks the
+addresses. These connections are not effects of the room: they pass the sandbox's HTTP
+boundary by, and nothing records or replays them.
 
 A program sees one project: the mounted repository that it is started in, at the path it has
 in the shell, or else the room's worktree, at `/home/agent`. The project stays virtual
@@ -346,8 +378,8 @@ With `:packages {}` (which may name other `:hosts`), `pip install -r requirement
 (`dvergr.intake.packages`):
 
 - It sees the files that name the packages (`requirements*.txt`, `pyproject.toml`,
-  `package.json` and its lock file) and no others. It has no network either, only a proxy in
-  the daemon that connects to `pypi.org`, `files.pythonhosted.org` and `registry.npmjs.org`.
+  `package.json` and its lock file) and no others. It has no network either, only a gate
+  (above) that leads to `pypi.org`, `files.pythonhosted.org` and `registry.npmjs.org`.
 - No code of a package runs in it: Python packages have to come as wheels, and npm does not
   run their scripts. So packages that compile something when they are installed do not work.
 - For `pyproject.toml` it installs the dependencies and those of the extras and groups named

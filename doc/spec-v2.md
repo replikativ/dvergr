@@ -374,7 +374,8 @@ allocation (R11).
 ## 7a. Capacities (added 2026-12-25)
 
 A budget is spent. A capacity, such as memory, is held for a time and given back. `dvergr.room.capacity`
-is its host interface; the one capacity so far is `:heap`.
+is its host interface. Dvergr counts and enforces `:heap`. A host may provide others, for example for the
+processes that run a room's programs (`provide!`); these contracts bind its provider as well.
 
 **CP1 Held, not spent.** A capacity has a limit and an amount held now. It has no balance and no
 history, and it is not in the ledger: nothing is granted, moved or returned (B2 does not apply).

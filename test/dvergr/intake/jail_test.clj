@@ -7,6 +7,7 @@
             [clojure.test :refer [deftest is testing]]
             [datahike.api :as d]
             [dvergr.intake.jail :as jail]
+            [dvergr.intake.packages :as packages]
             [dvergr.test-support :as ts]
             [geschichte.repo :as repo]
             [muschel.fs :as mfs]
@@ -183,12 +184,29 @@
                              (swap! asked conj [at (:mem-max opts) argv])
                              (spit (io/file directory "out.txt") (str (slurp (io/file directory "in.txt")) " two"))
                              3)}
-            run (shell project root (atom settings))]
+            current (atom settings) run (shell project root current)]
         (testing "with the project's files, which come back, and its exit code"
           (is (= 3 (first (run "make it"))))
           (is (= [[jail/mount-at "1G" ["sh" "-c" "make it"]]] @asked))
           (is (= "one two" (get (worktree project) "/out.txt")))
           (is (= [3] @ended)))
+        (testing "and it learns what the shell does not wait for"
+          (let [seen (atom [])
+                run (shell project root (atom {:commands ["sh"] :on-exit #(swap! seen conj (:background? %))
+                                               :run (fn [opts _] (swap! seen conj (:background? opts)) 0)}))]
+            (run "serve" :background? true)
+            (run "serve")
+            (is (= [true true false false] @seen))))
+        (testing "and one that is alone, to install packages, when it has a way for that"
+          (let [asked (atom nil) said #(second (run "install" :cmd "pip" :args ["install" "-r" "requirements.txt"]))]
+            (write! fs "/requirements.txt" "idna")
+            (with-redefs [jail/available? (delay false) packages/version (constantly "1")
+                          packages/pip-wheel! (constantly (io/file root "pip.whl"))]
+              (reset! current (assoc settings :packages {}))
+              (is (str/includes? (said) "does not install packages"))
+              (swap! current assoc :once (fn [{:keys [binds reads env]} argv] (reset! asked [(map second binds) (set (vals reads)) (some #{"install"} argv) (get env "HTTPS_PROXY")]) 7))
+              (said)
+              (is (= [["/install"] #{"/tools" "/wheels/pip.whl"} "install" "http://127.0.0.1:8899"] @asked)))))
         (testing "also on a host without bubblewrap"
           (with-redefs [jail/available? (delay false)]
             (is (= settings (jail/settings {} settings)))
@@ -210,7 +228,7 @@
           (is (= "2" (str/trim (get (worktree project) "/count.txt"))))
           (testing "what ran is told, with the tree it left"
             (is (= [{:command ["sh" "-c" "wc -l < in.txt > count.txt"] :exit 0 :system nil}]
-                   (map #(dissoc % :tree :duration-ms) @ended)))
+                   (map #(dissoc % :tree :duration-ms :background?) @ended)))
             (is (= (update-vals (jail/tree (dissoc project :conn)) :id) (:tree (first @ended)))))
           (is (not= 0 (first (run (str "cat " secret)))))
           (is (= 0 (first (run (str "ln -s " secret " link")))))

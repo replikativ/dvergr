@@ -60,7 +60,7 @@
       (is (:success (ev ctx garbage)))
       (is (< (held room) (* 40 mb)) "garbage is not held")
       (is (:success (ev ctx "(def big nil)")))
-      (is (< (held room) (* 8 mb)) "and what is let go of comes back"))))
+      (is (< (held room) (* 4 mb)) "and what is let go of comes back, also what the garbage was found by"))))
 
 (deftest code-that-would-keep-too-much-is-stopped
   (with-room [room :memory-limit]

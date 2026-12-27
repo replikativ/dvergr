@@ -38,8 +38,8 @@
         ;; 0.15.60-replikativ.5 frees the values of dropped atoms without a fork and
         ;; returns results to the host without copying them.
         ;; 0.15.60-replikativ.6: `sci/release-dropped!` works right after a collection,
-        ;; which dvergr.runtime.memory needs.
-        org.replikativ/sci         {:mvn/version "0.15.60-replikativ.6"}
+        ;; which dvergr.runtime.memory needs, and from .7 on frees what is kept of lazy values.
+        org.replikativ/sci         {:mvn/version "0.15.60-replikativ.7"}
 
         ;; Dvergr uses the async sequence/CPS namespaces directly; keep this a
         ;; direct dependency instead of relying on Spindel's implementation deps.
@@ -93,7 +93,7 @@
         ;; muschel — bash → AST → safely runnable shell.
         ;; Its optional muschel.session.spindel targets the retired Spindel
         ;; runtime; Dvergr never loads it (muschel's own port owns it).
-        org.replikativ/muschel     {:mvn/version "0.2.21"
+        org.replikativ/muschel     {:mvn/version "0.2.23"
                                     :exclusions  [org.babashka/sci]}
 
         ;; Geschichte — authoritative virtual filesystem + Git compatibility.
