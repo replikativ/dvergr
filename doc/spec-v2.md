@@ -210,6 +210,17 @@ ordinary allocation from the same grant source, by default asking for the sealed
 (`doc/runs.md`, "Resuming a Run"). A successor's authority is at most its predecessor's: no
 wider host capability scope, no later deadline.
 
+**R12 Live Run messages.** A model Run can address its direct model parent or an owned direct
+model child in the same live family. The runtime supplies the endpoints. A Run message is a
+`:run/message` effect recorded by `post!` at the private Run address (M1, M10). It grants no Room
+posting right, Memory, model access or credit. The post receipt attests to admission only.
+A note is offered between admitted model steps. A question waits at that boundary for one
+correlated reply from the parent or a bounded timeout. The model's step, spend, deadline and
+cancellation limits still apply. No waiter or pending question is restored from the Room log.
+A parked coordinator wakes on messages and completed hires without claiming completion of a
+still-running helper. See `coordination-test` and
+`program-test/a-helper-can-wake-and-hear-its-coordinator-before-it-finishes`.
+
 **J1 Jobs.** A job is a durable Run plus a process-local owner; finishing order and the two
 append-only acknowledgement witnesses of `doc/jobs-lifecycle.md` hold; recovery is a host
 `recover!` (`:retry`/`:acknowledge`), never automatic replay.

@@ -541,16 +541,10 @@ supported. Runs without this coordinate retain their previous behavior.
 
 This counts gateway admissions, not transport-internal reconnects, tokens,
 elapsed time, heap, or provider charges. It is not an equal-token team budget.
-Model spend in `"microUSD"` is a separate debit: when a Run's allocation carries
-microdollars, the LLM program binds that wallet (`resource/*spend-wallet*`) and
-each model call's priced cost is consumed from it after the call
-(`resource/charge-spend!`); an empty wallet ends the Run's budget. Each such
-debit's id is derived from its charge scope (the Run and model step) and its
-ordinal there, so a retried step debits once, and a zero-priced subscription
-consumes nothing. Token reservation, unknown-usage reconciliation
-and agent-spawned paid LLM children remain follow-up work; the existing
-paid-child restriction is unchanged. No new turn-based programming
-semantics or fork-local spending counter is introduced.
+Model spend in `"microUSD"` is a separate debit. A funded child draws from
+its parent under the [dispatch settlement](dispatch-settlement.md) rules.
+The host can govern money at list price, including for a subscription.
+Unmetered access to a provider is never implied by a free transport.
 
 ## Execution and world settlement
 
@@ -623,8 +617,26 @@ A model agent that hires others from its REPL gets this without asking for it:
 - **News.** When a hired Run ends, its hirer is told between its model steps,
   with the answer and what became of the changes. A hirer with nothing else to
   do just answers. The answer is held back, the Run waits without cost, and it
-  answers again once a hired Run ended. A result it has read itself, with
+  answers again on a message or when a hired Run ends. A result it has read itself, with
   `agent/result`, is not told again.
+- **Live questions.** A model helper with `:clojure-eval` can call
+  `(agent/ask-parent! "Which baseline should I use?")`. Its tool returns a UUID.
+  Before the next model call its task waits up to 30 seconds. The coordinator
+  receives the question as quoted data with `:question-id` and `:from-run`.
+  Match the sender against `(agent/run-id a)`, then call
+  `(agent/reply! a "Use the baseline from Monday" question-id)` with that UUID.
+  A wrong, expired or repeated reply is refused. A timeout leaves an
+  `:expired-question` note. The helper may ask one question at a time.
+- **Progress.** `(agent/send! :parent "Checking the second sample")` and
+  `(agent/send! a "Check both samples")` post a note without asking for a reply.
+  A post returns the message UUID. It cannot guarantee another model step.
+  A coordinator expecting questions should finish its current step and let
+  the runtime wake it. Blocking on a result inside a tool keeps it from
+  answering until that tool returns. A message never interrupts a tool or
+  provider call. Each recipient admits up to 16 messages of at most 1024
+  characters each per Run. A message confers no access to an artifact.
+  Live delivery ends with the Run. Keep restartable work in a
+  [room program](room-cookbook.md#keeping-a-program-alive-across-messages).
 - **Its own copy.** Each hired Run works in a fork of the hirer's files.
   `:automatic` merges it at the end. `:review` keeps it: `(agent/read-file a
   "pack.py")` reads it, `room/review` shows the changes, and `room/merge!` or

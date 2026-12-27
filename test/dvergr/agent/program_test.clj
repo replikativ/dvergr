@@ -3,6 +3,7 @@
             [clojure.test :refer [deftest is testing]]
             [datahike.api :as dh]
             [dvergr.agent.budget :as budget]
+            [dvergr.agent.coordination :as coordination]
             [dvergr.agent.harness :as harness]
             [dvergr.agent.program :as program]
             [dvergr.agent.roster :as roster]
@@ -2837,3 +2838,63 @@
           (is (= (turn-outcome/diagnostic turn-outcome/context-limit) (:run/error durable)))
           (is (zero? @calls))))
       (finally (d/close-room! room)))))
+
+(deftest a-helper-can-wake-and-hear-its-coordinator-before-it-finishes
+  (let [[room conn] (resource-test-room :live-coordination)
+        lead (random-uuid)
+        seen (atom {})
+        parent-waiting (promise)
+        arm coordination/arm!
+        eval! (fn [ctx code]
+                (let [sci (chat-context/sci-context-in ctx (:spindel-ctx ctx))
+                      {:keys [value error]} (sandbox/eval-code sci code)]
+                  (when error (throw (ex-info (pr-str error) {})))
+                  value))
+        team (roster/make-agent (roster/make-roster)
+                                {:id :lead :tools #{} :model-policy {:provider :test :model "stub"}
+                                 :program {:kind :llm :max-model-steps 5 :auto-compact? false}})
+        hire "(require '[dvergr.agent :as agent])
+              (def h (agent/hire! (agent/make-agent (agent/roster)
+                       {:id :helper :tools #{} :model-policy {:provider :test :model \"stub\"}
+                        :program {:kind :llm :max-model-steps 3 :auto-compact? false}})
+                       :helper {:task \"Count choices\" :settlement :discard
+                                :resources {\"microUSD\" 1000000M \"model-dispatch\" 3M}}))"
+        turn (fn [ctx {:keys [run-id turn-number]}]
+               (let [parent? (= lead run-id)
+                     key [(if parent? :lead :helper) turn-number]]
+                 (swap! seen assoc key (mapv :message/content (chat-context/get-messages ctx)))
+                 (case key
+                   [:lead 0] (eval! ctx hire)
+                   [:helper 0] (do
+                                 (assert (deref parent-waiting 20000 false))
+                                 (is (uuid? (eval! ctx "(dvergr.agent/ask-parent! \"Need baseline\")"))))
+                   [:lead 1] (let [question (second (re-find #":question-id #uuid \"([^\"]+)\""
+                                                              (str (last (@seen key)))))]
+                               (is (some? question))
+                               (is (uuid? (eval! ctx (str "(agent/reply! h \"Baseline is 63\" #uuid \"" question "\")")))))
+                   nil)
+                 (chat-context/add-message! ctx {:role :assistant :content (if parent? "summary" "counted")})
+                 :complete))]
+    (try
+      (resource/install-unit! room {:symbol resource/model-dispatches :precision 0})
+      (let [grant {resource/microdollars 4000000M resource/model-dispatches 10M}]
+        (ts/mint! room {:id (random-uuid) :resources grant})
+        (with-redefs [providers/ensure-initialized! (constantly nil)
+                      coordination/arm! (fn [box world]
+                                          (let [h (arm box world)]
+                                            (deliver parent-waiting true)
+                                            h))
+                      chat-agent/run-agent-turn! turn]
+          (spindel/with-world (:ctx room)
+            (let [h (program/hire-prepared-in! room room team :lead {:task "coordinate" :resources grant}
+                                                nil nil {:id lead})
+                  result (deref h 60000 nil)]
+              (is (= :completed (:run/status result)) (pr-str (select-keys result [:run/status :run/error])))
+              (is (= 1 (count (filter #(re-find #"Need baseline" (str %)) (@seen [:lead 1])))))
+              (is (= 1 (count (filter #(re-find #"Baseline is 63" (str %)) (@seen [:helper 1])))))
+              (is (some #(re-find #"counted" (str %)) (@seen [:lead 2])))
+              (is (= 1 (count (:run/caused-by (run/run room lead)))))
+              (is (= 2 (count (filter #(and (= :_runs (:from %)) (= :_runs (:to %))) (d/log room)))))))))
+      (finally
+        (close-resource-test-room! room conn)
+        (dh/release conn)))))

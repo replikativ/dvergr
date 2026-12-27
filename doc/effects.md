@@ -213,6 +213,9 @@ gate of its capability rather than per call site.
   The ownership checks (hardening 8) still run, inside the effect.
 - **Runs**: `dvergr.agent/hire!`, `run-experiment!`, `spawn_agent`, `propose_change` are
   `:run/start` (`#{:lifecycle :spend}`), `cancel!` is `:run/cancel`.
+  `send!`, `ask-parent!` and `reply!` use `:run/message` (write and lifecycle, once).
+  Run family membership is checked within the effect. Read-only and speculative
+  worlds cannot send it. No right to post to an arbitrary room is implied.
 - **Room GC** (`dvergr.room/gc!`) is `:room/gc`; **dependency loading**
   (`clojure.repl.deps/add-libs`, `sync-deps`) is `:deps/add` (`#{:network :global}`); **mail
   sync** (`intake.mail/sync!`, `mail_sync`) is `:mail/sync`, and a mail read that first opens
