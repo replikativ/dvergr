@@ -82,6 +82,10 @@
    "(fs/glob \"$src\" \"**.clj\" {:hidden true})" "(fs/glob \"$src\" \"*.{clj,md}\" {:recursive true})"
    "(fs/glob \"$src\" \"**\" {:max-depth 1})" "(fs/glob \"$src\" \"[xy].*\" {:recursive true})" "(fs/glob \"$src\" \".*\")"
    "(fs/match \"$src\" \"regex:.*\\\\.clj\" {:recursive true})" "(fs/match \"$src\" \"glob:*\")"
+   "(fs/glob \"$src\" \"*\")" "(fs/glob \"$src\" \"**.clj\" {:recursive false})" "(fs/glob \"$src\" \"*\" {:hidden true})"
+   "[(str (fs/root \"/a/b\")) (fs/root \"a/b\")]"
+   "[(fs/slurp \"$b.txt\") (str (fs/spit \"$b.txt\" \"\u00e9\" {:charset \"iso-8859-1\"})) (fs/size \"$b.txt\") (fs/slurp \"$b.txt\" {:charset \"iso-8859-1\"})]"
+   "(do (fs/spit \"$b.txt\" \" and more\" {:append true}) (fs/slurp \"$b.txt\"))" "(fs/slurp \"$no\")"
    "(let [seen (atom [])]
       (fs/walk-file-tree \"$src\" {:pre-visit-dir (fn [d _] (swap! seen conj (str \"in \" d)) (if (= \".dot\" (fs/file-name d)) :skip-subtree :continue))
                                    :visit-file (fn [f _] (swap! seen conj (str \"at \" f)) :continue)
@@ -132,6 +136,8 @@
                                  "(babashka.fs/create-link \"a\" \"b\")" #"Use copy"
                                  "(babashka.fs/delete-on-exit \"a.md\")" #"with-temp-dir"
                                  "(babashka.fs/set-posix-file-permissions \"a.md\" \"rwx------\")" #"chmod"
+                                 "(babashka.fs/touch \"a.md\")" #"create-file"
+                                 "(babashka.fs/read-link \"a.md\")" #"canonicalize"
                                  "(babashka.fs/home)" #"inside the workspace"
                                  "(babashka.fs/expand-home \"~/x\")" #"inside the workspace"}]
             (is (thrown-with-msg? Exception advice (sci/eval-string* ctx code)) code)))))
@@ -177,7 +183,7 @@
    (fn [ctx]
      (doseq [code ["(babashka.fs/read-all-lines \"/etc/passwd\")" "(babashka.fs/read-all-lines \"../../etc/hostname\")"
                    "(babashka.fs/write-lines \".git/config\" [\"x\"])" "(babashka.fs/update-file \".git/config\" str)"
-                   "(babashka.fs/create-file \".ssh/key\")" "(babashka.fs/create-temp-dir {:dir \".git\"})"
+                   "(babashka.fs/create-file \".ssh/key\")" "(babashka.fs/spit \".git/config\" \"x\")" "(babashka.fs/slurp \"/etc/passwd\")" "(babashka.fs/create-temp-dir {:dir \".git\"})"
                    "(babashka.fs/create-temp-dir {:prefix \"../../x\"})" "(babashka.fs/gzip \"/etc/passwd\")"
                    "(babashka.fs/gzip \"a.md\" {:dir \".git\"})" "(babashka.fs/zip \".git/x.zip\" \"a.md\")"
                    "(babashka.fs/list-dir \".git\" \"*\")" "(babashka.fs/match \".git\" \"glob:**\")"]]
