@@ -38,8 +38,8 @@
    {:db/ident :operation/settled-at :db/valueType :db.type/instant :db/cardinality :db.cardinality/one}])
 
 (defn ensure-schema! [conn]
-  (doseq [attr schema :when (not (d/entity @conn (:db/ident attr)))]
-    (d/transact conn [attr]))
+  (when-let [missing (seq (remove #(d/entity @conn (:db/ident %)) schema))]
+    (d/transact conn (vec missing)))
   conn)
 
 (def ^:private pull-pattern (vec (remove #{:operation/key} (map :db/ident schema))))

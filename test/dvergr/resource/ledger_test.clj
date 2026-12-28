@@ -4,6 +4,7 @@
             [datahike.tx-preds :as tx-preds]
             [dvergr.resource.ledger :as ledger]
             [dvergr.room.store.governance :as composition]
+            [dvergr.room.store.operations :as operations]
             [kontor.governance :as governance]
             [kontor.resource :as kontor]))
 
@@ -133,3 +134,18 @@
         (assert-once! [:a :b])
         (composition/compose! conn ::a (fn [_] (swap! calls conj :new-a)))
         (assert-once! [:new-a :b])))))
+
+(deftest a-schema-is-one-transaction
+  ;; Every new room opens these. One transaction for each attribute took most of the time.
+  (let [cfg {:store {:backend :memory :id (random-uuid)}
+             :keep-history? true :schema-flexibility :write}]
+    (d/create-database cfg)
+    (let [conn (d/connect cfg) transactions (atom 0)
+          during (fn [install!] (reset! transactions 0) (install! conn) @transactions)]
+      (try
+        (kontor/install! conn)
+        (d/listen conn ::count (fn [_] (swap! transactions inc)))
+        (is (= [2 1] (mapv during [ledger/ensure-schema! operations/ensure-schema!]))
+            "the ledger, the wallet seal, and the operations")
+        (is (= [0 0] (mapv during [ledger/ensure-schema! operations/ensure-schema!])))
+        (finally (d/release conn))))))

@@ -48,8 +48,8 @@
   :noted)
 
 (defn ensure-schema! [conn]
-  (doseq [attr schema :when (not (d/entity @conn (:db/ident attr)))]
-    (d/transact conn [attr]))
+  (when-let [missing (seq (remove #(d/entity @conn (:db/ident %)) schema))]
+    (d/transact conn (vec missing)))
   ;; where a wallet refunds, and the wallet seal (`dvergr.resource.seal`)
   (seal/ensure-schema! conn)
   conn)
