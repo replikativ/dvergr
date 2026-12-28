@@ -37,12 +37,16 @@
   (str "https://api.telegram.org/bot" token "/" method))
 
 (defn api-call
-  "Call a Telegram Bot API method. Returns the parsed :result on success."
+  "Call a Telegram Bot API method. Returns the parsed :result on success.
+   Otherwise throws, with `:error_code`, `:description` and, when Telegram asks
+   to wait, the seconds in `:retry_after`."
   [token method params]
   (let [resp (http/post (api-url token method)
                         {:client @dvergr-http/default
                          :headers {"Content-Type" "application/json"}
                          :body (json/write-value-as-string params)
+                         ;; A long poll answers after its own :timeout, in seconds.
+                         :timeout (+ 30000 (* 1000 (or (:timeout params) 0)))
                          :as :string
                          :throw false})
         body (json/read-value (:body resp) json-mapper)]
@@ -51,6 +55,7 @@
       (throw (ex-info (str "Telegram API error: " (:description body))
                       {:method method
                        :error_code (:error_code body)
+                       :retry_after (get-in body [:parameters :retry_after])
                        :description (:description body)})))))
 
 (defn set-my-commands!
@@ -199,21 +204,53 @@
 ;; Long polling
 ;; ============================================================================
 
-(defn- poll-updates
-  "Get updates from Telegram with long polling. Returns vector of updates."
-  [token offset timeout-secs]
-  (try
-    (api-call token "getUpdates"
-              {:offset offset
-               :timeout timeout-secs
-               :allowed_updates ["message" "callback_query"]})
-    (catch Exception e
-      ;; Inbound boundary — a poll failure (transient 409 during restart, network)
-      ;; means we briefly stopped receiving. :warn (recoverable, we back off + retry).
-      (log/warn :telegram/poll-failed {:error (.getMessage e)})
-      ;; Back off on error
-      (Thread/sleep 5000)
-      [])))
+(def ^:private max-attempts "How often one update is given to its handler." 5)
+
+(defn receive!
+  "Give the messages of a bot to `handle!`, one after the other in the order in
+   which Telegram has them, while `(running?)`. Blocks.
+
+   Telegram deletes an update once a later one is asked for. That happens only
+   when `handle!` has returned, so a message is kept by whoever handles it
+   before Telegram forgets it. After a restart, or when `handle!` throws, the
+   same message comes again: `handle!` has to recognize it by `:chat-id` and
+   `:message-id`. One that fails `max-attempts` times is logged and left out, so
+   that it does not hold up all others.
+
+   `handle!` holds up the messages of all chats. Do slow work, such as turning
+   speech into text, after it. `pause!` waits a number of milliseconds before
+   something is tried again."
+  [token {:keys [handle! running? pause!] :or {running? (constantly true) pause! #(Thread/sleep (long %))}}]
+  (let [wait (fn [attempt] (pause! (* 1000 (min 60 (bit-shift-left 1 (min 6 attempt))))))]
+    (loop [offset 0 attempt 0 polls 0]
+      (when (running?)
+        (let [updates (try
+                        (api-call token "getUpdates" {:offset offset :timeout 30 :allowed_updates ["message" "callback_query"]})
+                        (catch Exception e
+                          ;; Such as no network, or a 409 while another poller of this bot ends
+                          (log/warn :telegram/poll-failed {:error (or (:description (ex-data e)) (str (class e)))})
+                          nil))]
+          (if (nil? updates)
+            (do (wait polls) (recur offset attempt (inc polls)))
+            (let [[done failed] (reduce (fn [[done _] {:keys [update_id] :as update}]
+                                          (let [error (when (running?)
+                                                        (try (some-> (normalize-message update) handle!) nil
+                                                             (catch Throwable e e)))]
+                                            (cond
+                                              (not (running?)) (reduced [done nil])
+                                              error (reduced [done [update_id error]])
+                                              :else [(inc update_id) nil])))
+                                        [offset nil] updates)
+                  ;; Only the first one that is left has been tried before
+                  tries (if (= done offset) (inc attempt) 1)]
+              (cond
+                (nil? failed) (recur done 0 0)
+                (<= max-attempts tries)
+                (do (log/error :telegram/inbound-failed {:update (first failed) :error (.getMessage ^Throwable (second failed))})
+                    (recur (inc (first failed)) 0 0))
+                :else (do (log/warn :telegram/inbound-retried {:update (first failed) :error (.getMessage ^Throwable (second failed))})
+                          (wait tries)
+                          (recur done tries 0))))))))))
 
 (defn- start-polling!
   "Start background long-polling thread. Returns the future."
@@ -221,28 +258,20 @@
   (threads/future
     ;; Register the spec-derived slash-command menu once, when polling starts.
     (set-my-commands! (get-in channel [:config :token]))
-    (loop [offset 0]
-      (when (:connected? @(:state channel))
-        (let [token (get-in channel [:config :token])
-              updates (poll-updates token offset 30)
-              new-offset (if (seq updates)
-                           (inc (:update_id (last updates)))
-                           offset)]
-          (doseq [update updates]
-            (when-let [msg (normalize-message update)]
-              (when-let [on-msg (:on-message @(:state channel))]
-                ;; Off the poll thread: media messages block on file download
-                ;; + transcription (minutes worst-case), and one slow message
-                ;; must not stall inbound delivery for every other chat.
-                ;; One future per message: messages of one chat are not
-                ;; ordered among themselves on the way into the room.
-                (threads/future
-                  (try
-                    (on-msg msg)
-                    (catch Throwable e
-                      ;; An inbound message failed to route — visible, not lost.
-                      (log/error :telegram/inbound-failed {:chat-id (:chat-id msg) :error (.getMessage e)})))))))
-          (recur new-offset))))))
+    (receive! (get-in channel [:config :token])
+              {:running? #(:connected? @(:state channel))
+               :handle! (fn [msg]
+                          (when-let [on-msg (:on-message @(:state channel))]
+                            ;; Off the poll thread: here a message runs its agent, or
+                            ;; waits for a transcription. So this channel, other than
+                            ;; `receive!` itself, may lose a message at a restart and
+                            ;; does not order the messages of one chat.
+                            (threads/future
+                              (try
+                                (on-msg msg)
+                                (catch Throwable e
+                                  ;; An inbound message failed to route — visible, not lost.
+                                  (log/error :telegram/inbound-failed {:chat-id (:chat-id msg) :error (.getMessage e)}))))))})))
 
 ;; ============================================================================
 ;; Tool handlers

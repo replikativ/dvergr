@@ -175,3 +175,38 @@
   (testing "make-telegram requires non-empty token"
     (is (thrown? AssertionError
                  (tg/make-telegram {:token ""})))))
+
+(deftest messages-in-order-and-confirmed-after-they-are-kept
+  (let [update (fn [id] {:update_id id :message {:message_id (* 10 id) :chat {:id 1} :date 1 :text (str id)}})
+        telegram (atom (mapv update (range 1 5)))   ; what Telegram still has
+        kept (atom []) attempts (atom []) waited (atom []) offsets (atom [])
+        run! (fn [handle!]
+               (let [polls (atom 0)]
+                 (with-redefs [tg/api-call (fn [_ method {:keys [offset]}]
+                                             (is (= "getUpdates" method))
+                                             (swap! offsets conj offset)
+                                             (swap! polls inc)
+                                             (when (= 2 @polls) (throw (ex-info "x" {:description "Conflict"})))
+                                             (swap! telegram (fn [all] (filterv #(<= offset (:update_id %)) all))))]
+                   (tg/receive! "t" {:handle! handle! :pause! #(swap! waited conj %)
+                                     :running? #(or (< @polls 3) (seq @telegram))}))))]
+    (testing "what is not kept comes again, before anything that was said later"
+      (run! (fn [{:keys [text]}]
+              (swap! attempts conj text)
+              (when (and (= "2" text) (< (count (filter #{"2"} @attempts)) 3)) (throw (ex-info "disk full" {})))
+              (swap! kept conj text)))
+      (is (= ["1" "2" "3" "4"] @kept))
+      (is (= ["1" "2" "2" "2" "3" "4"] @attempts))
+      (is (= [] @telegram))
+      (is (= [0 2 2 2 5] @offsets) "nothing is confirmed before it is kept")
+      (is (= 3 (count @waited))))
+    (testing "one that always fails is left out after a while"
+      (reset! telegram (mapv update (range 5 8))) (reset! kept [])
+      (run! (fn [{:keys [text]}] (if (= "6" text) (throw (ex-info "bad" {})) (swap! kept conj text))))
+      (is (= ["5" "7"] @kept)))
+    (testing "who stops while handling confirms nothing more"
+      (reset! telegram (mapv update (range 8 10))) (reset! offsets [])
+      (let [on? (atom true)]
+        (with-redefs [tg/api-call (fn [_ _ {:keys [offset]}] (swap! offsets conj offset) @telegram)]
+          (tg/receive! "t" {:handle! (fn [_] (reset! on? false)) :running? #(deref on?)})))
+      (is (= [0] @offsets)))))
