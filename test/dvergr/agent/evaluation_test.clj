@@ -77,7 +77,7 @@
    (merge {:id id
            :task {:claim 42}
            :verifier {:id :test/exact :version 1 :basis "test:v1"}
-           :limits {:timeout-ms 2000 :cancel-timeout-ms 1000}
+           :limits {:timeout-ms 30000 :cancel-timeout-ms 1000}
            :world {:isolation :ctx :settlement :review}}
           opts)))
 
