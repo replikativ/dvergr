@@ -621,6 +621,19 @@
   ([fork sid tip]
    (assert-workspace-publication-basis! (:world fork) sid (get (ygg/locators fork) sid) tip)))
 
+(defn fork-base
+  "What the repository `sid`, open in world `w` as `conn`, held when `w` was forked:
+   its files with what was not committed as `:worktree`, and the id of the `:commit`.
+   Nil in a world that is no fork, or for a repository that it did not inherit."
+  [w sid conn]
+  (let [recorded (some-> (ygg/fork-of w) ygg/locators (get sid) :base)
+        checkpoint (some->> (:checkpoint recorded) (workspace/resolve-checkpoint conn))
+        commit (or (some-> (:snapshot recorded) str parse-uuid)
+                   (some-> checkpoint checkpoint-head))]
+    (when (or checkpoint commit)
+      (cond-> {:commit commit}
+        checkpoint (assoc :worktree (query/worktree checkpoint) :db checkpoint)))))
+
 (defn diff-since-fork
   "Review payload for a forked virtual workspace. Includes committed and dirty
   paths; unlike the old implementation it has no host worktree path.
@@ -653,10 +666,8 @@
                               {:type ::selected-workspace-unavailable})))))]
     (when fork-system
       (let [conn (gy/connection fork-system)
-            recorded (some-> (ygg/fork-of fork-ctx) ygg/locators (get id) :base)
-            checkpoint (some->> (:checkpoint recorded) (workspace/resolve-checkpoint conn))
-            base (or (some-> (:snapshot recorded) str parse-uuid)
-                     (some-> checkpoint checkpoint-head)
+            {checkpoint :db base :commit} (fork-base fork-ctx id conn)
+            base (or base
                      (some-> parent-system gy/connection repo/head-commit :geschichte.commit/id))
             head (some-> conn repo/head-commit :geschichte.commit/id)
             paths (if checkpoint

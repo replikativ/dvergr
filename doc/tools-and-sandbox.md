@@ -120,6 +120,10 @@ cancellable.
     chat-ctx's muschel FS, so `/drive` files work; see [media.md](media.md).
   - `dvergr.scheduler` — per-room recurring / one-shot tasks, incl. `:code` schedules
     (see [scheduling.md](scheduling.md)); there is no separate calendar namespace.
+  - `code` — what the agent's own files define, use and do, with what it has edited and not
+    committed: `uses`, `definitions` and `impact` of a name, `changed` and `affected` by its
+    edits, `check`, and `ask` with a question or a Datalog query (see
+    [Questions about code](#questions-about-code)).
   - `git` (structured git for the workspace), `dvergr.shell` (the shell's
     `check`/`builtins`/`allowlist`), `env` (env vars, secrets as placeholders),
     `processes` (list and steer your own long-running work).
@@ -244,6 +248,46 @@ to agents show them beside `:heap`. The provider enforces the limit.
 Counting needs Linux on x86_64 or aarch64 and costs a few percent on code that allocates a lot. It uses the
 JVM's allocation sampler, which one agent at a time can hold: start with `-Ddvergr.memory=off` to
 profile allocations with another tool. Without it a warning is logged and nothing is limited.
+
+### Questions about code
+
+`code` answers from the files of the agent's world, read as its file tools read them. `:in` names a
+path in another repository than that of the working directory, such as a mounted one.
+
+```clojure
+(code/uses "shop.price/total")            ; before a change: who refers to it
+(code/impact "shop.price/total")          ; … and to those
+(code/changed)                            ; the definitions that you changed
+(code/affected {:tests? true})            ; the tests to run
+(code/check)                              ; findings that your changes brought
+(code/ask :callers "shop.price/total")    ; (code/questions) lists what there is
+(code/ask '[:find ?code :in $ % ?name     ; a query of your own, (code/facts "src/shop.clj") shows
+            :where [?l :name ?name]       ; what there is to ask for
+                   [?site :names ?l]
+                   [?site :in ?code]]
+          ["clojure.core/slurp"])
+```
+
+- An answer is a map with `:rows`, at most 200 unless `:limit` says otherwise, and `:more?` if there
+  were more. Their paths begin at `:root`. `:unread` has what could not be read.
+- `changed`, `affected` and `check` compare with the files that the agent's world began with, also
+  after a commit. `{:since "HEAD"}` compares with a revision, and `(code/check {:all? true})` with
+  nothing. Without `:in`, if nothing changed in the repository of the working directory but in
+  another one, they are about that one.
+- `ask`, `check` and `facts` are about Clojure, `{:python? true}` makes the first two about Python.
+  The others know all languages that [lesart](https://github.com/replikativ/lesart) reads, and
+  Markdown and Office files if the host has the libraries for these.
+- They read and run nothing. No uses found is a hint, not a proof: a macro or a name that is made
+  when the program runs can hide one.
+- For 25,000 lines of Clojure the first question by name takes 3 seconds, and one about what the code
+  does 15, or twice that for `check`, which reads two versions. After that it is a tenth of a second
+  until a file changes. There is one long question at a time for all rooms. After 45 seconds an answer
+  says to ask again, and meanwhile the work goes on, for 5 minutes at most.
+- The work is done on threads of the host and does not count for the [memory](#memory) of a room. To
+  check a change of 12,500 lines, a heap of 900 MB was enough. More than 16 MB of code are refused, and so
+  is a question that finds more than 60 million values on its way.
+- The host needs `org.replikativ/geschichte` only. Indexes are in memory, for the last eight that were
+  used (`dvergr.sandbox.ns.code/close-projects!` frees them), and nothing is written to a repository.
 
 ### Safety boundaries
 

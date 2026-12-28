@@ -19,6 +19,7 @@
             [dvergr.sci.clojure-test :as sci-test]
             [dvergr.sci.fork :as sci-fork]
             [dvergr.sandbox.ns.intake :as ns-intake]
+            [dvergr.sandbox.ns.code :as ns-code]
             [dvergr.sandbox.ns.codec :as ns-codec]
             [dvergr.sandbox.ns.dev :as ns-dev]
             [dvergr.sandbox.ns.data :as ns-data]
@@ -891,6 +892,8 @@
                "(llm/summarize text {:max-tokens 300})"]
    "git"      ["structured git for the workspace (dvergr convenience; or `(babashka.process/shell \"git …\")`)"
                "(git/status)   (git/diff)"]
+   "code"     ["what YOUR files define, use and do, with your edits: ask before you change something and after. Clojure in full; other languages, Markdown and Office files by name"
+               "(code/uses \"shop.price/total\")   (code/affected {:tests? true})   (code/check)   (code/ask :callers \"shop.price/total\")"]
    "env"      ["read config keys granted to you (not the host environment; a secret comes back as a placeholder that HTTP substitutes at its bound API)"
                "(env/keys)   (env/get \"BRAVE_API_KEY\")"]
    "dvergr.scheduler" ["schedule recurring / one-off work — this IS your calendar. Cadence forms: {:every :day :at \"07:00\"} (daily wall-clock), {:every :hour :n 4} (every 4h — :n multiplies :minute/:hour/:day/:week into an interval), {:every-ms N}, {:at \"ISO\" :once true}. Unknown keys are rejected."
@@ -912,7 +915,7 @@
 
 (def ^:private guide-order
   ["babashka.fs" "babashka.http-client" "babashka.process" "cheshire.core" "clojure.data.xml"
-   "datahike.api" "dvergr.room" "dvergr.mail" "dvergr.intake" "dvergr.codec" "git" "env" "llm"
+   "datahike.api" "dvergr.room" "dvergr.mail" "dvergr.intake" "dvergr.codec" "git" "code" "env" "llm"
    "dvergr.scheduler" "dvergr.tasks" "dvergr.agent" "spindel.work" "dvergr.agents" "dvergr.actors" "dvergr.skills"
    "clojure.test"])
 
@@ -1307,6 +1310,7 @@
    - babashka.process, dvergr.shell  - the muschel-jailed shell
    - babashka.http-client            - outbound HTTP (domain-gated)
    - git/status, git/log, git/diff, git/add, git/commit - structured git
+   - code/uses, code/affected, code/check, code/ask - what the code defines, uses and does
    - llm/call, llm/summarize         - cheap one-shot LLM calls
    - dvergr.room/kb-find, kb-search, *kb* - the room's knowledge base
    - dvergr.scheduler, dvergr.tasks, dvergr.skills, dvergr.actors, dvergr.agent,
@@ -1342,7 +1346,12 @@
            (runtime-ctx/selected-world spindel-ctx)))
         ;; whether there is a workspace, without opening it: a fork branches
         ;; its parent's workspace when the agent first uses it
-        workspace  (geschichte/workspace-available? spindel-ctx)]
+        workspace  (geschichte/workspace-available? spindel-ctx)
+        ;; the file tools' and the shell's view: the workspace with the host's mounts
+        filesystem-resolver
+        (when workspace
+          #(when-let [workspace (workspace-resolver)]
+             (mounts/filesystem (:world workspace) workspace {:room-id room-id})))]
     (spindel/with-world spindel-ctx
       ;; The agent's DATA lives in ITS room (fork-aware) — `*room*` = the room's own
       ;; datahike (messages store), `*kb*` = its knowledge base — never system-db.
@@ -1389,13 +1398,7 @@
     (ns-intake/add-intake-namespaces! sci-ctx boundary)
     (ns-io/add-fs-ns!   sci-ctx :base-path base-path
                         :workspace-resolver (when workspace workspace-resolver)
-                        :filesystem-resolver
-                        (when workspace
-                          #(when-let [workspace (workspace-resolver)]
-                             ;; the file tools' and the shell's view: the
-                             ;; workspace with the host's mounts
-                             (mounts/filesystem (:world workspace) workspace
-                                                {:room-id room-id})))
+                        :filesystem-resolver filesystem-resolver
                         ;; An explicit physical directory belongs to the world
                         ;; where the host installed it.
                         :check-physical-access!
@@ -1409,6 +1412,10 @@
     (ns-io/add-git-ns!  sci-ctx
                         :workspace-resolver (when workspace workspace-resolver)
                         :effects boundary)
+    (ns-code/add-code-ns! sci-ctx
+                          :workspace-resolver (when workspace workspace-resolver)
+                          :filesystem-resolver filesystem-resolver
+                          :effects boundary)
     (ns-kb/add-llm-ns!  sci-ctx agent-program-ceiling nil boundary)
     ;; Boundary secret injection (doc/effects.md, section Secrets at the boundary): build the
     ;; host-side secret registry from config `:secrets` (resolved against the host

@@ -38,7 +38,6 @@
             [dvergr.intake.packages :as packages]
             [dvergr.sandbox.mounts :as mounts]
             [geschichte.ignore :as ignore]
-            [geschichte.repo :as repo]
             [muschel.fs :as mfs]
             [muschel.host :as host]
             [replikativ.logging :as log])
@@ -46,7 +45,6 @@
            [java.nio.file FileVisitResult Files LinkOption NoSuchFileException OpenOption Path
             SimpleFileVisitor StandardOpenOption]
            [java.nio.file.attribute BasicFileAttributes FileAttribute PosixFilePermission]
-           [java.security MessageDigest]
            [java.util Arrays]
            [java.util.concurrent TimeUnit]))
 
@@ -200,40 +198,10 @@
 ;; ---------------------------------------------------------------------------
 ;; Files of a project
 
-(defn- sha [^bytes bs]
-  (apply str (map #(format "%02x" %) (.digest (MessageDigest/getInstance "SHA-256") bs))))
-
-(def ^:private executable-mode 33261)
-
-(defn- repository-tree
-  "`{path {:id :executable?}}` of the files in the worktree of `conn`, paths
-   absolute (`/src/a.py`), without reading them."
-  [conn]
-  (into {} (for [[path {:keys [content mode]}] (repo/tree conn :worktree)
-                 :when (#{33188 executable-mode} mode)]
-             [(str "/" path) {:id content :executable? (= executable-mode mode)}])))
-
-(defn- walked-tree
-  "The same for a filesystem that is no repository, by reading it. Leaves out
-   mounted repositories: they are projects of their own."
-  [fs]
-  (letfn [(walk [dir acc]
-            (reduce (fn [acc {:keys [name type]}]
-                      (let [p (str (if (= "/" dir) "" dir) "/" name)]
-                        (case type
-                          :dir (if (mounts/repository-at fs p) acc (walk p acc))
-                          :file (if-let [bs (mfs/read-bytes fs p)]
-                                  (assoc acc p {:id (sha bs)
-                                                :executable? (pos? (bit-and 64 (long (or (:perms-mode (mfs/stat fs p)) 0))))})
-                                  acc)
-                          acc)))
-                    acc (or (mfs/list-dir fs dir) [])))]
-    (walk "/" {})))
-
 (defn tree
   "The files of a project, `{path {:id :executable?}}`. Equal ids are equal bytes."
   [{:keys [fs conn]}]
-  (if conn (repository-tree conn) (walked-tree fs)))
+  (if conn (mounts/repository-tree conn) (mounts/walked-tree fs)))
 
 (defn- project-at
   "The project that the shell's directory `dir` is in, and that directory in it."
@@ -458,7 +426,7 @@
 (defn- spawn!
   [wrapped fs conn ^File directory {:keys [timeout-ms on-exit] :as opts} {:keys [cmd args dir extra-env in out err background?]}]
   (let [{:keys [at system dir] :as project} (project-at fs conn dir)
-        root (io/file directory (if system (str "projects/" (sha (.getBytes ^String system "UTF-8"))) "home/agent"))
+        root (io/file directory (if system (str "projects/" (mounts/sha256 (.getBytes ^String system "UTF-8"))) "home/agent"))
         {:keys [lock known]} (mirror root)
         argv (packages/program (into [cmd] args))
         start (System/currentTimeMillis)

@@ -64,12 +64,14 @@
             [dvergr.drive.fs :as dfs]
             [dvergr.substrate.geschichte :as geschichte]
             [dvergr.substrate.systems :as systems]
+            [geschichte.repo :as repo]
             [muschel.builtins.git :as git]
             [muschel.fs :as mfs]
             [muschel.fs.mount :as fs.mount]
             [org.replikativ.spindel.core :as spindel]
             [replikativ.logging :as log]
-            [yggdrasil.protocols :as yp]))
+            [yggdrasil.protocols :as yp])
+  (:import [java.security MessageDigest]))
 
 (defonce ^:private providers (atom (sorted-map)))
 
@@ -369,15 +371,24 @@
 
 (defn repository-at
   "The mounted repository that `path` of `filesystem` is in, once `admit` allows to
-   read it: `{:mount :system :filesystem}`, with its `:conn` where the mount allows
-   `:git-read?`. Nil if there is none."
+   read it: `{:mount :system :world :filesystem}`, with its `:conn` where the mount
+   allows `:git-read?`. Nil if there is none."
   [filesystem path]
   (when (instance? muschel.fs.mount.MountFS filesystem)
     (when-let [[mount-point child] (fs.mount/owning-mount filesystem path)]
       (when (and (instance? SystemFS child) (:repository? (meta child)))
         (admit! child :read "/")
-        (cond-> {:mount mount-point :system (:system child) :filesystem child}
+        (cond-> {:mount mount-point :system (:system child) :world (:world (:context child)) :filesystem child}
           (:git-workspace child) (assoc :conn (:conn @(:git-workspace child))))))))
+
+(defn repositories
+  "The mount points of the repositories in `filesystem`. Whether they may be read is
+   for `repository-at` to say."
+  [filesystem]
+  (when (instance? muschel.fs.mount.MountFS filesystem)
+    (filterv #(let [child (fs.mount/mounted-at filesystem %)]
+                (and (instance? SystemFS child) (:repository? (meta child))))
+             (fs.mount/mount-points filesystem))))
 
 (defn owning-mount
   "`{:mount mount-point}` for the mount owning `path` in `filesystem`, with
@@ -392,3 +403,38 @@
         (instance? muschel.fs.mount.MountFS child) nil
         (= "muschel.fs.geschichte.GeschichteFS" (.getName (class child))) nil
         :else {:mount mount-point}))))
+
+;; ---------------------------------------------------------------------------
+;; The files of a repository
+
+(defn sha256
+  "Of bytes, in hex."
+  [^bytes bs]
+  (apply str (map #(format "%02x" %) (.digest (MessageDigest/getInstance "SHA-256") bs))))
+
+(def ^:private executable-mode 33261)
+
+(defn repository-tree
+  "`{path {:id :executable?}}` of the files in the worktree of `conn`, paths
+   absolute (`/src/a.py`), without reading them."
+  [conn]
+  (into {} (for [[path {:keys [content mode]}] (repo/tree conn :worktree)
+                 :when (#{33188 executable-mode} mode)]
+             [(str "/" path) {:id content :executable? (= executable-mode mode)}])))
+
+(defn walked-tree
+  "As `repository-tree`, for a filesystem `fs` of which only the files can be read, by
+   reading them all. Leaves out mounted repositories: they are projects of their own."
+  [fs]
+  (letfn [(walk [dir acc]
+            (reduce (fn [acc {:keys [name type]}]
+                      (let [p (str (if (= "/" dir) "" dir) "/" name)]
+                        (case type
+                          :dir (if (repository-at fs p) acc (walk p acc))
+                          :file (if-let [bs (mfs/read-bytes fs p)]
+                                  (assoc acc p {:id (sha256 bs)
+                                                :executable? (pos? (bit-and 64 (long (or (:perms-mode (mfs/stat fs p)) 0))))})
+                                  acc)
+                          acc)))
+                    acc (or (mfs/list-dir fs dir) [])))]
+    (walk "/" {})))
