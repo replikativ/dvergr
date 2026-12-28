@@ -807,6 +807,18 @@
                  v)))))
         host-only      (fn [op f]
                          (with-meta (fn [& args] (host/refuse-in-body! op {}) (apply f args)) (meta f)))
+        message-run    (fn [kind]
+                         (host-only (str "dvergr.agent/" (name kind))
+                                    (gated effects
+                                           (fn [to & _]
+                                             {:effect :run/message
+                                              :resource {:to (str (if (= :parent to) :parent (run-id* to)))}})
+                                           (fn [to text & [question-id]]
+                                             (let [work (room!)]
+                                               (spindel/with-world (:ctx work)
+                                                 ((load/resolve! 'dvergr.agent.program/send!)
+                                                  (control-room! work) (:parent-run agent-program-ceiling)
+                                                  to kind text question-id)))))))
         balance-fn     (fn []
                          (let [work-room (room!)
                                control-room (control-room! work-room)]
@@ -837,6 +849,15 @@
         'experiment   (via-var make-experiment*)
         'experiment-ref (via-var experiment-ref*)
         'room-id      (fn [] (:id (room!)))
+        'message-at   (fn [position]
+                        (let [work (room!)]
+                          (when-not (identical? (:ctx work) (spindel/current-world))
+                            (throw (ex-info "Read messages in the Run's own world" {:type ::foreign-world})))
+                          ((load/resolve! 'dvergr.agent.program/message-at)
+                           (control-room! work) (:parent-run agent-program-ceiling) position)))
+        'send!        (message-run :note)
+        'ask-parent!  (partial (message-run :ask) :parent)
+        'reply!       (message-run :reply)
         'hire!        (host-only "dvergr.agent/hire!"
                                  (gated effects (fn [_ agent-ref & _] {:effect :run/start :resource {:agent (str agent-ref)}})
                                         hire-fn))
@@ -864,9 +885,13 @@
         'inspect      (host-only "dvergr.agent/inspect" inspect-fn)
         'attempt-output attempt-output-fn
         'read-file    (fn [handle path]
-                        (when-let [scope (:parent-run agent-program-ceiling)]
-                          (require-scoped-run!* (control-room! (room!)) scope (run-id* handle)))
-                        ((load/resolve! 'dvergr.agent.program/read-file) handle path))
+                        (let [read* (load/resolve! 'dvergr.agent.program/read-file)]
+                          (if-let [scope (:parent-run agent-program-ceiling)]
+                            (let [hirer (room!)
+                                  row (require-scoped-run!* (control-room! hirer) scope (run-id* handle))]
+                              (spindel/with-world (:ctx hirer)
+                                (read* handle path hirer (when (= scope (:run/parent row)) row))))
+                            (read* handle path))))
         'cancel!      (host-only "dvergr.agent/cancel!"
                                  (gated effects (fn [handle] {:effect :run/cancel :resource {:run (str (or (:run/id handle) handle))}})
                                         cancel-fn))
@@ -895,6 +920,10 @@
            experiment   [([spec]) "Create a portable full-factorial ExperimentDef. Requires a DatasetDef and a non-empty vector of AgentDefs; repetitions default to one. Candidates bind exact AgentDef content. Concurrency and admission ceilings remain host policy."]
            experiment-ref [([experiment]) "Return the stable logical/version/content reference for one exact ExperimentDef. Running and trusted scoring remain host-owned capabilities."]
            room-id      [([]) "Return the live identity of the current Room/world. In an isolated fork this is the child Room, not its parent."]
+           message-at   [([position]) "SCI Run only. A passive Spindel task for one zero-based inbox position. Await the next message or reread an earlier one. Replies carry :reply-to and questions :question-id."]
+           ask-parent!  [([text]) "Ask the parent a question. Returns the question UUID. The next model step waits up to 30 seconds. SCI programs choose their own wait via message-at. One outstanding question per helper."]
+           reply!       [([handle text question-id]) "Reply to a live direct helper's open question UUID. A stale or duplicate reply is refused."]
+           send!        [([to text]) "Send up to 1024 characters to :parent or a direct SCI or model helper's handle. Returns the post UUID. SCI observes messages by position and a model receives them between admitted steps. Never block on a helper that needs your reply."]
            hire!        [([roster agent-ref opts]) "Durably start one owned AgentDef in the current Room: (dvergr.agent/hire! team :a {:task value :resources {\"microUSD\" 1000}}). Returns a RunHandle. The current Run remains responsible for the child even if the handle is ignored. opts: :task (required); :from (a keyword sender); :settlement (:automatic, :review or :discard); :resources, a MAP of resource coordinate → positive amount (e.g. {\"microUSD\" 1000}) split from the current Run/Room's conserved balance; :limits {:max-model-steps n :budget-dollars x}, which can only TIGHTEN the agent's own limits for this Run; :parent-run, the parent Run's uuid (defaults to the current Run and, when one is ambient, must equal it); :role, a keyword naming the part the child plays (:candidate, :judge, ...), which its spend is summed under (see `split`); :workspace, a workspace id or :default (the hired agent's default workspace in this Room, opened when it has none): the Run continues the agent's session and stores held there, and a completed Run moves the workspace forward (one Run at a time per workspace; settlement :automatic or :discard); :continue, the RunHandle of an ended Run of the same model agent: a follow-up. The agent keeps that conversation and :task is your next message. If that Run's work still waits (it settled :review), the follow-up starts from the files it left, else from your current ones. Several follow-ups of one Run branch from it, each with its own copy; :access, what it may use of the mounts you have, such as {\"/memories/plans\" :read \"/memories/draft\" :fork}: :read is read only, :fork also lets it write, in its own fork, which reaches yours when it settles :automatic and vanishes with :discard. It gets nothing you do not name. When a hired Run ends, you are told between your steps, with its answer; if you have nothing else to do, just reply, and you are asked again once it ended. Unknown keys are rejected."]
            evaluate     [([roster agent-def environment]) "One certified evaluation of `agent-def` (an AgentDef of `roster`, as `lookup` returns it) on `environment`, in a fork of the current world that is discarded afterwards, verified by an offered verifier. Returns a task of {:reward n :passed? bool :checks map :attempt uuid :value v}; usable inside task/spin bodies (await-all over several runs them in parallel). Unfunded candidates only (scripted, sci, echo); run paid ones with run-experiment!. A room runs at most 16 evaluations at once; the rest wait."]
            run-experiment! [([roster experiment] [roster experiment opts]) "Run a child experiment in forks of the current world, using only offered verifiers/setups. Returns a task of {:job uuid :status keyword :scorecard ScorecardDef (when completed) :error string}. A hired parent owns it even when ignored; cancellation joins cleanup before returning resources. opts: :parallelism (default 1), :resources (explicit aggregate grant covering every candidate/case/repetition). Paid cells require funded per-cell native-provider grants; CLI/relay execution is not admitted. Verifier scope follows recursive hires; an empty scope offers nothing."]
@@ -905,7 +934,7 @@
            observe      [([handle-or-run-id]) "Read the current Room's durable Run projection for a RunHandle or UUID."]
            inspect      [([] [opts]) "Inspect the current Run and its structural descendants as one bounded snapshot of Runs, frontier, correlated messages, semantic activities, failures, and conserved balances. Inside a hired agent this cannot see parent or sibling Runs, and inspection without an ambient Run fails closed. A durable semantic receipt identifies the inspection. Options: :run-limit, :message-limit, :content-limit, :content-budget, :detail-limit."]
            attempt-output [([attempt-id] [attempt-id opts]) "Read deliberately published :agent/output from a certified Attempt in the current Run subtree. Private verifier evidence is never returned. opts: :path (map keys/vector indices, at most 16), :offset/:length for string chunks (UTF-16 units; length at most 16384). Maps/collections are bounded; select a smaller path if too large. Returns immutable Attempt identity and :output, with :next-offset for further string chunks. A successful child read records a causal input; missing scope/publication fails closed."]
-           read-file    [([handle path]) "The text of a file in the fork of an ended Run that you hired with :settlement :review, before you merge or discard it."]
+           read-file    [([handle path]) "The text of a file in the fork of an ended Run that you hired with :settlement :review, before you merge or discard it. For a repository handed to your direct child with :fork, use the absolute mounted path. You must still have read access."]
            cancel!      [([handle-or-run-id]) "Request cooperative cancellation of exactly one live Run. Returns true when the Run was found."]
            balance      [([]) "Return the conserved resource vector available to the current Run, or the Room root at top level."]
            split        [([resources shares]) "Divide a resource vector among roles: (dvergr.agent/split (dvergr.agent/balance) {:candidate 1/2 :judge 1/4}) returns {role grant}, each a :resources map for `hire!` with that :role. Shares are positive fractions summing to at most 1; amounts round down, and what is left stays with the current Run."]
@@ -930,6 +959,10 @@
           'experiment      [:=> [:cat ExperimentSpec] ExperimentDef]
           'experiment-ref  [:=> [:cat ExperimentDef] ExperimentRef]
           'room-id         [:=> [:cat] :keyword]
+          'message-at      [:=> [:cat :int] :any]
+          'ask-parent!     [:=> [:cat :string] :uuid]
+          'reply!          [:=> [:cat RunHandle :string :uuid] :uuid]
+          'send!           [:=> [:cat [:or [:= :parent] RunHandle] :string] :uuid]
           'hire!           [:=> [:cat Roster AgentIdOrRef HireOpts] RunHandle]
           'evaluate        [:=> [:cat Roster AgentDef EnvironmentDef] :any]
           'run-experiment! [:function [:=> [:cat Roster :map] :any] [:=> [:cat Roster :map :map] :any]]

@@ -756,6 +756,9 @@
         (agent-ns/add-programming-ns! sci-ctx nil ec nil nil ro)
         (doseq [code ["(dvergr.agent/hire! (dvergr.agent/roster) :x {})"
                       "(dvergr.agent/run-experiment! (dvergr.agent/roster) {})"
+                      "(dvergr.agent/send! :parent \"note\")"
+                      "(dvergr.agent/ask-parent! \"question\")"
+                      "(dvergr.agent/reply! nil \"answer\" nil)"
                       "(dvergr.agent/cancel! #uuid \"00000000-0000-0000-0000-000000000001\")"]]
           (is (thrown-with-msg? Exception #"read-only" (sci/eval-string* sci-ctx code)) code))
         (finally (spindel/release-world! ec)))))

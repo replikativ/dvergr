@@ -35,6 +35,12 @@
         (let [[tag view] (ev i (str "(dvergr.room/fork! " (pr-str (:id parent)) ")"))]
           (is (= :ok tag) (pr-str view))
           (is (= :ok (first (ev i (str "(dvergr.room/merge! " (pr-str (:id parent)) " " (pr-str (:id view)) ")")))))))
+      (testing "a coordinator can bind a merge to its review"
+        (let [[_ fork] (ev i (str "(dvergr.room/fork! " (pr-str (:id parent)) ")"))
+              id (pr-str (:id fork))
+              merge-with #(ev i (str "(dvergr.room/merge! " (pr-str (:id parent)) " " id " " % ")"))]
+          (is (= :err (first (merge-with (pr-str "stale")))))
+          (is (= :ok (first (merge-with (str "(:state (dvergr.room/review " id "))")))))))
       (testing "forks are host operations"
         (is (re-find #"host operation"
                      (str (ev i (str "(require '[org.replikativ.spindel.core :refer [task]]) "

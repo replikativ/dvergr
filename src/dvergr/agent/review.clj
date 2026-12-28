@@ -94,8 +94,9 @@
                  (seq outside) (assoc :outside (vec (take 20 outside)))
                  (seq other-systems) (assoc :other-systems (vec other-systems)))}))
 
-(defmethod run-check :diff/max-files [[_ n] {:keys [files]}]
-  {:pass? (<= (count files) n) :evidence {:files (count files) :max n}})
+(defmethod run-check :diff/max-files [[_ n] {:keys [files review]}]
+  (let [total (+ (count files) (reduce + 0 (vals (:pending-repositories review))))]
+    {:pass? (<= total n) :evidence {:files total :max n}}))
 
 (defn- system-changed?
   "Whether a system other than files changed, conservatively: a database delta
@@ -113,7 +114,7 @@
 (defn- changed-files
   "Every path the fork changed, committed (a workspace diff's files; a rename
    or copy names both) or not, and the systems other than files it changed."
-  [fork {:keys [diff]}]
+  [fork {:keys [diff pending-repositories]}]
   (let [file-deltas (filter (fn [[_ delta]] (contains? delta :files)) diff)
         others (for [[sid delta] diff
                      :when (and (not (contains? delta :files)) (system-changed? delta))]
@@ -123,7 +124,7 @@
                                          p (str/split (str path) #"\t")]
                                      p)
                                    (map :path (forks/uncommitted fork)))))
-     :other-systems (vec (sort others))}))
+     :other-systems (vec (sort (distinct (concat others (map str (keys pending-repositories))))))}))
 
 (defn- kb-system-id [registry-id]
   (let [system (sdb/system-by-id registry-id)]

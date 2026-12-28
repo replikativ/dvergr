@@ -21,6 +21,7 @@
   (:require [clojure.edn :as edn]
             [clojure.string :as str]
             [dvergr.agent.roster :as roster]
+            [dvergr.agent.coordination :as coordination]
             [dvergr.agent.sci-program :as sci-program]
             [dvergr.agent.authority :as delegation]
             [dvergr.agent.checkpoint :as checkpoint]
@@ -84,8 +85,9 @@
    to it gives stored program-candidate cells other inputs (they run again)
    and leaves the inputs ids of LLM and protocol cells as they are.
    2: a program that declares models calls them from its own code, on a
-   grant."
-  2)
+   grant.
+   3: SCI Runs participate in live family messaging."
+  3)
 
 (def ^:private default-max-model-steps 128)
 
@@ -112,7 +114,9 @@
            :cleanups (atom {:open? true :stack []})}
     deadline-nanos (assoc :deadline-nanos deadline-nanos)
     (:on-text host-options) (assoc :on-text (:on-text host-options))
-    (:take-guidance! host-options) (assoc :take-guidance! (:take-guidance! host-options))
+    (:on-wait host-options) (assoc :on-wait (:on-wait host-options))
+    (:take-guidance! host-options) (assoc :take-guidance! (:take-guidance! host-options)
+                                          :guidance-ready? (:guidance-ready? host-options))
     (:speaker-source host-options) (assoc :speaker-source (:speaker-source host-options))
     (contains? host-options :experiment-capabilities)
     (assoc :experiment-capabilities (:experiment-capabilities host-options))
@@ -458,6 +462,25 @@
 
 (defn run-id "The durable Run UUID represented by `handle`." [handle]
   (:run/id handle))
+
+(defn send!
+  "Post a short note to a Run's parent or a direct child handle. The UUID
+   acknowledges the post only. A model reads it at an admitted step."
+  [room sender recipient kind text question-id]
+  (when (or (and (= :ask kind) (not= :parent recipient))
+            (and (= :reply kind) (= :parent recipient)))
+    (throw (ex-info "Only helpers ask their parent" {:type ::invalid-recipient})))
+  (let [target (cond
+                 (= :parent recipient) :parent
+                 (instance? RunHandle recipient) (run-id (ensure-owner-world! recipient))
+                 :else (throw (ex-info "Expected :parent or a RunHandle" {:type ::invalid-recipient})))
+        [id source dest] (run/run-inbox room sender target)]
+    (coordination/post! (evidence/control-room room) sender source id dest kind text question-id)))
+
+(defn message-at
+  "A task of the calling SCI Run's work world, never an exposed delivery handle."
+  [room sender position]
+  (coordination/message-at (run/sci-inbox room sender) position))
 
 (defn execution
   "What the finish of the Run of `handle` acknowledged about its execution
@@ -1222,14 +1245,25 @@
              "</note>")))))
 
 (defn- await-hired-note!
-  "Wait until a hired Run whose result is unread ends, and tell of it
-   (`hired-note!`); nil when none is left. Interrupted by a cancel."
-  [rc]
-  (loop []
-    (or (hired-note! rc)
-        (when (seq (unread-hires! rc))
-          (Thread/sleep 100)
-          (recur)))))
+  "Park the model task between steps. A live message or the end of any
+   direct hire wakes it. Waking does not consume a child result."
+  [{:keys [inbox guidance-ready? on-wait] :as rc} step]
+  (spindel/task
+   (loop []
+     (let [world (spindel/current-world)
+           h (host/blocking (coordination/arm! inbox world))
+           answer (host/blocking
+                   (or (when (and guidance-ready? (compare-and-set! guidance-ready? true false))
+                         (take-guidance! rc step))
+                       (coordination/take-note! inbox) (hired-note! rc)
+                       (when (seq (unread-hires! rc)) ::wait)))]
+       (if (= ::wait answer)
+         (do
+           (when on-wait (host/blocking (on-wait true)))
+           (spindel/await h)
+           (when on-wait (host/blocking (on-wait false)))
+           (recur))
+         (do (host/blocking (coordination/wake! inbox)) answer))))))
 
 (defn- undecided-note
   "A note naming the forks of `work-room` that are neither merged nor
@@ -1264,6 +1298,8 @@
                       ;; its input as a user message under normal admission.
                       (when-let [text (when (pos? model-step) (take-guidance! rc model-step))]
                         (chat-context/add-message! chat-ctx {:role :user :content text}))
+                      (when-let [note (coordination/take-note! (:inbox rc))]
+                        (chat-context/add-message! chat-ctx {:role :user :content note}))
                       (when-let [note (hired-note! rc)]
                         (chat-context/add-message! chat-ctx {:role :user :content note}))
                       (chat-agent/run-agent-turn!
@@ -1315,6 +1351,12 @@
      (let [{:keys [chat-ctx posted opts activity] :as runtime}
            (try
              (host/blocking
+              (when-let [signal (:guidance-ready? rc)]
+                ;; The flag covers steering before the waiter is armed. A
+                ;; wake alone cannot admit a call, only actual guidance can.
+                (add-watch signal run-id (fn [_ _ _ ready?]
+                                           (when ready? (coordination/wake! (:inbox rc)))))
+                (register-cleanup! rc #(remove-watch signal run-id)))
               (assoc (init-llm-runtime! control-room work-room run-id chat-id agent task rc limits budget-dollars spend-wallet)
                      :max-model-steps max-model-steps))
              (catch Throwable t
@@ -1348,13 +1390,23 @@
               ;; posting the turn's rows is a durable write: host work
               _ (host/blocking
                  (turn/post-turn-activity! control-room (:agent/id agent) chat-ctx posted run-id trigger))
-              ;; An answer while hired Runs are unread is early: the Run
-              ;; sleeps, at no cost, until one ends, and then answers again.
-              ;; So is one that leaves their work undecided, said once.
+              ;; A question suspends the model loop, never the SCI tool or a
+              ;; provider stream. No extra step beyond the admitted bounds.
+              _ (when-let [ready (get-in @(:inbox rc) [:question :ready])]
+                  (when (and (#{:readmit :complete} disposition)
+                             (< (inc model-step) max-model-steps)
+                             (not (host/blocking (chat-context/budget-exceeded? chat-ctx))))
+                    (spindel/await (spindel/timeout ready 30000 false))
+                    (host/blocking (coordination/finish-question! (:inbox rc)))))
+              ;; Hold an early answer for live mail or an unread result.
+              ;; Only a Run with hires needs to arm a wakeup. A Run that
+              ;; leaves work undecided gets one reminder.
               hired-note (when (and (= :complete disposition)
                                     (< (inc model-step) max-model-steps)
                                     (not (host/blocking (chat-context/budget-exceeded? chat-ctx))))
-                           (or (host/cancellable (await-hired-note! rc))
+                           (or (if (seq @(:hired rc))
+                                 (spindel/await (await-hired-note! rc (inc model-step)))
+                                 (coordination/take-note! (:inbox rc)))
                                (when-not (:forks-nudged? @activity)
                                  (when-let [note (host/blocking (undecided-note work-room))]
                                    (vswap! activity assoc :forks-nudged? true)
@@ -2361,7 +2413,7 @@
    the world's settlement by its policy (which settles the forks it still
    owns, so their wallets close first), the wallet's seal (or its await
    deadline), then the durable end and the result."
-  [{:keys [control-room admission-room run-world id rc allocation-state completion outcome
+  [{:keys [control-room admission-room run-world id rc allocation-state completion outcome parent-run
            phase prepare-world! returned deadline-at deadline-timer ended execution world-finish]}]
   (try
     (let [cleanup-error
@@ -2409,7 +2461,10 @@
                                        (merge execution-opts finish-opts)))))
     (catch Throwable t
       (deliver ended {::finish-failed t})
-      (log/error ::run-finish-failed "A Run's host finish failed; its live entry stays for recovery" {:run/id id :error (ex-message t)}))))
+      (log/error ::run-finish-failed "A Run's host finish failed; its live entry stays for recovery" {:run/id id :error (ex-message t)}))
+    (finally
+      (when-let [box (run/parent-inbox admission-room parent-run)]
+        (coordination/wake! box)))))
 
 (defn- failed-world-construction
   "Drive the original failed constructor's disposal on its HOST caller.
@@ -2458,17 +2513,24 @@
       (not-empty (select-keys bases changed)))))
 
 (defn read-file
-  "The text of `path` in the workspace of ended Run `handle`, as it left it,
-   while its work is neither merged nor discarded."
-  [handle path]
-  (let [fork (or (open-fork handle)
-                 (throw (ex-info "The Run's fork is not open: it still works, or was merged or discarded"
-                                 {:type ::fork-not-open :run/id (:run/id handle)})))
-        fs (gs/filesystem (gs/held-workspace (:ctx fork)))
-        path (if (str/starts-with? path "/") path (str "/" path))]
-    (when-not (mfs/exists? fs path)
-      (throw (ex-info (str "No file " path " in the fork") {:type ::no-file :path path})))
-    (mfs/read-file fs path)))
+  "The text in a Run's open review fork. A scoped SCI caller supplies the
+   live hirer's room and its direct child's durable Run row for mounts."
+  ([handle path] (read-file handle path nil nil))
+  ([handle path hirer row]
+   (let [fork (or (open-fork handle)
+                  (throw (ex-info "The Run's fork is not open: it still works, or was merged or discarded"
+                                  {:type ::fork-not-open :run/id (:run/id handle)})))
+         fs (gs/filesystem (gs/held-workspace (:ctx fork)))
+         path (if (str/starts-with? path "/") path (str "/" path))
+         text (if (and hirer (:run/access row))
+                (do
+                  (ensure-owner-world! handle)
+                  (when (and (= (:run/id row) (run-id handle)) (= (:run/world row) (:id fork))
+                             (= (:id hirer) (:parent-id fork)) (= :review (:run/settlement-status row)))
+                    (mounts/read-review-file fs (:ctx hirer) {:room-id (room-context/room-system-id hirer)}
+                                             (:ctx fork) (edn/read-string (:run/access row)) path)))
+                (when (mfs/exists? fs path) (mfs/read-file fs path)))]
+     (or text (throw (ex-info (str "No file " path " in the fork") {:type ::no-file :path path}))))))
 
 (defn- check-access!
   "A hire hands over only what its hirer has: paths mounted in the world the
@@ -2567,7 +2629,9 @@
         work-room (:work run-world)
         _ (some-> (::workspace host-options) (workspace/attach-world! (:id run-world)))
         ;; the Run's family and its children are admitted where it was
-        rc (run-context admission-room id host-options)
+        rc (cond-> (run-context admission-room id host-options)
+             (#{:llm :sci} (get-in agent [:agent/program :kind]))
+             (assoc :inbox (coordination/inbox (get-in agent [:agent/program :kind]))))
         dispose-world! #((if (= :deferred settlement) d/discard-deferred d/discard) work-room)
         ;; The handle's completion lives in the hiring world and is made
         ;; before admission: once the Run is admitted, nothing but its own end
@@ -2613,6 +2677,7 @@
                       (cond-> {:id id :kind :agent-task :provenance provenance
                                :native-controls
                                {:world-finish world-finish
+                                :run-inbox (:inbox rc)
                                 :work-room-meta (:meta work-room)
                                 :settlement-observer
                                 #(dispatch/dispatch-accounting-state (:dispatch-owner rc))}}
@@ -2766,6 +2831,8 @@
                (assoc :experiment-capability-kinds (into (sorted-set) (keys caps)))
                (:on-text host-options) (assoc :on-text (operation/identify :on-text (:on-text host-options)))
                (:take-guidance! host-options) (assoc :take-guidance! (operation/identify :take-guidance! (:take-guidance! host-options)))
+               (:on-wait host-options) (assoc :on-wait (operation/identify :on-wait (:on-wait host-options)))
+               (:guidance-ready? host-options) (assoc :guidance-ready? true)
                (contains? host-options :allocation) (assoc :allocation (:allocation host-options))
                (contains? host-options :operations) (assoc :operations (:operations host-options))
                (contains? host-options :checkpoints) (assoc :checkpoints (:checkpoints host-options))
@@ -2801,6 +2868,10 @@
    the model has answered: text returned then readmits the Run for one
    complete answer, unless its steps or budget are spent. Neither is
    inherited by a child. Name both with operation/named for journaled hires.
+   Optionally pass a fresh :guidance-ready? atom initialized to false.
+   Reset it to true after journaling guidance to wake a parked coordinator.
+   Only the callback can supply text. The flag carries no authority.
+   :on-wait observes parking for helpers (true) and waking (false).
 
    With `:op-id` in `opts` (an operation id, `dvergr.room.operation`) the
    Run is hired once per id in `room`'s control room: the first call

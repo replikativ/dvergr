@@ -210,6 +210,20 @@ ordinary allocation from the same grant source, by default asking for the sealed
 (`doc/runs.md`, "Resuming a Run"). A successor's authority is at most its predecessor's: no
 wider host capability scope, no later deadline.
 
+**R12 Live Run messages.** A model or SCI Run can address its direct parent or an owned direct
+child with an inbox in the same live family. The runtime supplies the endpoints. A Run message is a
+`:run/message` effect recorded by `post!` at the private Run address (M1, M10). It grants no Room
+posting right, Memory, model access or credit. The post receipt attests to admission only.
+Model Runs receive notes between admitted steps and wait there for one correlated answer
+or a bounded timeout. An SCI Run observes its own bounded sequence by position (M3).
+Observers can race a message against a result without consuming either. The SCI program
+chooses when to wait. Its question stays open until the matching answer or Run end. The model's step, spend, deadline and
+cancellation limits still apply. No waiter or pending question is restored from the Room log.
+A parked model coordinator wakes on messages, completed hires or a host signal to check
+for guidance. Only the host callback can supply guidance. An empty wakeup never buys a
+model step. Waking does not imply a child completed. See `coordination-test` and
+`program-test/a-helper-can-wake-and-hear-its-coordinator-before-it-finishes`.
+
 **J1 Jobs.** A job is a durable Run plus a process-local owner; finishing order and the two
 append-only acknowledgement witnesses of `doc/jobs-lifecycle.md` hold; recovery is a host
 `recover!` (`:retry`/`:acknowledge`), never automatic replay.
@@ -340,6 +354,15 @@ and reviewable (the state of a `:review` Run world after its join). Deleting or 
 room is refused while it has unsettled `:ctx` forks, unless the caller asks to discard them. Purging
 the parent, and the end of the parent's world, discard them. Daemon stop closes fork runtimes, returns
 their wallet remainders (B2) and leaves their branches to boot cleanup (F6a).
+
+**F12 Reviewing a helper's files.** The live hirer can read a named file in the open review
+fork of its ended direct child. For a mounted repository the child must have received
+`:fork` on that mount and already hold the repository. The hirer's current mount must admit
+the read. Reviewing does not open a new branch in the child. Pending edits in held repositories
+make the fork at least reviewable even when no commit changed. The review state covers these
+edits as well as the selected workspace and snapshot IDs. A merge with that state must refuse
+a changed fork before applying it. It does not reserve the parent or decide publication
+in a host application.
 
 ---
 

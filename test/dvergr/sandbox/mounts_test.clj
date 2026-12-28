@@ -10,6 +10,7 @@
             [dvergr.intake.jail :as jail]
             [dvergr.principal :as principal]
             [dvergr.runtime.ctx :as rctx]
+            [dvergr.rooms.forks :as forks]
             [dvergr.sandbox :as sandbox]
             [dvergr.sandbox.mounts :as mounts]
             [dvergr.substrate.datahike :as sdh]
@@ -461,6 +462,35 @@
                 (is (= "/" (str/trim (:stdout (shell "pwd")))))
                 (is (= "draft" (:content (tools/execute "read_file" {:path "a.md"} ctx))))))))))))
 
+(deftest a-fork-can-start-without-its-parents-project
+  (with-world
+    (fn [{:keys [world]}]
+      (with-notes world
+        (fn [_]
+          (let [refusal (atom :denied)]
+            (with-provider ::notes
+              {:admit (fn [{w :world}]
+                        (or (identical? w world)
+                            (when-let [reason @refusal]
+                              (throw (ex-info "No project access" {:reason reason})))))}
+              (fn [_] {"/notes" (mounts/repository "notes-test" {:working-directory? true})})
+              (fn []
+                (is (= "/notes" (:cwd (tool-context world))))
+                (let [fork (systems/fork! world {})
+                      child (:world fork)]
+                  (try
+                    (let [interpreter (sci child)]
+                      (is (= "the workspace's own" (eval-in child interpreter "(slurp \"own.md\")")))
+                      (is (thrown-with-msg? clojure.lang.ExceptionInfo #"No project access"
+                                            (eval-in child interpreter "(slurp \"/notes/a.md\")"))))
+                    (reset! refusal nil)
+                    (is (nil? (mounts/initial-directory (mounts/mounts child {}))))
+                    (reset! refusal :provider-error)
+                    (is (thrown-with-msg? clojure.lang.ExceptionInfo #"No project access"
+                                          (mounts/initial-directory (mounts/mounts child {}))))
+                    (is (= "/notes" (:cwd (tool-context world))))
+                    (finally (ygg/discard! fork {:deadline-ms 10000}))))))))))))
+
 (deftest conflicting-working-directories-fail-before-use
   (with-world
     (fn [{:keys [world]}]
@@ -531,3 +561,42 @@
                       (reset! allowed {:commands []})
                       (is (not (zero? (:exit (run "python3 -c 1"))))))))
                 (finally (jail/unregister! ::test))))))))))
+
+(deftest a-review-reads-the-helpers-file-with-the-hirers-current-grant
+  (with-world
+    (fn [{:keys [world]}]
+      (with-notes world
+        (fn [_]
+          (let [can-read? (atom true) reads (atom [])]
+            (with-provider ::review
+              {:admit (fn [request]
+                        (if (identical? world (:world request))
+                          (do (swap! reads conj (select-keys request [:action :path])) @can-read?)
+                          true))}
+              (fn [_] {"/notes" (mounts/repository "notes-test")})
+              (fn []
+                (let [base (g/filesystem (g/current-workspace world))
+                      fork (systems/fork! world {})
+                      child (:world fork)
+                      read-as #(mounts/read-review-file base world {} child % "/notes/a.md")]
+                  (try
+                    (is (nil? (read-as {"/notes" :fork})))
+                    (is (not (contains? (systems/held child) "notes-test")))
+                    (is (= :success (:type (tools/execute "write_file" {:path "/notes/a.md" :content "draft"}
+                                                          (tool-context child)))))
+                    (let [pending #(#'forks/pending-repositories {:ctx child})
+                          edits (pending)
+                          token (#'forks/review-token {:ctx child} edits)]
+                      (is (= ["a.md"] (mapv :path (get edits "notes-test"))))
+                      (is (= :success (:type (tools/execute "write_file" {:path "/notes/a.md" :content "revised"}
+                                                            (tool-context child)))))
+                      (is (not= token (#'forks/review-token {:ctx child} (pending)))
+                          "another edit to the same path changes the reviewed state"))
+                    (is (nil? (read-as {})))
+                    (is (nil? (read-as {"/notes" :read})))
+                    (is (empty? @reads))
+                    (is (= "revised" (read-as {"/notes" :fork})))
+                    (is (= [{:action :read :path "/a.md"}] @reads))
+                    (reset! can-read? false)
+                    (is (thrown-with-msg? clojure.lang.ExceptionInfo #"not readable" (read-as {"/notes" :fork})))
+                    (finally (ygg/discard! fork {:deadline-ms 10000}))))))))))))

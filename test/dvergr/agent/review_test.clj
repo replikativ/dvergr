@@ -361,3 +361,13 @@
             (when (= :merged expected)
               (is (some #(= :reviewer (get-in % [0 :principal/actor])) @requests)))))
         (finally (principal/revoke-run-token! token))))))
+
+(deftest pending-mounts-count-even-when-the-committed-diff-is-empty
+  (let [rev {:diff {} :pending-repositories {"plans" 2}}
+        ctx (with-redefs [dvergr.rooms.forks/uncommitted (constantly [{:path "wiki/index.md"}])]
+              (assoc (#'review/changed-files {} rev) :review rev))]
+    (is (= {:pass? false :evidence {:other-systems ["plans"]}}
+           (review/run-check [:diff/only-paths ["wiki/"]] ctx)))
+    (is (= {:pass? false :evidence {:files 3 :max 2}}
+           (review/run-check [:diff/max-files 2] ctx)))
+    (is (:pass? (review/run-check [:diff/max-files 3] ctx)))))

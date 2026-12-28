@@ -98,6 +98,7 @@
      ;; a child Run: a forked world, an agent's model calls
      :run/start         {:class #{:lifecycle :spend} :resource :map :result :any}
      :run/cancel        {:class #{:lifecycle} :resource :map :result :any}
+     :run/message       {:class #{:write :lifecycle} :resource [:map [:to :string]] :result :uuid}
      ;; libraries resolved from Maven onto the host JVM's classpath
      :deps/add          {:class #{:network :global} :resource [:map [:libs [:vector :string]]] :result :any}
      ;; a local mail store opened: created when missing, its account row written
@@ -135,7 +136,7 @@
    :process/run :once :process/directive :once
    :schedule/create :once :schedule/cancel :idempotent
    :room/gc :idempotent :actor/write :once :task/write :once
-   :run/start :once :run/cancel :idempotent :deps/add :idempotent
+   :run/start :once :run/message :once :run/cancel :idempotent :deps/add :idempotent
    :mail/sync :idempotent :mail/open :idempotent :channel/call :once :tool/call :once :eval/native :once})
 
 (defn effect-idempotency
@@ -311,7 +312,7 @@
    Room's messages or membership, a shared mail store and its account row),
    or reach out in ways discarding the world cannot undo (an undeclared tool,
    a mail sync)."
-  #{:room/post :room/write :room/join :room/merge :room/gc :tool/call
+  #{:run/message :room/post :room/write :room/join :room/merge :room/gc :tool/call
     :mail/open :mail/sync})
 
 (def speculative-http-methods
