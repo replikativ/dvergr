@@ -2,6 +2,7 @@
   "One price per provider usage record (design v4 §9): settlement prices an
    answer once, its consumers and reports take that price."
   (:require [clojure.test :refer [deftest is testing]]
+            [datahike.api :as dh]
             [dvergr.agent.spend :as spend]
             [dvergr.chat.accounting :as acct]
             [dvergr.chat.context :as chat-ctx]
@@ -56,7 +57,13 @@
       (try
         (testing "a priced answer: each part at the price it carries"
           (let [priced (pricing/priced-usage "m" {:input-tokens 100 :cache-read-tokens 40 :output-tokens 10})]
-            (chat-ctx/account-priced-usage! ctx "m" priced {})
+            (let [commits (atom 0) conn (:db-conn ctx)]
+              (dh/listen conn ::commits (fn [_] (swap! commits inc)))
+              (chat-ctx/account-priced-usage! ctx "m" priced {})
+              (dh/unlisten conn ::commits)
+              (is (= 1 @commits) "one answer is one commit")
+              (is (= (:microdollars priced) (acct/get-total-cost conn (:chat-id ctx))
+                     (:chat/budget-used (dh/pull @conn [:chat/budget-used] [:chat/id (:chat-id ctx)])))))
             (let [{:keys [used by-type cost-by-type unpriced?]} (chat-ctx/get-budget ctx)]
               (is (= (:microdollars priced) used))
               (is (= {:input-tokens 60 :cache-read-tokens 40 :output-tokens 10} (select-keys by-type [:input-tokens :cache-read-tokens :output-tokens])))

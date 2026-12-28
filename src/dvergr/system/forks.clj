@@ -4,7 +4,7 @@
    - **Durable fork rows (F6a).** One system-db row per fork that holds
      something durable: a store branch, a child-only store, a plan or done set
      (`dvergr.system.db/write-fork-row!`), written through the layer's
-     `:journal` at creation and at every change of status, plan, done set and
+     `:journal` at creation and at every change of status, done set and
      branches: parent room, the durable room its stores belong to, the
      store locators (bases, branch names, Geschichte workspace branches,
      child-only store configs), its
@@ -70,6 +70,17 @@
    every branch a non-terminal row lists, at whatever step it stopped."
   #{:claimed :plan :cleaned :cleanup})
 
+(defn- merge-step?
+  "Whether the event of a merge tells boot cleanup nothing: a plan follows its
+   claim before anything landed, and a store cleaned after it landed only
+   loses its branch, whose absence cleanup accepts. The next step's row has
+   both."
+  [event same-locators?]
+  (case event
+    (:cleaned :cleanup) true
+    :plan same-locators?
+    false))
+
 (defn- durable-locators
   "The locators of something durable: a store branch, a Geschichte
    workspace, a child-only store. A
@@ -86,11 +97,13 @@
 
 (defn- row-needed? [{:keys [locators plan done operation event] :as descriptor}]
   (let [id (:fork/id descriptor)
-        prior (get @journaled id ::none)]
+        prior (get @journaled id ::none)
+        same-locators? (= prior (plain locators))]
     (cond
       (= ::none prior) (boolean (or (seq (durable-locators locators)) (seq plan) (seq done)
                                     (sdb/fork-row id)))
-      (and (= :discard operation) (discard-steps event) (= prior (plain locators))) false
+      (and (= :discard operation) (discard-steps event) same-locators?) false
+      (and (= :merge operation) (merge-step? event same-locators?)) false
       :else true)))
 
 (defn journal!
@@ -102,7 +115,8 @@
    to settle. Most forks are such: a memory room's, and a durable room's
    whose Run never wrote a store (its stores branch on first use). A discard writes
    its claim, plan and cleanup steps only when they change the locators:
-   boot cleanup of a discard deletes what the row lists at any step."
+   boot cleanup of a discard deletes what the row lists at any step. A merge
+   writes its claim, each store that landed and its end (`merge-step?`)."
   [descriptor]
   (when (row-needed? descriptor)
     (let [{:keys [room-id parent-id origin-slug]} (:meta descriptor)
