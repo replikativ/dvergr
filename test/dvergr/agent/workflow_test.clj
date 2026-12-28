@@ -100,14 +100,15 @@
   (with-room [room :workflow-pin-test]
     (let [daemon {:execution-ctx (:ctx room)}
           fork (spindel/with-world (:ctx room) (forks/fork! room))
-          fid (name (:id fork))]
-      (with-redefs [forks/state-token (fn [_] "state-now")]
-        (is (= "state-now" (:state (ops/invoke daemon dvergr.principal/local-principal :room/review {:room fid}))))
-        (is (thrown-with-msg? clojure.lang.ExceptionInfo #"changed since it was reviewed"
-                              (ops/invoke daemon dvergr.principal/local-principal :room/merge {:room fid :expect-state "state-then"})))
-        (is (some? (spindel/with-world (:ctx room) (rreg/lookup (:id fork))))
-            "a refused merge leaves the fork open")
-        (is (= fid (:merged (ops/invoke daemon dvergr.principal/local-principal :room/merge {:room fid :expect-state "state-now"}))))))))
+          fid (name (:id fork))
+          reviewed (:state (ops/invoke daemon dvergr.principal/local-principal :room/review {:room fid}))]
+      (is (string? reviewed))
+      (is (= (forks/state-token fork) reviewed))
+      (is (thrown-with-msg? clojure.lang.ExceptionInfo #"changed since it was reviewed"
+                            (ops/invoke daemon dvergr.principal/local-principal :room/merge {:room fid :expect-state "state-then"})))
+      (is (some? (spindel/with-world (:ctx room) (rreg/lookup (:id fork))))
+          "a refused merge leaves the fork open")
+      (is (= fid (:merged (ops/invoke daemon dvergr.principal/local-principal :room/merge {:room fid :expect-state reviewed})))))))
 
 (deftest a-failed-merge-is-reported-as-a-failure
   (with-room [room :workflow-merge-fail-test]
