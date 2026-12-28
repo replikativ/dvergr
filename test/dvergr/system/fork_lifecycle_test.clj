@@ -148,7 +148,11 @@
                (select-keys (row fork) [:room :parent-room :origin-slug])))
         (is (keyword? (get-in (row fork) [:locators "room-kb-ledger" :branch]))
             "the branch is journaled when the fork first resolves the store")
-        (d/merge-room room fork)
+        (let [write! sdb/write-fork-row! written (atom [])]
+          (with-redefs [sdb/write-fork-row! (fn [id r] (swap! written conj [(:status r) (:done r)]) (write! id r))]
+            (d/merge-room room fork))
+          (is (= [[:settling #{}] [:settling #{"room-kb-ledger"}] [:merged #{"room-kb-ledger"}]] @written)
+              "a merge writes its claim, what landed and its end"))
         (is (= :merged (:status (row fork))))
         (is (= #{"room-kb-ledger"} (set (:done (row fork))))))
       (finally (close-ledger! ledger)))))

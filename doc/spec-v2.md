@@ -299,7 +299,8 @@ settlement plan and done set. A fork's stores branch on first use, so a fork tha
 store has no branch and no row. At boot, before GC, the rows of forks that did not reach a terminal
 state are used to report interrupted settlements to the parent room (which stores landed), delete
 exactly the listed branches and stores. Their wallets are the ledger's: its cold-start recovery seals
-them before the Room is admitted. Settlements are not resumed across a restart; forks do not survive
+them before the Room is admitted. A step that changes nothing of this is not written by itself: a merge
+writes its claim, each store that landed and its end, a discard its end. Settlements are not resumed across a restart; forks do not survive
 one. Run checkpoint pins are not fork branches: no row lists them, and they are swept separately.
 
 **F7 What merges.** Stores merge through the layer (per store, with its policy). Engine world state

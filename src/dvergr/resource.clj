@@ -400,6 +400,12 @@
 
 (def ^:private dispatch-policy-keys [:money-governed? :list-price?])
 
+(defn- recorded-policy
+  "`policy` as one marker: a list price without governed money is refused
+   (`effective-dispatch-policy`), so its marker says both."
+  [policy]
+  (some #(when (% policy) %) [:list-price? :money-governed?]))
+
 (defn run-dispatch-policy
   "The dispatch policy Run `run-id`'s allocation opted into (`allocate-run!`),
    read from durable markers in control Room `room`'s ledger and the funding
@@ -409,7 +415,9 @@
   [room run-id]
   (let [st (resource-store! room)
         chain (wallet-funding-chain room (run-wallet-id run-id))]
-    (cond-> (into {} (map (fn [k] [k (store/-marked? st (policy-mark run-id k))])) dispatch-policy-keys)
+    (cond-> (let [marked? #(store/-marked? st (policy-mark run-id %))
+                  list-price? (marked? :list-price?)]
+              {:list-price? list-price? :money-governed? (or list-price? (marked? :money-governed?))})
       chain (assoc :draw-from chain))))
 
 (defn- effective-dispatch-policy
@@ -588,7 +596,7 @@
                               :requested chain :recorded recorded}))))
          ;; recorded before the allocation commits, so no committed
          ;; allocation of an opted-in Run is ever read without its policy
-         (doseq [k dispatch-policy-keys :when (k policy)]
+         (when-let [k (recorded-policy policy)]
            (store/-mark! resource-store (policy-mark run-id k))))
        {:wallet (kontor/account-ref (run-wallet-id run-id))
         :receipt (let [wallet-spec (cond-> {:id (run-wallet-id run-id)

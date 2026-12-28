@@ -249,6 +249,44 @@
 ;; Ledger Operations
 ;; ============================================================================
 
+(defn record-usages!
+  "Record what one event consumed: a ledger row for each of `usages`, maps of
+   `:resource`, `:amount` and the options of `record-usage!`, and the
+   `:chat/budget-used` rollup, in one transaction. Returns `record-usage!`'s
+   result for each."
+  [conn chat-id usages]
+  (let [now (java.util.Date.)
+        rows (vec (for [{:keys [resource amount model provider tool metadata prompt-tokens] :as usage} usages
+                        ;; `:cost`, a price the usage already has (nil: unpriced,
+                        ;; recorded at 0 and said so in its metadata); else priced here
+                        :let [given? (contains? usage :cost)
+                              metadata (cond-> metadata
+                                         (and given? (nil? (:cost usage))) (assoc :unpriced true))]]
+                    (cond-> {:ledger/id (random-uuid)
+                             :ledger/context [:chat/id chat-id]
+                             :ledger/timestamp now
+                             :ledger/resource resource
+                             :ledger/amount (long amount)
+                             :ledger/cost-microdollars
+                             (long (if given?
+                                     (or (:cost usage) 0)
+                                     (calculate-cost resource amount {:model model :prompt-tokens prompt-tokens})))}
+                      model (assoc :ledger/model model)
+                      provider (assoc :ledger/provider provider)
+                      tool (assoc :ledger/tool tool)
+                      metadata (assoc :ledger/metadata (pr-str metadata)))))]
+    (when (seq rows)
+      (let [prior-used (or (d/q '[:find ?u .
+                                  :in $ ?cid
+                                  :where
+                                  [?c :chat/id ?cid]
+                                  [?c :chat/budget-used ?u]]
+                                @conn chat-id)
+                           0)]
+        (d/transact conn (conj rows {:db/id [:chat/id chat-id]
+                                     :chat/budget-used (transduce (map :ledger/cost-microdollars) + (long prior-used) rows)}))))
+    (mapv (fn [row] {:ledger-id (:ledger/id row) :cost-microdollars (:ledger/cost-microdollars row)}) rows)))
+
 (defn record-usage!
   "Record resource consumption in the ledger.
 
@@ -262,41 +300,13 @@
    The ONE ledger writer: the row and the `:chat/budget-used` rollup land in
    a single transact (atomically), so every consumer of the rolled-up counter
    sees the real total. `chat.context/account-usage!` (the turn path) and
-   simmis billing both route through here — no inline duplicates.
+   simmis billing both route through here — no inline duplicates. What one
+   event consumed of several resources is `record-usages!`.
 
    Returns:
      {:ledger-id uuid :cost-microdollars N}"
-  [conn chat-id resource-type amount & {:keys [model provider tool metadata prompt-tokens] :as opts}]
-  ;; `:cost`, a price the usage already has (nil: unpriced, recorded at 0
-  ;; and said so in its metadata); else priced here
-  (let [unpriced? (and (contains? opts :cost) (nil? (:cost opts)))
-        cost (if (contains? opts :cost)
-               (or (:cost opts) 0)
-               (calculate-cost resource-type amount {:model model :prompt-tokens prompt-tokens}))
-        metadata (cond-> metadata unpriced? (assoc :unpriced true))
-        ledger-id (random-uuid)
-        prior-used (or (d/q '[:find ?u .
-                              :in $ ?cid
-                              :where
-                              [?c :chat/id ?cid]
-                              [?c :chat/budget-used ?u]]
-                            @conn chat-id)
-                       0)
-        entry (cond-> {:ledger/id ledger-id
-                       :ledger/context [:chat/id chat-id]
-                       :ledger/timestamp (java.util.Date.)
-                       :ledger/resource resource-type
-                       :ledger/amount (long amount)
-                       :ledger/cost-microdollars (long cost)}
-                model (assoc :ledger/model model)
-                provider (assoc :ledger/provider provider)
-                tool (assoc :ledger/tool tool)
-                metadata (assoc :ledger/metadata (pr-str metadata)))]
-    (d/transact conn [entry
-                      {:db/id [:chat/id chat-id]
-                       :chat/budget-used (long (+ prior-used cost))}])
-    {:ledger-id ledger-id
-     :cost-microdollars cost}))
+  [conn chat-id resource-type amount & {:as opts}]
+  (first (record-usages! conn chat-id [(assoc opts :resource resource-type :amount amount)])))
 
 (defn get-total-cost
   "Get total cost for a chat/context.

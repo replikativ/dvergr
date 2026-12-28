@@ -151,18 +151,9 @@
 ;; Signal Mutations
 ;; ============================================================================
 
-(defn account-usage!
-  "Account resource usage in the chat with cost calculation.
-
-   Args:
-     chat-ctx      - ChatContext
-     resource-type - :input-tokens :output-tokens :web-search :tool-invoke etc.
-     amount        - Amount in natural units
-     opts          - {:model :provider :tool} for cost calculation
-
-   Returns:
-     {:cost-microdollars N :threshold-crossed? bool :threshold-level kw}"
-  [chat-ctx resource-type amount & {:keys [model provider tool settled?] :as opts}]
+(defn- count-usage!
+  "Count and charge resource usage without recording it (`account-usage!`)."
+  [chat-ctx resource-type amount & {:keys [model settled?] :as opts}]
   ;; `opts` may carry :prompt-tokens, for the pricing band (`acct/calculate-cost`);
   ;; `:cost`, the price the usage already has (`dvergr.model.pricing`, nil when
   ;; its model is unpriced: then nothing is priced or charged for it, and the
@@ -213,40 +204,52 @@
             ;; (receipts and reports read it), the total comes down to it
             (swap! (selected chat-ctx :budget-signal) (fn [b] (assoc b :total (min (:total b) (:used b))))))]
 
-    ;; Persist via THE ledger writer (acct/record-usage!): the ledger row +
-    ;; the :chat/budget-used rollup land in one atomic transact there. This
-    ;; used to be an inline duplicate of that transact — which meant new
-    ;; ledger dimensions (e.g. the kontor commodity/settlement stamping)
-    ;; only reached the simmis billing path, never the room-turn rows.
-    (when-let [conn (:db-conn chat-ctx)]
-      (apply acct/record-usage! conn (:chat-id chat-ctx) resource-type amount
-             :model model :provider provider :tool tool
-             :prompt-tokens (:prompt-tokens opts)
-             (when given? [:cost (:cost opts)])))
-
     ;; Return cost info
     (cond-> {:cost-microdollars cost}
       threshold-info (assoc :threshold-crossed? true
                             :threshold-level (:level threshold-info)
                             :threshold-message (:message threshold-info)))))
 
-(declare account-tokens!)
+(defn- record-usages!
+  "Record `usages` through the ledger's one writer (`acct/record-usages!`)."
+  [chat-ctx usages]
+  (when-let [conn (:db-conn chat-ctx)]
+    (acct/record-usages! conn (:chat-id chat-ctx) usages)))
+
+(defn account-usage!
+  "Account resource usage in the chat with cost calculation.
+
+   Args:
+     chat-ctx      - ChatContext
+     resource-type - :input-tokens :output-tokens :web-search :tool-invoke etc.
+     amount        - Amount in natural units
+     opts          - {:model :provider :tool} for cost calculation
+
+   Returns:
+     {:cost-microdollars N :threshold-crossed? bool :threshold-level kw}"
+  [chat-ctx resource-type amount & {:as opts}]
+  (let [result (count-usage! chat-ctx resource-type amount opts)]
+    (record-usages! chat-ctx [(assoc (dissoc opts :settled?) :resource resource-type :amount amount)])
+    result))
 
 (defn account-priced-usage!
   "Account one answer's usage, priced once (`dvergr.model.pricing/priced-usage`,
    carried on the response as `:priced`), part by part at the price each
    carries: nothing is priced again here. `opts`: `:settled?` (its settlement
    paid it), `:prompt-tokens`, `:parts` (which parts to account even at zero,
-   default those with tokens). Returns `{part result}`."
+   default those with tokens). They are recorded together. Returns `{part result}`."
   [chat-ctx model priced {:keys [settled? prompt-tokens parts]}]
-  (into {}
-        (for [part [:cache-read :cache-write :cache-write-1h :other-models :input :output]
-              :let [{:keys [tokens microdollars]} (get-in priced [:components part])]
-              :when (or (pos? (or tokens 0)) (contains? (set parts) part))]
-          [part (account-tokens! chat-ctx (pricing/component-resource-types part)
-                                 (or tokens 0)
-                                 {:model model :prompt-tokens prompt-tokens :settled? settled?
-                                  :cost (when (:priced? priced) microdollars)})])))
+  (let [usages (for [part [:cache-read :cache-write :cache-write-1h :other-models :input :output]
+                     :let [{:keys [tokens microdollars]} (get-in priced [:components part])]
+                     :when (or (pos? (or tokens 0)) (contains? (set parts) part))]
+                 [part {:resource (pricing/component-resource-types part) :amount (or tokens 0)
+                        :model model :prompt-tokens prompt-tokens
+                        :cost (when (:priced? priced) microdollars)}])]
+    (record-usages! chat-ctx (map second usages))
+    (into {}
+          (map (fn [[part {:keys [resource amount] :as usage}]]
+                 [part (count-usage! chat-ctx resource amount (assoc usage :settled? settled?))]))
+          usages)))
 
 (defn account-tokens!
   "Account token usage in the chat.
