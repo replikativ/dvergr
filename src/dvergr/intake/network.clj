@@ -368,7 +368,12 @@
             (.flush out)
             (recur)))))))
 
-(defn- tunnel! [{:keys [policy left track! forget!]} ^InputStream in ^OutputStream out host]
+(defn- counted
+  "`passes?`, which tells `passed` how many bytes go in this `direction`."
+  [passes? passed direction]
+  (fn [n] (when (passes? n) (when passed (passed direction n)) true)))
+
+(defn- tunnel! [{:keys [policy left passed track! forget!]} ^InputStream in ^OutputStream out host]
   (let [allowed? #(names? (:hosts (policy)) host)
         addresses (when (allowed?) (resolve-host host))
         address (first (filter public? addresses))]
@@ -388,10 +393,10 @@
                 (answer! out "200 Connection established" {} "")
                 (Thread/startVirtualThread
                  ;; the end of what the program says is passed on, anything else ends the connection
-                 #(if (= :end (try (pump in (.getOutputStream socket) (allowance left allowed?)) (catch IOException _)))
+                 #(if (= :end (try (pump in (.getOutputStream socket) (counted (allowance left allowed?) passed :sent)) (catch IOException _)))
                     (try (.shutdownOutput socket) (catch IOException _))
                     (.close socket)))
-                (pump (.getInputStream socket) out (allowance left allowed?))))
+                (pump (.getInputStream socket) out (counted (allowance left allowed?) passed :received))))
             (finally (forget! socket))))))))
 
 (defn- package! [{:keys [policy cache left holding]} ^OutputStream out method path headers]
@@ -433,14 +438,16 @@
 (defn open!
   "Open a gate at the Unix socket `:socket`, whose directory exists. `:policy` is a function of no arguments.
    `:limit` bounds the bytes that go through it, `:cache` is another than that of this process.
+   `:passed` is called with :sent or :received and a number of bytes when a program exchanges them with one
+   of the `:hosts`, from any thread. Packages are not told: one download serves all.
    Returns a function that closes it, with all connections."
-  [{:keys [socket policy cache limit] :or {cache shared-cache limit Long/MAX_VALUE}}]
+  [{:keys [socket policy cache limit passed] :or {cache shared-cache limit Long/MAX_VALUE}}]
   (let [file (io/file socket) connections (atom #{}) server (ServerSocketChannel/open StandardProtocolFamily/UNIX)
         closed? (atom false)
         ;; whichever comes second, this or the end of the gate, closes it
         track! (fn [c] (swap! connections conj c) (if @closed? (do (.close ^Closeable c) nil) c))
         forget! #(swap! connections disj %)
-        gate {:track! track! :forget! forget!
+        gate {:track! track! :forget! forget! :passed passed
               :policy #(try (when-not @closed? (policy)) (catch Exception e (log/warn ::policy {:error (ex-message e)}) nil)) :cache cache :left (AtomicLong. limit) :holding (AtomicLong.)}
         close! (fn [^Closeable c] (try (.close c) (catch IOException _)))]
     (try
