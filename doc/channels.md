@@ -26,7 +26,7 @@ slash-command menu (`setMyCommands`, derived from `dvergr.ops`).
 
 ## Access control — the allowlist
 
-Every inbound message is gated by `:allowed-users` **before any side effect**:
+Every inbound daemon message is gated by `:allowed-users` **before any side effect**:
 an unauthorized sender gets a polite refusal and nothing else runs — no paid
 transcription, no file writes, no agent turn. Match by Telegram numeric `:id`
 (stable) or `:username`. Who a sender then *is* is the authenticator's
@@ -71,7 +71,52 @@ Executing **tool commands** from Telegram (e.g. `/clojure_eval <agent> …`) is
 off by default — Telegram is a remote surface even with the allowlist. Opt in
 per bot with `:telegram {:tool-commands? true}`.
 
-## Internals (brief)
+## Receiving updates in a host application
+
+An application that keeps its own conversation history can run
+`dvergr.channels.telegram/receive-updates!` on a dedicated thread. Give it sole
+ownership of that bot. It calls only `getUpdates`. It does not register tools,
+run commands, check the daemon's allowlist, post to a Room or send replies.
+The host must check the bot, chat, sender and audience before using the data.
+
+```clojure
+(require '[dvergr.channels.telegram :as tg])
+
+(defn listen! [token running? store!]
+  (tg/receive-updates!
+    token {:allowed-updates ["message" "edited_message" "my_chat_member"]
+           :running? running?
+           :handle! (fn [update]
+                      (case (store! update)
+                        (:committed :duplicate :ignored) :ack
+                        nil))}))
+```
+
+The handler sees each complete Bot API update as a map with keyword keys, in
+order. Check even an unexpected type, since earlier subscriptions can leave
+queued updates. Return `:ack` only after a durable commit or a deliberate
+decision to ignore the update. A crash before the next poll can replay it.
+Recognize duplicates by bot and update ID, and distinguish edits to the same
+message. Keep slow work such as transcription out of the handler.
+
+Surface a stopped receiver to the operator. Read `:reason` from the exception
+data and resolve the cause before restarting.
+
+| Reason | When the receiver stops |
+|---|---|
+| `:unacknowledged` | The handler threw or returned something other than `:ack` five times for the same update. No later update was dispatched. |
+| `:missing-update` | A failed update disappeared before it could be retried. Mark coverage incomplete. |
+| `:poll-failed` | Telegram reported a conflict or access refusal, or five consecutive polls failed. |
+
+[Telegram keeps pending updates for up to 24 hours](https://core.telegram.org/bots/api#getting-updates).
+Long outages can lose messages even across a clean restart. An ID gap alone
+cannot prove loss. Telegram can choose a new ID after a quiet week.
+
+Use `dvergr.channels.telegram/receive!` for the original normalized message and
+callback stream. It skips a message after five handler failures. The daemon
+continues to use that stream and runs its handlers asynchronously.
+
+## Daemon internals
 
 - **Polling** — one background long-poll loop (`getUpdates`); each update is
   dispatched **off the poll thread** so a slow message (a voice note blocking on

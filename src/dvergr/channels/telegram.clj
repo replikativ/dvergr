@@ -206,6 +206,80 @@
 
 (def ^:private max-attempts "How often one update is given to its handler." 5)
 
+(defn- handle-update [handle! raw? update]
+  (try
+    (if raw?
+      (= :ack (handle! update))
+      (do (some-> (normalize-message update) handle!) true))
+    (catch InterruptedException e (throw e))
+    (catch Exception _ false)))
+
+(defn- get-updates [token allowed-updates offset polls raw?]
+  (try
+    (let [updates (api-call token "getUpdates" {:offset offset :timeout 30 :allowed_updates allowed-updates})]
+      (when (and raw? (not (and (vector? updates) (every? (comp pos-int? :update_id) updates))))
+        (throw (ex-info "Invalid Telegram response" {})))
+      updates)
+    (catch InterruptedException e (throw e))
+    (catch Exception e
+      ;; Never include a token-bearing URL in diagnostics.
+      (let [code (:error_code (ex-data e))]
+        (when (and raw? (or (#{401 403 409} code) (>= (inc polls) max-attempts)))
+          (throw (ex-info "Telegram polling stopped" {:reason :poll-failed :error-code code})))
+        (log/warn :telegram/poll-failed {:code code})
+        nil))))
+
+(defn- poll!
+  [token {:keys [handle! running? pause!] :or {running? (constantly true) pause! #(Thread/sleep (long %))}}
+   allowed-updates raw?]
+  (let [wait (fn [attempt] (pause! (* 1000 (min 60 (bit-shift-left 1 (min 6 attempt))))))]
+    (loop [offset 0 retry-id nil attempt 0 polls 0]
+      (when (running?)
+        (if-let [updates (get-updates token allowed-updates offset polls raw?)]
+          (do
+            ;; IDs need not be consecutive. Only a specific update that we
+            ;; already saw and did not acknowledge must still be at the front.
+            (when (and raw? retry-id (not= retry-id (:update_id (first updates))))
+              (throw (ex-info "Telegram lost a pending update" {:reason :missing-update :update-id retry-id})))
+            (let [[done failed] (reduce (fn [[done _] {:keys [update_id] :as update}]
+                                          (cond
+                                            (not (running?)) (reduced [done nil])
+                                            (handle-update handle! raw? update) [(inc update_id) nil]
+                                            :else (reduced [done update_id])))
+                                        [offset nil] updates)
+                  tries (if (= failed retry-id) (inc attempt) 1)]
+              (cond
+                ;; The previous offset has been confirmed. After a quiet week
+                ;; Telegram can choose a lower ID, so don't keep an old floor.
+                (empty? updates) (recur 0 nil 0 0)
+                (nil? failed) (recur done nil 0 0)
+                (< tries max-attempts)
+                (do (log/warn :telegram/inbound-retried {:update failed :attempt tries})
+                    (wait tries)
+                    (recur done failed tries 0))
+                raw? (throw (ex-info "Telegram update unacknowledged" {:reason :unacknowledged :update-id failed}))
+                :else (do (log/error :telegram/inbound-failed {:update failed})
+                          (recur (inc failed) nil 0 0)))))
+          (do (wait polls) (recur offset retry-id attempt (inc polls))))))))
+
+(defn receive-updates!
+  "Blocking receiver for a host that owns the bot's update stream. Supply a
+   nonempty vector of Bot API names in :allowed-updates and a synchronous
+   :handle! of the complete keyword-keyed update. Even previously queued
+   types outside the selection can arrive. Return :ack only after committing
+   the update or deliberately rejecting it. Recognize replays across restarts.
+
+   A throw or any other result retries in order. Five consecutive failures
+   stop the receiver with ExceptionInfo before confirming a failed update.
+   Polling also stops on authentication, permission or poller conflicts.
+   Optional :running? and :pause! (milliseconds) work as in receive!."
+  [token {:keys [allowed-updates handle!] :as options}]
+  (when-not (and (vector? allowed-updates) (seq allowed-updates)
+                 (every? #(and (string? %) (re-matches #"[a-z_]+" %)) allowed-updates)
+                 (fn? handle!))
+    (throw (ex-info "Expected :allowed-updates and :handle!" {:reason :invalid-options})))
+  (poll! token options allowed-updates true))
+
 (defn receive!
   "Give the messages of a bot to `handle!`, one after the other in the order in
    which Telegram has them, while `(running?)`. Blocks.
@@ -220,37 +294,8 @@
    `handle!` holds up the messages of all chats. Do slow work, such as turning
    speech into text, after it. `pause!` waits a number of milliseconds before
    something is tried again."
-  [token {:keys [handle! running? pause!] :or {running? (constantly true) pause! #(Thread/sleep (long %))}}]
-  (let [wait (fn [attempt] (pause! (* 1000 (min 60 (bit-shift-left 1 (min 6 attempt))))))]
-    (loop [offset 0 attempt 0 polls 0]
-      (when (running?)
-        (let [updates (try
-                        (api-call token "getUpdates" {:offset offset :timeout 30 :allowed_updates ["message" "callback_query"]})
-                        (catch Exception e
-                          ;; Such as no network, or a 409 while another poller of this bot ends
-                          (log/warn :telegram/poll-failed {:error (or (:description (ex-data e)) (str (class e)))})
-                          nil))]
-          (if (nil? updates)
-            (do (wait polls) (recur offset attempt (inc polls)))
-            (let [[done failed] (reduce (fn [[done _] {:keys [update_id] :as update}]
-                                          (let [error (when (running?)
-                                                        (try (some-> (normalize-message update) handle!) nil
-                                                             (catch Throwable e e)))]
-                                            (cond
-                                              (not (running?)) (reduced [done nil])
-                                              error (reduced [done [update_id error]])
-                                              :else [(inc update_id) nil])))
-                                        [offset nil] updates)
-                  ;; Only the first one that is left has been tried before
-                  tries (if (= done offset) (inc attempt) 1)]
-              (cond
-                (nil? failed) (recur done 0 0)
-                (<= max-attempts tries)
-                (do (log/error :telegram/inbound-failed {:update (first failed) :error (.getMessage ^Throwable (second failed))})
-                    (recur (inc (first failed)) 0 0))
-                :else (do (log/warn :telegram/inbound-retried {:update (first failed) :error (.getMessage ^Throwable (second failed))})
-                          (wait tries)
-                          (recur done tries 0))))))))))
+  [token options]
+  (poll! token options ["message" "callback_query"] false))
 
 (defn- start-polling!
   "Start background long-polling thread. Returns the future."
