@@ -606,6 +606,8 @@
    Options:
      :host         override the muschel host (default: BuiltinHost
                    rooted at the workspace via get-or-create-host!)
+     :extra-env    additional variables in a temporary shell session
+     :in           text for the standard input of the command
      :max-out      cap stdout / stderr returned (default 8000 chars
                    each — protects the agent context window). Output past
                    four times that many bytes is never held: it is counted
@@ -630,7 +632,7 @@
      {:stdout str :stderr str :exit int :cwd str :truncated? bool
       :trace {:tool-count :fs-reads :fs-writes :denied-count}}
      or {:error str :exit 126 :permit ...} on permit deny."
-  [chat-ctx cmd & {:keys [host max-out prompter timeout-ms process trace-full?]
+  [chat-ctx cmd & {:keys [host in extra-env max-out prompter timeout-ms process trace-full?]
                    :or {max-out      8000
                         prompter     m/allow-all-prompter
                         process      dproc/*current-process*}}]
@@ -644,6 +646,12 @@
           ;; time (make-sandboxed-env), so the snapshot is already
           ;; secret-free. Pass it as the explicit starting env so
           ;; one-shot library use stays well-defined.
+          ;; Keep per-command variables out of command text and the shared session.
+          sess (if (seq extra-env)
+                 (msession/atom-session
+                  (reduce-kv (fn [env k v] (menv/export env k (str v)))
+                             (msession/-env sess) (merge extra-env git-security-env)))
+                 sess)
           env0 (msession/-env sess)
           ;; Muschel initializes each command from the filesystem cwd.
           ;; Restore the session's last cd before pathname expansion.
@@ -661,9 +669,9 @@
                     :host        shell-host
                     :out         out-sink
                     :err         err-sink
-                    ;; Agents don't write stdin; never inherit System/in
-                    ;; (would block under nREPL / when daemonised).
-                    :in          (java.io.ByteArrayInputStream. (.getBytes ""))
+                    ;; Never inherit System/in (would block under nREPL / when
+                    ;; daemonised).
+                    :in          (java.io.ByteArrayInputStream. (.getBytes (str in) "UTF-8"))
                     :permit      {:rulesets [m/default-rules git-sandbox-rules workspace-delete-rules network-rules]
                                   :prompter prompter}
                     :timeout-ms  timeout-ms
