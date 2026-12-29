@@ -22,6 +22,13 @@
            (packages/hints context (packages/installed context) ["python3"])))
     (is (nil? (packages/hints context (packages/installed context) ["sh"])))))
 
+(deftest packages-are-for-a-toolchain
+  (with-redefs [packages/version (constantly "1")]
+    (let [context (project {"/requirements.txt" "idna\n" "/package.json" "{}"})
+          keys-of (fn [toolchain] (mapv #(:key (% (cond-> context toolchain (assoc-in [:opts :toolchain] toolchain)))) [#'packages/python-wants #'packages/node-wants]))]
+      (is (= (keys-of "a") (keys-of "a")))
+      (is (= 6 (count (set (mapcat keys-of [nil "a" "b"]))))))))
+
 (deftest a-pyproject-that-could-not-be-read
   (with-redefs [packages/version (constantly "1")]
     (let [text (str "[project]\nname = \"x" (random-uuid) "\"") ran (atom 0)

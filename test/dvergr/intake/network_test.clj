@@ -54,6 +54,7 @@
     (let [cache (network/open-cache {:directory (io/file directory "kept") :bytes 100000
                                      :registries [{:at "/-/pypi/simple/" :from (str base "/simple/") :kind :index}
                                                   {:at "/-/pypi/files/" :from (str base "/files/") :kind :file}
+                                                  {:at "/-/maven/central/" :from (str base "/central/") :kind :maven}
                                                   {:at "/" :from (str base "/npm/") :kind :npm}]})
           close! (network/open! {:socket file :policy #(deref policy) :cache cache})]
       (try (f {:file file :policy policy :asked asked :content content :base base :kept (io/file directory "kept") :cache cache :close! close!})
@@ -240,6 +241,22 @@
         (is (= [] @asked))
         (is (= 32 (.availablePermits permits)))
         (is (= "q" (second (get! file "/q/-/q.tgz"))) "and the next who asks gets it")))))
+
+(deftest java-libraries
+  (with-gate
+    (fn [{:keys [file policy asked content ^File kept]}]
+      (reset! policy {:packages? true})
+      (reset! content {"/central/org/a/a/1.0+b/a-1.0+b.jar" "jar" "/central/org/a/a/maven-metadata.xml" "<metadata/>" "/central/a/a/1-SNAPSHOT/a-1-SNAPSHOT.jar" "soon"})
+      (let [ask! #(get! file (str "/-/maven/central/" %))
+            paths ["org/a/a/1.0+b/a-1.0+b.jar" "org/a/a/maven-metadata.xml" "a/a/1-SNAPSHOT/a-1-SNAPSHOT.jar"]]
+        (is (= ["jar" "<metadata/>" "soon"] (map (comp second ask!) paths)))
+        (doseq [^File f (.listFiles kept)] (.setLastModified f 1000))
+        (run! ask! paths)
+        (is (= [1 2 2] (map #(get (frequencies @asked) (str "/central/" %)) paths)) "only a release never changes")
+        (doseq [path ["" "org/" "org/a/a/" "../npm/x" "org/a/%2e%2e/a.jar" "a.jar"]]
+          (is (= "HTTP/1.1 404 Not Found" (first (ask! path))) path))
+        (reset! policy {})
+        (is (= "HTTP/1.1 403 Programs here may not get packages" (first (ask! (first paths)))))))))
 
 (deftest what-passes-through-a-gate-is-limited
   (with-gate

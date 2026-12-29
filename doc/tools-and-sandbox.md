@@ -389,7 +389,7 @@ a host can give one to the programs that it runs itself. What a gate allows is a
 asked again at every connection, and before something passes one that is older than a few seconds
 (a connection that allows nothing any more may stay open, but nothing passes):
 
-- `:packages?` lets programs read packages of PyPI and npm. They ask the proxy and it asks
+- `:packages?` lets programs read packages of PyPI, npm, Maven Central and Clojars. They ask the proxy and it asks
   the registries, so programs send nothing but the names of packages. What it got is kept for
   all under the state root (`downloads/`, 10 GB and as much again of what is coming in or being read, the
   least recently used goes first). One gate can read half of that at a time.

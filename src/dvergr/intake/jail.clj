@@ -73,6 +73,8 @@
    every use of a shell and answers nil or what `:shell {:jail …}` of the config
    has, and also
 
+     :toolchain a string that names the files which `:run` gives to programs, when these are not
+                those of this computer: packages are installed for each
      :on-exit   a function called after each program with its `:command`, `:exit`,
                 `:duration-ms`, the `:system` it ran in, nil for the room's own
                 worktree, and the `:tree` that it left there: content ids by path.
