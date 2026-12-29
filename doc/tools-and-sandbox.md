@@ -94,7 +94,12 @@ cancellable.
     `home`, and `last-modified-time` where files live in Git) throws and says what
     to do instead,
     `babashka.http-client` (domain-gated), `babashka.process` (`shell`/`sh`, muschel-backed
-    and jailed), `cheshire.core`, `clojure.data.xml` (XXE-safe), `datahike.api` (the real
+    and jailed). A command string can use pipes and redirects. A vector and any extra
+    arguments are literal words. An options map first or last can set `:dir` and
+    `:extra-env` for this command and supply text with `:in`. Both calls return
+    `{:exit … :out … :err …}` even on failure. They accept `:continue` and
+    `:out :string` or `:err :string` for compatibility. Unsupported options raise
+    an error. Other namespaces include `cheshire.core`, `clojure.data.xml` (XXE-safe), `datahike.api` (the real
     API on any conn, e.g. `dvergr.room/*kb*`; the agent aliases it `d` itself),
     `dvergr.codec` (base64, url, html helpers).
   - `dvergr.intake.*` — read-only external SOURCE files in the room repo (cloned from

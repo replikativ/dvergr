@@ -51,3 +51,37 @@
           (testing code
             (is (re-find #"host operation|inside a spin body" (str (get-in (in-body code) [:error :message])))))))
       (finally (spindel/release-world! w)))))
+
+(deftest shell-honours-its-options
+  (let [w (rctx/world)
+        _ (ts/register-repository! w "repo")
+        i (sandbox/fork-for-session w)]
+    (try
+      (sandbox/setup-agent-namespaces! i w)
+      (io/add-bash-ns! i {:spindel-ctx w})
+      (let [run #(sandbox/eval-code i (str "(require '[babashka.process :as p]) " %) :timeout-ms 20000)
+            out #(:value (run (str "(:out " % ")")))]
+        (run "(babashka.fs/create-dirs \"a b\") (spit \"a b/it's.txt\" \"found\\n\")")
+        (testing "a command runs in the directory asked for, and only that command"
+          (is (= "it's.txt\n" (out "(p/shell {:dir \"a b\" :out :string} \"ls\")")))
+          (is (= "1:found\n" (out "(p/shell {:dir \"a b\" :continue true} \"grep -n found *  # all\")")))
+          (is (= (out "(p/shell \"pwd\")") (out "(do (p/shell {:dir \"a b\"} \"ls\") (p/shell \"pwd\"))"))))
+        (testing "a directory that is not there is an error"
+          (is (= [1 ""] (:value (run "((juxt :exit :out) (p/shell {:dir \"none\"} \"echo hi\"))")))))
+        (testing "words after the command are one argument each"
+          (is (= "found\n" (out "(p/shell \"cat\" \"a b/it's.txt\")")))
+          (is (= "found\n" (out "(p/sh [\"cat\" \"it's.txt\"] {:dir \"a b\"})"))))
+        (testing "variables and input"
+          (is (= "x'y\n" (out "(p/shell {:extra-env {\"WHO\" \"x'y\"}} \"echo $WHO\")")))
+          (is (= "\n" (out "(p/shell \"echo $WHO\")")))
+          (is (= "ä\n" (out "(p/shell {:in \"ä\\n\"} \"cat\")")))
+          (is (= "0\n" (out "(p/shell {:extra-env {\"GIT_TERMINAL_PROMPT\" \"1\"}} \"echo $GIT_TERMINAL_PROMPT\")")))
+          (is (= "" (out "(p/shell \"cat\")"))))
+        (testing "what has no effect here is refused"
+          (doseq [opts ["{:dir false}" "{:extra-env {\"a b\" \"v\"}}" "{:env {}}" "{:out :inherit}" "{:shutdown nil}" "{:in :inherit}"]]
+            (is (re-find #"shell has no" (str (get-in (run (str "(p/shell " opts " \"echo hi\")")) [:error :message]))) opts)))
+        (testing "options in the middle are not silently dropped"
+          (is (get-in (run "(p/shell \"echo\" {:dir \"a b\"} \"hi\")") [:error :message])))
+        (testing "a text as a regular expression"
+          (is (= ["a.b"] (:value (run "(re-seq (java.util.regex.Pattern/compile (java.util.regex.Pattern/quote \"a.b\")) \"a.b acb\")"))))))
+      (finally (spindel/release-world! w)))))

@@ -1385,6 +1385,47 @@
     (sci/add-namespace! sci-ctx 'vision {'describe (host/host-only "vision/describe" describe)
                                          'extract (host/host-only "vision/extract" extract-data)})))
 
+(defn- shell-quote [x]
+  (str "'" (str/replace (str x) "'" "'\\''") "'"))
+
+(defn- shell-command
+  "The bash source and the options of `dvergr.intake.bash/run` for the arguments
+   of `babashka.process/shell`: a command line, or a vector of words, then more
+   words, which the shell takes as they are, with a map of options before or
+   after them. An option that has no effect here is refused, since a command
+   that ran in another directory than asked for looks like one that found
+   nothing."
+  [args]
+  (let [leading? (map? (first args))
+        trailing? (and (next args) (map? (last args)))
+        opts (merge (when leading? (first args)) (when trailing? (last args)))
+        [command & words] (cond-> args leading? rest trailing? butlast)
+        refuse! (fn [k advice]
+                  (throw (ex-info (str "babashka.process/shell has no " (pr-str k) " here. " advice)
+                                  {:type ::unsupported-option :option k})))
+        dir (:dir opts)]
+    (doseq [[k v] opts]
+      (case k
+        :dir (when-not (string? v) (refuse! k "Use a directory name as a string."))
+        :extra-env (when-not (and (map? v)
+                                  (every? #(and (string? %) (re-matches #"[A-Za-z_][A-Za-z0-9_]*" %)) (keys v)))
+                     (refuse! k "Use a map from variable names to values."))
+        :continue nil
+        :in (when-not (string? v) (refuse! k "It takes a string."))
+        (:out :err) (when-not (contains? #{nil :string} v)
+                      (refuse! k "The result has :out and :err as strings. To write a file use `> file` in the command."))
+        (refuse! k "It knows :dir, :extra-env, :in, :out, :err and :continue.")))
+    (when (or (not (or (and (string? command) (not (str/blank? command)))
+                       (and (sequential? command) (seq command))))
+              (some map? words))
+      (throw (ex-info "babashka.process/shell needs a command. Put options first or last."
+                      {:type ::invalid-command})))
+    (let [source (str/join " " (concat (if (sequential? command) (map shell-quote command) [command])
+                                       (map shell-quote words)))]
+      ;; Keep a temporary cd local. A newline also ends a trailing shell comment.
+      [(if dir (str "(cd " (shell-quote dir) " || exit 1\n" source "\n)") source)
+       (select-keys opts [:in :extra-env])])))
+
 (defn add-bash-ns!
   "Expose intake.bash (muschel-backed shell) to SCI, bound to a chat-ctx.
 
@@ -1418,8 +1459,8 @@
         ;; babashka.process surface (async process objects, real pipelines, streaming)
         ;; is intentionally absent in a sandbox.
         shell        (fn [& args]
-                       (let [args (if (map? (first args)) (rest args) args)] ; ignore an opts map
-                         (->result (run (str/join " " (map str args))))))]
+                       (let [[command opts] (shell-command args)]
+                         (->result (run command opts))))]
     (sci/add-namespace! sci-ctx 'babashka.process
                         {'shell (host/host-only "babashka.process/shell" shell)
                          'sh (host/host-only "babashka.process/sh" shell)})

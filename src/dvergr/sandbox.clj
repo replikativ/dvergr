@@ -106,6 +106,11 @@
    'java.time.format.DateTimeFormatter java.time.format.DateTimeFormatter
    'java.time.temporal.ChronoUnit java.time.temporal.ChronoUnit
    'java.util.UUID java.util.UUID
+   'java.util.regex.Pattern
+   {:class java.util.regex.Pattern
+    :closed true
+    :static-methods {'quote true 'compile true}
+    :instance-methods (zipmap '[pattern split toString equals hashCode] (repeat true))}
    ;; Keep URI data operations, but never produce URL objects: their ordinary
    ;; hash/equality methods can resolve DNS even without explicit URL interop.
    'java.net.URI
@@ -873,7 +878,7 @@
    "babashka.http-client" ["outbound HTTP (domain-gated). Body is a RAW string — parse it yourself."
                            "(require '[babashka.http-client :as http]) (-> (http/get url) :body (cheshire.core/parse-string true))"]
    "babashka.process" ["shell, muschel-backed + jailed (pipes/builtins/redirects parsed in the string)."
-                       "(require '[babashka.process :as p]) (p/shell \"git log --oneline -5\")  ;=> {:exit :out :err}"]
+                       "(require '[babashka.process :as p]) (p/shell {:dir \"src\"} \"git log --oneline -5\")  ;=> {:exit :out :err}"]
    "cheshire.core" ["JSON (the real cheshire). parse-string defaults string keys; pass true for keywords."
                     "(cheshire.core/parse-string s true)   (cheshire.core/generate-string m)"]
    "clojure.data.xml" ["XML → {:tag :attrs :content} (our hardened, XXE-safe parser under the standard name)."
