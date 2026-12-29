@@ -6,7 +6,7 @@
    since the sandbox has no other way out. A policy is a map, asked again at every
    connection, and when something passes a long one after a few seconds:
 
-     :packages?  packages of PyPI and npm, by plain requests to the proxy itself. It asks
+     :packages?  packages of PyPI, npm, Maven Central and Clojars, by plain requests to the proxy itself. It asks
                  the registries, so programs can only read, and keeps what it got for all
                  (`open-cache`)
      :hosts      names to connect to on port 443, `*.example.com` for all below one,
@@ -40,6 +40,10 @@
 
 (def pypi-index (str here "/-/pypi/simple/"))
 (def npm-registry (str here "/"))
+(def maven-repositories
+  "Mirrors for the `settings.xml` of Maven, which Clojure reads too, by the id of what they stand for. Java does not
+   look at the variables of `environment`, and Clojure needs CLOJURE_CLI_ALLOW_HTTP_REPO for them."
+  {"central" (str here "/-/maven/central/") "clojars" (str here "/-/maven/clojars/")})
 
 (def environment
   "Variables with which programs find the proxy, and package managers the registries."
@@ -90,6 +94,8 @@
 (def ^:private registries
   [{:at "/-/pypi/simple/" :from "https://pypi.org/simple/" :kind :index}
    {:at "/-/pypi/files/" :from "https://files.pythonhosted.org/" :kind :file}
+   {:at "/-/maven/central/" :from "https://repo1.maven.org/maven2/" :kind :maven}
+   {:at "/-/maven/clojars/" :from "https://repo.clojars.org/" :kind :maven}
    {:at "/" :from "https://registry.npmjs.org/" :kind :npm}])
 
 (def ^:private look-again-ms 3000)
@@ -118,6 +124,7 @@
   "What programs may ask a registry for, below its place: no lists of everything, and nothing but packages."
   {:index #"[A-Za-z0-9._-]+/?"
    :file #"packages/[A-Za-z0-9%._~+!/-]+"
+   :maven #"([A-Za-z0-9_][A-Za-z0-9._+-]*/){2,}[A-Za-z0-9_][A-Za-z0-9._+-]*\.[A-Za-z0-9.]+"
    :npm #"(@[A-Za-z0-9._~-]+(/|%2[fF]))?[A-Za-z0-9_~][A-Za-z0-9._~-]*(/-/[A-Za-z0-9%._~+-]+\.tgz|/[A-Za-z0-9._~+-]+)?"})
 
 (defn- wanted
@@ -133,6 +140,8 @@
           :index {:url url :type (or (json? "application/vnd.pypi.simple.v1+json") "text/html")
                   :rewrite (let [files (first (filter #(= :file (:kind %)) registries))]
                              #(str/replace % (:from files) (:at files)))}
+          ;; a release never changes, what lists or replaces releases does
+          :maven {:url url :type "application/octet-stream" :kept? (not (re-find #"maven-metadata|-SNAPSHOT" below))}
           ;; npm knows that addresses of its registry mean the one that it has
           :npm (if (str/includes? below "/-/")
                  {:url url :type "application/octet-stream" :kept? true}

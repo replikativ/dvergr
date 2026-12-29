@@ -77,6 +77,12 @@
 (def ^:private version
   (memoize (fn [& argv] (str/trim (:out (apply shell/sh argv))))))
 
+(defn- toolchain
+  "Which Python or Node packages are for: that of the host's `:toolchain`, where programs run with other files
+   than those of this computer, or of this computer."
+  [{:keys [opts]} program]
+  (or (:toolchain opts) (version program "--version")))
+
 (defn- text-of
   "A file of the project as text. Not from the mirror, where a program may have put
    a link to any file of the host."
@@ -132,7 +138,7 @@
                                [name (without-itself (str (text-of context (str dir "/" name))))])
                              (when-not (str/blank? found) [["pyproject.txt" found]])))]
             (when (or (seq files) (names "pyproject.toml"))
-              {:dir dir :files files :unread? (boolean (and (names "pyproject.toml") (nil? found))) :key (key-of :python (version "python3" "--version") files)})))
+              {:dir dir :files files :unread? (boolean (and (names "pyproject.toml") (nil? found))) :key (key-of :python (toolchain context "python3") files)})))
         (upwards context)))
 
 (defn- node-wants [context]
@@ -140,7 +146,7 @@
           (when-let [package (text-of context (str dir "/package.json"))]
             (let [lock (text-of context (str dir "/package-lock.json"))]
               {:dir dir :package package :lock lock
-               :key (key-of :node (version "node" "--version") package lock)})))
+               :key (key-of :node (toolchain context "node") package lock)})))
         (upwards context)))
 
 (defn- kept
@@ -350,7 +356,7 @@
                                (fn [work]
                                  (let [text #(read-installed work %)
                                        [package-now lock-now] (map text ["package.json" "package-lock.json"])
-                                       now {:key (key-of :node (version "node" "--version") package-now lock-now)}]
+                                       now {:key (key-of :node (toolchain context "node") package-now lock-now)}]
                                    (keep! (io/file work "node_modules") (kept :node now))
                                    (write! "package.json" package package-now)
                                    (when lock-now (write! "package-lock.json" lock lock-now)))))]
