@@ -398,6 +398,8 @@ asked again at every connection, and before something passes one that is older t
   not check that this is HTTPS, nor which service answers behind a shared address. A program can
   send what it knows to any such name, so allow those that may have the content of the room.
 
+A host that wants to know how much programs exchange with these names gives the gate a function `:passed`.
+
 A gate never leads to the daemon's own computer, to private networks or to the metadata
 services of clouds, whatever the policy says. It resolves names itself and checks the
 addresses. These connections are not effects of the room: they pass the sandbox's HTTP

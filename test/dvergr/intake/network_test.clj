@@ -268,6 +268,18 @@
         (reset! allowed? true)
         (is (not (passes? 100)))))))
 
+(deftest what-passes-is-counted
+  (let [passed (atom {}) count! (fn [direction n] (swap! passed update direction (fnil + 0) n))
+        through (fn [direction limit text]
+                  (let [out (java.io.ByteArrayOutputStream.)]
+                    (#'network/pump (java.io.ByteArrayInputStream. (.getBytes ^String text)) out
+                                    (#'network/counted (#'network/allowance (java.util.concurrent.atomic.AtomicLong. limit) (constantly true)) count! direction))
+                    (str out)))]
+    (is (= "hello" (through :sent 100 "hello")))
+    (is (= "answer" (through :received 100 "answer")))
+    (is (= "" (through :sent 3 "too much")))
+    (is (= {:sent 5 :received 6} @passed) "not what was held back")))
+
 (deftest a-closed-gate
   (with-gate
     (fn [{:keys [file close!]}]
