@@ -210,3 +210,116 @@
         (with-redefs [tg/api-call (fn [_ _ {:keys [offset]}] (swap! offsets conj offset) @telegram)]
           (tg/receive! "t" {:handle! (fn [_] (reset! on? false)) :running? #(deref on?)})))
       (is (= [0] @offsets)))))
+
+(def ^:private group-updates ["message" "edited_message" "my_chat_member"])
+
+(deftest a-host-receives-whole-updates-before-acknowledging
+  (let [message {:message_id 17 :chat {:id -99} :message_thread_id 4 :reply_to_message {:message_id 12}}
+        batch [{:update_id 71 :message message}
+               {:update_id 72 :edited_message (assoc message :text "Wednesday")}
+               ;; Already queued when the host changed its subscription.
+               {:update_id 73 :callback_query {:id "old"}}
+               {:update_id 74 :my_chat_member {:chat {:id -99} :new_chat_member {:status "left"}}}]
+        calls (atom []) seen (atom [])]
+    (with-redefs [tg/api-call (fn [_ method {:keys [offset allowed_updates]}]
+                                (is (= "getUpdates" method))
+                                (is (= group-updates allowed_updates))
+                                (case (count (swap! calls conj offset))
+                                  1 batch
+                                  2 []
+                                  3 [{:update_id 3 :message message}]
+                                  []))]
+      (tg/receive-updates! "t" {:allowed-updates group-updates
+                                :handle! #(do (swap! seen conj %) :ack)
+                                :running? #(< (count @calls) 4)}))
+    (is (= [0 75 0 4] @calls))
+    (is (= (conj batch {:update_id 3 :message message}) @seen))))
+
+(deftest failed-storage-stops-before-confirming-or-dispatching-later-updates
+  (let [queue (atom (mapv #(hash-map :update_id %) [21 22 23]))
+        calls (atom []) handled (atom [])
+        keep! (fn [f]
+                (with-redefs [tg/api-call (fn [_ _ {:keys [offset]}]
+                                            (swap! calls conj offset)
+                                            (swap! queue #(filterv (fn [u] (>= (:update_id u) offset)) %)))]
+                  (tg/receive-updates! "t"
+                                       {:allowed-updates group-updates
+                                        :running? #(and (seq @queue) (< (count @calls) 12))
+                                        :pause! (constantly nil)
+                                        :handle! (fn [{id :update_id}]
+                                                   (swap! handled conj id)
+                                                   (f id))})))]
+    (let [error (try
+                  (keep! (fn [id] (cond
+                                    (= id 21) :ack
+                                    (even? (count @handled)) (throw (ex-info "private message" {}))
+                                    :else nil)))
+                  (catch clojure.lang.ExceptionInfo e e))]
+      (is (= {:reason :unacknowledged :update-id 22} (ex-data error)))
+      (is (= [0 22 22 22 22] @calls))
+      (is (= [21 22 22 22 22 22] @handled)))
+    (testing "a replacement receiver resumes at the first unconfirmed update"
+      (keep! (constantly :ack))
+      (is (= [22 23] (take-last 2 @handled)))
+      (is (empty? @queue)))))
+
+(deftest a-failed-update-cannot-disappear-between-polls
+  (let [calls (atom []) seen (atom [])]
+    (with-redefs [tg/api-call (fn [_ _ {:keys [offset]}]
+                                (case (count (swap! calls conj offset))
+                                  1 [{:update_id 11}]
+                                  2 (throw (ex-info "network" {}))
+                                  [{:update_id 12}]))]
+      (is (= {:reason :missing-update :update-id 11}
+             (try
+               (tg/receive-updates! "t" {:allowed-updates group-updates
+                                         :running? #(< (count @calls) 4)
+                                         :pause! (constantly nil)
+                                         :handle! #(do (swap! seen conj (:update_id %)) nil)})
+               (catch clojure.lang.ExceptionInfo e (ex-data e)))))
+      (is (= [11] @seen))
+      (is (= [0 0 0] @calls)))))
+
+(deftest a-host-can-stop-and-report-a-polling-failure
+  (doseq [[code attempts] [[409 1] [401 1] [503 5]]]
+    (let [calls (atom 0)]
+      (with-redefs [tg/api-call (fn [& _]
+                                  (swap! calls inc)
+                                  (throw (ex-info "private detail" {:error_code code})))]
+        (is (= {:reason :poll-failed :error-code code}
+               (try
+                 (tg/receive-updates! "t" {:allowed-updates group-updates
+                                           :running? #(< @calls 6)
+                                           :pause! (constantly nil)
+                                           :handle! (constantly :ack)})
+                 (catch clojure.lang.ExceptionInfo e (ex-data e)))))
+        (is (= attempts @calls))))))
+
+(deftest a-host-must-choose-update-types-and-an-acknowledging-handler
+  (with-redefs [tg/api-call (fn [& _] (is false "no request for an invalid subscription"))]
+    (doseq [options [{:allowed-updates group-updates}
+                     {:allowed-updates [] :handle! identity}
+                     {:allowed-updates [:message] :handle! identity}]]
+      (is (thrown-with-msg? clojure.lang.ExceptionInfo #"Expected" (tg/receive-updates! "t" options))))))
+
+(deftest a-stop-between-commit-and-confirmation-leaves-the-update-for-replay
+  (let [running? (atom true) offsets (atom []) attempts (atom [])
+        receive (fn [commit!]
+                  (tg/receive-updates! "t" {:allowed-updates group-updates
+                                            :running? #(and @running? (< (count @offsets) 5))
+                                            :handle! (fn [{id :update_id}]
+                                                       (swap! attempts conj id)
+                                                       (commit! id)
+                                                       :ack)}))]
+    (with-redefs [tg/api-call (fn [_ _ {:keys [offset]}]
+                                (swap! offsets conj offset)
+                                (if (zero? offset)
+                                  [{:update_id 4} {:update_id 7}]
+                                  (do (reset! running? false) [])))]
+      (receive (fn [_] (reset! running? false)))
+      (is (= [0] @offsets))
+      (is (= [4] @attempts))
+      (reset! running? true)
+      (receive identity)
+      (is (= [0 0 8] @offsets))
+      (is (= [4 4 7] @attempts)))))
