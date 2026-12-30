@@ -22,6 +22,13 @@
             [org.replikativ.spindel.stores :as stores]
             [org.replikativ.spindel.stores.store :as provider]))
 
+;; An experiment's grant set is immutable for the lifetime of its host.
+;; Give it the same snapshot interface as a registry connection, without
+;; treating writes to the evidence journal as changes of authority.
+(deftype FixedRegistry [grants]
+  clojure.lang.IDeref
+  (deref [_] grants))
+
 (defonce ^:private hosts (atom {}))
 
 (defn host [world] (get @hosts world))
@@ -406,7 +413,9 @@
   "Admit one cold room, or return its fenced host for reconciliation.
    Register durable member stores in the root first. :registrations includes
    providers held for unactivated proposals. The same directory and registry
-   incarnation must survive restarts."
+   incarnation must survive restarts. A host with immutable grants can
+   supply a FixedRegistry and its own :authorize function instead of a
+   live Datahike connection."
   [{:keys [id incarnation ctx] :as room}
    {:keys [registry directory registrations with-fence! quiescent?] :as opts}]
   (when-not (and (keyword? id) (uuid? incarnation) registry directory ctx
@@ -424,7 +433,8 @@
             state (atom prior)
             h (assoc opts :room room :state state :registrations (atom registrations)
                      :running (atom 0) :scopes (atom #{}) :reviews (atom {}) :recovered (atom {}) :physical (atom #{})
-                     :ready? (atom false) :access (atom nil) :listener (random-uuid)
+                     :ready? (atom false) :access (atom nil)
+                     :listener (when-not (instance? FixedRegistry registry) (random-uuid))
                      :closing (atom nil) :wallets (atom #{}))]
         (when (or (host ctx) (seq (run/active-runs id))
                   (and (nil? prior) (seq records))
@@ -450,7 +460,8 @@
             (when (#{:unloaded :unloading} (:phase prior))
               (save! h assoc :phase :active :lease (random-uuid) :completed #{} :drained? false))
             (save! h (constantly initial)))
-          (dc/listen-commits! registry (:listener h) #(refresh-access! h (:db-after %)))
+          (when-let [listener (:listener h)]
+            (dc/listen-commits! registry listener #(refresh-access! h (:db-after %))))
           (catch Throwable error
             (unbind! ctx)
             (throw error)))
@@ -689,7 +700,8 @@
 
 (defn- detach! [h terminal]
   (when (current? h)
-    (dc/unlisten-commits! (:registry h) (:listener h))
+    (when-let [listener (:listener h)]
+      (dc/unlisten-commits! (:registry h) listener))
     (swap! hosts (fn [m] (into {} (remove (fn [[_ x]] (identical? x h))) m))))
   {:status terminal})
 

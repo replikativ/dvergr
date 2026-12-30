@@ -61,7 +61,9 @@
                      request)))
                 :smc)]
     (is (= 4 (count (:branches report))))
-    (doseq [{:keys [reward evidence]} (:branches report)]
+    (doseq [{:keys [status reward evidence]} (:branches report)]
+      (is (= :completed status))
+      (is (string? (:before evidence)))
       (is (= (:before evidence) (:after evidence)))
       (is (= 0.0 reward)))
     (is (every? true? (vals (:cleanup report))))))

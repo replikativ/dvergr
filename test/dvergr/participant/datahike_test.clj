@@ -9,6 +9,7 @@
             [dvergr.room.store.datahike :as store]
             [dvergr.runtime.ctx :as ctx]
             [dvergr.rooms.ephemeral :as ephemeral]
+            [dvergr.rooms.world :as world]
             [dvergr.substrate.geschichte :as workspace]
             [yggdrasil.adapters.geschichte :as gy]
             [dvergr.test-support :as support]
@@ -158,7 +159,15 @@
                 commit (workspace/with-canonical! ws #(commit! (:conn %) counter))
                 ref (:program (ws/describe room sid commit path))
                 pin (str "refs/dvergr-residents/" commit)
-                child (d/fork-room room {:isolation :ctx :clone-participants? false})]
+                child (d/fork-room room {:isolation :ctx :clone-participants? false})
+                access (:access (world/host (:ctx room)))
+                lost? (atom false)]
+            ;; Observe even a transient denial during a journal commit. A concurrent
+            ;; particle can actually read or write its fork at that exact point.
+            (add-watch access ::grants
+                       (fn [_ _ _ grants]
+                         (when-not (= #{:read :write} (get grants sid))
+                           (reset! lost? true))))
             (try
               (is (= counter (:source (ws/describe child sid commit path))))
               (is (thrown? Exception (ws/load-policy! child ref)))
@@ -181,5 +190,8 @@
               (is (= commit (get (repo/refs conn) pin)))
               (is (nil? (workspace/read-workspace!
                          (workspace/workspace-by-id! (:ctx child) sid) #(get (repo/refs %) pin))))
-              (finally (d/discard child))))))
+              (is (not @lost?) "journal commits cannot revoke fixed workspace grants")
+              (finally
+                (remove-watch access ::grants)
+                (d/discard child))))))
       (finally (dh/release conn) (dh/delete-database cfg)))))

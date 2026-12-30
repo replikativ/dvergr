@@ -7,6 +7,7 @@
             [dvergr.resource :as resource]
             [dvergr.room.store :as store]
             [dvergr.room.store.datahike :as control]
+            [dvergr.rooms.world :as world]
             [dvergr.runtime.ctx :as runtime]
             [dvergr.substrate.systems :as systems]
             [kontor.governance :as governance]
@@ -37,12 +38,13 @@
         (vreset! room
                  (discourse/make-room
                   {:id id :ctx w :store (control/make evidence)
-                   :world-spec {:registry evidence :directory directory :incarnation (random-uuid)
+                   :world-spec {:registry (world/->FixedRegistry (update-vals grants :system-id))
+                                :directory directory :incarnation (random-uuid)
                                 :registrations grants
                                 :with-fence! (fn [run] (locking directory (run)))
                                 :quiescent? (constantly true)
-                                :authorize (fn [_ _ sid grant _]
-                                             (when (= grant (get-in grants [sid :system-id]))
+                                :authorize (fn [ids _ sid grant _]
+                                             (when (= grant (get ids sid))
                                                {:revision grant}))}}))
         (f @room)
         (finally
