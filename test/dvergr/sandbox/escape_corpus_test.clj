@@ -27,6 +27,7 @@
             [clojure.test :refer [deftest is testing]]
             [dvergr.discourse :as d]
             [dvergr.test-support :as ts]
+            [dvergr.test-world :as tw]
             [dvergr.room.registry :as rreg]
             [dvergr.room.store :as rstore]
             [dvergr.room.store.memory :as mem]
@@ -84,24 +85,24 @@
       (sdb/reset-conn!)
       (with-sandbox
         (fn [sci-ctx ec]
-          (let [room (spindel/with-world ec
-                       (d/make-room {:id :escape-room :ctx ec :store (mem/make)}))
-                created (str "escape-created-" (random-uuid))]
-            (try
-              (testing "a room is plain data"
-                (is (= {:ok {:id :escape-room :slug "escape-room" :title "escape-room" :parent-id nil :fork? false}}
-                       (eval-in sci-ctx ec "(dvergr.room/get :escape-room)")))
-                (is (= {:ok true}
-                       (eval-in sci-ctx ec "(every? #(not-any? % [:participants :meta :ctx :store :bus :fork-handle]) (dvergr.room/list))"))))
-              (testing "its atoms are out of reach"
-                (eval-in sci-ctx ec "(let [r (dvergr.room/get :escape-room)] (reset! (:participants r) {:intruder 1}))")
-                (eval-in sci-ctx ec "(dvergr.room/list :where (fn [r] (when-let [p (:participants r)] (reset! p {:intruder 1})) true))")
-                (is (not (contains? @(:participants room) :intruder))))
-              (testing "the view still addresses the room"
-                (is (= {:ok []} (eval-in sci-ctx ec "(dvergr.room/participants (dvergr.room/get :escape-room))"))))
-              (testing "every op that returns rooms returns data"
-                (let [r (eval-in sci-ctx ec
-                                 (str "(let [f (dvergr.room/fork! :escape-room)
+          (let [created (str "escape-created-" (random-uuid))]
+            (tw/with-room! {:id :escape-room :ctx ec}
+              (fn [room]
+                (try
+                  (testing "a room is plain data"
+                    (is (= {:ok {:id :escape-room :slug "escape-room" :title "escape-room" :parent-id nil :fork? false}}
+                           (eval-in sci-ctx ec "(dvergr.room/get :escape-room)")))
+                    (is (= {:ok true}
+                           (eval-in sci-ctx ec "(every? #(not-any? % [:participants :meta :ctx :store :bus :fork-handle]) (dvergr.room/list))"))))
+                  (testing "its atoms are out of reach"
+                    (eval-in sci-ctx ec "(let [r (dvergr.room/get :escape-room)] (reset! (:participants r) {:intruder 1}))")
+                    (eval-in sci-ctx ec "(dvergr.room/list :where (fn [r] (when-let [p (:participants r)] (reset! p {:intruder 1})) true))")
+                    (is (not (contains? @(:participants room) :intruder))))
+                  (testing "the view still addresses the room"
+                    (is (= {:ok []} (eval-in sci-ctx ec "(dvergr.room/participants (dvergr.room/get :escape-room))"))))
+                  (testing "every op that returns rooms returns data"
+                    (let [r (eval-in sci-ctx ec
+                                     (str "(let [f (dvergr.room/fork! :escape-room)
                                         g (dvergr.room/fork! :escape-room)]
                                     {:fork! f
                                      :children (dvergr.room/children :escape-room)
@@ -109,35 +110,34 @@
                                      :merge! (dvergr.room/merge! :escape-room f)
                                      :discard! (dvergr.room/discard! g)
                                      :create! (dvergr.room/create! {:slug \"" created "\"})})"))
-                      plain? (fn plain? [x]
-                               (cond (map? x) (every? (fn [[k v]] (and (plain? k) (plain? v))) x)
-                                     (coll? x) (every? plain? x)
-                                     :else (or (nil? x) (keyword? x) (string? x) (number? x)
-                                               (boolean? x) (uuid? x) (inst? x) (symbol? x))))]
-                  (is (map? (:ok r)) (pr-str r))
-                  (doseq [[op v] (:ok r)]
-                    (is (plain? v) (str op " returned " (pr-str v))))
-                  (is (= (:id room) (get-in r [:ok :merge! :id])))
-                  (is (get-in r [:ok :create! :room :id]))
-                  (testing "root: the :daemon room, else the discourse root"
-                    (let [previous (rreg/discourse-root)]
-                      (try
-                        (rreg/set-discourse-root! room)
-                        (let [r (eval-in sci-ctx ec "(dvergr.room/root)")]
-                          (is (= :escape-room (get-in r [:ok :id])) (pr-str r))
-                          (is (plain? (:ok r))))
-                        (let [daemon (d/make-room {:id :daemon :ctx (rctx/world) :store (mem/make)})]
+                          plain? (fn plain? [x]
+                                   (cond (map? x) (every? (fn [[k v]] (and (plain? k) (plain? v))) x)
+                                         (coll? x) (every? plain? x)
+                                         :else (or (nil? x) (keyword? x) (string? x) (number? x)
+                                                   (boolean? x) (uuid? x) (inst? x) (symbol? x))))]
+                      (is (map? (:ok r)) (pr-str r))
+                      (doseq [[op v] (:ok r)]
+                        (is (plain? v) (str op " returned " (pr-str v))))
+                      (is (= (:id room) (get-in r [:ok :merge! :id])))
+                      (is (get-in r [:ok :create! :room :id]))
+                      (testing "root: the :daemon room, else the discourse root"
+                        (let [previous (rreg/discourse-root)]
                           (try
+                            (rreg/set-discourse-root! room)
                             (let [r (eval-in sci-ctx ec "(dvergr.room/root)")]
-                              (is (= :daemon (get-in r [:ok :id])) (pr-str r))
+                              (is (= :escape-room (get-in r [:ok :id])) (pr-str r))
                               (is (plain? (:ok r))))
-                            (finally (d/close-room! daemon))))
-                        (finally
-                          (rreg/set-discourse-root! previous)))))))
-              (finally
-                (spindel/with-world ec
-                  (some-> (rreg/lookup (rstore/slug->room-id created)) d/close-room!))
-                (d/close-room! room))))))
+                            (let [daemon (d/make-room {:id :daemon :ctx (rctx/world) :store (mem/make)})]
+                              (try
+                                (let [r (eval-in sci-ctx ec "(dvergr.room/root)")]
+                                  (is (= :daemon (get-in r [:ok :id])) (pr-str r))
+                                  (is (plain? (:ok r))))
+                                (finally (d/close-room! daemon))))
+                            (finally
+                              (rreg/set-discourse-root! previous)))))))
+                  (finally
+                    (spindel/with-world ec
+                      (some-> (rreg/lookup (rstore/slug->room-id created)) d/close-room!)))))))))
       (finally
         (paths/set-home! prev)
         (sdb/reset-conn!)))))
