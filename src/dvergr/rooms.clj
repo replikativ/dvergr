@@ -57,6 +57,7 @@
   [{:keys [slug title type parent-id telegram-chat-id agent-ids]} ctx store]
   {:id (rstore/slug->room-id slug) :slug slug :title (or title slug)
    :parent-id parent-id :ctx ctx :store store
+   :world-spec (srooms/world-spec ctx slug)
    :meta (cond-> {:chat-id (srooms/msgs-chat-id slug)}
            type (assoc :type type)
            agent-ids (assoc :agent-ids (set agent-ids))
