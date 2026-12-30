@@ -164,8 +164,20 @@
               (is (thrown? Exception (ws/load-policy! child ref)))
               (is (thrown? Exception (ws/load-policy! room (assoc ref :sha256 "changed"))))
               (is (nil? (get (repo/refs conn) pin)))
-              (is (= :v1 (:revision (ws/load-policy! room ref))))
-              (is (= :v1 (:revision (ws/load-policy! room ref))))
+              (let [journal (pd/journal room (random-uuid) #(and (= address %1) (= ref %2)))
+                    controller #(p/controller {:speaker :user :rooms {:project room} :addresses #{address}
+                                               :journals {address journal}})
+                    first-c (controller)]
+                (try
+                  (p/install! first-c address {:program ref})
+                  (is (= :accepted (p/tell! first-c address :one 7)))
+                  (finally (p/close! first-c)))
+                (let [second-c (controller)]
+                  (try
+                    (p/restore! second-c address)
+                    (is (= 7 (p/ask! second-c address :total)))
+                    (is (= :duplicate (p/tell! second-c address :one 7)))
+                    (finally (p/close! second-c)))))
               (is (= commit (get (repo/refs conn) pin)))
               (is (nil? (workspace/read-workspace!
                          (workspace/workspace-by-id! (:ctx child) sid) #(get (repo/refs %) pin))))
