@@ -31,8 +31,6 @@
             [dvergr.sandbox :as sandbox]
             [dvergr.sandbox.interpreters :as interpreters]
             [dvergr.sci.fork :as sci-fork]
-            [dvergr.substrate.systems :as systems]
-            [org.replikativ.spindel.core :as spindel]
             [replikativ.logging :as log]))
 
 ;; id → {:id :actor :room-id :world-id :key :capability-id :default? :authority
@@ -191,11 +189,8 @@
     (when-not (= actor (:actor entry))
       (throw (ex-info "A workspace runs only its owner's agent"
                       {:type ::not-owner :workspace/id id :workspace/actor (:actor entry) :actor actor})))
-    ;; Branch every store the workspace holds before its token is taken: a
-    ;; store branches lazily, and branching changes its snapshot id (a base
-    ;; becomes a head) without changing its content, which a merge into it
-    ;; would do in the middle of the check.
-    (spindel/with-world (:ctx room) (systems/registered (:ctx room)))
+    ;; The immutable version vector witnesses movement without opening
+    ;; any Memory on the actor's behalf.
     (let [active {:workspace-id id :run-id run-id :key key
                   :expected (when key (sandbox/sci-context-in (:ctx room) key))
                   :token (forks/state-token room)

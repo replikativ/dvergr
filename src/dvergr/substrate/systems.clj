@@ -323,7 +323,7 @@
   "Run a retryable operation on a private writer. No external effects."
   [w sid f]
   (settlement/with-edit!
-   w (fn [] (room/edit! (require-host! w sid) {:ctx w} sid #(realized-data (f %))))))
+   w :edit (fn [] (room/edit! (require-host! w sid) {:ctx w} sid #(realized-data (f %))))))
 
 (defn with-canonical!
   "Trusted host dispatch for an operation that owns its own durable receipt
@@ -379,7 +379,7 @@
 (defn attach!
   "Install an already authorized provider in one private workspace."
   [w sid]
-  (settlement/with-edit! w #(room/attach! (require-host! w sid) {:ctx w} sid)))
+  (settlement/with-edit! w :attach #(room/attach! (require-host! w sid) {:ctx w} sid)))
 
 (defn read-origin!
   "Read the immutable checkpoint where a registration was first attached."

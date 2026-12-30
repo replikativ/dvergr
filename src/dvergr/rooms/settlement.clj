@@ -51,11 +51,14 @@
   (let [w (:ctx parent)
         h (world/host w)
         _ (check-parent! w)
-        child (stores/fork! w (cond-> {}
-                                init-state (assoc :init-state init-state)
-                                (seq bases) (assoc :begin (origins w bases provider-of))))
+        cut (cond-> {}
+              init-state (assoc :init-state init-state)
+              (seq bases) (assoc :begin (origins w bases provider-of)))
+        {child :world excluded :excluded} (if (and h (:run-world? opts))
+                                            (world/run-cut! h parent cut)
+                                            {:world (stores/fork! w cut) :excluded #{}})
         f (assoc (select-keys opts [:meta :journal :before-cleanup :on-discard :metas :forget!])
-                 :world child :host h :parent-world w :parent parent :id (random-uuid)
+                 :world child :excluded excluded :host h :parent-world w :parent parent :id (random-uuid)
                  :state (atom {:status :open}))]
     (try
       (when h
@@ -72,14 +75,22 @@
         (when h (world/end-scope! h (:id f)))
         (throw error)))))
 
+(def ^:dynamic ^:private *final-editor* nil)
+
 (defn with-edit!
   "Exclude settlement from an admitted host mutation, without holding
    the global scope lock across a store worker or user callback."
-  [w edit]
+  [w operation edit]
   (if-let [state (:state (get @scopes w))]
     (do
       (locking scopes
-        (when-not (and (= :open (:status @state)) (not (:frozen? @state)))
+        ;; A trusted precheck may finish a private Git commit before
+        ;; freeze!. Bindings conveyed to an executor confer no authority.
+        (when-not (and (not (:frozen? @state))
+                       (or (= :open (:status @state))
+                           (and (= :edit operation) (= :settling (:status @state))
+                                (identical? state (:state *final-editor*))
+                                (identical? (Thread/currentThread) (:thread *final-editor*)))))
           (refuse! ::settling "Workspace settlement is not open"))
         (swap! state update :active-edits (fnil inc 0)))
       (try (edit) (finally (swap! state update :active-edits dec))))
@@ -148,15 +159,16 @@
 
 (defn describe [f]
   (let [{:keys [id meta systems leaf]} f
-        {:keys [locators]} @(:state f)]
+        {:keys [locators plan done]} @(:state f)]
     (merge {:fork/id id :meta meta :partition-of (get-in f [:root :id]) :leaf leaf
-            :systems systems :locators (or locators
-                                           (when-not (:acknowledged? @(:state f))
-                                             (update-vals (entries f)
-                                                          (fn [{:keys [before after]}]
-                                                            {:base (:version before)
-                                                             :version (:version after)
-                                                             :identity (get-in after [:reg :identity])}))))}
+            :systems systems :plan plan :done done :external? (boolean (:authorize (:host f)))
+            :locators (or locators
+                          (when-not (:acknowledged? @(:state f))
+                            (update-vals (entries f)
+                                         (fn [{:keys [before after]}]
+                                           {:base (:version before)
+                                            :version (:version after)
+                                            :identity (get-in after [:reg :identity])}))))}
            (status f))))
 
 (defn- journal! [f event]
@@ -239,8 +251,10 @@
                     (refuse! ::guard-refused "A durable room host is required for publication"))
               decision (world/frozen! h parent (:id f) (:room-id meta) delta
                                       (:holder @(:retention @(:state (root f))))
-                                      (:membership @(:state (root f))))
-              _ (swap! state assoc :decision decision)
+                                      (:membership @(:state (root f))) (:excluded f))
+              adopted (into {} (for [[sid {:keys [before after]}] @delta :when (and (nil? before) after)]
+                                 [sid (get-in @(:registrations h) [sid :meta])]))
+              _ (swap! state assoc :decision decision :adopted adopted)
               result (if (identical? parent-world (:ctx (:room h)))
                        (let [order (vec (sort-by str
                                                  (filter (fn [sid]
@@ -248,10 +262,14 @@
                                                              (or before (not= (:version after) (get-in after [:reg :origin])))))
                                                          writes)))
                              p (world/proposal h decision order)]
+                         (swap! state assoc :plan {:kind :world-publication
+                                                   :room (:room @(:state h))
+                                                   :decision (get-in p [:state :id])})
+                         (journal! f :dispatch)
                          (world/publish! h p (:state p)))
                        (world/land! h parent decision (:state decision)))]
           (case (:status result)
-            :landed (swap! state assoc :landed? true)
+            :landed (swap! state assoc :landed? true :done writes)
             :conflict (refuse! ::conflicts "The reviewed parent moved")
             (refuse! ::incomplete "Publication requires reconciliation")))))))
 
@@ -286,7 +304,8 @@
   (locking state
     (let [{:keys [operation callbacks on-settled]} @state
           hook (if (= operation :merge) (:on-merge callbacks) (or (:on-discard callbacks) (:on-discard f)))
-          payload {:fork/id id :status (:status @state) :operation operation :reason (:reason callbacks)}]
+          payload {:fork/id id :status (:status @state) :operation operation :reason (:reason callbacks)
+                   :hosted? (boolean (:host f)) :adopted (:adopted @state)}]
       (try
         (let [all? (cleanup! f)]
           (when-not (= :completed (:hook-status @state))
@@ -321,7 +340,9 @@
         (when-let [open (stop)]
           (throw (ex-info "Fork failed to stop" {:type ::precheck-refused :open open}))))
       (when (= operation :merge)
-        (when precheck (precheck f))
+        (when precheck
+          (binding [*final-editor* {:state state :thread (Thread/currentThread)}]
+            (precheck f)))
         (freeze! f)
         (publish-changes! f opts))
       (let [locators (:locators (describe f))]
@@ -333,7 +354,8 @@
         (let [h (world/host world)
               id (get-in @state [:decision :state :id])
               unknown? (or (:landed? @state) (= ::incomplete (:type (ex-data t)))
-                           (and h (get-in @(:state h) [:pending id])))]
+                           (and h (or (get-in @(:state h) [:pending id])
+                                      (= :landed (:status (world/receipt h id))))))]
           (if unknown?
             (do (swap! state assoc :status :incomplete :callbacks opts)
                 (throw (ex-info "A prior dispatch requires reconciliation" {:type ::incomplete} t)))
@@ -344,6 +366,33 @@
               (reset! state prior)
               (when restart (restart))
               (throw (ex-info "Settlement was refused" {:type ::refused :reason :precheck} t)))))))))
+
+(defn reconcile-merge!
+  "Confirm a previously interrupted merge under its original owner. The
+   confirmation must establish separate business and wallet settlement.
+   Never dispatch again. Partial outcomes remain owned until the host
+   resolves their business consequences."
+  [{:keys [state host] :as f} owner confirm!]
+  (locking state
+    (when-not (= owner (:owner @state)) (refuse! ::not-owner "Another owner holds this decision"))
+    (when-not (= :merge (:operation @state)) (refuse! ::incomplete "No merge to recover"))
+    (when (= :incomplete (:status @state))
+      (let [id (get-in @state [:decision :state :id])
+            {:keys [receipt]} (world/reconcile!
+                               host id
+                               (fn [row observations]
+                                 (let [{:keys [reads writes]} (:approval row)
+                                       late? (seq (get-in @state [:decision :bindings]))]
+                                   (and (or (not late?) (contains? (:activation @(:state host)) id))
+                                        (every? #(= :included (get observations %)) writes)
+                                        (every? #(= :unchanged (get observations %)) reads)
+                                        (true? (confirm! row observations))))))]
+        (when-not (= :landed (:status receipt))
+          (refuse! ::incomplete "No complete landing receipt"))
+        (swap! state assoc :status :merged :cleanup :pending :hook-status :pending
+               :locators (:locators (describe f)) :done (:published receipt))))
+    (when-not (= :merged (:status @state)) (refuse! ::incomplete "No interrupted decision"))
+    (if (:acknowledged? @state) (status f) (finish! f))))
 
 (defn retry!
   "Retry only a decided outcome's cleanup and acknowledgment."

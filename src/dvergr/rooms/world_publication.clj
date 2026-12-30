@@ -124,6 +124,7 @@
                    (= reads (apply disj (set (keys entries)) writes)))
       (refuse! ::invalid-review "The room, retained entries or guards do not match the review"))
     (cond-> {:id id :parent parent :fork fork :writes writes :reads reads :plan plan}
+      (seq (:excluded state)) (assoc :excluded (:excluded state))
       (:authority state) (assoc :authority (:authority state)))))
 
 (defn proposal
@@ -142,7 +143,7 @@
 (defn publish!
   "Record approval, dispatch once and persist physical outcomes. The caller
    must exclude changes to guards and retain the holder through settlement."
-  [directory room {:keys [state review ctx]} {:keys [id plan] :as approved}]
+  [directory room {:keys [state review ctx completed!]} {:keys [id plan] :as approved}]
   (exclusive
    directory
    (fn [dir]
@@ -156,6 +157,7 @@
            result @(if (seq (:bindings review))
                      (stores/publish! (:ctx room) (retained review) plan {:bindings (:bindings review)})
                      (stores/publish! (:ctx room) (retained review) plan))]
+       (when completed! (completed!))
        (persist! dir (assoc intent :status (:status result)
                             :outcomes (outcomes approved result)
                             :refresh-failed? (boolean (:refresh-error result))))
