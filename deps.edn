@@ -71,10 +71,8 @@
         ;; return a status, conditions classified by :type).
         ;; 0.2.231 adds :latest to bounded work processors.
         ;; 0.2.236 lets the host wrap every slice of a task's interpreted code (spindel.sci `:around`).
-        ;; Candidate revisions for review. Replace both Git coordinates
-        ;; with published artifacts before release.
-        org.replikativ/spindel     {:git/url "https://github.com/replikativ/spindel.git"
-                                    :git/sha "63be33508fce3c10271676b29409d54cc0fc61a8"
+        ;; 0.3 supports immutable store versions and guarded fork review.
+        org.replikativ/spindel     {:mvn/version "0.3.240"
                                     :exclusions [org.replikativ/yggdrasil]}
         ;; probabilistic inference in forkable worlds, split out of spindel:
         ;; the sandbox's infer/ and dist/ namespaces (foerster.core, .dist).
@@ -138,7 +136,7 @@
         ;; engine-v2 3664bf9 (#37): the GC coordinator awaits adapter completion,
         ;; keeps registry entries on rejection and coordinates snapshot retention
         ;; with registry admission (the storage soak's abrupt-restart probe).
-        org.replikativ/yggdrasil   {:mvn/version "0.5.68"
+        org.replikativ/yggdrasil   {:mvn/version "0.5.70"
                                     :exclusions  [org.babashka/sci]}
 
         ;; Scriptum — CoW Lucene indices for fulltext search
@@ -223,9 +221,8 @@
   ;; fast-forward and a released guarded writer. It does not qualify rooms.
   :world-versions
   {:replace-paths ["src" "integration/world-versions"]
-   :replace-deps {org.replikativ/spindel {:git/url "https://github.com/replikativ/spindel.git"
-                                           :git/sha "63be33508fce3c10271676b29409d54cc0fc61a8"}
-                  org.replikativ/yggdrasil {:mvn/version "0.5.68"}
+   :replace-deps {org.replikativ/spindel {:mvn/version "0.3.240"}
+                  org.replikativ/yggdrasil {:mvn/version "0.5.70"}
                   org.replikativ/datahike {:mvn/version "0.8.2080" :exclusions [is.simm/partial-cps]}
                   org.replikativ/geschichte {:mvn/version "0.1.107" :exclusions [is.simm/partial-cps]}}
    :jvm-opts ["-Xmx1g" "-Ddvergr.test.datahike=0.8.2080" "-Dspindel.missing-state=throw"]}
