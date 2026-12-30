@@ -9,6 +9,8 @@
             [dvergr.intake.jail :as jail]
             [dvergr.intake.packages :as packages]
             [dvergr.test-support :as ts]
+            [dvergr.test-world :as tw]
+            [dvergr.substrate.geschichte :as gs]
             [geschichte.repo :as repo]
             [muschel.fs :as mfs]
             [muschel.fs.geschichte :as gfs]
@@ -251,3 +253,21 @@
           (testing "and not at all once it is switched off"
             (reset! settings nil)
             (is (thrown-with-msg? clojure.lang.ExceptionInfo #"switched off" (run "true")))))))))
+
+(deftest private-workspace-preserves-ignore-rules
+  (tw/with-room! {:systems {"room-repo-build" {:type :repo :files {".gitignore" "*.cache"
+                                                                   "app/.gitignore" "!keep.cache"}}}}
+    (fn [room]
+      (let [fork (tw/fork! (:ctx room) {})
+            ws (gs/current-workspace (:world fork))
+            fs (gs/filesystem ws)
+            project (#'jail/project-at fs ws "/app")]
+        (try
+          (let [skip? (#'jail/kept-out project)]
+            (is (skip? "/app/data.cache"))
+            (is (not (skip? "/app/keep.cache"))))
+          (is (mfs/write-string! fs "/app/.gitignore" "!data.cache" false))
+          (let [skip? (#'jail/kept-out project)]
+            (is (not (skip? "/app/data.cache")))
+            (is (skip? "/app/keep.cache")))
+          (finally (tw/discard! fork)))))))

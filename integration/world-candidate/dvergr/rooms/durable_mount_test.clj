@@ -2,6 +2,7 @@
   (:require [clojure.test :refer [deftest is]]
             [datahike.api :as d]
             [dvergr.room.store :as store]
+            [dvergr.drive.core :as drive]
             [dvergr.room.store.datahike :as control]
             [dvergr.rooms.world :as world]
             [dvergr.rooms.world-test :as wt]
@@ -181,9 +182,16 @@
         (is (nil? (rooms/room-db-conn (:ctx peer) room-id "new")))
         (doseq [workspace [child peer]]
           (is (= :deleted (:status (stores/await-closed (stores/close! (:ctx workspace)) 10000)))))
+        (let [drive (drive/ensure-room-drive! room-ctx room-id)]
+          (is (empty? (drive/ls drive)))
+          (drive/store-in-room! room-ctx room-id ["web"] "traffic.txt" (.getBytes "traffic" "UTF-8"))
+          (is (= "traffic.txt" (:fs.node/name (drive/resolve-path drive "web/traffic.txt")))))
         (stop!)
         (rooms/hydrate-room! (db/room-by-slug slug) {})
         (let [again (open! (rooms/room-ctx-for room-id) slug)]
+          (is (= "traffic.txt" (:fs.node/name (drive/resolve-path
+                                                (drive/room-drive-conn (:ctx again) room-id)
+                                                "web/traffic.txt"))))
           (is (= 42 (read-x (rooms/room-db-conn (:ctx again) room-id "new"))))))
       (finally
         (try (stop!) (finally (paths/set-home! old)))

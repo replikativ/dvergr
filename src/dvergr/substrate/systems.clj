@@ -7,6 +7,7 @@
    Control databases stay with the host."
   (:require [datahike.api :as dh]
             [dvergr.rooms.world :as room]
+            [dvergr.rooms.settlement :as settlement]
             [dvergr.rooms.world-publication :as journal]
             [geschichte.query :as gquery]
             [org.replikativ.spindel.core :as spindel]
@@ -129,7 +130,7 @@
   [w]
   (some-> (.get fork-parents w) (.get)))
 
-(def application-types #{:kb :repo :data :git})
+(def application-types #{:kb :repo :data :git :book})
 
 (defn versioned? [w]
   (require-world! w "versioned?")
@@ -169,9 +170,16 @@
    (require-world! w "registered")
    (if (parent-world? w)
      {}
-     (into {} (for [[sid {:keys [handle meta]}] @(record-of w)
-                    :when (and handle (or (nil? types) (types (:type meta))))]
-                [sid handle])))))
+     (let [h (room/host w)
+           late (when (and h (identical? w (get-in h [:room :ctx])) (room/active? h))
+                  (for [[sid {:keys [native meta]}] @(:registrations h)
+                        :when (and native (or (nil? types) (types (:type meta)))
+                                   (contains? (:members @(:state h)) sid))]
+                    [sid native]))]
+       (into (into {} late)
+             (for [[sid {:keys [handle meta]}] @(record-of w)
+                   :when (and handle (or (nil? types) (types (:type meta))))]
+               [sid handle]))))))
 
 (defn held [w]
   (if (versioned? w) {} (registered w)))
@@ -233,11 +241,14 @@
       (when (versioned? ctx) (refuse! ::already-admitted nil))
       (let [apps (filter (fn [[_ row]] (application-types (:type (:meta row)))) @state)
             inventory
-            (reduce (fn [m [sid {:keys [handle meta]}]]
+            (reduce (fn [m [sid {:keys [handle meta policy]}]]
                       (let [spec (get m sid)]
                         (when-not (and (uuid? (:system-id spec)) (not (:provider spec)))
                           (refuse! ::invalid-registration sid))
-                        (assoc m sid (assoc spec :meta meta :provider (ygg/world-store handle)))))
+                        (when (and (= :book (:type meta)) (not (fn? (:prepare! policy))))
+                          (refuse! ::missing-book-resolver sid))
+                        (assoc m sid (cond-> (assoc spec :meta meta :provider (ygg/world-store handle))
+                                       (:prepare! policy) (assoc :prepare! (:prepare! policy))))))
                     registrations apps)]
         (.put sealed ctx true)
         (try
@@ -314,7 +325,8 @@
 (defn edit!
   "Run a retryable operation on a private writer. No external effects."
   [w sid f]
-  (room/edit! (require-host! w sid) {:ctx w} sid #(realized-data (f %))))
+  (settlement/with-edit!
+   w :edit (fn [] (room/edit! (require-host! w sid) {:ctx w} sid #(realized-data (f %))))))
 
 (defn with-canonical!
   "Trusted host dispatch for an operation that owns its own durable receipt
@@ -370,7 +382,7 @@
 (defn attach!
   "Install an already authorized provider in one private workspace."
   [w sid]
-  (room/attach! (require-host! w sid) {:ctx w} sid))
+  (settlement/with-edit! w :attach #(room/attach! (require-host! w sid) {:ctx w} sid)))
 
 (defn read-origin!
   "Read the immutable checkpoint where a registration was first attached."

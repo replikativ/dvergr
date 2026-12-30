@@ -18,14 +18,10 @@
      room's trunk policy applies as to any of its stores. The room drive at
      `/drive` is mounted this way.
    - a **repository** (`repository`): the Yggdrasil id of a Geschichte
-     repository the world holds, other than its own workspace. It has the
-     same world semantics, with one duty for the host: a merge carries
-     commits only, and settlement commits the world's own workspace, not a
-     mounted repository. The system's merge policy (`systems/register!`
-     `:policy` `:merge`) must commit what a fork wrote there, or a merge
-     drops it. A plain system id naming a repository is therefore refused;
-     `repository` declares that the host has taken this on. A host's
-     attached Memories are mounted this way.
+     repository registered alongside the primary workspace. An exact
+     version includes the worktree, index and refs. A host that needs Git
+     commits in the review commits those paths in the private workspace
+     before settlement. Use `repository` to declare these mounts explicitly.
    - a **shared** filesystem (`shared`): a host object outside the world,
      the same in every world. It is not forked, so a fork's writes reach it
      at once and a discard does not undo them; it enforces its own access.
@@ -49,8 +45,8 @@
    logs a warning.
 
    A provider registered with `:admit` decides every operation under its
-   system and repository mounts: before each read (content, metadata,
-   listings) and each write, `admit` is called with `{:world :room-id :mount
+   system and repository mounts. Before each operation and again before
+   delivering read results, `admit` is called with `{:world :room-id :mount
    :system :action :path}` (`:action` is `:read` or `:write`, `:path` the
    path under the mount) and the operation proceeds only when it answers
    truthy; it may throw its own refusal. What a mount shows can so follow a
@@ -58,6 +54,7 @@
    all pass it. A shared filesystem enforces its own access; `admit` is not
    asked for it."
   (:require [datahike.api :as d]
+            [dvergr.rooms.settlement :as settlement]
             [dvergr.substrate.geschichte :as geschichte]
             [dvergr.substrate.systems :as systems]
             [geschichte.repo :as repo]
@@ -113,8 +110,8 @@
 
 (defn repository
   "A mount of the Geschichte repository the world holds as system
-   `system-id`. Declares that the system's merge policy commits what a fork
-   wrote in it (see the namespace doc): a merge carries commits only.
+   `system-id`. A host requiring committed changes should commit the
+   selected paths before handing the version to review.
    Mark at most one repository :working-directory? to start file tools,
    SCI and fresh shell sessions there. Absolute paths keep their meaning.
    Enable :git-read? only when read access covers the whole repository
@@ -164,24 +161,28 @@
                              (if (= :read action) " is not readable here" " is read-only here"))
                         (assoc (dissoc request :world) :type ::refused :muschel/denied true)))))))
 
+(defn- authorized-read [mount path f]
+  (admit! mount :read path)
+  (let [answer (f)]
+    (admit! mount :read path)
+    answer))
+
 (defrecord SystemFS [system resolved context admit git-workspace]
   git/MountedGit
   (-execute-git [this options args]
     (if (and git-workspace (#{"status" "diff" "log"} (first args)))
-      (do
-        (admit! this :read "/")
-        (geschichte/execute-git @git-workspace args options))
+      (authorized-read this "/" #(geschichte/execute-git @git-workspace args options))
       {:exit 128 :stdout "" :stderr "fatal: Git command unavailable on this mount\n"}))
   mfs/FS
   (-resolve [_ path] (mfs/-resolve @resolved path))
   (-cwd [_] (mfs/-cwd @resolved))
-  (-cd! [_ path] (mfs/-cd! @resolved path))
-  (-exists? [this path] (admit! this :read path) (mfs/-exists? @resolved path))
-  (-stat [this path] (admit! this :read path) (mfs/-stat @resolved path))
-  (-list-dir [this path] (admit! this :read path) (mfs/-list-dir @resolved path))
-  (-read-file [this path] (admit! this :read path) (mfs/-read-file @resolved path))
-  (-read-bytes [this path] (admit! this :read path) (mfs/-read-bytes @resolved path))
-  (-open-source [this path] (admit! this :read path) (mfs/-open-source @resolved path))
+  (-cd! [this path] (authorized-read this path #(mfs/-cd! @resolved path)))
+  (-exists? [this path] (authorized-read this path #(mfs/-exists? @resolved path)))
+  (-stat [this path] (authorized-read this path #(mfs/-stat @resolved path)))
+  (-list-dir [this path] (authorized-read this path #(some-> (mfs/-list-dir @resolved path) vec)))
+  (-read-file [this path] (authorized-read this path #(mfs/-read-file @resolved path)))
+  (-read-bytes [this path] (authorized-read this path #(mfs/-read-bytes @resolved path)))
+  (-open-source [this path] (authorized-read this path #(some-> (mfs/-read-bytes @resolved path) java.io.ByteArrayInputStream.)))
   (-open-sink [this path append?] (admit! this :write path) (mfs/-open-sink @resolved path append?))
   (-mkdir [this path] (admit! this :write path) (mfs/-mkdir @resolved path))
   (-delete [this path] (admit! this :write path) (mfs/-delete @resolved path))
@@ -382,7 +383,7 @@
 (defn read-review-file
   "Read one file of a stopped child. Resolve the path as the live hirer sees
    it and check its current read grant. A repository must have been handed
-   over to write and already branched by the child. Never give the caller
+   over to write and changed by the child. Never give the caller
    a filesystem, or run a provider as a finished Run."
   [base parent context child access path]
   (let [view (fs.mount/make base (mounts parent context))]
@@ -391,7 +392,7 @@
                  (instance? SystemFS mount) (:repository? (meta mount)))
         ;; Keep the hirer's admission callback and world. Only the bytes
         ;; come from the child's held repository. MountFS rebases the path.
-        (when (systems/has? child (:system mount))
+        (when (settlement/changed? child (:system mount))
           (let [source (delay (geschichte/filesystem (repository-workspace child (:system mount))))
                 reviewed (assoc mount :resolved source :git-workspace nil)]
             (mfs/read-file (fs.mount/make base {point reviewed}) path))))
@@ -405,11 +406,14 @@
   (when (instance? muschel.fs.mount.MountFS filesystem)
     (when-let [[mount-point child] (fs.mount/owning-mount filesystem path)]
       (when (and (instance? SystemFS child) (:repository? (meta child)))
-        (admit! child :read "/")
-        (let [workspace (some-> (:git-workspace child) deref)]
-          (cond-> {:mount mount-point :system (:system child) :world (:world (:context child)) :filesystem child}
-            workspace (assoc :workspace workspace)
-            (:conn workspace) (assoc :conn (:conn workspace))))))))
+        (authorized-read
+         child "/"
+         (fn []
+           (let [workspace (some-> (:git-workspace child) deref)]
+             (cond-> {:mount mount-point :system (:system child) :world (:world (:context child))
+                      :filesystem child :check-read! #(admit! child :read "/")}
+               workspace (assoc :workspace workspace)
+               (:conn workspace) (assoc :conn (:conn workspace))))))))))
 
 (defn repositories
   "The mount points of the repositories in `filesystem`. Whether they may be read is

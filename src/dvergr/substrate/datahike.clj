@@ -150,6 +150,7 @@
         w (cond
             (or (nil? ambient) (identical? ambient owner)) owner
             (sp/descendant? ambient owner) ambient
+            (and (not (sp/in-run?)) (sp/descendant? owner ambient)) owner
             :else (throw (ex-info "Database belongs to another world" {:type ::unavailable})))
         sid (.-sid binding)]
     (when-not (= (.-registration binding) (get-in (systems/metas w) [sid :system-id]))

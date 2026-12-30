@@ -1050,12 +1050,12 @@
    no such system."
   [w sid]
   (if (and (systems/versioned? w)
-           (#{:kb :data} (get-in (systems/metas w) [sid :type])))
+           (#{:kb :data :book} (get-in (systems/metas w) [sid :type])))
     (sdh/room-database w sid)
     (:conn (or (systems/system w sid)
              ;; The canonical control-plane services retain their own leases.
              ;; Application handles are never resolved on a versioned world.
-             (get (systems/registered w #{:msgs :book :mail}) sid)))))
+             (get (systems/registered w #{:msgs :mail}) sid)))))
 
 (defn room-msgs-conn
   "Fork-aware conn to a room's OWN messages store in world `w` — where the
@@ -1197,8 +1197,10 @@
                   (try
                     (when (seq schema) (d/transact conn (vec schema)))
                     (sdb/stage-data! room-id grant)
-                    (systems/stage! (:ctx root) sid (dh-adapter/create conn {:system-name sid}) :data
-                                    {:system-id id :owned? false :release! release! :meta {:grant grant}})
+                    (let [adapter (dh-adapter/create conn {:system-name sid})]
+                      (systems/stage! (:ctx root) sid adapter :data
+                                      {:system-id id :owned? false :native adapter
+                                       :release! release! :meta {:grant grant}}))
                     (systems/attach! w sid)
                     (sdh/room-database w sid)
                     (catch Throwable error
@@ -1783,7 +1785,9 @@
                             sid))
      :activate-grants! #(sdb/activate-grants! room-id %)
      :permits? (fn [permission action]
-                 (if (= :read action) (contains? #{:owner :read-write :read} permission)
+                 (if (= :read action)
+                   (or (contains? #{:owner :read-write :read} permission)
+                       (grant-permits? permission :read) (grant-permits? permission :write))
                      (grant-permits? permission action)))
      :directory directory
      :quiescent? (fn [_] (and (current?) (nil? (room-registry/lookup (room-store/slug->room-id slug)))))
@@ -1898,8 +1902,17 @@
   "Inspect only the exact changed sides selected for settlement, including
    newly attached stores. Unchanged read guards require no write grant."
   [fork]
-  (into {}
-        (for [[sid {:keys [before after]}] (settlement/entries fork)
+  (let [entries (settlement/entries fork)]
+    (when-not (and (map? entries)
+                   (or (nil? (:systems fork))
+                       (and (every? #(contains? entries %) (:systems fork))
+                            (every? (fn [[sid {:keys [before after]}]]
+                                      (or (contains? (:systems fork) sid) (= before after)))
+                                    entries)))
+                   (every? (fn [[_ {:keys [after]}]] (some? (:version after))) entries))
+      (throw (ex-info "Incomplete retained decision" {:type ::unreadable-decision})))
+    (into {}
+        (for [[sid {:keys [before after]}] entries
               :when (not= before after)]
           (let [read-side (fn [side]
                             (or (settlement/view! (:world fork) sid side evidence-values)
@@ -1910,7 +1923,7 @@
             (when-not (= previous current)
               (throw (ex-info "A workspace cannot modify control evidence"
                               {:type :dvergr.room.evidence/evidence-in-settlement :sid sid})))
-            [sid (if before :changed ::introduced)]))))
+            [sid (if before :changed ::introduced)])))))
 
 (defn- refused-systems [room-id changes]
   (let [may-write? (system-write-check room-id false)]

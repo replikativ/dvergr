@@ -208,7 +208,18 @@
   (when (:proposal-only? (get @(:registrations h) sid))
     (refuse! ::proposal-only "This Memory requires a separate proposal decision")))
 
+(defn- required-resolvers [h state]
+  (into {} (for [sid (:writes state)
+                 :let [resolve! (get-in @(:registrations h) [sid :prepare!])]
+                 :when resolve!]
+             [sid resolve!])))
+
+(defn- require-prepared! [h state]
+  (when (and (seq (required-resolvers h state)) (not (:prepared? state)))
+    (refuse! ::requires-preparation "Prepare the application changes before approving them")))
+
 (defn- check-publication! [h review]
+  (require-prepared! h (:state review))
   (doseq [[sid {:keys [before after]}] (get-in review [:state :entries])
           :when (not= before after)]
     (assert-canonical-write! h sid)))
@@ -551,15 +562,39 @@
    h #((:with-fence! h)
        (fn []
          (authorize! h parent r state)
-         (own-review! h (get-in state [:authority :actor]) parent state
-                      (stores/prepare! (review/retained retention) (:ctx parent)
-                                       resolve! {:bindings bindings}))))))
+         ;; A prepared decision owns its new holder even if the source
+         ;; decision borrowed one from the stopped workspace.
+         (let [mandatory (required-resolvers h state)
+               dispatch (fn [{:keys [sid] :as inputs}]
+                          (if-let [resolver (or (mandatory sid) resolve!)]
+                            (resolver inputs)
+                            (refuse! ::conflict "Moved input needs explicit resolution")))]
+           (own-review! h (get-in state [:authority :actor]) parent
+                        (-> state (dissoc :borrowed?) (assoc :prepared? true))
+                        (stores/prepare! (review/retained retention) (:ctx parent)
+                                         dispatch {:bindings bindings :merge (set (keys mandatory))})))))))
+
+(declare release-review!)
+
+(defn prepare-required!
+  "A routine settlement may replay an application policy on the reviewed
+   base only. A changed parent requires explicit re-preparation and approval."
+  [h parent {:keys [state] :as review}]
+  (if (seq (required-resolvers h state))
+    (let [prepared (prepare! h parent review nil)]
+      (when-not (= (update-vals (:entries state) :before)
+                   (update-vals (get-in prepared [:state :entries]) :before))
+        (release-review! h prepared)
+        (refuse! ::conflict "Parent moved before application preparation"))
+      prepared)
+    review))
 
 (defn land! [h parent {:keys [retention bindings] :as r} approved]
   (admitted!
    h #((:with-fence! h)
        (fn []
          (authorize! h parent r approved)
+         (require-prepared! h (:state r))
          @(stores/land-in-fork! (:ctx parent) (review/retained retention) {:bindings bindings})))))
 
 (defn release-review! [{:keys [state reviews]} r]
