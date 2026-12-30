@@ -21,7 +21,7 @@
             [dvergr.substrate.systems :as systems]
             [dvergr.test-support :as ts]
             [org.replikativ.spindel.core :as spindel]
-            [org.replikativ.spindel.yggdrasil :as ygg]))
+            [dvergr.rooms.settlement :as settlement]))
 
 (defn- team []
   (roster/make-agent (roster/make-roster) {:id :worker :program {:kind :echo}}))
@@ -126,15 +126,15 @@
   (@#'fixture/with-room
    (fn [room]
      (let [parent (:run/id (run/start! room :test (random-uuid) nil {}))
-           native systems/fork! handle (atom nil)]
+           native settlement/open! handle (atom nil)]
        (try
-         (with-redefs [systems/fork! (fn [& args] (let [value (apply native args)] (reset! handle value) value))
+         (with-redefs [settlement/open! (fn [& args] (let [value (apply native args)] (reset! handle value) value))
                        registry/register-fork! (fn [& _] (throw (ex-info "Publication refused" {})))]
            (is (thrown? clojure.lang.ExceptionInfo
                         (program/hire-prepared-in! room room (team) :worker
                                                    {:task :done :parent-run parent :settlement :discard} nil))))
          (is (nil? (obligation room parent)))
-         (is (= :discarded (:status (ygg/status @handle))))
+         (is (= :discarded (:status (settlement/status @handle))))
          (is (nil? (obligation room parent)))
          (finally
            (recover! room parent)
