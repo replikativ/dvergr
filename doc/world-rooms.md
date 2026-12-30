@@ -35,7 +35,11 @@ forward on that copy.
    before an external effect. Never replay an uncertain dispatch. Observe
    exact versions and reconcile the successful prefix. Record adoption before
    exposing a late registration. A matching backend head alone cannot
-   establish host membership.
+   establish host membership. An interrupt while waiting for an accepted
+   operation cannot turn a successful landing into a refusal. Keep the fence
+   through the physical reply and record its outcome before restoring the
+   caller's interrupted status. A failed review must release its own holds.
+   The owner of a borrowed hold remains responsible for it.
 6. On startup read every interrupted intent before cleanup. Prove former
    operations quiescent, reprotect versions and reconcile observations. Retain
    holds across timeouts and uncertain receipts. Require separate evidence of
