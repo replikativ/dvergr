@@ -597,13 +597,13 @@
                         (is (not (contains? @(stores/changes child) "notes-test")))
                         (is (= :success (:type (tools/execute "write_file" {:path "/notes/a.md" :content "draft"}
                                                               (tool-context child)))))
-                        (let [pending #(#'forks/pending-repositories {:ctx child})
-                              edits (pending)
-                              token (#'forks/review-token {:ctx child} edits)]
+                        (let [room {:ctx child :fork-handle fork}
+                              edits (#'forks/pending-repositories room)
+                              token (forks/state-token room)]
                           (is (= ["a.md"] (mapv :path (get edits "notes-test"))))
                           (is (= :success (:type (tools/execute "write_file" {:path "/notes/a.md" :content "revised"}
                                                                 (tool-context child)))))
-                          (is (not= token (#'forks/review-token {:ctx child} (pending)))
+                          (is (not= token (forks/state-token room))
                               "another edit to the same path changes the reviewed state"))
                         (is (nil? (read-as {})))
                         (is (nil? (read-as {"/notes" :read})))
@@ -613,3 +613,43 @@
                         (reset! can-read? false)
                         (is (thrown-with-msg? clojure.lang.ExceptionInfo #"not readable" (read-as {"/notes" :fork})))
                         (finally (tw/discard! fork))))))))))))))
+
+(deftest required-providers-fail-closed-at-composition
+  (with-world
+    (fn [{:keys [world dir]}]
+      (let [fs (fs.disk/make dir {:mount-at "/"})
+            mount {"/catalog" (mounts/shared fs)}
+            reason (fn []
+                     (try (mounts/mounts world {:room-id (random-uuid) :chat-ctx {}}) nil
+                          (catch clojure.lang.ExceptionInfo e
+                            (is (= ::mounts/unavailable (:type (ex-data e))))
+                            (:reason (ex-data e)))))]
+        (doseq [per [:room :chat]]
+          (let [answer (atom nil)]
+            (with-provider ::required {:per per :required? true}
+              (fn [_] (if (= :fail @answer) (throw (ex-info "catalog unavailable" {})) @answer))
+              (fn []
+                (is (nil? (reason)) "No mounts requested")
+                (reset! answer :fail)
+                (is (= :provider-failed (reason)))
+                (reset! answer {"relative" "unknown"})
+                (is (= :provider-invalid (reason)))
+                (reset! answer {"/catalog" "unknown"})
+                (is (= :mount-unavailable (reason)))
+                (reset! answer mount)
+                (with-provider ::earlier (constantly mount)
+                  (fn [] (is (= :mount-conflict (reason)))))
+                (is (identical? fs (get (mounts/mounts world {:chat-ctx {}}) "/catalog"))
+                    "A provider can recover")))))))))
+
+(deftest static-shared-mounts-use-one-token-per-provider-and-object
+  (with-world
+    (fn [{:keys [world dir]}]
+      (let [shared (fs.disk/make dir {:mount-at "/"})
+            tokens #(filter (fn [[id]] (= ::static id)) (keys @@#'mounts/shared-registry))]
+        (with-provider ::static (fn [_] {"/catalog" (mounts/shared shared)})
+          (fn []
+            (dotimes [_ 6]
+              (is (identical? shared (get (mounts/mounts world {:room-id (random-uuid)}) "/catalog"))))
+            (is (= 1 (count (tokens))))))
+        (is (empty? (tokens)))))))

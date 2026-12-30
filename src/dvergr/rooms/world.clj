@@ -220,6 +220,9 @@
 
 (defn- check-publication! [h review]
   (require-prepared! h (:state review))
+  (when-let [check! (:check-additions! h)]
+    (when (seq (:bindings review))
+      (check! (mapv #(get-in @(:registrations h) [% :system-id]) (keys (:bindings review))))))
   (doseq [[sid {:keys [before after]}] (get-in review [:state :entries])
           :when (not= before after)]
     (assert-canonical-write! h sid)))

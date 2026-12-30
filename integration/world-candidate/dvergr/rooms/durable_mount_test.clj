@@ -5,6 +5,7 @@
             [dvergr.drive.core :as drive]
             [dvergr.room.store.datahike :as control]
             [dvergr.rooms.world :as world]
+            [dvergr.rooms.settlement :as settlement]
             [dvergr.rooms.world-test :as wt]
             [yggdrasil.adapters.datahike :as dh]
             [dvergr.substrate.datahike :as sdh]
@@ -159,6 +160,10 @@
               #(rooms/provision-room! {:slug slug :name "Late database" :type :internal}))
             root (open! room-ctx slug)
             h (world/host room-ctx)
+            scratch (settlement/open! root {:inherit! systems/inherit! :metas systems/metas
+                                            :forget! systems/forget-world-state!})
+            _ (rooms/create-room-db! (:world scratch) room-id "new" :schema-flexibility :read)
+            provisional (first (rooms/room-data-dbs (:world scratch) room-id))
             child (world/workspace! h root :agent)
             peer (world/workspace! h root :peer)
             w (:ctx child)
@@ -167,6 +172,7 @@
             read-x #(sdh/with-db!
                      % (fn [view] (d/q '[:find ?x . :where [_ :x ?x]] view)))]
         (is db)
+        (is (thrown? Exception (db/attach! room-id (:system-id provisional) :read)))
         (is (empty? (rooms/room-data-dbs room-id)))
         (is (nil? (rooms/room-db-conn room-ctx room-id "new")))
         (is (nil? (rooms/room-db-conn (:ctx peer) room-id "new")))
@@ -177,6 +183,11 @@
               p (world/proposal h r [sid])]
           (is (= :landed (:status (world/publish! h p (:state p)))))
           (world/release-review! h r))
+        (is (= ::db/name-conflict
+               (try (db/check-data-names! room-id [(:system-id provisional)]) nil
+                    (catch clojure.lang.ExceptionInfo e (:type (ex-data e))))))
+        (is (:acknowledged? (settlement/settle! scratch :discard {})))
+        (is (.exists (clojure.java.io/file (:path provisional))))
         (is (= ["new"] (mapv :slug (rooms/room-data-dbs room-id))))
         (is (= 42 (read-x (rooms/room-db-conn room-ctx room-id "new"))))
         (is (nil? (rooms/room-db-conn (:ctx peer) room-id "new")))
@@ -187,6 +198,8 @@
           (drive/store-in-room! room-ctx room-id ["web"] "traffic.txt" (.getBytes "traffic" "UTF-8"))
           (is (= "traffic.txt" (:fs.node/name (drive/resolve-path drive "web/traffic.txt")))))
         (stop!)
+        (is (not (.exists (clojure.java.io/file (:path provisional)))))
+        (is (nil? (db/system-by-id (:system-id provisional))))
         (rooms/hydrate-room! (db/room-by-slug slug) {})
         (let [again (open! (rooms/room-ctx-for room-id) slug)]
           (is (= "traffic.txt" (:fs.node/name (drive/resolve-path

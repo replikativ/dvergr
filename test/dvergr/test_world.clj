@@ -9,6 +9,8 @@
             [dvergr.runtime.ctx :as ctx]
             [dvergr.substrate.systems :as systems]
             [dvergr.test-support :as support]
+            [geschichte.repo :as repo]
+            [org.replikativ.spindel.stores :as stores]
             [kontor.governance :as governance])
   (:import [java.nio.file Files]
            [java.nio.file.attribute FileAttribute]))
@@ -72,3 +74,32 @@
   (let [result (settlement/settle! fork :discard {})]
     (t/is (:acknowledged? result) "The store scope joined before fixture cleanup")
     result))
+
+(defn approve-addition!
+  "Approve one new file against a moving parent in a single-repository
+   fixture. A stopped helper already owns its retained checkpoint."
+  [parent fork path]
+  (let [h (world/host (:ctx parent))
+        scope (discourse/fork-handle fork)
+        retained (:retention @(:state scope))
+        {:keys [changes holder]} @(or retained (stores/retain! (stores/changes (:ctx fork))))
+        review (world/frozen! h parent (:id scope) :reviewer changes holder (set (keys @changes)) #{})
+        resolve! (fn [{:keys [before target after writer]}]
+                   (when (or (repo/read (delay before) path) (repo/read (delay target) path))
+                     (throw (ex-info "Destination is no longer absent" {})))
+                   (repo/write! writer path (repo/read (delay after) path))
+                   (repo/stage! writer [path])
+                   (repo/commit! writer {:message "Accept reviewed addition"}))]
+    (try
+      (let [prepared (world/prepare! h parent review resolve!)
+            prepared-holder (:holder @(:retention prepared))]
+        (try
+          (t/is (thrown? clojure.lang.ExceptionInfo (world/land! h parent prepared (:state review))))
+          (t/is (= :landed (:status (world/land! h parent prepared (:state prepared)))))
+          (finally
+            (world/release-review! h prepared)
+            (t/is (= :deleted (:status (stores/await-closed prepared-holder 1000)))))))
+      (finally
+        (world/release-review! h review)
+        (when-not retained
+          (t/is (= :deleted (:status (stores/await-closed (stores/close! holder) 10000)))))))))

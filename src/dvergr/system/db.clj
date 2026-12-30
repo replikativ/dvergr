@@ -97,6 +97,7 @@
    {:db/ident :grant/room       :db/valueType :db.type/ref     :db/cardinality :db.cardinality/one}
    {:db/ident :grant/system     :db/valueType :db.type/ref     :db/cardinality :db.cardinality/one}
    {:db/ident :grant/permission :db/valueType :db.type/keyword :db/cardinality :db.cardinality/one} ; :owner | :read | :read-write
+   {:db/ident :grant/discarded? :db/valueType :db.type/boolean :db/cardinality :db.cardinality/one}
    {:db/ident :grant/staged?    :db/valueType :db.type/boolean :db/cardinality :db.cardinality/one}
    {:db/ident :grant/created    :db/valueType :db.type/instant :db/cardinality :db.cardinality/one}
 
@@ -653,19 +654,25 @@
    Idempotent on the [room system] pair (re-attaching updates the permission).
    Returns the grant uuid."
   [room-id system-id permission]
-  (let [conn     (get-conn)
-        existing (d/q '[:find ?g . :in $ ?r ?s
-                        :where [?g :grant/room ?re] [?re :room/id ?r]
-                        [?g :grant/system ?se] [?se :system/id ?s]]
-                      @conn room-id system-id)
-        id       (java.util.UUID/randomUUID)]
-    (if existing
-      (do (transact! conn [{:db/id existing :grant/permission permission}])
-          (d/q '[:find ?gid . :in $ ?g :where [?g :grant/id ?gid]] @conn existing))
-      (do (transact! conn [{:grant/id id :grant/room [:room/id room-id]
-                            :grant/system [:system/id system-id]
-                            :grant/permission permission :grant/created (now)}])
-          id))))
+  (with-publication-fence!
+    (fn []
+      (let [conn     (get-conn)
+            _ (when (d/q '[:find ?g . :in $ ?s
+                            :where [?se :system/id ?s] [?g :grant/system ?se]
+                            [?g :grant/staged? true]] @conn system-id)
+                (throw (ex-info "A provisional store cannot be shared" {:type ::staged})))
+            existing (d/q '[:find ?g . :in $ ?r ?s
+                            :where [?g :grant/room ?re] [?re :room/id ?r]
+                            [?g :grant/system ?se] [?se :system/id ?s]]
+                          @conn room-id system-id)
+            id       (java.util.UUID/randomUUID)]
+        (if existing
+          (do (transact! conn [{:db/id existing :grant/permission permission}])
+              (d/q '[:find ?gid . :in $ ?g :where [?g :grant/id ?gid]] @conn existing))
+          (do (transact! conn [{:grant/id id :grant/room [:room/id room-id]
+                                :grant/system [:system/id system-id]
+                                :grant/permission permission :grant/created (now)}])
+              id))))))
 
 (defn detach!
   "Remove the attachment of `system-id` from `room-id`. Returns true if a grant
@@ -701,8 +708,9 @@
   [db room-id]
   (mapv (fn [[sys grant]]
           (cond-> {:system sys :permission (:grant/permission grant)}
+            (:grant/discarded? grant) (assoc :discarded? true)
             (:grant/staged? grant) (assoc :staged? true)))
-        (d/q '[:find (pull ?se [*]) (pull ?g [:grant/permission :grant/staged?])
+        (d/q '[:find (pull ?se [*]) (pull ?g [:grant/permission :grant/staged? :grant/discarded?])
                :in $ ?r
                :where [?g :grant/room ?re] [?re :room/id ?r]
                [?g :grant/system ?se] [?g :grant/permission _]]
@@ -724,6 +732,43 @@
               {:grant/id (random-uuid) :grant/room [:room/id room-id] :grant/system -1
                :grant/permission :owner :grant/staged? true :grant/created (now)}]))
 
+(defn mark-discarded! [room-id ids]
+  (when (seq ids)
+    (with-publication-fence!
+      (fn []
+        (let [conn (get-conn)
+              grants (d/q '[:find [?g ...] :in $ ?room [?sid ...]
+                            :where [?r :room/id ?room] [?s :system/id ?sid]
+                            [?g :grant/system ?s] [?g :grant/room ?r]
+                            [?g :grant/staged? true] [?g :grant/permission :owner]]
+                          @conn room-id (vec ids))]
+          (when (seq grants)
+            (transact! conn (mapv #(vector :db/add % :grant/discarded? true) grants))))))))
+
+(defn forget-discarded!
+  "Only after positive physical deletion, under the same registry fence."
+  [room-id system-id]
+  (let [conn (get-conn)
+        grant (d/q '[:find ?g . :in $ ?room ?sid
+                     :where [?r :room/id ?room] [?s :system/id ?sid]
+                     [?g :grant/system ?s] [?g :grant/room ?r] [?g :grant/permission :owner]
+                     [?g :grant/staged? true] [?g :grant/discarded? true]]
+                   @conn room-id system-id)]
+    (when grant
+      (transact! conn [[:db/retractEntity grant] [:db/retractEntity [:system/id system-id]]]))))
+
+(defn check-data-names!
+  "Two private stores can independently choose the same display name.
+   No committed room may acquire both."
+  [room-id ids]
+  (let [ids (set ids)
+        names (for [{:keys [system staged?]} (mounts-for-room @(get-conn) room-id)
+                    :when (and (= :data (:system/type system))
+                               (or (not staged?) (ids (:system/id system))))]
+                (:system/name system))]
+    (when-not (= (count names) (count (set names)))
+      (throw (ex-info "Database name already in use" {:type ::name-conflict})))))
+
 (defn activate-grants!
   "Make exactly the approved staged databases discoverable in one transaction.
    Existing grants need no update. A replay after a lost reply is a no-op."
@@ -736,7 +781,11 @@
                       [?g :grant/staged? true] [?g :grant/permission :owner]]
                     db room-id (vec ids))]
     (when (seq staged)
-      (transact! conn (mapv #(vector :db/retract % :grant/staged? true) staged)))))
+      (check-data-names! room-id ids)
+      (transact! conn (vec (mapcat #(cond-> [[:db/retract % :grant/staged? true]]
+                                      (:grant/discarded? (d/entity db %))
+                                      (conj [:db/retract % :grant/discarded? true]))
+                                    staged))))))
 
 (defn systems-for-room-of-type
   "Attached systems of a given `:system/type` (e.g. :kb or :repo) for a room."

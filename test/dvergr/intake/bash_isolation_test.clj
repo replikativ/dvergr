@@ -10,8 +10,6 @@
             [dvergr.discourse :as d]
             [dvergr.room.registry :as rreg]
             [dvergr.rooms.forks :as forks]
-            [dvergr.rooms.world :as world]
-            [geschichte.repo :as repo]
             [org.replikativ.spindel.stores :as stores]
             [dvergr.substrate.geschichte :as g]
             [muschel.fs :as mfs]))
@@ -102,33 +100,6 @@
         (is (:ok? (forks/merge! fork :expect-state state)))
         (is (= cut (stores/versions parent)))))))
 
-(defn- prepare-new-file!
-  "Approve only the addition of the known file on the latest parent.
-   Neither the child's inherited dirty files nor any refs are copied."
-  [parent fork]
-  (let [h (world/host (:ctx parent))
-        changes (stores/changes (:ctx fork))
-        {:keys [changes holder]} @(stores/retain! changes)
-        review (world/frozen! h parent (random-uuid) :reviewer changes holder (set (keys @changes)))
-        resolve! (fn [{:keys [before target after writer]}]
-                   (when (or (repo/read (delay before) "new.txt") (repo/read (delay target) "new.txt"))
-                     (throw (ex-info "Destination is no longer absent" {})))
-                   (repo/write! writer "new.txt" (repo/read (delay after) "new.txt"))
-                   (repo/stage! writer ["new.txt"])
-                   (repo/commit! writer {:message "Accept reviewed addition"}))]
-    (try
-      (let [prepared (world/prepare! h parent review resolve!)
-            prepared-holder (:holder @(:retention prepared))]
-        (try
-          (is (thrown? clojure.lang.ExceptionInfo (world/land! h parent prepared (:state review))))
-          (is (= :landed (:status (world/land! h parent prepared (:state prepared)))))
-          (finally
-            (world/release-review! h prepared)
-            (is (= :deleted (:status (stores/await-closed prepared-holder 1000)))))))
-      (finally
-        (world/release-review! h review)
-        (is (= :deleted (:status (stores/await-closed (stores/close! holder) 10000))))))))
-
 (deftest a-parent-commit-requires-a-new-review-of-the-inherited-edit
   (let [parent (chat-on (:ctx *room*))]
     (is (= 0 (:exit (bash parent "echo inherited > shared.txt"))))
@@ -145,7 +116,7 @@
         (is (= ::d/merge-refused (:type (ex-data error))))
         (is (false? (:landed? (ex-data error)))))
       (is (not= 0 (:exit (bash parent "cat new.txt"))))
-      (prepare-new-file! *room* fork)
+      (tw/approve-addition! *room* fork "new.txt")
       (is (= "child" (:stdout (bash parent "cat new.txt"))))
       (is (= "inherited" (:stdout (bash parent "cat shared.txt")))))))
 
@@ -187,7 +158,7 @@
         (is (false? (:landed? (ex-data error)))))
       (is (= "replacement" (:stdout (bash parent "cat shared.txt"))))
       (is (not= 0 (:exit (bash parent "cat new.txt"))))
-      (prepare-new-file! *room* fork)
+      (tw/approve-addition! *room* fork "new.txt")
       (is (= "replacement" (:stdout (bash parent "cat shared.txt"))))
       (is (= "child" (:stdout (bash parent "cat new.txt")))))))
 
