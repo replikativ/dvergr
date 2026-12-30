@@ -476,3 +476,40 @@
             (is (= :deleted (:status (stores/await-closed (stores/close! (:holder @gate)) 2000))))))))
     (.join worker 5000)
     (is (not (.isAlive worker)))))
+
+(deftest an-uncertain-history-commit-needs-an-exact-receipt-before-live-recovery
+  (let [[parent id] (room-with-fork "rv-unknown-history" {} {})
+        child (ops/resolve-room *daemon* id)
+        fid (:id (d/fork-handle child))
+        message (d/post! child (d/message :helper nil "pending"))
+        imports #(count (filter (fn [entry] (= (:id message) (:id entry))) (d/log parent)))
+        write! sdb/write-fork-row!
+        read! sdb/fork-row
+        attempts (atom 0)
+        confirms (atom 0)
+        confirm! (fn [row observations]
+                   (swap! confirms inc)
+                   (and (= fid (:fork/id row)) (= :history-only (get-in row [:plan :kind]))
+                        (= {} observations)))]
+    (with-redefs [sdb/write-fork-row! (fn [i row]
+                                        (write! i row)
+                                        (when (and (= i fid) (= :history-only (get-in row [:plan :kind]))
+                                                   (= :settling (:status row)))
+                                          (swap! attempts inc)
+                                          (throw (ex-info "Lost ACK" {}))))
+                  sdb/fork-row (fn [i]
+                                 (if (and (= i fid) (pos? @attempts))
+                                   (throw (ex-info "Readback unavailable" {}))
+                                   (read! i)))]
+      (is (false? (:ok? (forks/merge! child)))))
+    (is (= :incomplete (d/fork-status child)))
+    (doseq [row [nil (assoc-in (read! fid) [:plan :room 1] (random-uuid))]]
+      (with-redefs [sdb/fork-row (constantly row)]
+        (is (thrown? Exception (d/reconcile-merge! child confirm!)))))
+    (is (zero? @confirms))
+    (is (thrown? Exception (d/reconcile-merge! child (constantly false))))
+    (is (= :incomplete (d/fork-status child)))
+    (is (zero? (imports)))
+    (is (:complete? (d/reconcile-merge! child confirm!)))
+    (is (= 1 @attempts @confirms (imports)))
+    (is (= :merged (:status (read! fid))))))
