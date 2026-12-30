@@ -188,7 +188,7 @@
                     (doseq [index (reverse (range (count (:registrations @state))))
                             :let [{:keys [id system] registration-state :state} (get-in @state [:registrations index])]
                             :when (#{:registering :registered} registration-state)]
-                      (let [current (systems/system ctx id)]
+                      (let [current (get (systems/registered ctx) id)]
                         (when (and current (not (identical? current system))) (refuse! :registration-owner-changed))
                         (swap! state assoc-in [:registrations index :state] :unregistering)
                         (systems/unregister! ctx id)
@@ -292,7 +292,7 @@
                   :let [{:keys [id system] registration-state :state} (get-in @state [:registrations index])]
                   :when (not= :unregistered registration-state)]
             (current!)
-            (let [actual (systems/system ctx id)]
+            (let [actual (get (systems/registered ctx) id)]
               (when (and actual (not (identical? actual system))) (refuse! :registration-owner-changed))
               ;; A prior lost unregister ACK is observed through native absence;
               ;; a still-present identical registration has not been removed.
