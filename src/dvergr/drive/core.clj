@@ -14,6 +14,7 @@
             [dvergr.drive.blobs :as blobs]
             [dvergr.effects :as effects]
             [dvergr.system.rooms :as srooms]
+            [dvergr.substrate.datahike :as sdh]
             [clojure.string :as str]
             [replikativ.logging :as log]))
 
@@ -99,37 +100,63 @@
 (defn ls
   "Children of `parent-id` (nil ⇒ root), sorted dirs-first by name."
   [conn & [parent-id]]
-  (let [db @conn
-        rows (if parent-id
-               (d/q '[:find [(pull ?c [*]) ...] :in $ ?pid
-                      :where [?p :fs.node/id ?pid] [?c :fs.node/parent ?p]]
-                    db parent-id)
-               (d/q '[:find [(pull ?c [*]) ...]
-                      :where [?c :fs.node/id _] [(missing? $ ?c :fs.node/parent)]]
-                    db))]
-    (->> rows
-         (mapv #(dissoc % :db/id))
-         (sort-by (juxt #(if (= :dir (:fs.node/kind %)) 0 1)
-                        #(str/lower-case (or (:fs.node/name %) ""))))
-         vec)))
+  (sdh/with-db! conn
+    (fn [db]
+      (let [rows (if parent-id
+                   (d/q '[:find [(pull ?c [*]) ...] :in $ ?pid
+                          :where [?p :fs.node/id ?pid] [?c :fs.node/parent ?p]]
+                        db parent-id)
+                   (d/q '[:find [(pull ?c [*]) ...]
+                          :where [?c :fs.node/id _] [(missing? $ ?c :fs.node/parent)]]
+                        db))]
+        (->> rows
+             (mapv #(dissoc % :db/id))
+             (sort-by (juxt #(if (= :dir (:fs.node/kind %)) 0 1)
+                            #(str/lower-case (or (:fs.node/name %) ""))))
+             vec)))))
 
 (defn mkdir!
   "Ensure a directory `name` under `parent-id` (nil ⇒ root). Idempotent; returns
    the dir node's id."
   [conn parent-id name]
-  (if-let [existing (child-by-name @conn parent-id name)]
-    (:fs.node/id existing)
-    (let [id (random-uuid)]
-      (d/transact conn [(cond-> {:fs.node/id id :fs.node/name name
-                                 :fs.node/kind :dir :fs.node/mtime (java.util.Date.)}
-                          parent-id (assoc :fs.node/parent [:fs.node/id parent-id]))])
-      id)))
+  (sdh/edit! conn
+    (fn [conn]
+      (if-let [existing (child-by-name @conn parent-id name)]
+        (:fs.node/id existing)
+        (let [id (random-uuid)]
+          (d/transact conn [(cond-> {:fs.node/id id :fs.node/name name
+                                     :fs.node/kind :dir :fs.node/mtime (java.util.Date.)}
+                              parent-id (assoc :fs.node/parent [:fs.node/id parent-id]))])
+          id)))))
 
 (defn ensure-path!
   "Ensure the directory path `segments` (e.g. [\"telegram\"]) exists; returns the
    deepest dir's node id (nil for empty path = root)."
   [conn segments]
-  (reduce (fn [parent-id seg] (mkdir! conn parent-id seg)) nil segments))
+  (sdh/edit! conn
+    (fn [conn]
+      (reduce (fn [parent-id seg] (mkdir! conn parent-id seg)) nil segments))))
+
+(defn link-blob!
+  "Upsert a file node pointing at an EXISTING CAS blob: bytes go to the blob
+   store first, then the node transact references the hash (no double
+   transfer). Nothing in dvergr calls it yet."
+  [conn parent-id name blob-id mime size source]
+  (sdh/edit! conn
+    (fn [conn]
+      (let [existing (child-by-name @conn parent-id name)
+            id (or (:fs.node/id existing) (random-uuid))
+            node (cond-> {:fs.node/id id
+                          :fs.node/name name
+                          :fs.node/kind :file
+                          :fs.node/blob (str blob-id)
+                          :fs.node/mime (or mime "application/octet-stream")
+                          :fs.node/size (long size)
+                          :fs.node/mtime (java.util.Date.)
+                          :fs.node/source (or source :upload)}
+                   parent-id (assoc :fs.node/parent [:fs.node/id parent-id]))]
+        (d/transact conn [node])
+        node))))
 
 (defn put-file!
   "Store `bytes` in the CAS and upsert a file node `name` under `parent-id`
@@ -137,43 +164,19 @@
    history keeps the old). Returns the node map."
   [conn parent-id name bytes & {:keys [mime source]
                                 :or {mime "application/octet-stream" source :upload}}]
-  (let [blob     (blobs/store! bytes mime)
-        existing (child-by-name @conn parent-id name)
-        id       (or (:fs.node/id existing) (random-uuid))
-        node     (cond-> {:fs.node/id id :fs.node/name name :fs.node/kind :file
-                          :fs.node/blob (:blob/id blob) :fs.node/mime mime
-                          :fs.node/size (long (count bytes))
-                          :fs.node/mtime (java.util.Date.) :fs.node/source source}
-                   parent-id (assoc :fs.node/parent [:fs.node/id parent-id]))]
-    (d/transact conn [node])
+  (let [blob (blobs/store! bytes mime)
+        node (link-blob! conn parent-id name (:blob/id blob) mime (count bytes) source)]
     (log/info ::file-put {:name name :size (count bytes) :blob (:blob/id blob)})
-    node))
-
-(defn link-blob!
-  "Upsert a file node pointing at an EXISTING CAS blob: bytes go to the blob
-   store first, then the node transact references the hash (no double
-   transfer). Nothing in dvergr calls it yet."
-  [conn parent-id name blob-id mime size source]
-  (let [existing (child-by-name @conn parent-id name)
-        id (or (:fs.node/id existing) (random-uuid))
-        node (cond-> {:fs.node/id id
-                      :fs.node/name name
-                      :fs.node/kind :file
-                      :fs.node/blob (str blob-id)
-                      :fs.node/mime (or mime "application/octet-stream")
-                      :fs.node/size (long size)
-                      :fs.node/mtime (java.util.Date.)
-                      :fs.node/source (or source :upload)}
-               parent-id (assoc :fs.node/parent [:fs.node/id parent-id]))]
-    (d/transact conn [node])
     node))
 
 (defn stat
   "Node map by id, or nil."
   [conn node-id]
-  (when-let [e (d/q '[:find (pull ?e [*]) . :in $ ?id
-                      :where [?e :fs.node/id ?id]] @conn node-id)]
-    (dissoc e :db/id)))
+  (sdh/with-db! conn
+    (fn [db]
+      (when-let [e (d/q '[:find (pull ?e [*]) . :in $ ?id
+                          :where [?e :fs.node/id ?id]] db node-id)]
+        (dissoc e :db/id)))))
 
 (defn read-file
   "File bytes by node id (nil when absent or a dir)."
@@ -184,42 +187,51 @@
 (defn resolve-path
   "Node map for a /-joined `path` (e.g. \"telegram/report.pdf\"), or nil."
   [conn path]
-  (let [segs (remove str/blank? (str/split (or path "") #"/"))]
-    (loop [parent-id nil, [s & more] segs, node nil]
-      (if-not s
-        node
-        (when-let [n (child-by-name @conn parent-id s)]
-          (recur (:fs.node/id n) more (dissoc n :db/id)))))))
+  (sdh/with-db! conn
+    (fn [db]
+      (let [segs (remove str/blank? (str/split (or path "") #"/"))]
+        (loop [parent-id nil, [s & more] segs, node nil]
+          (if-not s
+            node
+            (when-let [n (child-by-name db parent-id s)]
+              (recur (:fs.node/id n) more (dissoc n :db/id)))))))))
 
 (defn mv!
   "Rename and/or reparent a node (no args but node-id ⇒ bump mtime only)."
   [conn node-id & {:keys [name parent-id]}]
-  (when (stat conn node-id)
-    (d/transact conn [(cond-> {:fs.node/id node-id :fs.node/mtime (java.util.Date.)}
-                        name      (assoc :fs.node/name name)
-                        parent-id (assoc :fs.node/parent [:fs.node/id parent-id]))])
-    (stat conn node-id)))
+  (sdh/edit! conn
+    (fn [conn]
+      (when (stat conn node-id)
+        (d/transact conn [(cond-> {:fs.node/id node-id :fs.node/mtime (java.util.Date.)}
+                            name      (assoc :fs.node/name name)
+                            parent-id (assoc :fs.node/parent [:fs.node/id parent-id]))])
+        (stat conn node-id)))))
 
 (defn rm!
   "Retract a node (dirs must be empty). Blobs stay in the CAS (other versions may
    reference them; GC is a later concern)."
   [conn node-id]
-  (let [db @conn]
-    (when-let [eid (node-eid db node-id)]
-      (when (seq (d/q '[:find ?c :in $ ?p :where [?c :fs.node/parent ?p]] db eid))
-        (throw (ex-info "Directory not empty" {:node-id node-id})))
-      (d/transact conn [[:db/retractEntity eid]])
-      :removed)))
+  (sdh/edit! conn
+    (fn [conn]
+      (let [db @conn]
+        (when-let [eid (node-eid db node-id)]
+          (when (seq (d/q '[:find ?c :in $ ?p :where [?c :fs.node/parent ?p]] db eid))
+            (throw (ex-info "Directory not empty" {:node-id node-id})))
+          (d/transact conn [[:db/retractEntity eid]])
+          :removed)))))
 
 (defn tree
   "Whole tree as nested maps (children under :fs.node/children) — for a files
    panel. Founder-scale; paginate later."
   [conn & [parent-id]]
-  (mapv (fn [n]
-          (if (= :dir (:fs.node/kind n))
-            (assoc n :fs.node/children (tree conn (:fs.node/id n)))
-            n))
-        (ls conn parent-id)))
+  (sdh/with-db! conn
+    (fn [db]
+      (let [conn (delay db)]
+        (mapv (fn [n]
+              (if (= :dir (:fs.node/kind n))
+                (assoc n :fs.node/children (tree conn (:fs.node/id n)))
+                n))
+            (ls conn parent-id))))))
 
 ;; =============================================================================
 ;; Convenience — store bytes into a room's drive at a /-path
