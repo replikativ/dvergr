@@ -368,8 +368,8 @@
 
 (defn- bus-with-peer-relay
   "A fork starts with inherited history. Only new posts enter the durable
-   hooks and peer relay. A context fork writes to its own branch under the
-   root conversation ID. Only canonical rooms group writes."
+   hooks and peer relay. A context fork records messages privately until
+   merge imports them into the parent as history."
   [ctx room-id scope owner & [{:keys [store conversation-id history]}]]
   (let [peer (peer-bus/current)]
     (bus/create-bus

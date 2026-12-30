@@ -632,15 +632,15 @@
    absorbs a fork's exchange into its record without re-firing live
    readers). Entries are marked via metadata (invisible to log readers); no
    view, relay or fold delivers them. Their ids count as on the log (M6). The
-   carry for a branchless (`:isolation :none`) fork on merge; fork
-   settlement proper is port step 5."
+   durable parent persists imported messages through its ordered committer.
+   A retry shares pending posts and skips committed ids."
   [bus entries]
-  (ensure-open! bus)
-  (doseq [e entries]
-    (committed! bus e)
-    (publish! bus (if (instance? clojure.lang.IObj e)
-                    (vary-meta e assoc ::history true)
-                    e)))
+  (let [history (mapv #(if (instance? clojure.lang.IObj %)
+                         (vary-meta % assoc ::history true)
+                         %) entries)]
+    (if (or (:durable-append! bus) (:durable-append-batch! bus))
+      (doseq [done (enqueue-all! bus history)] (await-post! bus done))
+      (post-many! bus history)))
   nil)
 
 ;; ============================================================================

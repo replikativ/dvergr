@@ -96,6 +96,28 @@
              (mapv :content (bus/log b)))
           "the log shows the full record, history included"))))
 
+(deftest history-commit-is-durable-retryable-and-silent
+  (let [writes (atom [])
+        fail? (atom true)
+        b (new-bus {:durable-append! (fn [m]
+                                       (when @fail? (throw (ex-info "offline" {})))
+                                       (swap! writes conj (:id m))
+                                       :inserted)})
+        got (atom [])
+        reader (drain-into! b (bus/subscribe! b [:to :x]) got :content)
+        entries (mapv (fn [n] {:to :x :id (random-uuid) :content n}) [1 2])]
+    (is (thrown-with-msg? Exception #"offline" (bus/append-log! b [(first entries)])))
+    (is (empty? (bus/log b)))
+    (reset! fail? false)
+    (bus/append-log! b entries)
+    (bus/append-log! b entries)
+    (is (= (mapv :id entries) @writes))
+    (is (= entries (bus/log b)))
+    (is (every? bus/history? (bus/log b)))
+    (bus/post! b {:to :x :content :live})
+    (end-readers! b [reader])
+    (is (= [:live] @got))))
+
 (deftest post-order-preserved
   (testing "log order == post order == delivery order (the log is the
           serialization point, upstream of delivery)"
