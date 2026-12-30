@@ -77,11 +77,11 @@
         {:keys [system-id owned?]} (get @registrations sid)
         row (d/pull db [:room/slug :room/archived-at] [:room/id incarnation])
         matches (filter #(= system-id (get-in % [:system :system/id]))
-                        (registry/systems-for-room db incarnation))
+                        (registry/mounts-for-room db incarnation))
         {:keys [permission system]} (first matches)]
     (when-not (and (= (:id room) (store/slug->room-id (:room/slug row)))
                    (nil? (:room/archived-at row)) (= 1 (count matches))
-                   (or (not owned?) (= permission :owner))
+                   (or (not (or owned? (:staged? (first matches)))) (= permission :owner))
                    (if permits?
                      (true? (permits? permission action))
                      (case action
@@ -243,6 +243,28 @@
            (contains? @physical (get-in row [:approval :id])))
       (true? (quiescent? row))))
 
+(defn enroll!
+  "Host decision to add a pre-existing, granted canonical store. No backend
+   move is authorized. Record membership first, so a stopped process or a
+   lost reply can resume registration without losing the durable decision.
+   Existing children retain their original cuts."
+  [{:keys [state room registrations with-fence!] :as h} sid]
+  (admitted!
+   h (fn []
+       (with-fence!
+         (fn []
+           (locking state
+             (require-active! h)
+             (assert-canonical-write! h sid)
+             (grant! h sid :read)
+             (let [w (:ctx room)
+                   {:keys [provider]} (get @registrations sid)]
+               (when-not (contains? (:members @state) sid)
+                 (save! h update :members conj sid))
+               (when-not (contains? (stores/versions w) sid)
+                 (stores/register! w sid provider))
+               sid)))))))
+
 (defn- protect! [{:keys [directory room recovered quiescent?] :as h} {:keys [approval]}]
   (let [id (:id approval)
         entries (get-in approval [:plan :entries])
@@ -325,10 +347,11 @@
         (refuse! ::wrong-room "An existing host owns this room or journal"))
       (bind! h (:ctx room)))))
 
-(defn- compatible-inventory? [prior inventory records]
+(defn- compatible-inventory? [prior inventory records staged]
   (let [previous (:catalog prior)
         omitted (set/difference (set (keys previous)) (set (keys inventory)))]
-    (and (= inventory (select-keys previous (keys inventory)))
+    (and (= (apply dissoc previous omitted) (select-keys inventory (keys previous)))
+         (set/subset? (set/difference (set (keys inventory)) (set (keys previous))) staged)
          (or (empty? omitted)
              (and (#{:active :unloaded} (:phase prior))
                   (empty? (:pending prior))
@@ -369,7 +392,7 @@
                   (and prior
                        (or (not= (select-keys prior [:format :room :members])
                                  (select-keys initial [:format :room :members]))
-                           (not (compatible-inventory? prior inventory records)))))
+                           (not (compatible-inventory? prior inventory records (:staged opts #{}))))))
           (refuse! ::wrong-room "Room identity, control ledger or provider inventory changed"))
         (when (= :retired (:phase prior)) (refuse! ::retired "Room is retired"))
         (when (and prior (not (true? (quiescent? prior))))
@@ -671,6 +694,10 @@
     (refuse! ::unapproved "No durable activation decision"))
   (let [result @(stores/activate! (:ctx room) changes {:bindings bindings})]
     (when (= :landed (:status result))
+      ;; Activation intent is durable and admission is still fenced. Recovery
+      ;; can repeat this exact registry operation before reopening the room.
+      (when-let [activate! (:activate-grants! h)]
+        (activate! (mapv #(get-in @(:registrations h) [% :system-id]) (keys bindings))))
       (save! h settled id (keys bindings)))
     result))
 
