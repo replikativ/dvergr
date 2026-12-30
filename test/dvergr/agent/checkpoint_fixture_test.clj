@@ -29,15 +29,20 @@
                (evaluation/with-checkpoint-fixture!
                  room room selected
                  (fn []
-                   (let [child (:conn (workspace/current-workspace (spindel/current-world)))]
-                     (repo/write! child "case.md" (bytes/utf8 "CASE-ONLY"))
-                     (repo/stage-all! child)
-                     (repo/commit! child {:message "Build selected case"})
-                    ;; Test-owned root; production callers need a durable case
-                    ;; intent before this IO. The fork scope must not own it.
-                     (roots/pin! @child {:id root :ttl-ms nil :owner {:test :fixture}} {:sync? true})
-                     {:commit (db/commit-id @child)
-                      :observed (bytes/decode-utf8 (repo/read child "case.md"))})))]
+                   (let [w (spindel/current-world)]
+                     (systems/edit! w "workspace"
+                                    (fn [child]
+                                      (repo/write! child "case.md" (bytes/utf8 "CASE-ONLY"))
+                                      (repo/stage-all! child)
+                                      (repo/commit! child {:message "Build selected case"})
+                                      :ok))
+                     ;; The test owns the external pin. Install it once, after
+                     ;; the retryable private edit has committed.
+                     (systems/read! w "workspace"
+                                    (fn [snapshot]
+                                      (roots/pin! snapshot {:id root :ttl-ms nil :owner {:test :fixture}} {:sync? true})
+                                      {:commit (db/commit-id snapshot)
+                                       :observed (bytes/decode-utf8 (repo/read (delay snapshot) "case.md"))})))))]
            (is (= "CASE-ONLY" (:observed result)))
            (is (= branches (db/branches conn)))
            (is (false? (boolean (fs/exists? (workspace/filesystem (workspace/current-workspace (:ctx room))) "/case.md"))))
@@ -55,7 +60,7 @@
            _ (reset! @#'lifetime/cleanup-refusal (ex-info "Test cleanup refusal" {:private/owner (atom conn)}))
            error (failure #(evaluation/with-checkpoint-fixture!
                              room room selected
-                             (fn [] (systems/system (spindel/current-world) "workspace") (atom :not-portable))))
+                             (fn [] (systems/read! (spindel/current-world) "workspace" db/commit-id) (atom :not-portable))))
            token (:cleanup/token (ex-data error))]
        (try
          (is (= ::evaluation/checkpoint-fixture-cleanup-required (:type (ex-data error))))

@@ -30,7 +30,7 @@
    workspace's fork and the Run world copies the actor's session from it."
   ([parent run-id policy] (open! parent run-id policy parent))
   ([parent run-id policy record-room] (open! parent run-id policy record-room nil))
-  ([parent run-id policy record-room {:keys [bases review-basis continuation retain-construction! world-finish] ws :workspace}]
+  ([parent run-id policy record-room {:keys [bases review-basis continuation retain-construction! world-finish commit-for-review?] ws :workspace}]
    (when-not (contains? settlement-policies policy)
      (throw (ex-info "Unknown Run settlement policy"
                      {:type ::invalid-settlement-policy
@@ -73,6 +73,7 @@
             :record-room-id (:id record-room)
             :settlement-policy policy)
      (cond-> (->RunWorld (:id work) parent work policy)
+       commit-for-review? (assoc :review-commit (str "Attempt " run-id))
        ws (assoc :workspace ws)))))
 
 (defn- with-report
@@ -186,7 +187,13 @@
     ;; inspectable, but cannot be merged or adopted until its host policy
     ;; explicitly releases it after verification/approval.
     (= :deferred (:policy world))
-    (unsettled world {:status :deferred :reason :policy})
+    (do
+      ;; A workflow reviews commits. Finish its private commit before
+      ;; freezing the retained cut. Other deferred worlds keep their index
+      ;; and worktree exactly as the Run left them.
+      (when-let [message (:review-commit world)]
+        (forks/commit-workspace! (:work world) message))
+      (unsettled world {:status :deferred :reason :policy}))
 
     (= :waiting execution-status)
     (unsettled world {:status :review :reason :execution-waiting})

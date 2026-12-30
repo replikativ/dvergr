@@ -177,3 +177,18 @@
         (write! fork "/draft.txt" "draft")
         (is (= parent (forks/merge-into! parent fork)))
         (is (= "draft" (text parent "/draft.txt")))))))
+
+(deftest deferred-workflow-finishes-its-commit-before-freezing
+  (with-parent
+    (fn [parent]
+      (doseq [review? [false true]]
+        (let [w (world/open! parent (random-uuid) :deferred parent {:commit-for-review? review?})
+              work (:work w)]
+          (try
+            (write! work "/draft.txt" "draft")
+            (is (seq (forks/workspace-changes work)))
+            (is (= :deferred (:status (world/settle! w :completed))))
+            (is (= (not review?) (boolean (seq (forks/workspace-changes work)))))
+            (is (contains? (tree work) "draft.txt"))
+            (is (not (contains? (tree parent) "draft.txt")))
+            (finally (d/discard-deferred work))))))))

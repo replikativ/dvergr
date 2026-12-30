@@ -10,7 +10,8 @@
             [dvergr.agent.world :as world]
             [dvergr.discourse :as d]
             [dvergr.room.store.memory :as memory]
-            [dvergr.test-support :as ts]
+            [dvergr.test-world :as tw]
+            [org.replikativ.spindel.stores :as stores]
             [dvergr.room.registry :as registry]
             [dvergr.substrate.geschichte :as gs]
             [geschichte.bytes :as bytes]
@@ -80,20 +81,19 @@
 (defn- with-room-workspace [f]
   (let [config {:store {:backend :memory :id (random-uuid)} :schema-flexibility :write
                 :keep-history? true :commit-graph? true}
-        ;; a store with a ledger: `checkpoint-prediction-test`'s LLM
-        ;; candidate runs on a grant
-        id (keyword (str "checkpoint-" (random-uuid)))
-        room (d/make-room {:id id :ctx (rctx/world) :store (ts/ledger-store id)})]
+        id (keyword (str "checkpoint-" (random-uuid)))]
     (db/create-database config)
     (let [conn (db/connect config)]
       (try
         (repo/init! conn)
-        (spindel/with-world (:ctx room)
-          (registry/register! room)
-          (systems/register! (:ctx room) (gy/create conn {:system-name "workspace"}) :repo)
-          (gs/select-workspace! (:ctx room) "workspace")
-          (f room conn))
-        (finally (d/close-room! room) (db/release conn) (db/delete-database config))))))
+        (tw/with-room!
+          {:id id :systems {"workspace" {:type :repo :system (gy/create conn {:system-name "workspace"})}}}
+          (fn [room]
+            (spindel/with-world (:ctx room)
+              (registry/register! room)
+              (gs/select-workspace! (:ctx room) "workspace")
+              (f room conn))))
+        (finally (db/release conn) (db/delete-database config))))))
 
 (defn- commit! [conn text]
   (repo/write! conn "state.md" (bytes/utf8 text))
@@ -109,11 +109,15 @@
       (repo/write! conn "state.md" (bytes/utf8 "working"))
       (repo/write! conn "untracked" (bytes/utf8 "draft"))
       (let [expected (mapv #(repo/tree conn %) [:head :index :worktree])
+            _ (stores/refresh! (:ctx room))
             child (d/fork-room room {:isolation :ctx :clone-participants? false})]
         (try
           (commit! conn "later parent edit")
-          (let [fork-conn (gs/gy-connection (gs/current-system (:ctx child)))]
-            (is (= expected (mapv #(repo/tree fork-conn %) [:head :index :worktree]))))
+          (stores/refresh! (:ctx room))
+          (is (= expected
+                 (gs/read-workspace! (gs/current-workspace (:ctx child))
+                                     (fn [fork-conn]
+                                       (mapv #(repo/tree fork-conn %) [:head :index :worktree])))))
           (finally (d/discard child)))))))
 
 (deftest evaluation-selects-checkpoint-before-setup
@@ -137,10 +141,12 @@
              {:id :checkpoint/fixture :basis "v1" :checkpoints selected
               :prepare (fn [{work-room :room}]
                          (let [filesystem (gs/filesystem (gs/current-workspace (:ctx work-room)))
-                               branch (gs/gy-connection (gs/current-system (:ctx work-room)))]
+                               workspace (gs/current-workspace (:ctx work-room))]
                            (swap! observations conj
-                                  [(mapv #(bytes/decode-utf8 (repo/read-entry branch (get (repo/tree branch %) "state.md")))
-                                         [:head :index :worktree])
+                                  [(gs/read-workspace! workspace
+                                                       (fn [branch]
+                                                         (mapv #(bytes/decode-utf8 (repo/read-entry branch (get (repo/tree branch %) "state.md")))
+                                                               [:head :index :worktree])))
                                    (fs/read-file filesystem "/untracked")])
                            (fs/write-string! filesystem "/prepared.md" "Ready at C1" false)
                            {:state (fs/read-file filesystem "/state.md")
@@ -154,6 +160,7 @@
                                     {:id :candidate :tools #{} :sandbox #{}
                                      :program {:kind :scripted :result :done}})]
         (commit! conn "C2")
+        (stores/refresh! (:ctx room))
         (let [branches (db/branches conn)
               evaluate! #(spindel/value (evaluation/evaluate room team :candidate env setup-evaluator
                                                              {:world-setup capability}))

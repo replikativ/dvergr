@@ -10,7 +10,7 @@
             [dvergr.agent.evaluation :as evaluation]
             [dvergr.agent.run :as run]
             [dvergr.agent.roster :as roster]
-            [dvergr.substrate.geschichte :as gs]
+            [dvergr.rooms.settlement :as settlement]
             [dvergr.substrate.systems :as systems]
             [geschichte.query :as query]
             [org.replikativ.spindel.core :as spindel]
@@ -40,7 +40,7 @@
 (defn- branch!
   "In the checkpoint world: resolve the workspace store, which branches it."
   []
-  (systems/system (spindel/current-world) "workspace"))
+  (systems/read! (spindel/current-world) "workspace" db/commit-id))
 
 (def ^:private cleanup-refusal
   "When set, the workspace's settlement cleanup (its overlay's discard)
@@ -53,14 +53,12 @@
   [f]
   (#'fixture/with-room-workspace
    (fn [room conn]
-     (let [sys (systems/system (:ctx room) "workspace")]
-       (systems/unregister! (:ctx room) "workspace")
-       (systems/register! (:ctx room) sys :repo
-                          {:id "workspace"
-                           :policy {:cleanup (fn [{:keys [handle]}]
-                                               (when-let [e @cleanup-refusal] (throw e))
-                                               (yp/discard! handle))}})
-       (try (f room conn) (finally (reset! cleanup-refusal nil)))))))
+     (let [open! settlement/open!]
+       (with-redefs [settlement/open!
+                     (fn [parent opts]
+                       (open! parent (assoc opts :before-cleanup
+                                            (fn [_] (when-let [e @cleanup-refusal] (throw e))))))]
+         (try (f room conn) (finally (reset! cleanup-refusal nil))))))))
 
 (deftest failed-computation-and-failed-discard-hold-one-recoverable-token
   (with-failing-cleanup-workspace
@@ -101,8 +99,8 @@
            branches (db/branches conn)
            value (evaluation/with-checkpoint-world!
                    room room at-c1
-                   (fn [] (String. ^bytes (geschichte.repo/read (:conn (gs/current-workspace (spindel/current-world))) "state.md")
-                                   "UTF-8")))]
+                   (fn [] (systems/read! (spindel/current-world) "workspace"
+                                         #(String. ^bytes (geschichte.repo/read (delay %) "state.md") "UTF-8"))))]
        (is (= "C1" value))
        (is (= branches (db/branches conn)))))))
 

@@ -2595,6 +2595,7 @@
                                  (cond-> {:world-finish world-finish
                                           :workspace (::workspace host-options)
                                           :review-basis (:review-basis host-options)
+                                          :commit-for-review? (:commit-for-review? host-options)
                                           :bases (or (:bases host-options)
                                                      (some-> (:checkpoints host-options)
                                                              (update-vals #(hash-map :checkpoint %))))
@@ -2822,6 +2823,7 @@
                (contains? host-options :operations) (assoc :operations (:operations host-options))
                (contains? host-options :checkpoints) (assoc :checkpoints (:checkpoints host-options))
                (contains? host-options :bases) (assoc :bases (:bases host-options))
+               (:commit-for-review? host-options) (assoc :commit-for-review? true)
                (contains? host-options :resume) (assoc :resume (:resume host-options))
                (:speaker-source host-options) (assoc :speaker (speaker-id (:speaker-source host-options))))]
     (when-not (roster/data-value? host)
