@@ -29,6 +29,7 @@
             [clojure.string :as str]
             [org.replikativ.spindel.core :as spindel]
             [dvergr.rooms.settlement :as settlement]
+            [dvergr.rooms.history :as history]
             [dvergr.rooms.world :as world]
             [dvergr.runtime.bus :as bus]
             [dvergr.runtime.ctx :as rctx]
@@ -853,12 +854,8 @@
              (recur nx))))))))
 
 (defn conversation-id
-  "The id of the CONVERSATION this room persists into. For a normal room that's
-   its own `:id`. A fork BRANCHES a conversation rather than starting a new one,
-   so a fork persists under the ROOT of its fork chain — stored in the room's
-   meta as `:conversation-id`. Messages are thus one logical conversation that a
-   fork's datahike branch isolates, and `merge-fork!` collapses natively
-   (no out-of-band `append-log!`)."
+  "The root conversation of this room. A private fork buffers its suffix
+   until an accepted merge imports it into its parent's history."
   [room]
   (rstore/conversation-id room))
 
@@ -3287,7 +3284,11 @@
                 :precheck (fn [_]
                             (when precheck (precheck))
                             (geschichte/assert-publication-basis! f :head)
-                            (srooms/assert-merge-permitted! origin-slug f))
+                            (srooms/assert-merge-permitted! origin-slug f)
+                            (vreset! entries (fork-new-entries fork)))
+                :history (fn []
+                           (when (and (:store parent) (:host f) (not (:authorize (:host f))))
+                             (history/capture parent (:id f) @entries)))
                 ;; F8: rechecked at the substrate frontier, before each
                 ;; store's durable merge
                 :guard (fn [sid meta]
@@ -3297,9 +3298,7 @@
                          true)
                 :force? (boolean force?)
                 :deadline-ms d
-                :close (fn []
-                         (vreset! entries (fork-new-entries fork))
-                         (close-fork-world! fork :merge d))
+                :close #(close-fork-world! fork :merge d)
                 :on-merge #(fork-merged! parent fork % @entries opts)}))]
     (try
       (let [report (settlement-report fork)]

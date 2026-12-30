@@ -22,6 +22,7 @@
             [clojure.string :as str]
             [datahike.api :as d]
             [dvergr.chat.schema :as cschema]
+            [dvergr.portable :as portable]
             [dvergr.runtime.threads :as threads]
             [dvergr.substrate.home-lock :as home-lock]
             [dvergr.substrate.paths :as paths]
@@ -817,7 +818,7 @@
   "Statuses after which a fork row needs no boot cleanup."
   #{:merged :discarded :cleaned})
 
-(defn- edn-str [x] (pr-str x))
+(defn- edn-str [x] (portable/canonical-edn x))
 (defn- read-edn [s] (when s (edn/read-string {:default tagged-literal} s)))
 
 (defn- fork-row-out [e]
