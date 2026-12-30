@@ -14,11 +14,11 @@ roots are disposable.
    ephemeral room identities cannot support restart.
 2. Retain a review with the root as parent. Include all unchanged read and
    grant dependencies. Inspect both versions through Spindel. Call
-   `publication/proposal` with a fresh UUID, root, review and ordered vector
+   `world-publication/proposal` with a fresh UUID, root, review and ordered vector
    of changed store IDs. Authorize the exact returned `:state`, including room
    incarnations, versions, roots, guards and order.
 3. Under host exclusion of other changes to guards and external grants, call
-   `publication/publish!` with directory, current root, original proposal and approved state.
+   `world-publication/publish!` with directory, current root, original proposal and approved state.
    This blocks through the backend operation. The journal lock excludes
    competing dispatch and recovery in this directory. The host still owns
    fencing of independent writers and workers. The approval and all
@@ -26,9 +26,9 @@ roots are disposable.
    record contains acknowledged effects, uncertainty and outstanding work.
    A process loss between these writes leaves all changed stores uncertain.
    Reusing a decision ID always fails.
-4. On restart, use `publication/records` before any cleanup. Reopen the same
+4. On restart, use `world-publication/records` before any cleanup. Reopen the same
    stores and room incarnation with a new world. Retain the original named
-   protections. Call `publication/recover!` with directory, room, decision ID
+   protections. Call `world-publication/recover!` with directory, room, decision ID
    and a trusted predicate. It must confirm from independent host evidence
    that old operations have physically ended, no delayed request can commit
    and cleanup is excluded. A timeout, a missing client or acquiring the

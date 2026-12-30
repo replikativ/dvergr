@@ -1,9 +1,9 @@
-(ns dvergr.rooms.publication-test
+(ns dvergr.rooms.world-publication-test
   (:require [clojure.edn :as edn]
             [clojure.java.io :as io]
             [clojure.test :refer [deftest is testing]]
             [datahike.api :as d]
-            [dvergr.rooms.publication :as pub]
+            [dvergr.rooms.world-publication :as pub]
             [dvergr.rooms.world-review :as review]
             [org.replikativ.spindel.core :as sp :refer [task]]
             [org.replikativ.spindel.stores :as stores]
@@ -163,7 +163,7 @@
                              [(str (io/file (System/getProperty "java.home") "bin" "java"))
                               "-Ddvergr.test.publication-child=true" "-Xmx850m" "-XX:TieredStopAtLevel=1"
                               "-cp" (System/getProperty "java.class.path") "clojure.main"
-                              "-m" "dvergr.rooms.publication-test" (str dir) (pr-str cfg)])
+                              "-m" "dvergr.rooms.world-publication-test" (str dir) (pr-str cfg)])
                         (.redirectErrorStream true)
                         (.redirectOutput log)))]
     (try

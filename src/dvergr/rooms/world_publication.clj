@@ -1,4 +1,4 @@
-(ns dvergr.rooms.publication
+(ns dvergr.rooms.world-publication
   "Single-host journal for approved canonical room changes. See PUBLICATION.md."
   (:require [clojure.edn :as edn]
             [clojure.java.io :as io]
@@ -44,9 +44,8 @@
         (refuse! ::corrupt "Unexpected trailing journal data"))
       value)))
 
-(defn- persist! [^Path dir record]
-  (let [target (path dir (get-in record [:approval :id]))
-        text (binding [*print-length* nil *print-level* nil *print-dup* false
+(defn- write-file! [^Path dir ^Path target record]
+  (let [text (binding [*print-length* nil *print-level* nil *print-dup* false
                        *print-readably* true *print-namespace-maps* false]
                (prn-str record))]
     (when-not (= record (decode text))
@@ -63,6 +62,29 @@
           (.force parent true))
         record
         (finally (Files/deleteIfExists tmp))))))
+
+(defn- persist! [dir record]
+  (write-file! dir (path dir (get-in record [:approval :id])) record))
+
+(defn room-state
+  "Read durable membership, publication obligations and retirement progress."
+  [directory]
+  (exclusive directory
+             (fn [^Path dir]
+               (try (decode (Files/readString (.resolve dir "room.state")))
+                    (catch NoSuchFileException _ nil)))))
+
+(defn save-room!
+  "Replace a known revision. On an uncertain write, reopen before doing more work."
+  [directory expected next-state]
+  (exclusive directory
+             (fn [^Path dir]
+               (let [target (.resolve dir "room.state")
+                     current (try (decode (Files/readString target))
+                                  (catch NoSuchFileException _ nil))]
+                 (when-not (= expected current)
+                   (refuse! ::stale "A different owner advanced the room journal"))
+                 (write-file! dir target (assoc next-state :revision (random-uuid)))))))
 
 (defn- read-record [dir id]
   (let [record (decode (Files/readString (path dir id)))]
@@ -97,10 +119,12 @@
     (when-not (and (uuid? id) (:id room) incarnation
                    (= parent [(:id room) incarnation (sp/world-id ctx)])
                    (= entries (:entries plan))
-                   (= writes (set order))
-                   (= reads (apply disj (set (keys entries)) order)))
+                   (= writes (set (for [[sid {:keys [before after]}] entries
+                                         :when (not= before after)] sid)))
+                   (= reads (apply disj (set (keys entries)) writes)))
       (refuse! ::invalid-review "The room, retained entries or guards do not match the review"))
-    {:id id :parent parent :fork fork :writes writes :reads reads :plan plan}))
+    (cond-> {:id id :parent parent :fork fork :writes writes :reads reads :plan plan}
+      (:authority state) (assoc :authority (:authority state)))))
 
 (defn proposal
   "Authorize the exact :state of this proposal. Keep the original proposal
@@ -129,7 +153,9 @@
           (catch NoSuchFileException _ nil))
      (let [intent (persist! dir {:format 1 :approval approved :status :dispatching
                                  :outcomes (outcomes approved nil) :recoveries []})
-           result @(stores/publish! (:ctx room) (retained review) plan)]
+           result @(if (seq (:bindings review))
+                     (stores/publish! (:ctx room) (retained review) plan {:bindings (:bindings review)})
+                     (stores/publish! (:ctx room) (retained review) plan))]
        (persist! dir (assoc intent :status (:status result)
                             :outcomes (outcomes approved result)
                             :refresh-failed? (boolean (:refresh-error result))))
@@ -138,7 +164,8 @@
 (defn recover!
   "Reprotect and observe only. quiescent? must positively verify the recorded
    sessions and backend operations can no longer publish or lose their roots."
-  [directory {:keys [ctx incarnation] :as room} id quiescent?]
+  ([directory room id quiescent?] (recover! directory room id quiescent? {}))
+  ([directory {:keys [ctx incarnation] :as room} id quiescent? bindings]
   (exclusive
    directory
    (fn [dir]
@@ -151,7 +178,10 @@
        (let [started (update row :recoveries conj {:session stores/session :status :retaining})
              _ (persist! dir started)
              protection (last (filter #(= :recovered (:status %)) recoveries))
-             result @(stores/recover! ctx (merge plan (select-keys protection [:session :roots])))
+             prior (merge plan (select-keys protection [:session :roots]))
+             result @(if (seq bindings)
+                       (stores/recover! ctx prior {:bindings bindings})
+                       (stores/recover! ctx prior))
              report (assoc (select-keys result [:status :observations :roots]) :session stores/session)]
          ;; On a lost journal acknowledgment, both the old and new holds
          ;; may be needed. Give the host the new holder even on failure.
@@ -159,4 +189,4 @@
               (catch Exception e
                 (throw (ex-info "Recovery journal write failed"
                                 {:type ::uncertain :id id :recovery result} e))))
-         result)))))
+         result))))))
