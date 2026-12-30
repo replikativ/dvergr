@@ -130,7 +130,7 @@
   [w]
   (some-> (.get fork-parents w) (.get)))
 
-(def application-types #{:kb :repo :data :git})
+(def application-types #{:kb :repo :data :git :book})
 
 (defn versioned? [w]
   (require-world! w "versioned?")
@@ -241,11 +241,14 @@
       (when (versioned? ctx) (refuse! ::already-admitted nil))
       (let [apps (filter (fn [[_ row]] (application-types (:type (:meta row)))) @state)
             inventory
-            (reduce (fn [m [sid {:keys [handle meta]}]]
+            (reduce (fn [m [sid {:keys [handle meta policy]}]]
                       (let [spec (get m sid)]
                         (when-not (and (uuid? (:system-id spec)) (not (:provider spec)))
                           (refuse! ::invalid-registration sid))
-                        (assoc m sid (assoc spec :meta meta :provider (ygg/world-store handle)))))
+                        (when (and (= :book (:type meta)) (not (fn? (:prepare! policy))))
+                          (refuse! ::missing-book-resolver sid))
+                        (assoc m sid (cond-> (assoc spec :meta meta :provider (ygg/world-store handle))
+                                       (:prepare! policy) (assoc :prepare! (:prepare! policy))))))
                     registrations apps)]
         (.put sealed ctx true)
         (try

@@ -1050,12 +1050,12 @@
    no such system."
   [w sid]
   (if (and (systems/versioned? w)
-           (#{:kb :data} (get-in (systems/metas w) [sid :type])))
+           (#{:kb :data :book} (get-in (systems/metas w) [sid :type])))
     (sdh/room-database w sid)
     (:conn (or (systems/system w sid)
              ;; The canonical control-plane services retain their own leases.
              ;; Application handles are never resolved on a versioned world.
-             (get (systems/registered w #{:msgs :book :mail}) sid)))))
+             (get (systems/registered w #{:msgs :mail}) sid)))))
 
 (defn room-msgs-conn
   "Fork-aware conn to a room's OWN messages store in world `w` — where the

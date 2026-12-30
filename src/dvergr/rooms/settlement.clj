@@ -249,9 +249,12 @@
               (refuse! ::guard-refused "A store failed its merge guard"))))
         (let [h (or (world/host parent-world)
                     (refuse! ::guard-refused "A durable room host is required for publication"))
-              decision (world/frozen! h parent (:id f) (:room-id meta) delta
+              original (world/frozen! h parent (:id f) (:room-id meta) delta
                                       (:holder @(:retention @(:state (root f))))
                                       (:membership @(:state (root f))) (:excluded f))
+              _ (swap! state assoc :decision original)
+              decision (world/prepare-required! h parent original)
+              _ (when-not (identical? original decision) (world/release-review! h original))
               adopted (into {} (for [[sid {:keys [before after]}] @delta :when (and (nil? before) after)]
                                  [sid (get-in @(:registrations h) [sid :meta])]))
               _ (swap! state assoc :decision decision :adopted adopted)
