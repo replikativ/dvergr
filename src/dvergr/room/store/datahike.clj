@@ -11,7 +11,7 @@
             [datahike.api :as dh]
             [dvergr.agent.attempt :as attempt]
             [dvergr.agent.attempt.governance :as attempt-governance]
-            [dvergr.agent.checkpoint :as checkpoint]
+            [dvergr.agent.checkpoint.record :as checkpoint]
             [dvergr.agent.spend :as spend]
             [dvergr.agent.conversation-capture :as conversation]
             [dvergr.artifact :as artifact]
@@ -1732,7 +1732,7 @@
                         db (store/room-id->slug room-id))
           stored (when chat-id (checkpoint-entity db chat-id run-id))]
       (when (:run/checkpoint stored)
-        (let [invalid! #(throw (ex-info % {:type ::checkpoint/invalid-checkpoint :run/id run-id}))
+        (let [invalid! #(throw (ex-info % {:type :dvergr.agent.checkpoint/invalid-checkpoint :run/id run-id}))
               record (try (checkpoint/validate! (checkpoint/decode (:run/checkpoint stored)))
                           (catch Throwable _ (invalid! "The held checkpoint is invalid")))
               manifest (:checkpoint/conversation record)

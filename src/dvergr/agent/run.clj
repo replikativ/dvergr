@@ -5,7 +5,7 @@
   cancellation handles remain private in this namespace and are never returned
    by snapshots, lifecycle events, or the Room store."
   (:require [clojure.edn :as edn]
-            [dvergr.chat.context :as chat-ctx]
+            [dvergr.substrate.load :as load]
             [dvergr.agent.run.family :as family]
             [org.replikativ.spindel.core :as spindel]
             [dvergr.room.evidence :as evidence]
@@ -1427,7 +1427,8 @@
    (when-let [entry (get @active run-id)]
      (finish! run-id
               (if (or (cancel-requested? run-id)
-                      (= :cancelled (chat-ctx/get-status (:chat-ctx entry))))
+                      (when-let [chat (:chat-ctx entry)]
+                        (= :cancelled ((load/resolve! 'dvergr.chat.context/get-status) chat))))
                 :cancelled
                 :completed))))
   ([room-id actor]
