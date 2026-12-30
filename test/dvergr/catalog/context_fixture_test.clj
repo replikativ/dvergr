@@ -12,7 +12,8 @@
             [geschichte.query :as query]
             [muschel.fs :as fs]
             [muschel.fs.geschichte :as primary]
-            [org.replikativ.spindel.core :as spindel]))
+            [org.replikativ.spindel.core :as spindel]
+            [org.replikativ.spindel.stores :as stores]))
 
 (def limits {:max-files 10 :max-file-bytes 1024 :max-bytes 4096})
 
@@ -41,13 +42,20 @@
   (@#'fixture/with-room-workspace
    (fn [room conn]
      (@#'fixture/commit! conn "C0")
+     (stores/refresh! (:ctx room))
      (let [branches (db/branches conn)
            result (evaluation/with-checkpoint-fixture! room room (@#'prediction/checkpoint conn)
-                    #(f (:conn (workspace/current-workspace (spindel/current-world))) conn))]
+                    #(f (workspace/current-workspace (spindel/current-world)) conn))]
        (is (= branches (db/branches conn)))
        (is (= "C0" (fs/read-file (workspace/filesystem (workspace/current-workspace (:ctx room))) "/state.md")))
        (is (false? (fs/exists? (workspace/filesystem (workspace/current-workspace (:ctx room))) "/wiki/Company.md")))
        result))))
+
+(defn- version [child]
+  (workspace/read-workspace! child #(db/commit-id @%)))
+
+(defn- status [child]
+  (workspace/read-workspace! child #(select-keys (repo/status %) [:clean? :staged :head])))
 
 (deftest bounded-primary-seeding-is-readable-and-repeated-input-is-a-logical-no-op
   (with-child
@@ -58,7 +66,7 @@
             parent-fs (primary/make parent)
             result (with-redefs [workspace/filesystem (fn [& _] parent-fs)]
                      (catalog/seed-in-context! (spindel/current-world) files limits))
-            head (:head (repo/status child))
+            head (:head (status child))
             repeated (catalog/seed-in-context! (spindel/current-world) files limits)]
         (is (= 3 (:files result)))
         (is (:changed? result))
@@ -69,26 +77,26 @@
                              (:manifest result)))))
         (is (= "# Company €\n" (fs/read-file (workspace/filesystem (workspace/current-workspace (spindel/current-world))) "/wiki/Company.md")))
         (is (= "" (fs/read-file (workspace/filesystem (workspace/current-workspace (spindel/current-world))) "/helpers/empty.txt")))
-        (is (:clean? (repo/status child)))
+        (is (:clean? (status child)))
         (is (false? (:changed? repeated)))
         (is (= (:manifest result) (:manifest repeated)))
-        (is (= head (:head (repo/status child))))
+        (is (= head (:head (status child))))
         (is (false? (fs/exists? parent-fs "/helpers/code.clj")))
         :ok))))
 
 (deftest empty-input-is-read-only-and-dirty-input-is-never-committed
   (with-child
     (fn [child _]
-      (let [before (db/commit-id @child)
+      (let [before (version child)
             result (catalog/seed-in-context! (spindel/current-world) {} limits)]
         (is (= {:files 0 :bytes 0 :changed? false :manifest {}} result))
-        (is (= before (db/commit-id @child))))
+        (is (= before (version child))))
       (fs/write-string! (workspace/filesystem (workspace/current-workspace (spindel/current-world))) "/unrelated.md" "Do not commit" false)
-      (let [before (db/commit-id @child)]
+      (let [before (version child)]
         (is (= :dirty-workspace (error #(catalog/seed-in-context! (spindel/current-world) {} limits))))
         (is (= :dirty-workspace (error #(catalog/seed-in-context! (spindel/current-world) {"/wiki/Company.md" "x"} limits))))
-        (is (= before (db/commit-id @child)))
-        (is (empty? (:staged (repo/status child)))))
+        (is (= before (version child)))
+        (is (empty? (:staged (status child)))))
       :ok)))
 
 (deftest invalid-entire-input-refuses-before-any-mutation
@@ -108,22 +116,25 @@
                [{"/a-valid.md" "x" "/bad.md" (str (char 0xdc00))} limits]
                [{(str "/" (char 0xd800) ".md") "x"} limits]]]
 
-        (let [before (db/commit-id @child)]
+        (let [before (version child)]
           (is (some? (error #(catalog/seed-in-context! (spindel/current-world) files caps))))
-          (is (= before (db/commit-id @child)))
-          (is (:clean? (repo/status child)))))
+          (is (= before (version child)))
+          (is (:clean? (status child)))))
       :ok)))
 
 (deftest existing-executable-mode-is-preserved-with-new-and-repeated-bytes
   (with-child
     (fn [child _]
-      (repo/write! child "exec.sh" (bytes/utf8 "before") {:mode 33261})
-      (repo/stage-all! child)
-      (repo/commit! child {:message "Executable baseline"})
+      (workspace/edit-workspace! child
+                                 (fn [writer]
+                                   (repo/write! writer "exec.sh" (bytes/utf8 "before") {:mode 33261})
+                                   (repo/stage-all! writer)
+                                   (repo/commit! writer {:message "Executable baseline"})
+                                   nil))
       (let [result (catalog/seed-in-context! (spindel/current-world) {"/exec.sh" "after"} limits)
             repeated (catalog/seed-in-context! (spindel/current-world) {"/exec.sh" "after"} limits)]
         (is (= 33261 (get-in result [:manifest "/exec.sh" :mode])))
-        (is (= 33261 (get-in (query/worktree @child) ["exec.sh" :mode])))
+        (is (= 33261 (workspace/read-workspace! child #(get-in (query/worktree @%) ["exec.sh" :mode]))))
         (is (= "after" (fs/read-file (workspace/filesystem (workspace/current-workspace (spindel/current-world))) "/exec.sh")))
         (is (false? (:changed? repeated))))
       :ok)))
@@ -131,9 +142,9 @@
 (deftest an-unselected-context-refuses-without-reading-a-fallback-workspace
   (with-child
     (fn [child _]
-      (let [before (db/commit-id @child)]
+      (let [before (version child)]
         (with-redefs [workspace/workspace-selected? (constantly false)
                       workspace/current-workspace (fn [_] (throw (AssertionError. "No workspace fallback")))]
           (is (= :workspace-not-selected (error #(catalog/seed-in-context! (spindel/current-world) {"/wiki/Company.md" "x"} limits)))))
-        (is (= before (db/commit-id @child))))
+        (is (= before (version child))))
       :ok)))
