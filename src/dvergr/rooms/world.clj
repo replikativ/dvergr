@@ -883,7 +883,7 @@
   (swap! recovered dissoc id))
 
 (defn- reconcile*
-  [{:keys [state recovered with-fence! ready?] :as h} id settled?]
+  [{:keys [state recovered with-fence! ready?] :as h} id settled? reopen?]
   (with-fence!
     (fn []
       (locking state
@@ -916,7 +916,7 @@
                 (save! h settled id nil (if landed? :landed :reconciled))))))
         (release-recovered! recovered id)
         (swap! (:physical h) disj id)
-        (open-if-ready! h)
+        (when reopen? (open-if-ready! h))
         {:status :settled :id id :receipt (receipt h id)}))))
 
 (defn reconcile!
@@ -925,4 +925,13 @@
    the evidence supplied. It must be idempotent by approval id. A dispatch
    with no durable activation never adopts."
   [h id settled?]
-  (completion/call! #(reconcile* h id settled?)))
+  (completion/call! #(reconcile* h id settled? true)))
+
+(defn reconcile-cold!
+  "Host-only reconciliation of a withheld boot decision. Keep admission
+   closed until a fresh boot can also restore the registered room and
+   perform receipt-driven fork cleanup."
+  [h id settled?]
+  (when-not (and (not (active? h)) (= :closed (run/admission (:room h))))
+    (refuse! ::wrong-room "The room is not withheld"))
+  (completion/call! #(reconcile* h id settled? false)))
