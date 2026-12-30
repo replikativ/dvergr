@@ -46,11 +46,10 @@ The runtime room scheduler, wallet and boot cleanup are not switched by
 this integration. Never discard a retained holder because a call threw.
 
 Run the refusal checks with Datahike 0.8.2080 using
-`clojure -M:world-versions:world-versions-test`. Exercise the guarded
+`clojure -M:world-versions:world-versions-test`. Exercise the Datahike 0.8.2083 guarded
 writer, partial outcomes, lost replies and recovery after a child JVM
 exits during the first publication with these commands.
 
 ```sh
-clojure -X:deps prep :aliases '[:world-versions :guarded-writer :world-versions-test]'
 clojure -M:world-versions:guarded-writer:world-versions-test
 ```

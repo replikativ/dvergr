@@ -88,6 +88,15 @@
 
 (def ^:private writer (ns-resolve 'datahike.api 'compare-and-fast-forward!))
 
+(deftest resolved-writer-contract
+  (let [version (System/getProperty "dvergr.test.datahike")
+        guarded? (Boolean/getBoolean "dvergr.test.guarded-writer")
+        sources (enumeration-seq (.getResources (clojure.lang.RT/baseLoader) "datahike/api.cljc"))]
+    (is (some? version))
+    (is (= 1 (count sources)))
+    (is (.contains (str (first sources)) (str "/datahike-" version ".jar!")))
+    (is (= guarded? (boolean writer)))))
+
 (defn- dispatch [mode dir root review approved]
   (let [calls (atom [])
         original @writer
@@ -106,8 +115,6 @@
       #(pub/publish! dir root review approved))))
 
 (deftest partial-and-lost-replies
-  (when (Boolean/getBoolean "dvergr.test.guarded-writer")
-    (is (some? writer) "The guarded suite requires the public conditional writer"))
   (if-not writer
     (exercise (fn [dir root _ review approved]
                 (is (= :failed (:status (pub/publish! dir root review approved))))))

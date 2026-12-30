@@ -66,7 +66,7 @@ jobs:
             # Cache the prepared gitlibs as well as the downloaded dependencies.
             clojure -X:deps prep
             clojure -P -M:test
-            clojure -X:deps prep :aliases '[:world-versions :guarded-writer :world-versions-test]'
+            clojure -P -M:world-versions:world-versions-test
             clojure -P -M:world-versions:guarded-writer:world-versions-test
             clojure -P -M:cli
             clojure -P -T:build
@@ -137,6 +137,7 @@ jobs:
           name: Test opt-in room review and recovery once
           command: |
             if [ "$CIRCLE_NODE_INDEX" = "0" ]; then
+              clojure -M:world-versions:world-versions-test
               clojure -M:world-versions:guarded-writer:world-versions-test
             fi
       - run:

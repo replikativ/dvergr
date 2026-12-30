@@ -1,0 +1,66 @@
+# Versioned room contract
+
+This is the candidate contract for a single host controlling a durable room.
+The current daemon still follows [section 6](spec-v2.md) until qualification.
+Test and migrate on a cold copy with no live predecessor, no unresolved
+legacy settlement and an inventory of protected backend versions. Preserve
+the original room and journal. Once any candidate publication starts, recover
+forward on that copy.
+
+## Authority and lifetime
+
+1. A room is identified by its durable id and incarnation. A process-local
+   operation also checks its exact world. Reopening an incarnation needs the
+   original control store and store identities. Reusing a name creates a new
+   incarnation. Deny admission during recovery and retirement.
+2. The host owns provider leases. A fork inherits immutable registrations and
+   writes privately through a task. No agent receives a provider, writer or
+   connection. Resolve a mount and check current authorization before use and
+   before returning a value, including a cache hit. Revocation invalidates
+   outstanding results. Every operation owns its holds until physical completion.
+3. The scheduler claims a slot once in the control store. The Run wallet
+   exists there too. Forking a world cannot copy spending authority. A transfer
+   consumes the old claim. A partition must be disjoint and exhaustive.
+   Credit each child by a uniquely named transfer and close or refund once.
+   A lost receipt remains pending until the ledger establishes its outcome.
+4. Freeze selected writes and the full dependency set, including unchanged
+   authorization inputs. Refuse a partial selection if omitted private edits
+   could have contributed. Refuse untracked negative reads. Bind a decision
+   to these entries, room, actor, grants and effect id. A moved target requires
+   new preparation and review. Never silently replace a guard.
+5. Check authority at decision and dispatch. Hold exclusion over changes to
+   relevant grants and guard inputs through dispatch. Hosts that cannot
+   provide this exclusion must refuse publication. Serialize a durable intent
+   before an external effect. Never replay an uncertain dispatch. Observe
+   exact versions and reconcile the successful prefix. Record adoption before
+   exposing a late registration. A matching backend head alone cannot
+   establish host membership.
+6. On startup read every interrupted intent before cleanup. Prove former
+   operations quiescent, reprotect versions and reconcile observations. Retain
+   holds across timeouts and uncertain receipts. Require separate evidence of
+   business and wallet settlement. A crash must never convert uncertainty
+   into authorization, a refund or permission to delete.
+7. Persist retirement before revoking access. Block further admission and
+   drain operations, reviews, wallet obligations, publication records and
+   dead-session roots. Delete owned physical data only after this barrier.
+   Release attached providers without deleting them. Resume unfinished
+   retirement at startup with the same effect identities.
+
+## Release migration inventory
+
+| Current owner | Responsibility during cutover |
+| --- | --- |
+| substrate/systems, substrate/geschichte, substrate/datahike, sandbox/mounts | Replace live system lookup by scoped reads and private task writes. Validate provider identity and retain leases. |
+| runtime/preparation, system/room_preparation | Authorize mount registration. Route detach and lease release through retirement. |
+| discourse, rooms/forks, system/forks | Inherit a world at the fork cut. Retain exact proposals. Transfer or partition settlement ownership separately from store changes. |
+| agent/checkpoint, agent/evaluation | Protect exact checkpoints through recovery. Do not resume a Run from moving branch names. |
+| rooms/scheduler, scheduler/occurrence | Keep admission, claim and result receipts in the control room. Prevent duplicate execution after restart. |
+| resource/lifecycle, resource/ledger, resource/recovery | Keep Kontor authoritative. Reconcile receipts and seals before admission. |
+| system/rooms | Fence deletion and release for owned databases and workspaces. Check incarnation and ownership on restart. |
+
+An isolated store test cannot qualify these callers. Run the controlled room
+against the real control store, scheduler and ledger with the pinned candidates,
+then repeat on released artifacts. Exercise a late mount, divergent helpers,
+a concurrent human change, a process loss after the first dispatch, a revoked
+review and retirement with a pending read. Preserve the refusal suite on
+Datahike 0.8.2080 separately from the guarded writer on 0.8.2083.

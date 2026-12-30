@@ -223,13 +223,20 @@
                   org.replikativ/yggdrasil {:mvn/version "0.5.68"}
                   org.replikativ/datahike {:mvn/version "0.8.2080" :exclusions [is.simm/partial-cps]}
                   org.replikativ/geschichte {:mvn/version "0.1.107" :exclusions [is.simm/partial-cps]}}
-   :jvm-opts ["-Xmx1g" "-Dspindel.missing-state=throw"]}
+   :jvm-opts ["-Xmx1g" "-Ddvergr.test.datahike=0.8.2080" "-Dspindel.missing-state=throw"]}
 
   :guarded-writer
-  {:override-deps {org.replikativ/datahike {:git/url "https://github.com/replikativ/datahike.git"
-                                            :git/sha "580f1c557018200366880d69b7a639c6323ee968"
+  {:override-deps {org.replikativ/datahike {:mvn/version "0.8.2083"
                                             :exclusions [is.simm/partial-cps]}}
-   :jvm-opts ["-Ddvergr.test.guarded-writer=true"]}
+   :jvm-opts ["-Ddvergr.test.datahike=0.8.2083" "-Ddvergr.test.guarded-writer=true"]}
+
+  ;; Exercise production sources and dependencies in their own JVM.
+  :world-candidate
+  {:extra-paths ["integration/world-versions"]
+   :override-deps {org.replikativ/spindel {:mvn/version "0.2.239"}
+                   org.replikativ/yggdrasil {:mvn/version "0.5.68"}
+                   org.replikativ/foerster {:mvn/version "0.2.172"}}
+   :jvm-opts ["-Dspindel.missing-state=throw"]}
 
   :world-versions-test
   {:extra-deps {io.github.cognitect-labs/test-runner {:git/tag "v0.5.1" :git/sha "dfb30dd"}}
