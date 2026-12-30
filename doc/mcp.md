@@ -334,6 +334,12 @@ around 40, and every definition costs context in every session.
   this surface already fits it.)
 - **A coding tool always runs in a room**: `room` is required, and the tool runs in that room's
   sandbox and workspace, never in the daemon's own directory.
+- **File commands preserve room policy.** An authorized local or human
+  caller using `write_file`, `edit_file` or `clojure_edit` on an admitted
+  root works on a temporary fork. Publication checks the grant and parent
+  version before reporting success. A Run token works in its existing
+  workspace. Its host decides settlement. This publication scope does
+  not extend to evaluation or arbitrary tools.
 - **Annotations** on every tool (`readOnlyHint`, `destructiveHint`, `idempotentHint`,
   `openWorldHint`, `title`), from the op's `:kind` and the tables in `dvergr.mcp.surface`.
   Clients use them for confirmation: `clojure_eval`, `room_merge` and `room_discard` are
