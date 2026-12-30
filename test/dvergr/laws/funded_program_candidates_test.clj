@@ -63,6 +63,7 @@
             [dvergr.runtime.ctx :as rctx]
             [dvergr.sandbox.model-grant :as model-grant]
             [dvergr.test-support :as ts]
+            [dvergr.test-world :as tw]
             [hasch.core :as hasch]
             [kontor.governance :as kontor-governance]
             [kontor.resource :as kontor]
@@ -155,6 +156,13 @@
         (rreg/register! room)
         (f room))
       (finally (d/close-room! room)))))
+
+(defn- with-workspace [id f]
+  (tw/with-room! {:id id :systems {"room-repo" {:type :repo}}}
+    (fn [root]
+      (let [room (d/fork-room root {:isolation :ctx :clone-participants? false})]
+        (try (spindel/with-world (:ctx room) (f room))
+             (finally (d/discard room)))))))
 
 (defn- ledger-room
   "A room whose store keeps a resource ledger: `[room conn]`."
@@ -597,9 +605,8 @@
 
 ;; a function value a session kept: the scenario the grant's scope check is for
 (deftest l6-a-kept-call-function-serves-no-later-run
-  (with-memory-room :law-fpc-l6-kept
+  (with-workspace :law-fpc-l6-kept
     (fn [room]
-      (files/ensure-workspace! room)
       (let [w (ws/open! room :candidate)
             run! (fn [program]
                    @(program/hire-in! room room (team program) :candidate
@@ -950,9 +957,8 @@
 ;; Vision and documents
 
 (deftest vision-calls-go-through-the-grant
-  (with-memory-room :law-fpc-vision
+  (with-workspace :law-fpc-vision
     (fn [room]
-      (files/ensure-workspace! room)
       (files/seed! room {"/docs/scan.png" "not an image: the model is a stub"
                          "/docs/note.txt" "a note"})
       (let [extract (str "(vision/extract \"/docs/scan.png\" {:model " (pr-str vision-model)
