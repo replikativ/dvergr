@@ -8,9 +8,9 @@
    filesystem (`dvergr.substrate.geschichte`), the one agents' file tools and
    `dvergr.catalog.workspace` use. A batch is a `:git/commit` through the
    effect boundary, decided before anything is written, and its writes and
-   removals pass it again at the tools' gates (`dvergr.tools/workspace-write!`,
-   `workspace-delete!`), so a world's read-only mode, quota and receipts
-   decide them. Paths are workspace paths: no `..` segment, nothing under
+   removals pass the same gates. Private workspaces admit each effect once
+   before starting a retryable writer. Canonical workspaces gate individual
+   native operations. Paths are workspace paths: no `..` segment, nothing under
    `.git`, no sensitive path (`dvergr.sandbox.ns.io/sensitive-path-policy`)."
   (:require [clojure.string :as str]
             [datahike.api :as d]
@@ -25,6 +25,8 @@
             [dvergr.rooms.subtree :as subtree]
             [dvergr.sandbox.ns.io :as sio]
             [dvergr.substrate.geschichte :as gs]
+            [dvergr.substrate.systems :as systems]
+            [muschel.fs.geschichte :as primary-fs]
             [dvergr.tools :as tools]
             [geschichte.repo :as repo]
             [geschichte.content :as content]
@@ -112,16 +114,14 @@
 ;; Reading
 ;; ---------------------------------------------------------------------------
 
-(defn list-dir
+(defn- list-dir*
   "The entries of directory `path` (default the root) in `room`'s workspace:
    `{:path :total :entries [{:name :path :kind \"file\"|\"dir\" :size
    :content-id}]}`, directories first, at most `max-list-entries` from
    `offset` (`:next-offset` when more follow). A file's `content-id` is the
    hash of its bytes."
-  ([room path] (list-dir room path {}))
-  ([room path {:keys [offset]}]
-   (let [{:keys [conn] :as ws} (workspace! room)
-         fs (gs/filesystem ws)
+  ([ws conn path {:keys [offset]}]
+   (let [fs (if (:conn ws) (gs/filesystem ws) (primary-fs/make conn))
          dir (workspace-path (or path "/") true)
          st (mfs/stat fs dir)
          offset (long (or offset 0))]
@@ -146,6 +146,13 @@
            end (+ offset (count page))]
        (cond-> {:path dir :total (count all) :entries page}
          (< end (count all)) (assoc :next-offset end))))))
+
+(defn list-dir
+  "List one directory from one workspace snapshot, with pagination."
+  ([room path] (list-dir room path {}))
+  ([room path opts]
+   (let [ws (workspace! room)]
+     (gs/read-workspace! ws #(list-dir* ws % path opts)))))
 
 (def ^:private media-types
   {"csv" "text/csv" "tsv" "text/tab-separated-values" "txt" "text/plain" "md" "text/markdown"
@@ -183,7 +190,7 @@
 (defn- continuation? [^bytes bytes i]
   (and (< i (alength bytes)) (= 0x80 (bit-and (aget bytes i) 0xC0))))
 
-(defn read-file
+(defn- read-file*
   "Read file `path` of `room`'s workspace: `{:path :size :content-id
    :media-type :offset :length}` with `:text` (UTF-8 text) or `:base64`
    (anything else), from byte `offset` (default 0) for at most `length` bytes
@@ -191,15 +198,14 @@
    characters at a time: an offset inside a character, or a length too short
    for the character at `offset`, is refused. When the file goes on,
    `:next-offset` says where."
-  [room path {:keys [offset length max] :or {max max-read-bytes}}]
-  (let [{:keys [conn] :as ws} (workspace! room)
-        p (workspace-path path)
+  [ws conn path {:keys [offset length max] :or {max max-read-bytes}}]
+  (let [p (workspace-path path)
         ;; one worktree entry, read by its content id: what is checked is
         ;; what is read, whatever replaces the path meanwhile
         {:keys [content mode] :as entry} (get (repo/worktree conn) (rel p))]
     (cond
       (nil? entry)
-      (if (= :dir (:type (mfs/stat (gs/filesystem ws) p)))
+      (if (= :dir (:type (mfs/stat (if (:conn ws) (gs/filesystem ws) (primary-fs/make conn)) p)))
         (throw (ex-info (str "A directory: " p " (room_files lists it)") {:type ::directory :path p}))
         (throw (ex-info (str "No such file: " p) {:type ::not-found :path p})))
       ;; a link's target is not checked against the path rules: not followed
@@ -229,7 +235,12 @@
                                                     (java.util.Arrays/copyOfRange bytes (int offset) (int end))))
         (< end size) (assoc :next-offset end)))))
 
-;; ---------------------------------------------------------------------------
+(defn read-file
+  "Read a bounded text or binary chunk from one workspace snapshot."
+  [room path opts]
+  (let [ws (workspace! room)]
+    (gs/read-workspace! ws #(read-file* ws % path opts))))
+
 (def max-read-index-entries
   "Metadata bound of explicit flat-repository read projections. Legacy selected
    MountFS reads retain their existing behavior, including nested mounts."
@@ -532,11 +543,11 @@
 
 (declare interrupted-failure?)
 
-(defn- write-workspace!
+(defn- write-native!
   "Shared native batch writer. Every physical operation retains this exact
    descriptor; neither file effects nor commit re-resolve ambient selection."
   ([room workspace files opts completion]
-   (write-workspace! room workspace files opts completion nil))
+   (write-native! room workspace files opts completion nil))
   ([room workspace files {:keys [message boundary file-modes publication expected-subtree validated-basis] :as opts} completion source-plan]
    (let [source-identity (when source-plan (file-source/identity-of (:source source-plan)))
          _ (when (and source-plan
@@ -593,7 +604,7 @@
          subtree-basis (when expected-subtree (volatile! nil))
          stage-witness (when expected-subtree (volatile! false))
          {:keys [conn] :as ws} (gs/assert-workspace-current! workspace)
-         system-id (srooms/connection-system-id (:ctx room) conn)
+         system-id (or (:system-id ws) (srooms/connection-system-id (:ctx room) conn))
          _ (when-let [reason (srooms/room-effect-write-refusal
                               (:ctx room) room {:effect :room/write :resource {:system-id system-id}})]
              (effects/deny! {:effect :room/write :resource {:system-id system-id}}
@@ -808,6 +819,87 @@
                  _ (when (publication/uncertain? @execution-error) (throw @execution-error))
                  receipt @applied]
              (applied-result entries receipt message @removed))))))))
+
+(defn- private-inputs [conn entries]
+  (when (seq (:staged (repo/status conn)))
+    (throw (ex-info "Commit staged changes before a room write" {:type ::staged-changes})))
+  (check-shape! (primary-fs/make conn) entries)
+  (let [tree (repo/worktree conn)]
+    (into {} (map (fn [[p _]] [p (get tree (rel p))])) entries)))
+
+(defn- apply-private! [conn entries before message modes]
+  ;; This part may be retried. Read guards include paths absent at admission.
+  (when-not (= before (private-inputs conn entries))
+    (throw (ex-info "The private worktree changed" {:type ::stale-worktree})))
+  (let [removed (into [] (keep (fn [[p c]] (when (and (= ::remove c) (get before p)) p))) entries)
+        paths (mapv (comp rel first) entries)]
+    (doseq [[p c] entries]
+      (if (= ::remove c)
+        (repo/remove! conn (rel p))
+        (repo/write! conn (rel p) c {:mode (or (get modes p) (:mode (get before p)) 33188)})))
+    (repo/stage! conn paths)
+    (let [tree (repo/index-tree conn)
+          commit (when (seq (:staged (repo/status conn)))
+                   (some-> (repo/commit! conn {:message message :author (forks/configured-author conn)}) :geschichte.commit/id str))]
+      (when (seq removed)
+        (d/transact conn [[:db.fn/call file-tx/remove-empty-dirs-tx
+                           (vec (distinct (mapcat file-tx/ancestors-of removed)))]]))
+      (applied-result entries {:commit commit
+                               :entries (into {} (map (fn [p] [(str "/" p) (get tree p)])) paths)}
+                      message removed))))
+
+(defn- admit-file! [boundary system-id [path c]]
+  ;; An answering handler is not evidence that the gate forwarded the effect.
+  (let [forwarded? (volatile! false)
+        effect (cond-> {:effect (if (= ::remove c) :fs/delete :fs/write)
+                        :resource {:path path :system-id system-id}}
+                 (bytes? c) (assoc :bytes (alength ^bytes c)
+                                   :result-of (constantly (String. ^bytes c "ISO-8859-1"))))]
+    (effects/perform! boundary effect #(do (vreset! forwarded? true) path))
+    @forwarded?))
+
+(defn- write-private!
+  "Perform effects once outside a retryable private attempt. Host publication,
+   native validation and completion evidence belong to the canonical writer."
+  [room {:keys [world system-id] :as ws} files {:keys [boundary file-modes message] :as opts}]
+  (let [entries (plan files)
+        paths (mapv first entries)
+        opened (opened-worktree! paths opts)
+        message (or (not-empty (some-> message str str/trim))
+                    (str "Write " (if (= 1 (count paths)) (rel (first paths)) (str (count paths) " files"))))
+        gate (completion-gate)
+        boundary (guarded-boundary (or boundary (host-boundary room (effects/make-sink))) gate false)
+        effect {:effect :git/commit :resource {:system-id system-id :message message}}]
+    (when (and (contains? opts :file-modes)
+               (not (and (map? file-modes)
+                         (every? (fn [[p mode]] (and (some #{p} paths) (#{33188 33261} mode))) file-modes))))
+      (refuse "file-modes names batch paths and regular file modes only" {}))
+    (let [operation {:effect :room/write :resource {:system-id system-id}}]
+      (when-let [reason (srooms/room-effect-write-refusal world room operation)]
+        (effects/deny! operation :trunk-write-policy reason)))
+    (let [before (gs/read-workspace! ws #(private-inputs % entries))
+          _ (when (and opened (not= opened before))
+              (throw (ex-info "Files changed since they were opened" {:type ::stale-worktree :paths paths})))
+          applied (volatile! nil)
+          execute (delay
+                    (when (every? #(admit-file! boundary system-id %) entries)
+                      (let [result (gs/edit-workspace! ws #(apply-private! % entries before message file-modes))]
+                        (vreset! applied result)
+                        (:commit result))))]
+      (try
+        (effects/perform! boundary effect #(force execute))
+        (or @applied (applied-result entries nil message []))
+        (finally (seal-completion! gate))))))
+
+(defn- write-workspace!
+  ([room ws files opts gate] (write-workspace! room ws files opts gate nil))
+  ([room ws files opts gate source-plan]
+   (if (and (:system-id ws) (systems/parent-world? (:world ws)))
+     (do
+       (when (or gate source-plan (some #(contains? opts %) [:publication :expected-subtree :validated-basis]))
+         (refuse "Native publication or completion evidence requires the canonical workspace" {}))
+       (write-private! room ws files opts))
+     (gs/with-canonical! ws #(write-native! room % files opts gate source-plan)))))
 
 (defn write!
   "Write `files` (`{path content}`; content `{:text …}`, `{:base64 …}`, or nil

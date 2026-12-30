@@ -2,6 +2,8 @@
   "Read and write an admitted Geschichte repository through the actual
    registry, host, store provider and sandbox filesystem."
   (:require [clojure.test :refer [deftest is]]
+            [dvergr.catalog.workspace :as catalog]
+            [dvergr.rooms.files :as files]
             [dvergr.rooms.world :as world]
             [dvergr.rooms.world-test :as fixtures]
             [dvergr.sandbox.mounts :as mounts]
@@ -55,6 +57,7 @@
             (is (= cut (stores/versions w)))
             (is (true? (fs/write-string! filesystem "/seed.txt" "-child" true)))
             (is (= "old-child" (fs/read-file filesystem "/seed.txt")))
+            (is (= "old" (gs/read-origin! ws #(String. ^bytes (repo/read % "seed.txt") "UTF-8"))))
             (is (= "old" (fs/read-file root-fs "/seed.txt")))
             (is (= ["seed.txt"] (:files (gs/diff-since-fork w))))
             (in-fork
@@ -107,3 +110,45 @@
                 (.close ^java.io.OutputStream s))
               (is (= "old-once" (fs/read-file filesystem "/memory/seed.txt"))))))
          (finally (mounts/unregister! ::test)))))))
+
+
+(deftest guarded-room-batches
+  (fixtures/room-fixture
+   {sid {:type :repo :setup setup}}
+   (fn [{:keys [host room]}]
+     (gs/select-workspace! (:ctx room) sid)
+     (in-fork
+      host room
+      (fn [w child]
+        (let [cut (stores/versions w)
+              request {"seed.txt" {:text "new"} "copy" {:text "same"}}
+              skip (fn [effect next] (when-not (= :fs/write (:effect effect)) (next effect)))
+              seen (atom [])
+              repeated (fn [effect next]
+                         (swap! seen conj (:effect effect))
+                         (next effect)
+                         (next effect))]
+          (is (false? (:applied? (files/write! child request {:boundary (constantly {:handlers [skip]})}))))
+          (is (= cut (stores/versions w)))
+          (is (thrown? clojure.lang.ExceptionInfo
+                       (files/write! child request {:expected-worktree {"/seed.txt" nil "/copy" nil}})))
+          (is (= cut (stores/versions w)))
+          (let [result (files/write! child request {:boundary (constantly {:handlers [repeated]})})]
+            (is (:applied? result))
+            (is (= 2 (count (:written result))))
+            (is (= [:git/commit :fs/write :fs/write] @seen))
+            (is (= 1 (count (:commits (gs/diff-since-fork w))))))
+          (is (= "new" (:text (files/read-file child "/seed.txt" {}))))
+          (is (= "old" (:text (files/read-file room "/seed.txt" {}))))
+          (is (= ["/copy"] (:removed (files/write! child {"copy" nil} {}))))
+          (is (= 1 (:total (files/list-dir child "/"))))
+          (is (:applied? (files/write! room {"trunk" {:text "host"}} {})))
+          (is (= "host" (:text (files/read-file room "/trunk" {}))))
+          (is (= 1 (:total (files/list-dir child "/"))))
+          (is (:changed? (catalog/seed-in-context! w {"/fixture.txt" "private"} catalog/fixture-seed-limits)))
+          (is (= "private" (:text (files/read-file child "/fixture.txt" {}))))
+          (is (= 2 (:total (files/list-dir room "/"))))
+          (is (= 1 (catalog/seed! child {"/extra.txt" "speculative"})))
+          (is (= 1 (catalog/seed! room {"/extra.txt" "canonical"})))
+          (is (= "speculative" (:text (files/read-file child "/extra.txt" {}))))
+          (is (= "canonical" (:text (files/read-file room "/extra.txt" {}))))))))))

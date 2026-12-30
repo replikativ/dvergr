@@ -78,11 +78,22 @@
   "Write `files` (`{path text}`, absolute workspace paths) into `room`'s
    workspace and commit them: a merge into a dirty workspace is refused."
   [room files]
-  (let [fs (or (room-fs room)
-               (throw (ex-info "Room has no workspace" {:type ::no-workspace :room (:id room)})))]
-    (write-seed-files! fs files)
-    (forks/commit-workspace! room (str "Seed " (count files) " files"))
-    (count files)))
+  (let [w (:ctx room)
+        ws (or (gs/current-workspace w)
+               (throw (ex-info "Room has no workspace" {:type ::no-workspace :room (:id room)})))
+        message (str "Seed " (count files) " files")
+        seed (fn [conn]
+               (when-not (:clean? (repo/status conn))
+                 (throw (ex-info "Seeding requires a clean workspace" {:type ::dirty-workspace})))
+               (write-seed-files! (primary-fs/make conn) files)
+               (repo/stage-all! conn)
+               (when (seq (:staged (repo/status conn)))
+                 (repo/commit! conn {:message message :author (forks/configured-author conn)}))
+               (count files))]
+    (locking (gs/workspace-lock ws)
+      (if (systems/parent-world? w)
+        (gs/edit-workspace! ws seed)
+        (gs/with-canonical! ws #(seed (:conn %)))))))
 
 (def fixture-seed-limits
   {:max-files 200 :max-file-bytes 8388608 :max-bytes 16777216})
@@ -132,25 +143,8 @@
       (refuse-seed! :file-parent-collision))
     entries))
 
-(defn seed-in-context!
-  "HOST fixture seeding in one explicitly selected, caller-owned world `w`.
-   Preflight canonical text files and finite limits before mutation. Writes use
-   only the primary Geschichte adapter, never a Room rebind or nested mount.
-   Starting index/worktree must be clean. Limits may only lower hard caps.
-   Return a portable written manifest and whether the logical tree changed.
-   Caller owns authorization/lifetime and discards the temporary world on error;
-   this is fixture initialization, not Simmis document projection or a grant."
-  [w files limits]
-  (when (spindel/in-run?) (refuse-seed! :engine-drain))
-  (systems/require-world! w "seed-in-context!")
-  (when-not (gs/workspace-selected? w) (refuse-seed! :workspace-not-selected))
-  (let [entries (prepare-fixture-files files limits)
-        selected (gs/selected-system-id w)
-        workspace (or (gs/current-workspace w) (refuse-seed! :workspace-unavailable))
-        conn (:conn workspace)
-        current! #(do (gs/assert-workspace-current! workspace)
-                      (when-not (= selected (gs/selected-system-id w)) (refuse-seed! :selection-changed)))
-        fs (primary-fs/make conn)
+(defn- seed-connection! [entries current! conn]
+  (let [fs (primary-fs/make conn)
         rel #(subs % 1)
         parents (fn [path]
                   (->> (str/split path #"/") (remove str/blank?) butlast
@@ -190,11 +184,34 @@
                 (when-not (= value (select-keys (get index (rel path)) [:content :size :mode]))
                   (refuse-seed! :staged-file-mismatch))))
             (current!)
-            (let [{:keys [exit]} (gs/execute-git workspace ["commit" "-m" "Build retained benchmark fixture"])]
+            (let [{:keys [exit]} (gs/execute-git {:conn conn} ["commit" "-m" "Build retained benchmark fixture"])]
               (when-not (zero? exit) (refuse-seed! :commit-failed))))
           (when-not (:clean? (repo/status conn)) (refuse-seed! :publication-not-clean))
           {:files (count entries) :bytes (reduce + 0 (map :size (vals entries)))
            :changed? (boolean (seq changes)) :manifest expected})))))
+
+(defn seed-in-context!
+  "HOST fixture seeding in one explicitly selected, caller-owned world `w`.
+   Preflight canonical text files and finite limits before mutation. Writes use
+   only the primary Geschichte adapter, never a Room rebind or nested mount.
+   Starting index/worktree must be clean. Limits may only lower hard caps.
+   Return a portable written manifest and whether the logical tree changed.
+   Caller owns authorization/lifetime and discards the temporary world on error;
+   this is fixture initialization, not Simmis document projection or a grant."
+  [w files limits]
+  (when (spindel/in-run?) (refuse-seed! :engine-drain))
+  (systems/require-world! w "seed-in-context!")
+  (when-not (gs/workspace-selected? w) (refuse-seed! :workspace-not-selected))
+  (let [entries (prepare-fixture-files files limits)
+        selected (gs/selected-system-id w)
+        workspace (or (gs/current-workspace w) (refuse-seed! :workspace-unavailable))
+        current! #(do (gs/assert-workspace-current! workspace)
+                      (when-not (= selected (gs/selected-system-id w)) (refuse-seed! :selection-changed)))]
+    (locking (gs/workspace-lock workspace)
+      (current!)
+      (if (systems/parent-world? w)
+        (gs/edit-workspace! workspace (partial seed-connection! entries (constantly nil)))
+        (gs/with-canonical! workspace #(seed-connection! entries current! (:conn %)))))))
 
 (declare open-memory-workspace!)
 
