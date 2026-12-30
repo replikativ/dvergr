@@ -2,6 +2,7 @@
   (:require [clojure.test :refer [deftest is]]
             [datahike.api :as d]
             [dvergr.agent.run :as run]
+            [dvergr.substrate.systems :as systems]
             [dvergr.chat.schema :as chat]
             [dvergr.resource :as budget]
             [dvergr.room.store.datahike :as control]
@@ -59,9 +60,10 @@
                                    {:room/slug "transport" :room/type :internal})])
       (budget/install-connection! evidence (:id room) chat-id)
       (d/transact evidence schedule/schema)
-      (stores/register! (:ctx room) :base (get-in mounts [:base :provider]))
+      (systems/register! (:ctx room) (dh/create (:base dbs)) :kb {:id :base})
+      (systems/register! (:ctx room) (dh/create evidence) :msgs {:id :control})
       (let [root (assoc room :store (control/make evidence))
-            host (world/admit! root opts)]
+            host (systems/admit! root (update-in opts [:registrations :base] dissoc :provider))]
         (f {:host host :room root :control evidence :dbs dbs :grant grant :registry registry
             :actions actions :opts opts :dir dir}))
       (finally
@@ -169,3 +171,26 @@
          (is (= ::world/revoked (refusal #(world/publish! host proposal (:state proposal)))))
          (is (empty? (journal/records dir)))
          (world/release-review! host r))))))
+
+(deftest private-scope-and-exact-base
+  (fixture
+   (fn [{:keys [host room]}]
+     (let [child (world/workspace! host room :worker)
+           w (systems/inherit! (:ctx room) (:ctx child))
+           query #(set (d/q '[:find [?x ...] :where [?e :n ?x]] %))]
+       (try
+         (is (= #{:base} (set (keys (stores/versions w)))))
+         (is (empty? (systems/registered w)))
+         (is (nil? (systems/system w :base)))
+         (is (nil? (systems/system w :control)))
+         (is (identical? (systems/provider w :base) (systems/provider (:ctx room) :base)))
+         (is (= ::systems/unsafe-result (refusal #(systems/read! w :base identity))))
+         (is (= ::systems/unsafe-result (refusal #(systems/edit! w :base identity))))
+         (is (= :ok (systems/edit! w :base #(do (d/transact % [{:n 42}]) :ok))))
+         (is (= #{42} (systems/read! w :base query)))
+         (is (= #{} (systems/read-base! w :base query)))
+         (is (= #{} (systems/read! (:ctx room) :base query)))
+         (is (= ::world/wrong-room (refusal #(systems/edit! (:ctx room) :base identity))))
+         (finally
+           (stores/await-closed (stores/close! w) 10000)
+           (systems/forget-world-state! w)))))))
