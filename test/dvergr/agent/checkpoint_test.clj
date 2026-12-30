@@ -27,8 +27,51 @@
             [dvergr.test-world :as tw]
             [dvergr.system.forks :as forks]
             [dvergr.agent.wait-support :refer [await!]]
+            [geschichte.repo :as repo]
             [org.replikativ.spindel.core :as spindel]
+            [yggdrasil.adapters.datahike :as datahike]
+            [yggdrasil.adapters.datahike.versions :as versions]
+            [yggdrasil.adapters.geschichte :as geschichte]
             [yggdrasil.adapters.git :as git-adapter]))
+
+(deftest native-run-pins-share-the-world-store-branch-registry
+  (let [config {:store {:backend :memory :id (random-uuid)}
+                :schema-flexibility :write :keep-history? true :commit-graph? true}
+        registry! versions/with-branch-registry!]
+    (dh/create-database config)
+    (let [conn (dh/connect config)]
+      (try
+        (repo/init! conn)
+        (let [workspace (geschichte/create conn)]
+          (doseq [[system base] [[(datahike/create conn) {:snapshot (str (dh/commit-id @conn))}]
+                                 [workspace {:checkpoint (checkpoint/geschichte-origin workspace)}]]]
+            (let [pin (str checkpoint/pin-prefix (random-uuid))
+                  create! #(checkpoint/pin! system base pin)
+                  drop! #(checkpoint/unpin! system base pin)
+                  blocked? (atom true)
+                  results (atom [])]
+              ;; Simulate interruption before entry. Observe the result inside
+              ;; the real registry lock, including collision and absence checks.
+              (with-redefs [versions/with-branch-registry!
+                            (fn [c f]
+                              (if-not (identical? conn c)
+                                (registry! c f)
+                                (do
+                                  (when @blocked? (throw (InterruptedException.)))
+                                  (registry! c #(let [result (f)]
+                                                  (swap! results conj result)
+                                                  result)))))]
+                (is (thrown? InterruptedException (create!)))
+                (reset! blocked? false)
+                (is (= :created (create!)))
+                (reset! blocked? true)
+                (is (thrown? InterruptedException (drop!)))
+                (reset! blocked? false)
+                (is (= :confirmed (create!)))
+                (is (true? (drop!)))
+                (is (false? (drop!)))
+                (is (= [:created :confirmed true false] @results))))))
+        (finally (dh/release conn) (dh/delete-database config))))))
 
 ;; ---------------------------------------------------------------------------
 ;; Git

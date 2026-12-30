@@ -40,6 +40,7 @@
             [org.replikativ.spindel.stores :as stores]
             [geschichte.query :as gquery]
             [replikativ.logging :as log]
+            [yggdrasil.adapters.datahike.versions :as versions]
             [yggdrasil.protocols :as yp]
             [dvergr.room.registry :as rreg]
             [dvergr.substrate.load :as load]))
@@ -174,26 +175,31 @@
   (throw (ex-info "A pin of that name names another commit"
                   {:type ::pin-conflict :pin pin :head head :wanted wanted})))
 
+;; Native Run pins share Datahike's branch registry with Spindel's private
+;; roots. Take its lock inside any host grant, only for synchronous native
+;; operations on this connection, including confirmation after a collision.
+(defn- create-pin! [conn pin branch commit create!]
+  (versions/with-branch-registry!
+    conn
+    (fn []
+      (try (create!) :created
+           (catch Throwable t
+             (if (already-exists? t)
+               (let [head (branch-head (:store @conn) branch)]
+                 (if (= head commit) :confirmed (conflict! pin head commit)))
+               (throw t)))))))
+
 (defn- pin-datahike! [h pin s]
   (let [branch (keyword pin)
         commit (or (parse-uuid s)
                    (throw (ex-info "A Datahike base names no commit uuid" {:type ::unpinnable :base s})))]
-    (try (yp/branch! h branch commit) :created
-         (catch Throwable t
-           (if (already-exists? t)
-             (let [head (branch-head (:store @(:conn h)) branch)]
-               (if (= head commit) :confirmed (conflict! pin head commit)))
-             (throw t))))))
+    (create-pin! (:conn h) pin branch commit #(yp/branch! h branch commit))))
 
 (defn- pin-geschichte! [h pin origin]
   (let [conn (gs/gy-connection h)
         db (gworkspace/resolve-checkpoint conn origin)]
-    (try (gworkspace/fork-at-checkpoint! conn pin origin db) :created
-         (catch Throwable t
-           (if (already-exists? t)
-             (let [head (branch-head (:store @conn) (gworkspace/branch-key pin))]
-               (if (= head (:commit origin)) :confirmed (conflict! pin head (:commit origin))))
-             (throw t))))))
+    (create-pin! conn pin (gworkspace/branch-key pin) (:commit origin)
+                 #(gworkspace/fork-at-checkpoint! conn pin origin db))))
 
 (defn- pin-git! [h pin commit]
   (let [dir (:repo-path h)
@@ -233,13 +239,17 @@
   [h pin]
   (case (yp/system-type h)
     :datahike (let [branch (keyword pin)]
-                (boolean (when (contains? (set (yp/branches h)) branch)
-                           (yp/delete-branch! h branch)
-                           true)))
+                (versions/with-branch-registry!
+                  (:conn h)
+                  #(boolean (when (contains? (set (yp/branches h)) branch)
+                              (yp/delete-branch! h branch)
+                              true))))
     :geschichte (let [conn (gs/gy-connection h)]
-                  (boolean (when (contains? (set (gworkspace/list conn)) (gworkspace/branch-key pin))
-                             (gworkspace/remove! conn pin)
-                             true)))
+                  (versions/with-branch-registry!
+                    conn
+                    #(boolean (when (contains? (set (gworkspace/list conn)) (gworkspace/branch-key pin))
+                                (gworkspace/remove! conn pin)
+                                true))))
     :git (zero? (:exit (git (:repo-path h) "update-ref" "-d" (git-pin-ref pin))))
     false))
 
