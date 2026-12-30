@@ -26,9 +26,11 @@
             [dvergr.ops :as ops]
             [dvergr.orchestration.daemon :as daemon]
             [dvergr.rooms.forks :as forks]
+            [dvergr.test-world :as tw]
             [dvergr.resource :as resource]
             [dvergr.resource.statement :as statement]
             [dvergr.substrate.paths :as paths]
+            [dvergr.substrate.systems :as systems]
             [dvergr.system.db :as sdb]))
 
 (def ^:dynamic *daemon* nil)
@@ -146,19 +148,22 @@
            (select-keys (catalog/read-tree (ops/resolve-room *daemon* room) "/") ["/a.md" "/b.md"])))))
 
 (deftest a-dirty-parent-refuses-a-merge-without-fencing-the-fork
-  ;; geschichte refuses a merge into a dirty workspace; refused inside the merge
-  ;; that left the fork fenced ("Room is already fenced for lifecycle work").
   (let [room (:id (ops/invoke *daemon* dvergr.principal/local-principal :room/create {:title "dirty parent" :slug "dirty-parent"}))
         fork (:id (ops/invoke *daemon* dvergr.principal/local-principal :room/fork {:room room}))
         parent (ops/resolve-room *daemon* room)]
     (muschel.fs/write-string! (dvergr.catalog.workspace/room-fs (ops/resolve-room *daemon* fork)) "/fork.md" "Fork work." false)
-    (muschel.fs/write-string! (dvergr.catalog.workspace/room-fs parent) "/parent.md" "Parent work." false)
-    (is (thrown-with-msg? clojure.lang.ExceptionInfo #"has uncommitted changes \(\?\? parent.md\)"
+    (systems/host-edit! (:ctx parent)
+                        #(muschel.fs/write-string! (dvergr.catalog.workspace/room-fs {:ctx %}) "/parent.md" "Parent work." false))
+    (is (thrown-with-msg? clojure.lang.ExceptionInfo #"Parent advanced"
                           (ops/invoke *daemon* dvergr.principal/local-principal :room/merge {:room fork})))
-    (testing "the fork stays mergeable once the parent is clean"
-      (muschel.fs/delete (dvergr.catalog.workspace/room-fs parent) "/parent.md")
+    (testing "a clean worktree still has a new version and requires a fresh decision"
+      (systems/host-edit! (:ctx parent) #(muschel.fs/delete (dvergr.catalog.workspace/room-fs {:ctx %}) "/parent.md"))
       (is (nil? (forks/workspace-changes parent)))
-      (is (= fork (:merged (ops/invoke *daemon* dvergr.principal/local-principal :room/merge {:room fork}))))
+      (is (thrown-with-msg? clojure.lang.ExceptionInfo #"Parent advanced"
+                            (ops/invoke *daemon* dvergr.principal/local-principal :room/merge {:room fork})))
+      (let [source (ops/resolve-room *daemon* fork)]
+        (try (tw/approve-addition! parent source "fork.md")
+             (finally (d/discard source))))
       (is (= "Fork work." (get (catalog/read-tree parent "/") "/fork.md"))))))
 
 (deftest a-benchmark-runs-as-an-experiment-in-a-daemon-room
@@ -429,8 +434,9 @@
         (is (= {"/src/core.clj" "(ns core)\n\n(defn answer [] 41)\n"} (catalog/read-tree r "/src")))
         (is (thrown-with-msg? Exception #"exists"
                               (ops/invoke *daemon* dvergr.principal/local-principal :room/import {:room "imported-repo" :source (.getPath src)})))
-        (muschel.fs/write-string! (dvergr.catalog.workspace/room-fs r) "/src/core.clj"
-                                  "(ns core)\n\n(defn answer [] 42)\n" false)
+        (systems/host-edit! (:ctx r)
+                            #(muschel.fs/write-string! (dvergr.catalog.workspace/room-fs {:ctx %}) "/src/core.clj"
+                                                       "(ns core)\n\n(defn answer [] 42)\n" false))
         (let [{:keys [patch files]} (ops/invoke *daemon* dvergr.principal/local-principal :room/export {:room "imported-repo"})]
           (is (= [{:status "M" :path "src/core.clj"}] files))
           (spit (io/file src "room.patch") patch)
