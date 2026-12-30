@@ -407,7 +407,7 @@
           _ (lifecycle/grant! parent fid (:ctx parent) (:ctx child) {resource/microdollars 1M})
           wallet (:wallet (sdb/fork-row fid))
           m (d/post! child (d/message :operator nil "first"))
-          reply (d/post! child (into {} (d/message :helper nil "second" (:id m))))
+          reply (d/post! child (into {:type :agent/reply} (d/message :helper nil "second" (:id m))))
           ids #{(:id m) (:id reply)}
           imported #(filterv (comp ids :id) (d/log parent))
           append! bus/append-log!
@@ -426,6 +426,9 @@
         (is (= (if write? :world-publication :history-only) (:kind plan)))
         (is (= 2 (count (get-in plan [:history :entries]))))
         (is (empty? (imported)))
+        (with-redefs [sdb/open-fork-rows (fn [] [(assoc-in (sdb/fork-row fid) [:plan :room 1] (random-uuid))])]
+          (is (= [] (lifecycle/cleanup-fork-rows! {})) "another incarnation cannot accept this history")
+          (is (empty? (imported))))
         (with-redefs [sdb/open-fork-rows (fn [] [(sdb/fork-row fid)])]
           (with-redefs [bus/append-log! (fn [b entries]
                                           (append! b (take 1 entries))
@@ -434,6 +437,9 @@
           (is (= [(:id m)] (mapv :id (imported))))
           (is (= [fid] (lifecycle/cleanup-fork-rows! {})))))
       (is (= [m reply] (imported)))
+      (is (= [:user/message :agent/reply] (mapv :type (imported))))
+      (is (= ids (set (map :id (store/-list-messages (:store parent) (d/conversation-id parent)
+                                                     {:message-ids (vec ids)})))))
       (is (every? bus/history? (imported)))
       (is (record? (first (imported))))
       (is (not (record? (second (imported)))))

@@ -416,9 +416,9 @@
     #((:with-fence! host)
       (fn []
         (let [inputs (entries f)]
-          (world/check-authority! host inputs)
+          (world/refresh! host)
           (when-not (= (update-vals inputs (fn [pair] (get-in pair [:before :version])))
-                       (stores/refresh! (:ctx parent)))
+                       (stores/versions (:ctx parent)))
             (refuse! ::conflicts "The parent moved before history import")))
         (swap! state assoc :plan {:kind :history-only :decision id
                                   :room (:room @(:state host)) :history history})

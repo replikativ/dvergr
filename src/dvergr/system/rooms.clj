@@ -1701,7 +1701,9 @@
                                    (= scope (.getCanonicalPath (io/file (:path actual)))))
                       (throw (ex-info "Wrong mailbox provider" {:type ::wrong-provider}))))
                   handle)]
-    (when-not (and h (not (:authorize h)) (identical? ctx (get-in h [:room :ctx])))
+    (when-not (and h (not (:authorize h)) (identical? ctx (get-in h [:room :ctx]))
+                   (not (spindel/in-run?))
+                   (or (nil? (spindel/current-world)) (identical? ctx (spindel/current-world))))
       (throw (ex-info "Mailbox attachment requires a canonical room" {:type ::invalid-attachment})))
     (world/with-room!
       h (:room h)
@@ -1717,6 +1719,8 @@
                                  (when-not (= id (granted-mail-id room-id sid scope))
                                    (throw (ex-info "Mailbox grant changed" {:type ::invalid-mailbox}))))
                                verify!)
+              ;; Reopening an account can install its local schema or metadata.
+              (systems/refresh! ctx)
               sid)))))))
 
 (defn ensure-granted-data!
