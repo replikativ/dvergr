@@ -277,6 +277,17 @@
                     release-error error))))
         (throw error)))))
 
+(defn handle
+  "Build a native registration for the host's prepared repository lease."
+  [sid conn]
+  (gy/create conn {:system-name sid}))
+
+(defn register!
+  "Register a prepared Geschichte connection before admission. Its owner
+   retains responsibility for releasing the native lease."
+  [w sid conn]
+  (systems/register! w (handle sid conn) :repo {:id sid}))
+
 (defn delete-repository! [scope]
   (let [cfg (repository-config scope)]
     (when (d/database-exists? cfg)
@@ -461,6 +472,7 @@
   (workspace-for-system! w (selected-system! sid (system-at w sid))))
 
 (def ^:private ^:dynamic *canonical-workspace* nil)
+(def ^:private ^:dynamic *editing-workspace* nil)
 
 (defn- canonical-scope? [workspace]
   (and *canonical-workspace*
@@ -477,10 +489,12 @@
   (when-not (and (map? workspace) (map? (:repository workspace)) (some? (:world workspace)))
     (throw (ex-info "Expected a host workspace descriptor naming its world"
                     {:type ::invalid-workspace-descriptor})))
-  (let [current (if (canonical-scope? workspace)
+  (let [current (cond
+                  (identical? workspace *editing-workspace*) workspace
+                  (canonical-scope? workspace)
                   (merge (workspace-descriptor (:world workspace) (:system workspace))
                          (select-keys workspace [:sid :system-id]))
-                  (workspace-for-system! (:world workspace) (:system workspace)))
+                  :else (workspace-for-system! (:world workspace) (:system workspace)))
         conn (:conn current)]
     (when-not (and (identical? conn (:conn workspace))
                    (identical? conn (get-in workspace [:repository :conn]))
@@ -534,12 +548,23 @@
         (read-side! world sid :after #(f (delay %))))
     (f conn)))
 
+(defn read-origin!
+  "Read the immutable registration checkpoint in a live world. This can
+   predate the current fork and exists even for a late registration."
+  [{:keys [world sid] :as workspace} f]
+  (assert-workspace-current! workspace)
+  (systems/read-origin! world sid #(f (delay %))))
+
 (defn edit-workspace!
   "Apply a retryable repository edit. f may use only its private writer."
   [{:keys [world sid conn] :as workspace} f]
   (if (and world (systems/versioned? world) (not (canonical-scope? workspace)))
     (do (assert-workspace-current! workspace)
-        (systems/edit! world sid f))
+        (systems/edit! world sid (fn [conn]
+                                   ;; The store has admitted this exact binding.
+                                   ;; A native commit guard must not re-enter the layer.
+                                   (binding [*editing-workspace* workspace]
+                                     (f conn)))))
     (f conn)))
 
 (defn optional-workspace
