@@ -194,3 +194,16 @@
          (finally
            (stores/await-closed (stores/close! w) 10000)
            (systems/forget-world-state! w)))))))
+
+(deftest unload-does-not-retire-or-delete
+  (fixture
+   (fn [{:keys [host room dbs opts actions]}]
+     (is (= :unloaded (:status (world/unload! host))))
+     (is (= :unloaded (:status (world/unload! host))))
+     (let [root (assoc room :ctx (sp/world) :meta (atom {}))
+           _ (systems/register! (:ctx root) (dh/create (:base dbs)) :kb {:id :base})
+           reopened (systems/admit! root (update-in opts [:registrations :base] dissoc :provider))]
+       (is (world/active? reopened))
+       (is (= :unloaded (:status (world/unload! reopened))))
+       (is (= 4 (count (set @actions))))
+       (is (every? #(= :release (first %)) @actions))))))

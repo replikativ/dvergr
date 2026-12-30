@@ -175,7 +175,7 @@
             members (set (keys (stores/versions ctx)))
             inventory (catalog registrations)
             initial {:format 1 :room key :catalog inventory :members members
-                     :phase :active :pending {} :settled #{} :activation #{} :completed #{}}
+                     :phase :active :lease (random-uuid) :pending {} :settled #{} :activation #{} :completed #{}}
             state (atom prior)
             h (assoc opts :room room :state state :registrations (atom registrations)
                      :running (atom 0) :reviews (atom {}) :recovered (atom {})
@@ -190,10 +190,13 @@
         (when (= :retired (:phase prior)) (refuse! ::retired "Room is retired"))
         (when (and prior (not (true? (quiescent? prior))))
           (refuse! ::unsettled "Old operations are not proven quiescent"))
-        (when (or (nil? prior) (= :active (:phase prior)))
+        (when (or (nil? prior) (#{:active :unloaded :unloading} (:phase prior)))
           (doseq [sid members] (grant! h sid :read)))
         (run/close-room-admission! room)
-        (when-not prior (save! h (constantly initial)))
+        (if prior
+          (when (#{:unloaded :unloading} (:phase prior))
+            (save! h assoc :phase :active :lease (random-uuid) :completed #{}))
+          (save! h (constantly initial)))
         (dc/listen-commits! registry (:listener h) #(refresh-access! h (:db-after %)))
         (refresh-access! h @registry)
         (bind! h ctx)
@@ -255,6 +258,20 @@
       (swap! (:reviews h) assoc id r)
       r)))
 
+(defn frozen!
+  "Borrow the exact retained cut of a stopped room. The caller owns its
+   holder through this decision and every dependent settlement."
+  [h parent id actor changes holder]
+  (ensure-room! h parent)
+  (let [entries @changes
+        reads (set (for [[sid {:keys [before after]}] entries :when (= before after)] sid))
+        state {:parent [(:id parent) (:incarnation parent) (sp/world-id (:ctx parent))]
+               :fork id :borrowed? true
+               :membership (set (for [[sid {:keys [before]}] entries :when before] sid))
+               :writes (set/difference (set (keys entries)) reads) :reads reads}]
+    (own-review! h actor parent state
+                 (deliver (promise) {:status :retained :changes changes :holder holder}))))
+
 (defn review!
   "Require the whole private delta. Every inherited unchanged registration is
    guarded, including inputs used only for authorization."
@@ -304,7 +321,9 @@
       (when (contains? (:pending @state) id)
         (refuse! ::unsettled "Reconcile publication before releasing its holder"))
       (when (identical? r (get @reviews id))
-        (let [result (stores/await-closed (stores/close! (:holder @(:retention r))) 10000)]
+        (let [result (if (get-in r [:state :borrowed?])
+                       {:status :deleted}
+                       (stores/await-closed (stores/close! (:holder @(:retention r))) 10000))]
           (when (= :deleted (:status result)) (swap! reviews dissoc id))
           result)))))
 
@@ -317,38 +336,65 @@
       (:phase @state))))
 
 (defn- once! [{:keys [state] :as h} sid op f]
-  (let [id (hasch/uuid [(:room @state) sid op])]
+  (let [id (hasch/uuid [(:room @state) sid op (when (= op :release) (:lease @state))])]
     (when-not (contains? (:completed @state) id)
       (f id)
       (save! h update :completed conj id))))
 
-(defn drain!
-  "Retry retirement. Effect callbacks must recognize the stable id after a
-   lost acknowledgment. Never delete an attached provider."
-  [{:keys [room state running reviews recovered registrations wallets with-fence! closing] :as h}]
+(defn- stop-anchor! [{:keys [room closing]}]
+  (let [ctx (:ctx room)]
+    (if-let [holder (or @closing (stores/holder ctx))]
+      (do
+        (reset! closing holder)
+        (stores/close! holder)
+        (stores/retry! holder)
+        (= :deleted (:status (stores/await-closed holder 10000))))
+      (do
+        (sp/release-world! ctx)
+        (sp/await-complete ctx 10000 nil)
+        (sp/complete? ctx)))))
+
+(defn- stop! [{:keys [room state running reviews recovered registrations wallets with-fence!] :as h}
+              phase terminal]
   (with-fence!
     (fn []
+      (when (and (= phase :unloading) (= :active (:phase @state)))
+        (save! h assoc :phase :unloading)
+        (run/close-room-admission! room))
+      (doseq [id @wallets
+              :when (#{:sealed :absent} (:state (lifecycle/await-closed! room id 0)))]
+        (swap! wallets disj id))
       (cond
-        (= :retired (:phase @state)) {:status :retired}
-        (not= :retiring (:phase @state)) (refuse! ::active "Retire the room before draining it")
+        (= terminal (:phase @state)) {:status terminal}
+        (not= phase (:phase @state)) (refuse! ::active "Incompatible room lifecycle transition")
         (or (pos? @running) (seq @reviews) (seq @recovered) (seq (:pending @state))
             (seq @wallets) (seq (run/active-runs (:id room)))) {:status :pending}
+        (not (stop-anchor! h)) {:status :pending}
+        (and (= phase :retiring)
+             (some (fn [[_ {:keys [provider owned?]}]] (and owned? (seq (stores/leftovers provider))))
+                   @registrations)) {:status :pending}
         :else
-        (let [k (or @closing (reset! closing (stores/close! (:ctx room))))
-              _ (stores/retry! k)
-              report (stores/await-closed k 10000)]
-          (if (or (not= :deleted (:status report))
-                  (some (comp seq stores/leftovers :provider val) @registrations))
-            {:status :pending}
-            (do
-              (doseq [[sid {:keys [release! owned? delete!]}] @registrations]
-                (once! h sid :release release!)
-                (when owned? (once! h sid :delete delete!)))
-              (save! h assoc :phase :retired)
-              (dc/unlisten-commits! (:registry h) (:listener h))
-              (swap! hosts (fn [m] (into {} (remove (fn [[_ x]] (identical? x h))) m)))
-              (swap! (:meta room) dissoc :world-host)
-              {:status :retired})))))))
+        (do
+          (doseq [[sid {:keys [release! owned? delete!]}] @registrations]
+            (once! h sid :release release!)
+            (when (and owned? (= phase :retiring)) (once! h sid :delete delete!)))
+          (save! h assoc :phase terminal)
+          (dc/unlisten-commits! (:registry h) (:listener h))
+          (swap! hosts (fn [m] (into {} (remove (fn [[_ x]] (identical? x h))) m)))
+          (swap! (:meta room) dissoc :world-host)
+          {:status terminal})))))
+
+(defn drain!
+  "Retry explicit retirement and purge. Effect callbacks must recognize
+   their stable id after a lost acknowledgment."
+  [h]
+  (stop! h :retiring :retired))
+
+(defn unload!
+  "Stop a room for restart. Release leases without deleting any provider.
+   Reopen the same incarnation with a new root and fresh provider leases."
+  [h]
+  (stop! h :unloading :unloaded))
 
 (defn fire!
   "Claim once. Leave a claimed receipt on an interrupted evaluation, and a
