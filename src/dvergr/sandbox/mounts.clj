@@ -42,7 +42,10 @@
    none), and on every composition: what one chat may see is never kept for
    another. A provider answering nil or nothing is asked again at the next
    composition; a failing or malformed one mounts nothing that time and
-   logs a warning.
+   logs a warning. When registered with `:required? true`, a provider failure,
+   invalid answer, or a declared mount that cannot be installed aborts
+   filesystem composition. An explicit nil or empty answer still declares
+   no mounts.
 
    A provider registered with `:admit` decides every operation under its
    system and repository mounts. Before each operation and again before
@@ -77,10 +80,12 @@
    `opts` `{:per :chat}` makes it chat-scoped (see the namespace doc); the
    default, `{:per :room}`, asks it once per room and world. `:admit` is a
    function asked before every operation under the provider's system and
-   repository mounts (see the namespace doc). Rooms that already resolved
+   repository mounts (see the namespace doc). Use `:required? true` to
+   prevent fallback to the workspace when a provider fails or a declared
+   mount cannot be installed. Rooms that already resolved
    their mounts keep them. Returns `id`."
   ([id f] (register! id f {}))
-  ([id f {:keys [per admit] :or {per :room}}]
+  ([id f {:keys [per admit required?] :or {per :room}}]
    (when-not (fn? f)
      (throw (ex-info "A mount provider is a function" {:type ::invalid-provider :id id})))
    (when-not (#{:room :chat} per)
@@ -89,15 +94,18 @@
    (when-not (or (nil? admit) (fn? admit))
      (throw (ex-info "A mount provider's :admit is a function"
                      {:type ::invalid-provider :id id})))
-   (swap! providers assoc id {:f f :per per :admit admit})
+   (locking shared-registry
+     (swap! providers assoc id {:f f :per per :admit admit :required? required?
+                                 :shared-tokens (java.util.IdentityHashMap.)}))
    id))
 
 (defn unregister!
   "Remove the provider `id`. Its mounts disappear from every filesystem
    composed afterwards."
   [id]
-  (swap! providers dissoc id)
-  (swap! shared-registry #(into {} (remove (fn [[[pid] _]] (= pid id))) %))
+  (locking shared-registry
+    (swap! providers dissoc id)
+    (swap! shared-registry #(into {} (remove (fn [[[pid] _]] (= pid id))) %)))
   nil)
 
 (defn shared
@@ -237,31 +245,43 @@
                                    (and (string? (::repository mount)) (seq (::repository mount))))))))
                m)))
 
-(defn- answer
-  "Provider `id`'s mounts for `context`, or nil when it has nothing, failed
-   or answered malformed (with a warning)."
-  [id f context]
+(defn- unavailable! [id reason]
+  (throw (ex-info "Required filesystem mount unavailable"
+                  {:type ::unavailable :provider id :reason reason})))
+
+(defn- answer [id {:keys [f required?]} context]
   (let [m (try (f context)
                (catch Throwable t
+                 (when required? (unavailable! id :provider-failed))
                  (log/warn ::provider-failed {:provider id :error (.getMessage t)})
                  nil))]
     (cond
       (nil? m) nil
       (valid-mounts? m) (not-empty m)
+      required? (unavailable! id :provider-invalid)
       :else (log/warn ::provider-invalid {:provider id}))))
 
+(defn- shared-token! [id provider fs]
+  ;; A static mount can be present in every Run. Keep one token for each
+  ;; provider and filesystem object, even across concurrent resolutions.
+  ;; Structural equality does not imply identical authority.
+  (locking shared-registry
+    (when-not (identical? provider (get @providers id))
+      (unavailable! id :provider-changed))
+    (let [^java.util.IdentityHashMap tokens (:shared-tokens provider)]
+      (or (.get tokens fs)
+          (let [token [id (str (random-uuid))]]
+            (swap! shared-registry assoc token fs)
+            (.put tokens fs token)
+            token)))))
+
 (defn- keepable
-  "`m` as plain data for world state: each shared filesystem registered under
-   a token."
-  [id room-id m]
-  (into {}
-        (map (fn [[path mount]]
-               (if (or (string? mount) (::repository mount))
-                 [path mount]
-                 (let [token [id room-id path (str (random-uuid))]]
-                   (swap! shared-registry assoc token (::shared mount))
-                   [path {::shared-ref token}]))))
-        m))
+  "Keep only plain data in the world. Shared filesystems stay in the host."
+  [id provider m]
+  (update-vals m (fn [mount]
+                   (if-let [fs (::shared mount)]
+                     {::shared-ref (shared-token! id provider fs)}
+                     mount))))
 
 (def ^:private cache-path [::resolved])
 
@@ -272,10 +292,10 @@
   (let [path (conj cache-path room-id)
         known (spindel/with-world w (spindel/get-in-world w path))
         fresh (into {}
-                    (keep (fn [[id {:keys [f per]}]]
+                    (keep (fn [[id {:keys [per] :as provider}]]
                             (when (and (= :room per) (not (contains? known id)))
-                              (some->> (answer id f {:world w :room-id room-id})
-                                       (keepable id room-id)
+                              (some->> (answer id provider {:world w :room-id room-id})
+                                       (keepable id provider)
                                        (vector id)))))
                     registered)]
     (if (seq fresh)
@@ -309,16 +329,19 @@
   [w {:keys [room-id chat-ctx]}]
   (let [registered @providers
         per-room (room-answers w room-id registered)]
-    (reduce (fn [acc [id {:keys [f per admit]}]]
+    (reduce (fn [acc [id {:keys [per admit required?] :as provider}]]
               (let [m (if (= :chat per)
-                        (when chat-ctx (answer id f {:world w :room-id room-id :chat-ctx chat-ctx}))
+                        (when chat-ctx (answer id provider {:world w :room-id room-id :chat-ctx chat-ctx}))
                         (get per-room id))]
                 (reduce-kv (fn [acc mount-point mount]
                              (if (contains? acc mount-point)
-                               (do (log/warn ::mount-conflict {:provider id :path mount-point}) acc)
+                               (do (when required? (unavailable! id :mount-conflict))
+                                   (log/warn ::mount-conflict {:provider id :path mount-point})
+                                   acc)
                                (if-let [fs (mount-of w mount-point mount {:room-id room-id :admit admit})]
                                  (assoc acc mount-point fs)
-                                 acc)))
+                                 (do (when required? (unavailable! id :mount-unavailable))
+                                     acc))))
                            acc m)))
             {} registered)))
 
