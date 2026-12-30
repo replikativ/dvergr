@@ -517,19 +517,13 @@
                 :when (seq files)]
             [sid files]))))
 
-(defn- review-token [fork pending]
-  (let [dirty (uncommitted fork)
-        snapshots (into (sorted-map) (map (fn [[sid id]] [(str sid) (str id)]))
-                        (settlement/versions (:ctx fork)))
-        base (cond-> snapshots dirty (assoc "workspace/uncommitted" dirty))]
-    (str (hasch/uuid (if (seq pending) [base pending] base)))))
-
 (defn state-token
-  "Pin snapshots and pending file contents, paths and modes in the selected
-   workspace and every other held repository. Host data, also on a closed fork."
+  "Compare the fork identity and its entire immutable store vector. File
+   names, staged changes, file modes and worktree contents live in those
+   versions. Reserving a Run never opens a retired or revoked repository."
   [fork]
-  (when (ctx-fork? fork)
-    (review-token fork (pending-repositories fork))))
+  (when-let [scope (d/fork-handle fork)]
+    (str (hasch/uuid [(:id scope) (settlement/versions (:ctx fork))]))))
 
 (defn review
   "Classify a fork and pin the state seen. The diff covers commits. Other
@@ -537,12 +531,14 @@
    contents. A reviewer must inspect them through its own grants."
   [fork]
   (when (ctx-fork? fork)
-    (let [pending (pending-repositories fork)
-          state (review-token fork pending)
+    (let [state (state-token fork)
+          pending (pending-repositories fork)
           diff (fork-diff fork)
           conf (fork-conflicts fork)
           uncommitted (workspace-changes fork)
           tier (classify diff conf)]
+      (when-not (= state (state-token fork))
+        (throw (ex-info "The fork changed while it was being reviewed" {:type ::fork-changed})))
       (cond-> {:tier (if (and (= :trivial tier) (or (seq uncommitted) (seq pending))) :reviewable tier)
                :diff diff :conflicts conf :uncommitted (vec uncommitted) :state state}
         (seq pending) (assoc :pending-repositories (update-vals pending count))))))

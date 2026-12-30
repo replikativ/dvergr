@@ -14,6 +14,9 @@
             [dvergr.discourse :as d]
             [dvergr.room.registry :as registry]
             [dvergr.rooms.forks :as forks]
+            [dvergr.rooms.world :as host]
+            [dvergr.rooms.world-publication :as journal]
+            [dvergr.system.db :as sdb]
             [dvergr.runtime.ctx :as rctx]
             [dvergr.runtime.preparation :as preparation]
             [dvergr.sandbox :as sandbox]
@@ -301,3 +304,47 @@
           (is (= ["one"] (systems/read! (:ctx parent) "room-kb"
                                         #(dh/q '[:find [?t ...] :where [?e :datum/text ?t]] %))))
           (finally (d/discard fork)))))))
+
+(deftest interrupted-publication-never-replays-or-cleans-an-unresolved-row
+  (tw/with-room!
+    {:systems {"room-kb" {:type :kb}}}
+    (fn [parent]
+      (let [fork (d/fork-room parent {:isolation :ctx :clone-participants? false})
+            h (host/host (:ctx parent))
+            publish! journal/publish!
+            dispatched (atom 0)
+            confirmations (atom 0)
+            reports (atom [])
+            cleaned (atom [])]
+        (systems/edit! (:ctx fork) "room-kb" #(do (dh/transact % [{:datum/text "visible"}]) :ok))
+        (with-redefs [journal/publish! (fn [& args]
+                                         (swap! dispatched inc)
+                                         (apply publish! args)
+                                         (throw (ex-info "Lost reply after durable publication" {})))]
+          (is (= ::d/merge-incomplete
+                 (:type (ex-data (try (d/merge-room parent fork) (catch Exception error error))))))
+          (is (= :incomplete (d/fork-status fork)))
+          (is (not (host/active? h)))
+          (let [{:keys [plan] :as row} (settlement/describe (d/fork-handle fork))
+                confirm! (fn [record observations]
+                           (swap! confirmations inc)
+                           (is (= (:decision plan) (get-in record [:approval :id])))
+                           (is (= {"room-kb" :included} observations))
+                           true)
+                cleanup! #(system-forks/cleanup-fork-rows! {:report! (fn [_ r] (swap! reports conj r))})]
+            (is (= :world-publication (:kind plan)))
+            (with-redefs [sdb/open-fork-rows (constantly [row])
+                          sdb/write-fork-row! (fn [id update] (swap! cleaned conj [id update]))]
+              (is (empty? (cleanup!)))
+              (is (empty? @reports))
+              (is (empty? @cleaned))
+              (is (:complete? (d/reconcile-merge! fork confirm!)))
+              (is (:complete? (d/reconcile-merge! fork confirm!)))
+              (is (= :merged (d/fork-status fork)))
+              (is (= [(:fork/id row)] (cleanup!)))
+              (is (= ["room-kb"] (:landed (first @reports))))
+              (is (= [[(:fork/id row) {:status :cleaned}]] @cleaned)))))
+        (is (= 1 @dispatched @confirmations))
+        (is (host/active? h))
+        (is (= ["visible"] (systems/read! (:ctx parent) "room-kb"
+                                          #(dh/q '[:find [?t ...] :where [?e :datum/text ?t]] %))))))))

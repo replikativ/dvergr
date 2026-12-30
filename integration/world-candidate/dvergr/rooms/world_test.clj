@@ -33,53 +33,54 @@
 (defn room-fixture
   "Exercise the admitted host with optional application stores. Each setup
    gets a fresh connection and returns a native system."
-  [extra f]
-  (let [dir (.toFile (Files/createTempDirectory "world-room-" (make-array FileAttribute 0)))
-        registry (conn :write)
-        evidence (conn :write)
-        dbs (merge {:base (conn :read) :attached (conn :read)}
-                   (update-vals extra (fn [_] (conn :write))))
-        id (random-uuid)
-        chat-id (random-uuid)
-        actions (atom [])
-        mounts (into {} (for [[sid db] dbs]
-                          [sid {:system-id (random-uuid) :owned? (= sid :base)
-                                :provider (when-not (contains? extra sid) (y/world-store (dh/create db)))
-                                :release! #(swap! actions conj [:release sid %])
-                                :delete! #(swap! actions conj [:delete sid %])}]))
-        room {:id :transport :incarnation id :ctx (sp/world) :meta (atom {})}
-        opts {:registry registry :registrations mounts :directory dir
-              :with-fence! (fn [f] (locking registry (f)))
-              :quiescent? (constantly true)}
-        grant (random-uuid)]
-    (try
-      (d/transact registry sdb/schema)
-      (d/transact registry [{:room/id id :room/slug "transport"}])
-      (doseq [[sid {:keys [system-id owned?]}] mounts]
-        (d/transact registry [{:system/id system-id :system/name (name sid) :system/type (get-in extra [sid :type] :kb)}])
-        (d/transact registry [{:grant/id (if owned? grant (random-uuid))
-                               :grant/room [:room/id id] :grant/system [:system/id system-id]
-                               :grant/permission (if owned? :owner :read-write)}]))
-      (chat/ensure-full-schema! evidence)
-      (d/transact evidence [(merge (chat/create-chat-entity {:id chat-id :title "World"})
-                                   {:room/slug "transport" :room/type :internal})])
-      (budget/install-connection! evidence (:id room) chat-id)
-      (d/transact evidence schedule/schema)
-      (doseq [[sid {:keys [type setup]}] extra]
-        (systems/register! (:ctx room) (setup (get dbs sid)) type {:id sid}))
-      (systems/register! (:ctx room) (dh/create (:base dbs)) :kb {:id :base})
-      (systems/register! (:ctx room) (dh/create evidence) :msgs {:id :control})
-      (let [root (assoc room :store (control/make evidence))
-            host (systems/admit! root (update-in opts [:registrations :base] dissoc :provider))]
-        (f {:host host :room root :control evidence :dbs dbs :grant grant :registry registry
-            :actions actions :opts opts :dir dir}))
-      (finally
-        (when-let [h (world/host (:ctx room))]
-          (world/retire! h)
-          (world/drain! h))
-        (governance/ungovern! evidence)
-        (run! #(d/release % true) (concat (vals dbs) [registry evidence]))
-        (run! #(.delete %) (reverse (file-seq dir)))))))
+  ([extra f] (room-fixture extra identity f))
+  ([extra configure f]
+   (let [dir (.toFile (Files/createTempDirectory "world-room-" (make-array FileAttribute 0)))
+         registry (conn :write)
+         evidence (conn :write)
+         dbs (merge {:base (conn :read) :attached (conn :read)}
+                    (update-vals extra (fn [_] (conn :write))))
+         id (random-uuid)
+         chat-id (random-uuid)
+         actions (atom [])
+         mounts (into {} (for [[sid db] dbs]
+                           [sid {:system-id (random-uuid) :owned? (= sid :base)
+                                 :provider (when-not (contains? extra sid) (y/world-store (dh/create db)))
+                                 :release! #(swap! actions conj [:release sid %])
+                                 :delete! #(swap! actions conj [:delete sid %])}]))
+         room {:id :transport :incarnation id :ctx (sp/world) :meta (atom {})}
+         opts {:registry registry :registrations mounts :directory dir
+               :with-fence! (fn [f] (locking registry (f)))
+               :quiescent? (constantly true)}
+         grant (random-uuid)]
+     (try
+       (d/transact registry sdb/schema)
+       (d/transact registry [{:room/id id :room/slug "transport"}])
+       (doseq [[sid {:keys [system-id owned?]}] mounts]
+         (d/transact registry [{:system/id system-id :system/name (name sid) :system/type (get-in extra [sid :type] :kb)}])
+         (d/transact registry [{:grant/id (if owned? grant (random-uuid))
+                                :grant/room [:room/id id] :grant/system [:system/id system-id]
+                                :grant/permission (if owned? :owner :read-write)}]))
+       (chat/ensure-full-schema! evidence)
+       (d/transact evidence [(merge (chat/create-chat-entity {:id chat-id :title "World"})
+                                    {:room/slug "transport" :room/type :internal})])
+       (budget/install-connection! evidence (:id room) chat-id)
+       (d/transact evidence schedule/schema)
+       (doseq [[sid {:keys [type setup]}] extra]
+         (systems/register! (:ctx room) (setup (get dbs sid)) type {:id sid}))
+       (systems/register! (:ctx room) (dh/create (:base dbs)) :kb {:id :base})
+       (systems/register! (:ctx room) (dh/create evidence) :msgs {:id :control})
+       (let [root (assoc room :store (control/make evidence))
+             host (systems/admit! root (configure (update-in opts [:registrations :base] dissoc :provider)))]
+         (f {:host host :room root :control evidence :dbs dbs :grant grant :registry registry
+             :actions actions :opts opts :dir dir}))
+       (finally
+         (when-let [h (world/host (:ctx room))]
+           (world/retire! h)
+           (world/drain! h))
+         (governance/ungovern! evidence)
+         (run! #(d/release % true) (concat (vals dbs) [registry evidence]))
+         (run! #(.delete %) (reverse (file-seq dir))))))))
 
 (defn- fixture [f] (room-fixture {} f))
 
@@ -369,3 +370,37 @@
          (is (= durable? (contains? (:members (journal/room-state dir)) :attached)))
          (is (world/active? host))
          (world/release-review! host r))))))
+
+(deftest only-new-runs-can-omit-explicitly-detached-proposals
+  (room-fixture
+   {}
+   (fn [opts]
+     (-> opts
+         (assoc-in [:registrations :attached :proposal-only?] true)
+         (assoc :exclude-at-fork? (fn [_ _ sid _] (= :attached sid)))))
+   (fn [{:keys [host room registry opts]}]
+     (let [held (open-scope room)
+           parent (assoc room :ctx (:world held) :id :workspace)
+           _ (world/attach! host parent :attached)
+           old (open-scope parent {:run-world? true})
+           edit! (fn [f n] (systems/edit! (:world f) :base #(do (d/transact % [{:n n}]) :ok)))
+           grant (d/q '[:find ?g . :in $ ?sid :where [?s :system/id ?sid] [?g :grant/system ?s]]
+                      @registry (get-in opts [:registrations :attached :system-id]))]
+       (is (contains? (stores/versions (:world old)) :attached))
+       (edit! old 0)
+       (d/transact registry [[:db/retract grant :grant/permission :read-write]])
+       (is (= ::settlement/refused (refusal #(settlement/settle! old :merge {}))))
+       (is (contains? (settlement/entries old) :attached))
+       (is (:acknowledged? (settlement/settle! old :discard {})))
+       (let [fresh (open-scope parent {:run-world? true})]
+         (is (= #{:base} (set (keys (stores/versions (:world fresh))))))
+         (edit! fresh 1)
+         (is (:acknowledged? (settlement/settle! fresh :merge {})))
+         (is (= #{1} (systems/read! (:ctx parent) :base
+                                    #(set (d/q '[:find [?n ...] :where [?e :n ?n]] %))))))
+       (let [fresh (open-scope parent {:run-world? true})]
+         (edit! fresh 2)
+         (d/transact registry [[:db/add grant :grant/permission :read-write]])
+         (is (= ::settlement/refused (refusal #(settlement/settle! fresh :merge {}))))
+         (is (:acknowledged? (settlement/settle! fresh :discard {}))))
+       (is (:acknowledged? (settlement/settle! held :discard {})))))))

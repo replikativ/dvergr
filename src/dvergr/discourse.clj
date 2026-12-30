@@ -1953,8 +1953,8 @@
    - `:fork/owner` — the owner a transfer named, else nil
    - `:fork/room-id`, `:fork/parent-id` — the fork room and its parent room
    - `:fork/hook-status` — `:pending` `:failed` `:completed`, or nil
-   - `:fork/locators` — per system its base and, once materialized,
-     `:branch` or Geschichte's physical `:workspace-id` (F6a)"
+   - `:fork/locators` — each system's physical identity, base and version
+   - `:fork/decision` — the durable canonical publication id, if any"
   [f]
   (let [d (settlement/describe f)
         metas (systems/metas (:world f))
@@ -1969,7 +1969,8 @@
      :fork/room-id (get-in d [:meta :room-id])
      :fork/parent-id (get-in d [:meta :parent-id])
      :fork/hook-status (:hook-status d)
-     :fork/locators (:locators d)}))
+     :fork/locators (:locators d)
+     :fork/decision (get-in d [:plan :decision])}))
 
 (defn fork-descriptor
   "The pinned plain-data descriptor (`settlement-descriptor`) of a `:ctx`
@@ -2678,6 +2679,7 @@
           (preparation/assert-quiescent! room true)
           (let [fork (settlement/open! room
                                        (cond-> {:inherit! systems/inherit!
+                                                :run-world? (uuid? (:dvergr/run-id birth))
                                                 :provider-of systems/provider
                                                 :metas systems/metas
                                                 :meta {:room-id new-id :parent-id (:id room)
@@ -3381,6 +3383,21 @@
 ;; ============================================================================
 ;; PR-style merge review
 ;; ============================================================================
+
+(defn reconcile-merge!
+  "Confirm an interrupted root publication on its original fork. The
+   callback must prove separate business and wallet settlement from the
+   journal record and per-store observations. Never replays publication."
+  [fork confirm!]
+  (let [handle (fork-handle fork)]
+    (when-not handle
+      (throw (ex-info "A retained room fork is required" {:type ::not-a-fork})))
+    (settlement/reconcile-merge! handle nil confirm!)
+    (let [report (settlement-report fork)]
+      (if (:complete? report)
+        (swap! pending-closes dissoc (:incarnation fork))
+        (track-settlement-close! fork :merge))
+      report)))
 
 (defn propose-merge!
   "Agent-side: signal that the fork-room's work is ready for the
