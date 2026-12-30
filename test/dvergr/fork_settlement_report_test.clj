@@ -7,6 +7,8 @@
    as a finished settlement."
   (:require [clojure.test :refer [deftest is testing]]
             [dvergr.test-world :as tw]
+            [dvergr.substrate.systems :as systems]
+            [datahike.api :as dh]
             [dvergr.agent.world :as world]
             [dvergr.catalog.workspace :as workspace]
             [dvergr.discourse :as d]
@@ -276,3 +278,26 @@
           (finally
             (reset! fail? false)
             (d/discard outer)))))))
+
+(deftest a-closed-review-stays-closed-after-refusal-and-can-merge
+  (tw/with-room!
+    {:systems {"room-kb" {:type :kb}}}
+    (fn [parent]
+      (let [fork (d/fork-room parent {:isolation :ctx :clone-participants? false})]
+        (try
+          (systems/edit! (:ctx fork) "room-kb" #(do (dh/transact % [{:datum/text "one"}]) :ok))
+          (is (nil? (d/close-room! fork)))
+          (is (= ::d/not-the-parent
+                 (:type (ex-data (try (d/merge-room (assoc parent :incarnation (random-uuid)) fork)
+                                      (catch Exception e e))))))
+          (is (= ::stale-review
+                 (:type (ex-data (try (d/merge-room parent fork
+                                                    {:precheck #(throw (ex-info "Stale review" {:type ::stale-review}))})
+                                      (catch Exception e e))))))
+          (is (d/room-closed? fork))
+          (is (spindel/complete? (:ctx fork)))
+          (is (= :open (d/fork-status fork)))
+          (is (identical? parent (d/merge-room parent fork)))
+          (is (= ["one"] (systems/read! (:ctx parent) "room-kb"
+                                        #(dh/q '[:find [?t ...] :where [?e :datum/text ?t]] %))))
+          (finally (d/discard fork)))))))

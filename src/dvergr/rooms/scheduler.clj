@@ -13,8 +13,7 @@
    The scheduler and its clock are created on the register hook, in the
    room's scope: they end when the room closes (no flag, no lingering spin).
    Schedules live in the room's OWN msgs store (`:schedule/*`, transparent
-   attrs), so they fork/merge with the room and drop when it's deleted.
-   Inherited definitions in forks are inert: neither registration nor direct
+   attrs) under its control ledger. Definitions in forks are inert: neither registration nor direct
    firing attaches them to real time. Explicit simulation scheduling is a
    separate capability, not implied by copying a room. The due-check is one
    indexed query on the materialized `:schedule/next-fire`."
@@ -22,6 +21,9 @@
             [dvergr.agent.room-context :as room-context]
             [dvergr.chat.context :as chat-context]
             [dvergr.discourse :as disc]
+            [dvergr.rooms.world :as world]
+            [dvergr.resource :as budget]
+            [dvergr.substrate.systems :as systems]
             [dvergr.runtime.clock :as clock]
             [dvergr.room.registry :as rreg]
             [dvergr.sandbox :as sandbox]
@@ -102,19 +104,43 @@
        (str "⏱ " (or (:schedule/description s) "code task") " FAILED: timed out")
        outcome))))
 
+(defn- fire-hosted! [h room s now]
+  (let [funds (when-let [allocation (:schedule-resources h)] (allocation room s))]
+    (world/fire!
+     h (room-conn room) s now funds
+     (fn [{:keys [run-id receipt]}]
+       (budget/with-spend-scope
+         (budget/spending (budget/spend-wallet room run-id) [::schedule (:schedule.fire/id receipt)])
+         (code-outcome room (:schedule/agent-id s) s))))))
+
+(defn- live-clock? [{:keys [ctx] :as room} h]
+  (and (clock/wall-clock-room? room)
+       (if h
+         (and (identical? ctx (get-in h [:room :ctx])) (world/active? h))
+         ;; A sealed world cannot fall back to a plain scheduler after teardown.
+         (or (nil? ctx) (not (systems/versioned? ctx))))))
+
 (defn- code-task!
-  "Claim in the child immediately before evaluation. Cancellation after
-   claim leaves visible evidence. The deadline covers evaluation only."
+  "Claim immediately before evaluation. An interrupted claim remains visible.
+   A hosted room records each code occurrence as a durable Run."
   [room s now]
   (spindel/task
    (try
-     (when-let [receipt (host/blocking
-                         (when (clock/wall-clock-room? room)
-                           (occurrence/claim! (room-conn room) (:id room) s now)))]
-       (let [line (spindel/await (evaluate-task! room (:schedule/agent-id s) s))]
-         (host/blocking
-          (when-let [ready (occurrence/save-result! (room-conn room) receipt line)]
-            (publish! room ready)))))
+     (let [h (world/host (:ctx room))]
+       (when (live-clock? room h)
+         (if h
+         ;; The callback stays under the scheduler's own interruptible offload.
+         ;; code-outcome also supplies the evaluator its five-minute limit.
+           (host/blocking
+            (world/with-room! h room
+              (fn []
+                (when-let [ready (fire-hosted! h room s now)]
+                  (when (world/active? h) (publish! room ready))))))
+           (when-let [receipt (host/blocking (occurrence/claim! (room-conn room) (:id room) s now))]
+             (let [line (spindel/await (evaluate-task! room (:schedule/agent-id s) s))]
+               (host/blocking
+                (when-let [ready (occurrence/save-result! (room-conn room) receipt line)]
+                  (publish! room ready))))))))
      (catch Throwable t
        (log/warn :scheduler/code-error "Code handoff failed"
                  {:schedule (:schedule/id s) :error (ex-message t)})))))
@@ -128,11 +154,8 @@
                             :id id :thread-root-id id))
     (dh/transact conn [(occurrence/advance s now)])))
 
-(defn fire-due!
-  "Retry saved activity posts, fire prompts and return due code candidates.
-   Selection does not admit code. The scheduler's child claims the slot."
-  [room ^java.util.Date now]
-  (when-let [conn (when (clock/wall-clock-room? room) (room-conn room))]
+(defn- dispatch-due! [room now]
+  (when-let [conn (room-conn room)]
     (doseq [receipt (occurrence/outstanding @conn :ready)]
       (try (publish! room receipt)
            (catch Throwable t
@@ -150,6 +173,16 @@
                                       :error (ex-message t)})
                            nil)))))
           (due-schedules conn now))))
+
+(defn fire-due!
+  "Retry saved activity posts, fire prompts and return due code candidates.
+   Selection does not admit code. The scheduler's child claims the slot."
+  [room ^java.util.Date now]
+  (let [h (world/host (:ctx room))]
+    (when (live-clock? room h)
+      (if h
+        (world/with-room! h room #(dispatch-due! room now))
+        (dispatch-due! room now)))))
 
 (defonce ^:private suspended (atom false))
 
@@ -173,6 +206,10 @@
     (try (spindel/cancel-task! h) (catch Throwable _ nil)))
   nil)
 
+(defn- incarnation-of [room]
+  ;; Reopening a durable identity starts a fresh local clock.
+  [(:incarnation room) (spindel/world-id (:ctx room))])
+
 (defn- drop-record!
   "Remove `room-id`'s record when it is still `incarnation`'s."
   [room-id incarnation]
@@ -187,8 +224,8 @@
    or for a fork/Run world. The canonical :forked-from marker exists before
    register hooks, unlike the later :run-world? tag."
   [room]
-  (when-not (or (not (clock/wall-clock-room? room)) @suspended)
-    (let [id (:id room) incarnation (:incarnation room)
+  (when-not (or (not (live-clock? room (world/host (:ctx room)))) @suspended)
+    (let [id (:id room) incarnation (incarnation-of room)
           [old _] (swap-vals! room-schedulers
                               (fn [m] (if (= incarnation (:incarnation (get m id)))
                                         m
@@ -219,7 +256,7 @@
                       ;; code schedules: children of this task (S3)
                       (run! (fn [s] (code-task! room s now)) code))
                     (recur nx)))))]
-    (swap! room-schedulers #(if (= (:incarnation room) (get-in % [(:id room) :incarnation]))
+    (swap! room-schedulers #(if (= (incarnation-of room) (get-in % [(:id room) :incarnation]))
                               (update % (:id room) assoc :clock c :task task)
                               %))
     :started))
