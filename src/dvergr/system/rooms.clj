@@ -521,14 +521,31 @@
                                                  :system-name (repo-system-name repo-path))
                      :repo))
 
+(defn- mail-cfg [sid scope]
+  ;; Briefkasten's file store id is stable across moves. Keep no account
+  ;; credentials, writer or network client in the room inventory.
+  (let [id (some->> sid (re-matches #"room-mail-([a-f0-9-]{36})") second parse-uuid)]
+    (when-not (and id (= sid (str "room-mail-" id)) (.isAbsolute (io/file scope)))
+      (throw (ex-info "Malformed mailbox identity" {:type ::invalid-mailbox})))
+    {:store {:backend :file :path scope :id id} :schema-flexibility :write :keep-history? true}))
+
+(defn- connect-mail [sid scope]
+  (let [cfg (mail-cfg sid scope)]
+    (when-not (d/database-exists? cfg)
+      (throw (ex-info "Granted mailbox is missing" {:type ::missing-mailbox})))
+    (sdh/connect cfg)))
+
 (defn- register-system-into!
   "Register one registry system (`{:system/type :system/scope}`) into world
    `w`. Optional systems remain best-effort; a messages-store
    resource-governance failure is fatal because publishing that Room would
    silently remove its mandatory accounting boundary."
-  [w {:system/keys [type scope]}]
+  [w {:system/keys [type scope name]}]
   (try
     (case type
+      :mail (let [conn (connect-mail name scope)]
+              (try (systems/register! w (dh-adapter/create conn {:system-name name}) :mail)
+                   (catch Throwable error (d/release conn) (throw error))))
       :msgs (let [conn (sdh/provision! {:cfg (msgs-cfg scope)
                                         :schema? false
                                         :register? false})]
@@ -606,8 +623,11 @@
        (mapv #(d/pull snapshot [:room/slug :chat/id] %) identities))))
 
 (defn- mandatory-system-spec
-  [{:system/keys [type scope repository-profile]} repository-profiles slug]
+  [{:system/keys [type scope name repository-profile]} repository-profiles slug]
   (case type
+    :mail {:id name :type :mail
+           :acquire! #(connect-mail name scope)
+           :prepare! #(dh-adapter/create % {:system-name name})}
     :msgs {:id (msgs-system-name scope) :type :msgs
            :acquire! #(sdh/connect (msgs-cfg scope))
            :prepare! (fn [conn]
@@ -645,7 +665,7 @@
                                     (throw (ex-info "Conflicting registry rows for one system"
                                                     {:type ::conflicting-system-rows :system/id id})))
                                   (assoc by-id id system))) {} systems))
-        mandatory? #(or (= :msgs (:system/type %)) (contains? % :system/repository-profile)
+        mandatory? #(or (#{:msgs :mail} (:system/type %)) (contains? % :system/repository-profile)
                         (and (= :kb (:system/type %)) (contains? owned-system-ids (:system/id %))))
         mandatory (vec (sort-by #(if (= :msgs (:system/type %)) 0 1) (filter mandatory? systems)))
         optional (remove mandatory? systems)]
@@ -961,13 +981,13 @@
                   ;; shared mount (no system) is not the room's to refuse
                   (and (contains? resource :mount)
                        (contains? #{:fs/write :fs/delete :fs/mkdir :fs/move :fs/copy} effect))
-                  (if (:system-id resource) #{:kb :data :repo :book} #{})
+                  (if (:system-id resource) #{:kb :data :repo :book :mail} #{})
                   (contains? resource :mount) #{}
                   (contains? #{:fs/write :fs/delete :fs/mkdir :fs/move :fs/copy
                                :git/add :git/commit :room/write} effect) #{:repo}
-                  (= :db/transact effect) #{:kb :data}
+                  (= :db/transact effect) #{:kb :data :mail}
                   (contains? #{:tool/call :eval/native :process/run :room/gc
-                               :db/create :db/delete} effect) #{:kb :data :repo :book}
+                               :db/create :db/delete} effect) #{:kb :data :repo :book :mail}
                   :else #{})]
       (some (fn [{:keys [system]}]
               (when (and (contains? types (:system/type system))
@@ -1099,12 +1119,12 @@
    no such system."
   [w sid]
   (if (and (systems/versioned? w)
-           (#{:kb :data :book} (get-in (systems/metas w) [sid :type])))
+           (#{:kb :data :book :mail} (get-in (systems/metas w) [sid :type])))
     (sdh/room-database w sid)
     (:conn (or (systems/system w sid)
              ;; The canonical control-plane services retain their own leases.
              ;; Application handles are never resolved on a versioned world.
-               (get (systems/registered w #{:msgs :mail}) sid)))))
+               (get (systems/registered w #{:msgs}) sid)))))
 
 (defn room-msgs-conn
   "Host connection for the canonical control room. Private worlds have no messages lease."
@@ -1649,6 +1669,56 @@
          {:room/id room-id :system/id system-id
           :status (if mounted? :already-attached :attached)})))))
 
+(defn- granted-mail-id [room-id sid scope]
+  (let [db @(sdb/get-conn)
+        matches (filter #(or (= scope (:system/scope %)) (= sid (:system/name %)))
+                        (sdb/all-systems db))
+        grants (filter #(= :mail (get-in % [:system :system/type]))
+                       (sdb/systems-for-room db room-id))
+        system (first matches)]
+    (when (or (seq matches) (seq grants))
+      (when-not (and (= 1 (count matches) (count grants))
+                     (= :mail (:system/type system))
+                     (= sid (:system/name system)) (= scope (:system/scope system))
+                     (= (:system/id system) (get-in (first grants) [:system :system/id]))
+                     (grant-permits? (:permission (first grants)) :write))
+        (throw (ex-info "Mailbox needs an explicit current grant" {:type ::invalid-mailbox})))
+      (:system/id system))))
+
+(defn mount-mail!
+  "Explicit daemon configuration authorizes one fresh mailbox. A restart
+   requires a matching existing write grant. The host acquires its own
+   Datahike lease. Briefkasten alone owns the account and its writer."
+  [ctx physical-id path open!]
+  (let [h (world/host ctx)
+        room-id (get-in h [:room :incarnation])
+        sid (str "room-mail-" physical-id)
+        scope (.getCanonicalPath (io/file path))
+        cfg (mail-cfg sid scope)
+        verify! (fn [handle]
+                  (let [actual (get-in @(:conn handle) [:config :store])]
+                    (when-not (and (= :file (:backend actual)) (= physical-id (:id actual))
+                                   (= scope (.getCanonicalPath (io/file (:path actual)))))
+                      (throw (ex-info "Wrong mailbox provider" {:type ::wrong-provider}))))
+                  handle)]
+    (when-not (and h (not (:authorize h)) (identical? ctx (get-in h [:room :ctx])))
+      (throw (ex-info "Mailbox attachment requires a canonical room" {:type ::invalid-attachment})))
+    (world/with-room!
+      h (:room h)
+      #((:with-fence! h)
+        (fn []
+          (let [previous (granted-mail-id room-id sid scope)]
+            (when (and previous (not (d/database-exists? cfg)))
+              (throw (ex-info "Cannot recreate a missing mailbox" {:type ::missing-mailbox})))
+            (verify! (open!))
+            (let [id (or previous (sdb/register-mail! room-id sid scope))]
+              (enroll-granted! ctx room-id id sid :mail cfg
+                               (fn []
+                                 (when-not (= id (granted-mail-id room-id sid scope))
+                                   (throw (ex-info "Mailbox grant changed" {:type ::invalid-mailbox}))))
+                               verify!)
+              sid)))))))
+
 (defn ensure-granted-data!
   "Host activation of an existing, committed data store on a live room.
    Staged grants are invisible here and require reviewed publication."
@@ -1760,8 +1830,9 @@
 (defn- system-name
   "The Yggdrasil system id a registry system of `type` at `scope` registers
    under in a room's composite, or nil for a type that registers none."
-  [type scope]
+  [type scope name]
   (case type
+    :mail name
     :kb (kb-system-name scope)
     :msgs (msgs-system-name scope)
     :repo (repo-system-name scope)
@@ -1770,13 +1841,13 @@
     nil))
 
 (defn- registry-system-index [db]
-  (let [systems (filter #(#{:kb :msgs :repo :data :book} (:system/type %))
+  (let [systems (filter #(#{:kb :msgs :repo :data :book :mail} (:system/type %))
                         (sdb/all-systems db))]
     (doseq [system systems]
       (when-not (and (string? (:system/scope system)) (seq (:system/scope system)))
         (throw (ex-info "Registry-backed system has no valid scope locator"
                         {:type ::invalid-system-scope :system/id (:system/id system)}))))
-    (group-by #(system-name (:system/type %) (:system/scope %)) systems)))
+    (group-by #(system-name (:system/type %) (:system/scope %) (:system/name %)) systems)))
 
 (defn- unambiguous-system [index runtime-id]
   (let [matches (get index runtime-id)]
@@ -1811,8 +1882,8 @@
         attachments (sdb/mounts-for-room db room-id)
         staged (into #{} (for [{:keys [system staged?]} attachments :when staged?]
                            (data-system-name (:system/scope system))))
-        expected (into #{} (keep (fn [{{:system/keys [type scope]} :system}]
-                                   (when (systems/application-types type) (system-name type scope))))
+        expected (into #{} (keep (fn [{{:system/keys [type scope name]} :system}]
+                                   (when (systems/application-types type) (system-name type scope name))))
                        attachments)
         handles (systems/registered ctx systems/application-types)
         home (home-lock/hold!)
@@ -1823,8 +1894,8 @@
                       {:type ::invalid-inventory :room/id room-id})))
     {:registry registry :incarnation room-id
      :staged (into staged (for [{:keys [system]} (when prior attachments)
-                                :when (#{:kb :data} (:system/type system))
-                                :let [sid (system-name (:system/type system) (:system/scope system))]
+                                :when (#{:kb :data :mail} (:system/type system))
+                                :let [sid (system-name (:system/type system) (:system/scope system) (:system/name system))]
                                 :when (not (contains? (:catalog prior) sid))]
                             sid))
      :check-enroll! (fn [id]
@@ -1868,8 +1939,10 @@
                               (= :file (:backend actual))
                               (= (.getCanonicalPath path) (.getCanonicalPath (io/file (:path actual))))
                               (= (:id actual)
-                                 (store-ids/store-id (.getCanonicalPath path)
-                                                     (if (= :repo type) geschichte/legacy-store-id legacy-store-id))))
+                                 (if (= :mail type)
+                                   (get-in (mail-cfg sid scope) [:store :id])
+                                   (store-ids/store-id (.getCanonicalPath path)
+                                                       (if (= :repo type) geschichte/legacy-store-id legacy-store-id)))))
                  (throw (ex-info "Room provider does not match its registry system"
                                  {:type ::wrong-provider :system/id id :sid sid})))
                [sid {:system-id id :owned? false
@@ -1907,8 +1980,8 @@
   (if (sdh/bound-database? conn)
     (sdh/system-id conn)
     (when (and w conn @trunk-write-policy-hook)
-      (some (fn [{:system/keys [id type scope]}]
-              (when-let [sid (system-name type scope)]
+      (some (fn [{:system/keys [id type scope name]}]
+              (when-let [sid (system-name type scope name)]
                 (when (identical? conn (let [system (systems/system w sid)]
                                          (if (= :repo type)
                                            (when system (geschichte/gy-connection system))
@@ -1919,9 +1992,9 @@
   "A predicate over Yggdrasil system ids: whether the room `room-id` may
    write the system (transact it, collect its storage, merge a fork's changes
    into it). A system the registry knows (KB, messages store, repo, data DB,
-   book) only on a grant of this room that permits `:write`; a detached one,
+   book or mailbox) only on a grant of this room that permits `:write`; a detached one,
    still registered in the room's composite, not at all. A system the
-   registry does not know (a mailbox) is the room's own. Read once: call it
+   registry does not know is the room's own. Read once: call it
    again after the grants change. The trunk policy is checked on each call
    of the predicate. Ambiguous runtime identities refuse; registry identities
    and room grants are read from one DB snapshot. The second arity disables

@@ -723,6 +723,23 @@
   ([room-id] (systems-for-room @(get-conn) room-id))
   ([db room-id] (filterv (complement :staged?) (mounts-for-room db room-id))))
 
+(defn register-mail!
+  "Called by the daemon under the publication fence on first explicit
+   configuration. A removed grant must never be recreated on restart."
+  [room-id name scope]
+  (with-publication-fence!
+    (fn []
+      (let [conn (get-conn)
+            id (random-uuid)]
+        (when (or (some #(or (= scope (:system/scope %)) (= name (:system/name %))) (all-systems @conn))
+                  (some #(= :mail (get-in % [:system :system/type])) (mounts-for-room @conn room-id)))
+          (throw (ex-info "Mailbox identity is already in use" {:type ::conflicting-mailbox})))
+        (transact! conn [{:db/id -1 :system/id id :system/type :mail
+                          :system/name name :system/scope scope :system/created (now)}
+                         {:grant/id (random-uuid) :grant/room [:room/id room-id] :grant/system -1
+                          :grant/permission :read-write :grant/created (now)}])
+        id))))
+
 (defn stage-data!
   "Reserve a private database and its authority together. Called under the
    publication fence with an initialized store and an unguessable fresh id."

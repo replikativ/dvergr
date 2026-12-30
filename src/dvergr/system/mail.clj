@@ -8,60 +8,83 @@
    has no SMTP — a postal-based send can come later). briefkasten + clojure-mail
    are OPTIONAL deps (the :cli/:dev/:test aliases), so everything here is lazy via
    resolved at runtime — this namespace loads fine without them."
-  (:require [org.replikativ.spindel.core :as spindel]
+  (:require [clojure.java.io :as io]
+            [org.replikativ.spindel.core :as spindel]
             [dvergr.runtime.control :as control]
             [dvergr.runtime.host :as host]
             [dvergr.substrate.config :as config]
-            [dvergr.substrate.datahike :as sdh]
+            [dvergr.system.rooms :as rooms]
             [dvergr.substrate.systems :as systems]
             [replikativ.logging :as log]
             [dvergr.substrate.load :as load]))
 
-(def mail-system-name "mail")
-(def ^:private accounts (atom {})) ; account-id → briefkasten handle (cached)
+(defonce ^:private accounts (atom {}))
+(defonce ^:private mounts (atom {}))
 
 (defn available?
   "True when briefkasten is on the classpath."
   []
   (try (load/require! 'org.replikativ.briefkasten.core) true (catch Throwable _ false)))
 
-(defn open-account!
-  "Open + cache the briefkasten account for `account-id` (from config.local.edn
-   `:mail`). Opening does NOT contact IMAP. Returns the handle, or nil if
-   briefkasten or the config is absent."
-  [account-id]
-  (or (get @accounts account-id)
-      (when (available?)
-        (when-let [cfg (config/mail-account account-id)]
-          (let [create! (load/resolve! 'org.replikativ.briefkasten.core/create-account!)
-                acct    (create! (assoc cfg :id account-id))]
-            (swap! accounts assoc account-id acct)
-            acct)))))
+(defn- create-account! [cfg]
+  ((load/resolve! 'org.replikativ.briefkasten.core/create-account!) cfg))
 
-(defn attach!
-  "Register `account-id`'s mailbox datahike conn as the `mail` system (type
-   `:mail`) in world `w`, a room's. Mirrors how rooms register their
-   kb/msgs/repo. Attaching the same mailbox again is a no-op. Returns the
-   account handle, or nil."
+(defn- close-account! [account]
+  ((load/resolve! 'org.replikativ.briefkasten.core/close!) account))
+
+(defn- pull! [account folders]
+  ((load/resolve! 'org.replikativ.briefkasten.core/sync!) account :folders folders))
+
+(defn- open-account!
+  "Open the configured local account only. No IMAP access."
+  [account-id]
+  (locking accounts
+    (or (get @accounts account-id)
+        (when (available?)
+          (when-let [cfg (config/mail-account account-id)]
+            (let [acct (create-account! (assoc cfg :id account-id))]
+              (swap! accounts assoc account-id acct)
+              acct))))))
+
+(defn- close-accounts! []
+  (locking accounts
+    (doseq [[account-id account] @accounts]
+      (close-account! account)
+      (swap! mounts dissoc account-id)
+      (swap! accounts dissoc account-id)))
+  true)
+
+(defn- attach-owned!
+  "Mount a configured local mailbox on its authorized canonical room.
+   A child cannot attach or obtain the native account handle."
   [w account-id]
   (systems/require-world! w "attach!")
-  (when-let [acct (open-account! account-id)]
-    ;; briefkasten owns this conn + its schema — register only.
-    (when-not (identical? (:conn acct) (:conn (systems/system w mail-system-name)))
-      (sdh/provision! w {:conn (:conn acct) :schema? false
-                         :system-name mail-system-name :system-type :mail}))
-    (log/info :mail/attached "Mailbox attached to room execution context" {:account account-id})
-    acct))
+  (when (available?)
+    (when-let [{:keys [data-path]} (config/mail-account account-id)]
+      ;; The deterministic store id used by Briefkasten 0.1.3. Check the
+      ;; actual opened connection before writing or reusing the grant.
+      (let [id (java.util.UUID/nameUUIDFromBytes (.getBytes (str "briefkasten/" (name account-id))))
+            path (io/file data-path "datahike")
+            sid (rooms/mount-mail! w id path #(open-account! account-id))]
+        (swap! mounts assoc account-id {:world w :sid sid})
+        (log/info :mail/attached "Mailbox attached to room execution context" {:account account-id})
+        sid))))
 
 (defn sync!
-  "Daemon-side IMAP pull (briefkasten `sync!`) for `account-id`. Never exposed to
-   agents — this is the only IMAP touch-point, and it's READ-ONLY (briefkasten opens
-   folders READ_ONLY for sync). Local datahike changes (fork triage, merges) never
-   propagate to the server; pushing flags back would be a separate explicit step.
-   Returns nil if mail isn't available."
+  "Daemon-only read-only IMAP pull. Authorize and serialize its local
+   Datahike writes with canonical publication. Refresh after either outcome."
   [account-id & {:keys [folders] :or {folders ["INBOX"]}}]
-  (when-let [acct (open-account! account-id)]
-    ((load/resolve! 'org.replikativ.briefkasten.core/sync!) acct :folders folders)))
+  (when-let [{:keys [world sid]} (get @mounts account-id)]
+    (systems/with-canonical!
+      world sid
+      (fn [handle]
+        (locking accounts
+          (let [account (get @accounts account-id)]
+            (when-not (and account (= {:world world :sid sid} (get @mounts account-id))
+                           (= (get-in @(:conn account) [:config :store])
+                              (get-in @(:conn handle) [:config :store])))
+              (throw (ex-info "Mailbox owner changed" {:type ::wrong-owner})))
+            (pull! account folders)))))))
 
 ;; ---------------------------------------------------------------------------
 ;; Daemon integration: attach to a room + a background pull (a control-world task)
@@ -77,6 +100,20 @@
 (defn- cancel! [h]
   (try (spindel/cancel-task! h) (catch Throwable _ nil)))
 
+(defn attach!
+  "Host-only attachment. Return the stable local system id."
+  [w account-id]
+  (locking sync-task (attach-owned! w account-id)))
+
+(defn- join-sync! [timeout-ms]
+  (if-let [h @sync-task]
+    (do
+      (cancel! h)
+      (when (true? (spindel/await-joined h timeout-ms false))
+        (reset! sync-task nil)
+        true))
+    true))
+
 (defn start-sync!
   "Start the background pull: a task in the daemon's control world (spec-v2
    O1a, F1) that runs `sync!` for `account-id` every `interval-ms` (fixed
@@ -87,21 +124,23 @@
    world joins it). Stopped by `stop-sync!` or by the control world's stop.
    Without a running daemon nothing starts. Returns the task, or nil."
   [account-id interval-ms]
-  (some-> (first (reset-vals! sync-task nil)) cancel!)
-  (if-let [c (control/current)]
-    (let [h (spindel/with-world (:world c)
-              (spindel/task
-               (loop []
-                 (spindel/sleep interval-ms)
-                 (try (host/uninterrupted (sync! account-id))
-                      (catch Throwable e
-                        (when (spindel/cancelled? e) (throw e))
-                        (log/warn :mail/sync-failed "Mail IMAP sync failed" {:account account-id :error (ex-message e)})))
-                 (recur))))]
-      (reset! sync-task h)
-      h)
-    (do (log/warn :mail/no-control-world "No daemon control plane: mail sync not started" {:account account-id})
-        nil)))
+  (locking sync-task
+    (when-not (join-sync! stop-join-ms)
+      (throw (ex-info "Previous mail sync is still active" {:type ::sync-pending})))
+    (if-let [c (control/current)]
+      (let [h (spindel/with-world (:world c)
+                (spindel/task
+                 (loop []
+                   (spindel/sleep interval-ms)
+                   (try (host/uninterrupted (sync! account-id))
+                        (catch Throwable e
+                          (when (spindel/cancelled? e) (throw e))
+                          (log/warn :mail/sync-failed "Mail IMAP sync failed" {:account account-id :error (ex-message e)})))
+                   (recur))))]
+        (reset! sync-task h)
+        h)
+      (do (log/warn :mail/no-control-world "No daemon control plane: mail sync not started" {:account account-id})
+          nil))))
 
 (defn stop-sync!
   "Stop the background pull: cancel its task and join it (a sync in flight
@@ -111,13 +150,11 @@
    before anything releases the stores it uses."
   ([] (stop-sync! stop-join-ms))
   ([timeout-ms]
-   (if-let [h @sync-task]
-     (do (cancel! h)
-         (if (true? (spindel/await-joined h timeout-ms false))
-           (do (compare-and-set! sync-task h nil) true)
-           (do (log/warn :mail/sync-not-joined "The mail sync did not stop in time; it stays owned for the next stop" {:timeout-ms timeout-ms})
-               false)))
-     true)))
+   (locking sync-task
+     (if (join-sync! timeout-ms)
+       (close-accounts!)
+       (do (log/warn :mail/sync-not-joined "The mail sync did not stop in time; it stays owned for the next stop" {:timeout-ms timeout-ms})
+           false)))))
 
 (defn start-integration!
   "Daemon hook (local-only, no write-back): attach `account-id`'s mailbox to
@@ -126,7 +163,8 @@
    attach."
   [{:keys [account-id room-ctx interval-ms] :or {interval-ms 600000}}]
   (when (and (available?) room-ctx (config/mail-account account-id))
-    (when (attach! room-ctx account-id)
-      (start-sync! account-id interval-ms)
-      (log/info :mail/integration-started "Mail integration started (attach + scheduled pull)" {:account account-id :interval-ms interval-ms})
-      true)))
+    (locking sync-task
+      (when (attach! room-ctx account-id)
+        (start-sync! account-id interval-ms)
+        (log/info :mail/integration-started "Mail integration started (attach + scheduled pull)" {:account account-id :interval-ms interval-ms})
+        true))))

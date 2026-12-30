@@ -130,7 +130,7 @@
   [w]
   (some-> (.get fork-parents w) (.get)))
 
-(def application-types #{:kb :repo :data :git :book})
+(def application-types #{:kb :repo :data :git :book :mail})
 
 (defn versioned? [w]
   (require-world! w "versioned?")
@@ -370,7 +370,7 @@
       h sid :write
       (fn []
         (room/assert-canonical-write! h sid)
-        (let [handle (get (registered w application-types) sid)]
+        (let [handle (or (:native (registration w sid)) (get (registered w application-types) sid))]
           (when-not (and handle (contains? (stores/versions w) sid))
             (refuse! ::missing-registration sid))
           (try (f handle)
