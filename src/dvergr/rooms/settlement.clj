@@ -75,14 +75,22 @@
         (when h (world/end-scope! h (:id f)))
         (throw error)))))
 
+(def ^:dynamic ^:private *final-editor* nil)
+
 (defn with-edit!
   "Exclude settlement from an admitted host mutation, without holding
    the global scope lock across a store worker or user callback."
-  [w edit]
+  [w operation edit]
   (if-let [state (:state (get @scopes w))]
     (do
       (locking scopes
-        (when-not (and (= :open (:status @state)) (not (:frozen? @state)))
+        ;; A trusted precheck may finish a private Git commit before
+        ;; freeze!. Bindings conveyed to an executor confer no authority.
+        (when-not (and (not (:frozen? @state))
+                       (or (= :open (:status @state))
+                           (and (= :edit operation) (= :settling (:status @state))
+                                (identical? state (:state *final-editor*))
+                                (identical? (Thread/currentThread) (:thread *final-editor*)))))
           (refuse! ::settling "Workspace settlement is not open"))
         (swap! state update :active-edits (fnil inc 0)))
       (try (edit) (finally (swap! state update :active-edits dec))))
@@ -332,7 +340,9 @@
         (when-let [open (stop)]
           (throw (ex-info "Fork failed to stop" {:type ::precheck-refused :open open}))))
       (when (= operation :merge)
-        (when precheck (precheck f))
+        (when precheck
+          (binding [*final-editor* {:state state :thread (Thread/currentThread)}]
+            (precheck f)))
         (freeze! f)
         (publish-changes! f opts))
       (let [locators (:locators (describe f))]
