@@ -42,6 +42,13 @@
 (defn- require-active! [h]
   (when-not (active? h) (refuse! ::revoked "Room admission is closed")))
 
+(defn begin-scope! [{:keys [state scopes] :as h} id]
+  (locking state
+    (require-active! h)
+    (swap! scopes conj id)))
+
+(defn end-scope! [{:keys [scopes]} id] (swap! scopes disj id))
+
 (defn- save! [{:keys [directory state]} f & args]
   (locking state
     (reset! state (journal/save-room! directory @state (apply f @state args)))))
@@ -178,7 +185,7 @@
                      :phase :active :lease (random-uuid) :pending {} :settled #{} :activation #{} :completed #{}}
             state (atom prior)
             h (assoc opts :room room :state state :registrations (atom registrations)
-                     :running (atom 0) :reviews (atom {}) :recovered (atom {})
+                     :running (atom 0) :scopes (atom #{}) :reviews (atom {}) :recovered (atom {})
                      :access (atom nil) :listener (random-uuid)
                      :closing (atom nil) :wallets (atom #{}))]
         (when (or (host ctx) (seq (run/active-runs id))
@@ -261,13 +268,13 @@
 (defn frozen!
   "Borrow the exact retained cut of a stopped room. The caller owns its
    holder through this decision and every dependent settlement."
-  [h parent id actor changes holder]
+  [h parent id actor changes holder membership]
   (ensure-room! h parent)
   (let [entries @changes
         reads (set (for [[sid {:keys [before after]}] entries :when (= before after)] sid))
         state {:parent [(:id parent) (:incarnation parent) (sp/world-id (:ctx parent))]
                :fork id :borrowed? true
-               :membership (set (for [[sid {:keys [before]}] entries :when before] sid))
+               :membership membership
                :writes (set/difference (set (keys entries)) reads) :reads reads}]
     (own-review! h actor parent state
                  (deliver (promise) {:status :retained :changes changes :holder holder}))))
@@ -368,7 +375,7 @@
         (= terminal (:phase @state)) {:status terminal}
         (not= phase (:phase @state)) (refuse! ::active "Incompatible room lifecycle transition")
         (or (pos? @running) (seq @reviews) (seq @recovered) (seq (:pending @state))
-            (seq @wallets) (seq (run/active-runs (:id room)))) {:status :pending}
+            (seq @wallets) (seq @(:scopes h)) (seq (run/active-runs (:id room)))) {:status :pending}
         (not (stop-anchor! h)) {:status :pending}
         (and (= phase :retiring)
              (some (fn [[_ {:keys [provider owned?]}]] (and owned? (seq (stores/leftovers provider))))
