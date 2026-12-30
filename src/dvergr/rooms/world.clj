@@ -109,12 +109,14 @@
    engine forks inherit the same gate. Do not do IO on the engine thread."
   ([{:keys [world-id] :as event}]
    (boolean (some (fn [[w _]] (when (= world-id (sp/world-id w)) (access? w event))) @hosts)))
-  ([root {:keys [world-id sid operation registration]}]
+  ([root {:keys [world-id sid operation operation-context registration]}]
    (boolean
     (when-let [{:keys [state access] :as h} (host root)]
       (let [allowed @access]
         (and allowed (= :active (:phase @state))
-             (or (empty? (:pending @state)) (#{:publish :adopt} operation))
+             (or (empty? (:pending @state))
+                 (#{:publish :adopt} operation)
+                 (and (= :read operation) (#{:publish :adopt} operation-context)))
              (case operation
                :membership (every? #(contains? % :read) (vals allowed))
                (and (not (and (or (= :publish operation)
