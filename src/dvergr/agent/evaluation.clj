@@ -29,7 +29,7 @@
             [dvergr.substrate.systems :as systems]
             [hasch.core :as hasch]
             [org.replikativ.spindel.core :as spindel]
-            [org.replikativ.spindel.yggdrasil :as ygg]
+            [dvergr.rooms.settlement :as settlement]
             [replikativ.logging :as log]))
 
 (defrecord Evaluator [ref observe verify capture tier])
@@ -71,10 +71,10 @@
 (defn- discard-checkpoint-world!
   "Discard `fork` with one deadline; nil when it is discarded and cleaned,
    else the error (the record stays `:incomplete` or its cleanup `:failed`
-   or `:pending`, for `ygg/recover!`)."
+   or `:pending`, for `settlement/retry!`)."
   [fork]
   (try
-    (let [{:keys [status cleanup]} (ygg/discard! fork {:deadline-ms checkpoint-discard-deadline-ms})]
+    (let [{:keys [status cleanup]} (settlement/settle! fork :discard {:deadline-ms checkpoint-discard-deadline-ms})]
       (when-not (and (= :discarded status) (not (#{:failed :pending} cleanup)))
         (ex-info "Checkpoint world discard did not finish"
                  {:type ::checkpoint-discard-incomplete :status status :cleanup cleanup})))
@@ -82,17 +82,17 @@
 
 (defn recover-native-cleanup!
   "HOST-only retry of a retained checkpoint world's cleanup, by its cleanup
-   token: `ygg/recover!` of the layer fork whose discard did not finish (an
+   token: `settlement/retry!` of the layer fork whose discard did not finish (an
    `:incomplete` discard resumes, a failed cleanup reruns). Never exposed to
    SCI. True once the world is discarded and cleaned."
   [room token]
   (host/refuse-in-body! "evaluation/recover-native-cleanup!" {})
-  (let [key [(:id room) token]
+  (let [key [(:id room) (:incarnation room) token]
         fork (get @held-cleanups key)]
     (when-not fork
       (throw (ex-info "Unknown native cleanup token" {:type ::unknown-native-cleanup :cleanup/token token})))
     (let [error (try
-                  (let [{:keys [status cleanup]} (ygg/recover! fork)]
+                  (let [{:keys [status cleanup]} (settlement/retry! fork)]
                     (when-not (and (= :discarded status) (not (#{:failed :pending} cleanup)))
                       (ex-info "Checkpoint world discard did not finish"
                                {:type ::checkpoint-discard-incomplete :status status :cleanup cleanup})))
@@ -124,8 +124,12 @@
                                           (error-summary error)))))
         ;; a layer fork of the source world at the checkpoint bases: its
         ;; stores branch from the checkpoints the first time `f` resolves them
-        fork (try (systems/fork! (:ctx world-parent)
-                                 {:bases (update-vals checkpoints #(hash-map :checkpoint %))
+        fork (try (settlement/open! world-parent
+                                    {:inherit! systems/inherit!
+                                     :provider-of systems/provider
+                                     :metas systems/metas
+                                     :forget! systems/forget-world-state!
+                                     :bases (update-vals checkpoints #(hash-map :checkpoint %))
                                   :meta {:purpose purpose :room-id (:id room) :cleanup/token token}})
                   (catch Throwable error (throw (failure nil error))))
         outcome (try
@@ -139,7 +143,7 @@
         interrupted? (or (Thread/interrupted) (instance? InterruptedException (:error outcome)))
         cleanup-error (discard-checkpoint-world! fork)]
     (when cleanup-error
-      (swap! held-cleanups assoc [(:id room) token] fork))
+      (swap! held-cleanups assoc [(:id room) (:incarnation room) token] fork))
     (when interrupted? (.interrupt (Thread/currentThread)))
     (if (or cleanup-error (:error outcome))
       (throw (failure cleanup-error (:error outcome)))
