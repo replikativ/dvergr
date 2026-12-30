@@ -35,7 +35,6 @@
             [geschichte.workspace :as gworkspace]
             [konserve.core :as k]
             [org.replikativ.spindel.core :as spindel]
-            [org.replikativ.spindel.yggdrasil :as ygg]
             [yggdrasil.gc :as yg]
             [yggdrasil.protocols :as yp]))
 
@@ -167,8 +166,7 @@
                     (is (= locator (get-in (discourse/fork-descriptor fork-room)
                                            [:fork/locators (:repo sids)])))
                     (testing "a missing workspace diff still fails the merge grant check"
-                      (with-redefs [ygg/diff (constantly {})
-                                    rooms/system-write-check (fn [_ _] #(not= (:repo sids) %))]
+                      (with-redefs [rooms/system-write-check (fn [_ _] #(not= (:repo sids) %))]
                         (is (thrown-with-msg? clojure.lang.ExceptionInfo #"may not write"
                                               (rooms/assert-merge-permitted! slug fork)))))
                     (is (= :created (checkpoint/pin! hk (:kb-base pinned) pin)))

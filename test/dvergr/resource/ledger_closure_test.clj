@@ -30,7 +30,7 @@
             [dvergr.test-support :as ts]
             [kontor.governance :as kontor-governance]
             [org.replikativ.spindel.core :as spindel]
-            [org.replikativ.spindel.yggdrasil :as ygg])
+            [dvergr.rooms.settlement :as settlement])
   (:import [java.io IOException]))
 
 (def ^:private usd resource/microdollars)
@@ -223,7 +223,7 @@
             (let [built (future (try (d/fork-room parent {:isolation :ctx :fork-opts {:grant {usd 3000M}}})
                                      (catch Throwable t t)))
                   [fork-id child] (deref entered 10000 nil)
-                  discarded (future (ygg/discard! (ygg/fork-of child) {:deadline-ms 10000}))]
+                  discarded (future (settlement/settle! (get @@#'settlement/scopes child) :discard {:deadline-ms 10000}))]
               (try
                 (is (true? (spindel/await-complete child 10000 false))
                     "the fork's world completed before its wallet's custody began")

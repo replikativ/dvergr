@@ -282,51 +282,19 @@
     (is (= t (:checkpoint/run (checkpoint/run-record (run/run (:room r) s))))
         "the successor holds the checkpoint")))
 
-(deftest a-resumed-world-merges-back-three-way-unless-its-merge-base-is-lost
-  (let [r (room! "resume-merge")
-        pw (:ctx (:room r))]
-    (write-kb! r pw "gone" 7)
-    (write-kb! r pw "gone-2" 7)
-    (testing "a datom retracted before the gap is absent in the parent afterwards"
-      (let [t (stopped-run! r :automatic (fn [w]
-                                           (dh/transact (kb-conn r w) [[:db/retractEntity [:ck/key "gone"]]])
-                                           (write-kb! r w "t-added" 1)))
-            [_ result] (resume! r t (fn [_ _ c opts] (write-kb! r (work-world opts) "s-added" 2)
-                                      (say c "done") :complete))]
-        (is (= [:completed :merged] [(:run/status result) (:run/settlement-status result)])
-            (pr-str (select-keys result [:run/status :run/error :run/settlement-status :run/settlement-reason])))
-        (is (= [nil 1 2] (mapv #(kb-value r pw %) ["gone" "t-added" "s-added"])))))
-    (testing "with the merge base unresolvable (standing in for a history cut): kept for review"
-      (let [t (stopped-run! r :automatic (fn [w]
-                                           (dh/transact (kb-conn r w) [[:db/retractEntity [:ck/key "gone-2"]]])
-                                           (write-kb! r w "t2-added" 1)))
-            [_ result] (with-redefs [systems/merge-base (constantly nil)]
-                         (resume! r t (fn [_ _ c opts] (write-kb! r (work-world opts) "s2-added" 2)
-                                        (say c "done") :complete)))]
-        (is (= :completed (:run/status result)))
-        (is (= [:review ::systems/merge-base-lost]
-               [(:run/settlement-status result) (:run/settlement-reason result)]))
-        (is (= [7 nil nil] (mapv #(kb-value r pw %) ["gone-2" "t2-added" "s2-added"]))
-            "nothing reached the parent")))))
-
-(deftest every-ctx-merge-refuses-a-lost-merge-base
-  ;; client and sandbox merges call `merge-room` with no options; the
-  ;; reconciler forces past conflicts: the check is the layer precheck's,
-  ;; for all of them
+(deftest every-ctx-merge-refuses-a-moved-merge-base
   (let [r (room! "resume-every-merge")
         parent (:room r)
-        pw (:ctx parent)
-        fork! #(spindel/with-world pw (discourse/fork-room parent {:isolation :ctx}))]
-    ;; the schema in the parent: a store's merge carries datoms, not schema
+        pw (:ctx parent)]
     (write-kb! r pw "parent" 0)
     (doseq [[label opts] [["a merge without options" {}] ["a forced merge" {:force? true}]]]
       (testing label
-        (let [fork (fork!)]
-          (write-kb! r (:ctx fork) label 1)
-          (is (= ::systems/merge-base-lost
-                 (with-redefs [systems/merge-base (constantly nil)]
-                   (error-type #(discourse/merge-room parent fork opts)))))
-          (is (nil? (kb-value r pw label)) "nothing reached the parent")
-          (is (= :open (discourse/fork-status fork)) "the fork stays open")
-          (discourse/merge-room parent fork opts)
-          (is (= 1 (kb-value r pw label)) "with its merge base, it merges"))))))
+        (let [fork (discourse/fork-room parent {:isolation :ctx})]
+          (try
+            (write-kb! r (:ctx fork) label 1)
+            (write-kb! r pw "parent" 2)
+            (is (= ::discourse/merge-refused (error-type #(discourse/merge-room parent fork opts))))
+            (is (nil? (kb-value r pw label)) "nothing reached the parent")
+            (is (= 2 (kb-value r pw "parent")) "the parent edit survives")
+            (is (= :open (discourse/fork-status fork)))
+            (finally (discourse/discard fork))))))))

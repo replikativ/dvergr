@@ -20,7 +20,7 @@
             [dvergr.system.forks :as fork-lifecycle]
             [dvergr.system.rooms :as system-rooms]
             [org.replikativ.spindel.core :as spindel]
-            [org.replikativ.spindel.yggdrasil :as ygg]))
+            [dvergr.rooms.settlement :as settlement]))
 
 ;; Run worlds are `:ctx` forks whose durable rows (F6a) go to the system DB:
 ;; an isolated one per namespace, never a connection an earlier namespace of
@@ -1133,7 +1133,7 @@
             (is (false? (:ok? (forks/discard-deferred! fork :test-discard))))
             (is (= :open (d/fork-status fork)))
             (is (= :deferred (:run/settlement-status (run/run room run-id)))))
-          (with-redefs [ygg/discard!
+          (with-redefs [settlement/settle!
                         (fn [& _] (throw (ex-info "substrate failed" {})))]
             (is (false? (:ok? (forks/discard-deferred!
                                fork :test-discard))))
@@ -1141,7 +1141,7 @@
                    ((juxt :run/settlement-status :run/settlement-reason
                           (constantly (forks/deferred? fork)))
                     (run/run room run-id)))))
-          (with-redefs [ygg/discard!
+          (with-redefs [settlement/settle!
                         (fn [& _] (throw (ex-info "substrate failed" {})))
                         run/update-durable-settlement!
                         (fn [parent id status & [reason]]

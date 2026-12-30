@@ -14,75 +14,67 @@
             [dvergr.effects :as effects]
             [dvergr.room.registry :as registry]
             [dvergr.room.store :as store]
-            [dvergr.room.store.memory :as memory]
             [dvergr.rooms.forks :as forks]
-            [dvergr.runtime.ctx :as rctx]
-            [dvergr.substrate.datahike :as substrate]
+            [dvergr.rooms.settlement :as settlement]
+            [dvergr.test-world :as tw]
+            [yggdrasil.adapters.datahike :as adapter]
             [dvergr.substrate.systems :as systems]
-            [org.replikativ.spindel.yggdrasil :as ygg]))
+            [org.replikativ.spindel.stores :as stores]))
 
 (defn- with-world [f]
-  (let [room (d/make-room {:id (keyword (str "settlement-truth-" (random-uuid))) :ctx (rctx/world)
-                           :store (memory/make)})
-        configs (mapv (fn [_] {:store {:backend :memory :id (random-uuid)}
+  (let [configs (mapv (fn [_] {:store {:backend :memory :id (random-uuid)}
                                :schema-flexibility :write :keep-history? true :commit-graph? true}) (range 2))
         sids (mapv #(str "settlement-truth-" %) (range 2))
         connections (atom [])]
     (try
-      (registry/register! room)
-      (doseq [[cfg sid] (map vector configs sids)]
-        (let [conn (substrate/provision!
-                    (:ctx room)
-                    {:cfg cfg :system-name sid :system-type :kb :schema? false
-                     :extra-schema [{:db/ident :datum/id :db/valueType :db.type/keyword
-                                     :db/cardinality :db.cardinality/one :db/unique :db.unique/identity}
-                                    {:db/ident :datum/text :db/valueType :db.type/string
-                                     :db/cardinality :db.cardinality/one}]})]
+      (doseq [cfg configs]
+        (dh/create-database cfg)
+        (let [conn (dh/connect cfg)]
           (swap! connections conj conn)
+          (dh/transact conn [{:db/ident :datum/id :db/valueType :db.type/keyword
+                              :db/cardinality :db.cardinality/one :db/unique :db.unique/identity}
+                             {:db/ident :datum/text :db/valueType :db.type/string
+                              :db/cardinality :db.cardinality/one}])
           (dh/transact conn [{:datum/id :entry :datum/text "parent"}])))
-      (let [w (world/open! room (random-uuid) :automatic)
-            fork (:work w)]
-        (try
-          (doseq [sid sids]
-            (dh/transact (:conn (systems/system (:ctx fork) sid))
-                         [{:datum/id :entry :datum/text "child"}]))
-          (f room w sids @connections)
-          (finally
-            ;; A partial merge owns its structural recovery root. Resolve the
-            ;; injected fault before closing its parent or releasing its stores.
-            (when (= :incomplete (d/fork-status fork))
-              (let [result (ygg/recover! (d/fork-handle fork))]
-                (when-not (and (= :merged (:status result))
-                               (nil? (registry/lookup (:id fork))))
-                  (throw (ex-info "Settlement fixture did not recover its fork" result))))))))
+      (tw/with-room!
+        {:systems (into {} (for [[sid conn] (map vector sids @connections)]
+                             [sid {:type :kb :system (adapter/create conn {:system-name sid})}]))}
+        (fn [room]
+          (let [w (world/open! room (random-uuid) :automatic)
+                fork (:work w)]
+            (try
+              (doseq [sid sids]
+                (systems/edit! (:ctx fork) sid #(do (dh/transact % [{:datum/id :entry :datum/text "child"}]) :ok)))
+              (f room w sids @connections)
+              (finally
+                (case (d/fork-status fork)
+                  :incomplete (let [result (settlement/resolve-partial!
+                                            (d/fork-handle fork) nil
+                                            (fn [_ observations]
+                                              (= (zipmap sids [:included :pending]) observations)))]
+                                (is (= :discarded (:status result)))
+                                (is (nil? (registry/lookup (:id fork)))))
+                  :open (d/discard fork)
+                  nil))))))
       (finally
-        (when-let [result (d/close-room! room)]
-          (throw (ex-info "Settlement fixture did not close its room" result)))
-        (doseq [conn @connections] (dh/release conn))
+        (doseq [conn @connections] (dh/release conn true))
         (doseq [cfg configs] (dh/delete-database cfg))))))
 
 (defn- fail-after-first-system
-  "Merges whose second store fails right before its durable merge (the
-   frontier guard), after the first landed."
+  "Interrupt the physical dispatcher after a real, guarded first advance.
+   Authorization of the whole original decision has already succeeded."
   [f]
-  (let [merge-room d/merge-room
-        landed (atom nil)
-        failing? (atom true)]
-    (try
-      (with-redefs [d/merge-room
-                    (fn ([p fork] (merge-room p fork {}))
-                      ([p fork opts]
-                       (merge-room p fork
-                                   (assoc opts :guard
-                                          (fn [sid _]
-                                            (when @failing?
-                                              (if-let [first-system @landed]
-                                                (when (not= sid first-system)
-                                                  (throw (ex-info "Second system cannot finish settlement"
-                                                                  {:test/failure :partial-merge})))
-                                                (reset! landed sid))))))))]
-        (f landed))
-      (finally (reset! failing? false)))))
+  (let [publish! stores/publish!
+        landed (atom nil)]
+    (with-redefs [stores/publish!
+                  (fn [root changes {:keys [order]} & [opts]]
+                    (let [[sid & remaining] order
+                          prefix (stores/select-changes changes #{sid})
+                          approved (stores/publication-plan prefix [sid])
+                          result @(publish! root prefix approved (or opts {}))]
+                      (when (= :landed (:status result)) (reset! landed sid))
+                      (deliver (promise) (assoc result :status :incomplete :remaining (vec remaining)))))]
+      (f landed))))
 
 (deftest partial-mutation-is-recovery-not-review-or-success
   (with-world

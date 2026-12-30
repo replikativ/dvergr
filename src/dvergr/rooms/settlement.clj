@@ -19,7 +19,7 @@
 (defn- root [f] (or (:root f) f))
 
 (defn status [{:keys [state]}]
-  (select-keys @state [:status :operation :owner :cleanup :hook-status :acknowledged?
+  (select-keys @state [:status :operation :reason :owner :cleanup :hook-status :acknowledged?
                        :close-report :last-error :hook-error :pending-children]))
 
 (defn- children [parent]
@@ -228,7 +228,9 @@
         :partitioned (refuse! ::partitioned "A partition can only settle by its leaves")
         :settling (refuse! ::settling "Already settling")
         :incomplete (refuse! ::incomplete "Reconcile the previous outcome first")
-        (:merged :discarded) (refuse! ::settled "Already settled")
+        (:merged :discarded) (if (and (= :discarded (:status prior)) (:finishing? prior))
+                               (refuse! ::settling "Settlement is completing")
+                               (refuse! ::settled "Already settled"))
         nil)
       (when-not (= owner (:owner prior)) (refuse! ::not-owner "Another owner holds this decision"))
       (when (= operation :merge)
@@ -282,10 +284,11 @@
   (let [{:keys [callbacks operation]} @state
         r (root f)
         all? (or (nil? (:root f))
-                 (every? #(#{:merged :discarded} (:status (status %))) (vals (:leaves @(:state r)))))]
+                 (every? #(or (identical? state (:state %)) (:acknowledged? (status %)))
+                         (vals (:leaves @(:state r)))))]
     (when-let [decision (:decision @state)]
       (world/release-review! (:host f) decision))
-    (when (and all? (not= :done (:cleanup @state)))
+    (when (and all? (not (:shared-closed? @(:state r))))
       (when (= :discard operation)
         (let [pending (dispose-children! world :parent-discarded (:deadline-ms callbacks))]
           (swap! state assoc :pending-children pending)
@@ -299,18 +302,24 @@
       (doseq [resource (remove nil? [world (some-> @(:state r) :retention deref :holder)])]
         (when-not (= :deleted (:status (stores/await-closed
                                         (stores/close! resource) (or (:deadline-ms callbacks) 10000))))
-          (refuse! ::incomplete "Store cleanup remains pending"))))
+          (refuse! ::incomplete "Store cleanup remains pending")))
+      (swap! (:state r) assoc :shared-closed? true))
     (swap! state assoc :cleanup :done)
     all?))
 
 (defn- finish! [{:keys [state id world] :as f}]
-  (locking state
+  ;; A shared holder survives all outstanding leaf acknowledgments.
+  (locking (:state (root f))
     (let [{:keys [operation callbacks on-settled]} @state
           hook (if (= operation :merge) (:on-merge callbacks) (or (:on-discard callbacks) (:on-discard f)))
           payload {:fork/id id :status (:status @state) :operation operation :reason (:reason callbacks)
-                   :hosted? (boolean (:host f)) :adopted (:adopted @state)}]
+                   :hosted? (boolean (:host f)) :adopted (:adopted @state) :leaf (:leaf f)}]
       (try
         (let [all? (cleanup! f)]
+          (when (and (= operation :discard) (not (:staged-clean? @state)))
+            (when-let [discard! (:discard-staged! (:host f))]
+              (discard! (:locators @state)))
+            (swap! state assoc :staged-clean? true))
           (when-not (= :completed (:hook-status @state))
             (when (and hook (not (:hook-done? @state)))
               (hook payload)
@@ -329,7 +338,8 @@
           (if (= :done (:cleanup @state))
             (swap! state assoc :hook-status :failed :hook-error t)
             (swap! state assoc :cleanup (if (#{::incomplete ::children-settling} (:type (ex-data t)))
-                                          :pending :failed))))))
+                                          :pending :failed))))
+        (finally (swap! state dissoc :finishing?))))
     (status f)))
 
 (defn settle!
@@ -351,7 +361,7 @@
       (let [locators (:locators (describe f))]
         (swap! state assoc :locators locators))
       (swap! state assoc :status (if (= operation :merge) :merged :discarded)
-             :cleanup :pending :hook-status :pending :callbacks opts)
+             :cleanup :pending :hook-status :pending :finishing? true :reason (:reason opts) :callbacks opts)
       (finish! f)
       (catch Throwable t
         (let [h (world/host world)
@@ -397,6 +407,33 @@
     (when-not (= :merged (:status @state)) (refuse! ::incomplete "No interrupted decision"))
     (if (:acknowledged? @state) (status f) (finish! f))))
 
+(defn resolve-partial!
+  "Explicitly accept the observed prefix and discard the unlanded remainder.
+   The callback must acknowledge the business consequences and wallet outcome.
+   This cannot turn a partial publication into a successful merge or remove
+   anything already visible in a canonical store."
+  [{:keys [state host] :as f} owner confirm!]
+  (locking state
+    (when-not (= owner (:owner @state)) (refuse! ::not-owner "Another owner holds this decision"))
+    (when-not (and (= :merge (:operation @state)) (= :incomplete (:status @state)))
+      (refuse! ::incomplete "No unresolved publication"))
+    (let [id (get-in @state [:decision :state :id])
+          {:keys [receipt]}
+          (world/reconcile!
+           host id
+           (fn [row observations]
+             (let [moves (get-in row [:approval :plan :order])]
+               (and (not (contains? (:activation @(:state host)) id))
+                    (some #(#{:pending :undispatched} (get observations %)) moves)
+                    (every? #(#{:included :pending :undispatched} (get observations %)) moves)
+                    (true? (confirm! row observations))))))]
+      (when-not (= :reconciled (:status receipt))
+        (refuse! ::incomplete "No explicit settlement of the partial result"))
+      (swap! state assoc :operation :discard :status :discarded :cleanup :pending
+             :hook-status :pending :reason :reconciled-prefix
+             :locators (:locators (describe f)) :done (:published receipt))
+      (finish! f))))
+
 (defn retry!
   "Retry only a decided outcome's cleanup and acknowledgment."
   [f]
@@ -411,14 +448,32 @@
   (and (= :open (:status (status f)))
        (:acknowledged? (settle! f :discard {:reason :parent-ended}))))
 
+(defn- dispose-one! [child reason deadline-ms]
+  (let [{:keys [owner status] :as prior} (status child)
+        opts {:reason reason :deadline-ms deadline-ms}]
+    (case status
+      :open (settle! child :discard opts)
+      :partitioned
+      (let [pending (into {}
+                          (keep (fn [[leaf f]]
+                                  (let [result (dispose-one! f reason deadline-ms)]
+                                    (when-not (:acknowledged? result) [leaf result]))))
+                          (:leaves @(:state child)))]
+        (assoc prior :pending-children pending :acknowledged? (empty? pending)))
+      :transferred
+      ;; The standing hook accepts a final dismissal only after the parent
+      ;; engine has actually ended. An ordinary discard cannot usurp it.
+      (if (and (= :parent-ended reason) (sp/complete? (:parent-world child)))
+        (settle! child :discard (assoc opts :owner owner))
+        prior)
+      (:merged :discarded) (retry! child)
+      prior)))
+
 (defn dispose-children! [parent reason deadline-ms]
   (into {}
         (keep (fn [child]
                 (try
-                  (let [result (case (:status (status child))
-                                 :open (settle! child :discard {:reason reason :deadline-ms deadline-ms})
-                                 (:merged :discarded) (retry! child)
-                                 (status child))]
+                  (let [result (dispose-one! child reason deadline-ms)]
                     (when-not (:acknowledged? result)
                       [(:id child) (assoc result :meta (:meta child))]))
                   (catch Throwable t

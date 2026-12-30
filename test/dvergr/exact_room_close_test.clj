@@ -22,7 +22,8 @@
             [dvergr.test-support :as test-support]
             [geschichte.repo :as repo]
             [org.replikativ.spindel.core :as spindel]
-            [org.replikativ.spindel.yggdrasil :as ygg])
+            [dvergr.rooms.settlement :as settlement]
+            [dvergr.test-world :as tw])
   (:import [java.util.concurrent CountDownLatch]))
 
 (defn- failure [f] (try (f) nil (catch Throwable error error)))
@@ -340,7 +341,7 @@
              replacement (make! id)
              current #(into {} (map (fn [[k v]] [k (:incarnation v)])) (dissoc (host-records id) :tree))
              mine {:messages (:incarnation replacement) :facts (:incarnation replacement)
-                   :scheduler (:incarnation replacement)}]
+                   :scheduler [(:incarnation replacement) (spindel/world-id (:ctx replacement))]}]
          (is (not (identical? signal (msgs/messages-signal replacement))))
          (is (= mine (current)))
          (spindel/release-world! (:ctx room))
@@ -555,15 +556,13 @@
 ;; discard them (D3), and the room's runtime never runs in a fork (F9)
 
 (defn- commit-in! [room path text]
-  (let [{:keys [conn]} (geschichte/current-workspace (:ctx room))]
-    (repo/write! conn path (.getBytes ^String text "UTF-8"))
-    (repo/stage-all! conn)
-    (repo/commit! conn {:message (str "Add " path)})))
-
-(defn- repo-room [make!]
-  (let [room (make! (keyword (str "forked-" (random-uuid))))]
-    (test-support/register-repository! (:ctx room) (str "room-repo-" (name (:id room))))
-    room))
+  (geschichte/edit-workspace!
+   (geschichte/current-workspace (:ctx room))
+   (fn [conn]
+     (repo/write! conn path (.getBytes ^String text "UTF-8"))
+     (repo/stage-all! conn)
+     (repo/commit! conn {:message (str "Add " path)})
+     :committed)))
 
 (defn- await-status
   "`fork`'s settlement status once it is `status` and, when terminal, its
@@ -578,32 +577,32 @@
     (discourse/fork-status fork)))
 
 (deftest close-keeps-ctx-forks-unsettled-and-reviewable
-  (fixture
-   (fn [make!]
-     (let [parent (repo-room make!)
-           fork (discourse/fork-room parent {:isolation :ctx})]
-       (discourse/join fork (discourse/echo :echo))
-       (commit-in! fork "work.txt" "reviewed work")
-       (let [token (forks/state-token fork)]
-         (is (nil? (discourse/close-room! fork)))
-         (testing "its runtime ended"
-           (is (discourse/room-closed? fork))
-           (is (spindel/complete? (:ctx fork)))
-           (is (empty? @(:participants fork))))
-         (testing "it stays unsettled, registered and reviewable (F11, D3)"
-           (is (= :open (discourse/fork-status fork)))
-           (is (identical? fork (registry/lookup (:id fork))))
-           (is (= [(:id fork)] (mapv :id (discourse/unsettled-forks parent))))
-           (is (= token (forks/state-token fork)) "the reviewed state is still readable")
-           (is (= :reviewable (:tier (forks/review fork))))
-           (is (contains? (forks/fork-diff fork) (str "room-repo-" (name (:id parent))))))
-         (testing "and it settles later"
-           (is (= {:ok? true :parent-slug (:slug parent) :parent-id (:id parent)}
-                  (forks/merge! fork :expect-state token)))
-           (is (= "reviewed work"
-                  (String. ^bytes (repo/read (:conn (geschichte/current-workspace (:ctx parent))) "work.txt")
-                           "UTF-8")))
-           (is (nil? (registry/lookup (:id fork))) "its settlement unregistered it")))))))
+  (tw/with-room!
+    {:id :forked-parent :systems {"room-repo-forked-parent" {:type :repo}}}
+    (fn [parent]
+      (let [fork (discourse/fork-room parent {:isolation :ctx})]
+        (discourse/join fork (discourse/echo :echo))
+        (commit-in! fork "work.txt" "reviewed work")
+        (let [token (forks/state-token fork)]
+          (is (nil? (discourse/close-room! fork)))
+          (testing "its runtime ended"
+            (is (discourse/room-closed? fork))
+            (is (spindel/complete? (:ctx fork)))
+            (is (empty? @(:participants fork))))
+          (testing "it stays unsettled, registered and reviewable (F11, D3)"
+            (is (= :open (discourse/fork-status fork)))
+            (is (identical? fork (registry/lookup (:id fork))))
+            (is (= [(:id fork)] (mapv :id (discourse/unsettled-forks parent))))
+            (is (= token (forks/state-token fork)) "the reviewed state is still readable")
+            (is (= :reviewable (:tier (forks/review fork))))
+            (is (contains? (forks/fork-diff fork) (str "room-repo-" (name (:id parent))))))
+          (testing "and it settles later"
+            (is (= {:ok? true :parent-slug (:slug parent) :parent-id (:id parent)}
+                   (forks/merge! fork :expect-state token)))
+            (is (= "reviewed work"
+                   (String. ^bytes (geschichte/read-workspace! (geschichte/current-workspace (:ctx parent)) #(repo/read % "work.txt"))
+                            "UTF-8")))
+            (is (nil? (registry/lookup (:id fork))) "its settlement unregistered it")))))))
 
 (deftest a-rooms-close-ends-its-forks-runtimes-and-its-worlds-end-discards-them
   (fixture
@@ -622,7 +621,7 @@
          (testing "the end of the parent's world discards them (F11)"
            (is (= :discarded (await-status live :discarded)))
            (is (= :discarded (await-status closed :discarded)))
-           (is (= :parent-ended (:reason (ygg/status (discourse/fork-handle live)))))
+           (is (= :parent-ended (:reason (settlement/status (discourse/fork-handle live)))))
            (is (nil? (registry/lookup (:id live))))
            (is (nil? (registry/lookup (:id closed))))
            (is (= #{(:id live) (:id closed)} (into #{} (filter #{(:id live) (:id closed)}) @discarded))))
