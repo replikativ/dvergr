@@ -70,16 +70,25 @@
 
 (deftest a-cancel-stops-the-task-the-code-awaits
   (with-interpreter [w i]
-    (let [cancel? (atom false)
-          f (future (ev i "(def t (task (sleep 60000))) @t" :cancel? #(deref cancel?)))
-          started? #(sci/eval-string* i "(boolean (some-> (resolve 't) bound?))")]
-      (loop [n 0] (when (and (< n 500) (not (started?))) (Thread/sleep 20) (recur (inc n))))
-      (is (started?))
-      (Thread/sleep 200) ; until it awaits
-      (reset! cancel? true)
-      (let [r (deref f 5000 ::stuck)]
-        (is (= "CancellationException" (get-in r [:error :type])) (pr-str r))
-        (is (= [:cancelled] (outcome (:value (ev i "t")))))))))
+    ;; Reading an in-progress SCI def can see an unbound var. Wait for
+    ;; the host to subscribe to this exact task before requesting cancellation.
+    (let [target (atom nil)
+          waiting (promise)
+          cancel? (atom false)
+          subscribe spindel/value-async]
+      (sci/intern i (sci/create-ns 'user nil) 'remember #(reset! target %))
+      (with-redefs [spindel/value-async
+                    (fn [h callback]
+                      (let [withdraw (subscribe h callback)]
+                        (when (identical? h @target) (deliver waiting true))
+                        withdraw))]
+        (let [f (future (ev i "(def t (task (sleep 60000))) (remember t) @t"
+                            :cancel? #(deref cancel?)))]
+          (is (true? (deref waiting 5000 false)))
+          (reset! cancel? true)
+          (let [r (deref f 5000 ::stuck)]
+            (is (= "CancellationException" (get-in r [:error :type])) (pr-str r))
+            (is (= [:cancelled] (some-> @target outcome)))))))))
 
 (deftest an-interrupted-evaluation-stays-interrupted-and-cancels-what-it-awaits
   ;; the caller's task was cancelled (its offload interrupted): the
