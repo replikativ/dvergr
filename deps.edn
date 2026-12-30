@@ -219,12 +219,19 @@
   ;; org.replikativ.spindel.yggdrasil. See integration/world-versions/README.md.
   :world-versions
   {:replace-paths ["integration/world-versions"]
-   :replace-deps {org.replikativ/spindel {:local/root "../spindel-world-versions"}
-                  org.replikativ/spindel-yggdrasil {:local/root "../spindel-world-versions/integration/yggdrasil"}
-                  org.replikativ/yggdrasil {:local/root "../yggdrasil-world-versions"}
+   :replace-deps {org.replikativ/spindel {:git/url "https://github.com/replikativ/spindel.git"
+                                          :git/sha "d556a81d92b35decc60dd9d46876c928d5b59a15"}
+                  org.replikativ/yggdrasil {:git/url "https://github.com/replikativ/yggdrasil.git"
+                                            :git/sha "f98604a6609ae4c77fcaba5f7c334e63a6e2b633"}
                   org.replikativ/datahike {:mvn/version "0.8.2080" :exclusions [is.simm/partial-cps]}
                   org.replikativ/geschichte {:mvn/version "0.1.107" :exclusions [is.simm/partial-cps]}}
    :jvm-opts ["-Xmx1g" "-Dspindel.missing-state=throw"]}
+
+  :guarded-writer
+  {:override-deps {org.replikativ/datahike {:git/url "https://github.com/replikativ/datahike.git"
+                                            :git/sha "2035d00e0e9b18c10077511394074ac09caf22df"
+                                            :exclusions [is.simm/partial-cps]}}
+   :jvm-opts ["-Ddvergr.test.guarded-writer=true"]}
 
   :world-versions-test
   {:extra-deps {io.github.cognitect-labs/test-runner {:git/tag "v0.5.1" :git/sha "dfb30dd"}}

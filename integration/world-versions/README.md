@@ -1,7 +1,6 @@
 # Room reviews in Spindel forks
 
-Run from this checkout with sibling `spindel-world-versions` and
-`yggdrasil-world-versions` checkouts.
+Run the private room review tests from this checkout.
 
 ```sh
 clojure -M:world-versions
@@ -12,7 +11,11 @@ The aliases isolate this experiment from dvergr's production dependencies.
 The code exercises the room fields needed for review. The full Room runtime,
 wallet, boot recovery and canonical publication remain on the existing path.
 
-## Host contract
+For approved publication from a canonical root see [the journal and
+recovery contract](PUBLICATION.md). The private workflow below targets
+a working fork.
+
+## Host contract for private changes
 
 1. Register each physical system once on a root world with
    `stores/register!` and `yggdrasil/world-store`. Supply the root room's
