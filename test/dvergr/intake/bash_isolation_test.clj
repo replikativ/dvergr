@@ -3,14 +3,16 @@
   (:require [clojure.java.shell :as shell]
             [clojure.string :as str]
             [clojure.test :refer [deftest is testing use-fixtures]]
-            [datahike.api :as dh]
+            [dvergr.test-world :as tw]
             [dvergr.intake.bash :as b]
             [dvergr.test-support :as ts]
-            [dvergr.catalog.workspace :as workspace]
+            [dvergr.substrate.systems :as systems]
             [dvergr.discourse :as d]
             [dvergr.room.registry :as rreg]
             [dvergr.rooms.forks :as forks]
-            [dvergr.runtime.ctx :as ctx]
+            [dvergr.rooms.world :as world]
+            [geschichte.repo :as repo]
+            [org.replikativ.spindel.stores :as stores]
             [dvergr.substrate.geschichte :as g]
             [muschel.fs :as mfs]))
 
@@ -27,21 +29,16 @@
 (def ^:dynamic *room* nil)
 
 (defn- with-sandbox [test-fn]
-  (let [room (d/make-room {:ctx (ctx/world) :id (keyword (str "shell-" (random-uuid)))})]
-    (try
-      (let [conn (workspace/open-memory-workspace! room)
-            cfg (:config @conn)]
+  ;; Run shell commands in a private workspace with a retained parent.
+  (tw/with-room! {:systems {"room-repo-shell" {:type :repo :files {"README" "Workspace fixture"}}}}
+    (fn [root]
+      (let [room (d/fork-room root {:isolation :ctx :clone-participants? false})]
         (try
-          (workspace/seed! room {"/README" "Workspace fixture"})
           (binding [*room* room] (test-fn))
-          (finally (try
-                     ;; Forks a test left unsettled would stay registered
-                     ;; until the room's world ends; discard them first.
-                     (doseq [fork (filter #(= (:id room) (:parent-id %)) (rreg/list-rooms))]
-                       (d/discard fork))
-                     (d/close-room! room)
-                     (finally (dh/release conn) (dh/delete-database cfg))))))
-      (finally (d/close-room! room)))))
+          (finally
+            (doseq [fork (filter #(= (:id room) (:parent-id %)) (rreg/list-rooms))]
+              (d/discard fork))
+            (d/discard room)))))))
 
 (use-fixtures :each with-sandbox)
 
@@ -95,17 +92,44 @@
 
 (deftest merging-an-unused-workspace-does-not-open-it
   (let [parent (:ctx *room*)
-        conn (:conn (g/current-workspace parent))
-        branches (dh/branches conn)]
+        cut (stores/versions parent)]
     (doseq [pinned? [false true]]
       (let [fork (d/fork-room *room* {:isolation :ctx :clone-participants? false})
             state (when pinned? (:state (forks/review fork)))]
-        (is (nil? (g/held-workspace (:ctx fork))))
-        (is (= branches (dh/branches conn)))
+        (is (empty? (systems/held (:ctx fork))))
+        (is (empty? @(stores/changes (:ctx fork))))
+        (is (= cut (stores/versions parent)))
         (is (:ok? (forks/merge! fork :expect-state state)))
-        (is (= branches (dh/branches conn)))))))
+        (is (= cut (stores/versions parent)))))))
 
-(deftest merge-accepts-a-parent-that-committed-the-inherited-edit
+(defn- prepare-new-file!
+  "Approve only the addition of the known file on the latest parent.
+   Neither the child's inherited dirty files nor any refs are copied."
+  [parent fork]
+  (let [h (world/host (:ctx parent))
+        changes (stores/changes (:ctx fork))
+        {:keys [changes holder]} @(stores/retain! changes)
+        review (world/frozen! h parent (random-uuid) :reviewer changes holder (set (keys @changes)))
+        resolve! (fn [{:keys [before target after writer]}]
+                   (when (or (repo/read (delay before) "new.txt") (repo/read (delay target) "new.txt"))
+                     (throw (ex-info "Destination is no longer absent" {})))
+                   (repo/write! writer "new.txt" (repo/read (delay after) "new.txt"))
+                   (repo/stage! writer ["new.txt"])
+                   (repo/commit! writer {:message "Accept reviewed addition"}))]
+    (try
+      (let [prepared (world/prepare! h parent review resolve!)
+            prepared-holder (:holder @(:retention prepared))]
+        (try
+          (is (thrown? clojure.lang.ExceptionInfo (world/land! h parent prepared (:state review))))
+          (is (= :landed (:status (world/land! h parent prepared (:state prepared)))))
+          (finally
+            (world/release-review! h prepared)
+            (is (= :deleted (:status (stores/await-closed prepared-holder 1000)))))))
+      (finally
+        (world/release-review! h review)
+        (is (= :deleted (:status (stores/await-closed (stores/close! holder) 10000))))))))
+
+(deftest a-parent-commit-requires-a-new-review-of-the-inherited-edit
   (let [parent (chat-on (:ctx *room*))]
     (is (= 0 (:exit (bash parent "echo inherited > shared.txt"))))
     (let [fork (d/fork-room *room* {:isolation :ctx :clone-participants? false})
@@ -116,7 +140,12 @@
       (let [error (try (d/merge-room *room* fork) nil
                        (catch clojure.lang.ExceptionInfo error error))]
         (is (= ::g/inherited-edits-need-lock (:type (ex-data error)))))
-      (d/merge-room *room* fork (forks/workspace-merge-guard *room* fork))
+      (let [error (try (d/merge-room *room* fork (forks/workspace-merge-guard *room* fork))
+                       (catch clojure.lang.ExceptionInfo e e))]
+        (is (= ::d/merge-refused (:type (ex-data error))))
+        (is (false? (:landed? (ex-data error)))))
+      (is (not= 0 (:exit (bash parent "cat new.txt"))))
+      (prepare-new-file! *room* fork)
       (is (= "child" (:stdout (bash parent "cat new.txt"))))
       (is (= "inherited" (:stdout (bash parent "cat shared.txt")))))))
 
@@ -130,7 +159,7 @@
       (let [state (forks/state-token fork)
             head (:stdout (bash child "git rev-parse HEAD"))
             dirty (forks/uncommitted fork)
-            lock (g/workspace-lock (:conn (g/current-workspace (:ctx fork))))
+            lock (g/workspace-lock (g/current-workspace (:ctx fork)))
             check-basis! g/assert-publication-basis!]
         (is (seq dirty))
         (doseq [expected [state nil]]
@@ -146,14 +175,19 @@
           (is (= dirty (forks/uncommitted fork)))
           (is (= state (forks/state-token fork))))))))
 
-(deftest merge-without-a-workspace-lock-can-publish-an-unrelated-commit
+(deftest an-unrelated-commit-requires-preparation-on-a-moving-parent
   (let [parent (chat-on (:ctx *room*))]
     (is (= 0 (:exit (bash parent "echo inherited > shared.txt"))))
     (let [fork (d/fork-room *room* {:isolation :ctx :clone-participants? false})
           child (chat-on (:ctx fork))]
       (is (= 0 (:exit (bash parent "echo replacement > shared.txt && git add . && git commit -m replacement"))))
       (is (= 0 (:exit (bash child "echo child > new.txt && git add new.txt && git commit -m child"))))
-      (d/merge-room *room* fork)
+      (let [error (try (d/merge-room *room* fork) (catch clojure.lang.ExceptionInfo e e))]
+        (is (= ::d/merge-refused (:type (ex-data error))))
+        (is (false? (:landed? (ex-data error)))))
+      (is (= "replacement" (:stdout (bash parent "cat shared.txt"))))
+      (is (not= 0 (:exit (bash parent "cat new.txt"))))
+      (prepare-new-file! *room* fork)
       (is (= "replacement" (:stdout (bash parent "cat shared.txt"))))
       (is (= "child" (:stdout (bash parent "cat new.txt")))))))
 
@@ -203,16 +237,18 @@
       (is (= "replacement" (:stdout (bash parent "cat shared.txt"))))
       (is (not= 0 (:exit (bash parent "cat new.txt")))))))
 
-(deftest discard-removes-the-datahike-workspace
+(deftest discard-releases-the-private-version
   (let [fork (d/fork-room *room* {:isolation :ctx :clone-participants? false})
         child (chat-on (:ctx fork))
-        branch (second (:id (g/current-workspace (:ctx fork))))
-        parent-conn (:conn (g/current-workspace (:ctx *room*)))]
+        parent (:ctx *room*)
+        cut (stores/versions parent)
+        holder (stores/holder (:ctx fork))]
     (is (= 0 (:exit
               (bash child "echo throwaway > t.txt && git add . && git commit -m wip"))))
-    (is (contains? (set (dh/branches parent-conn)) branch))
+    (is (not= cut (stores/versions (:ctx fork))))
     (d/discard fork)
-    (is (not (contains? (set (dh/branches parent-conn)) branch)))))
+    (is (= :deleted (:status (stores/await-closed holder 10000))))
+    (is (= cut (stores/versions parent)))))
 
 (deftest virtual-root-refuses-host-paths
   (let [result (bash (chat-on (:ctx *room*)) "cat /etc/passwd")]
