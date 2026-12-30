@@ -258,7 +258,7 @@
 (defn- error-type [f]
   (try (f) nil (catch clojure.lang.ExceptionInfo e (:type (ex-data e)))))
 
-(defn- texts [room sid] (systems/read! (:ctx room) sid #(test-support/texts (delay %))))
+(defn- texts [room sid] (systems/read! (:ctx room) sid #(vec (test-support/texts (delay %)))))
 
 (defn- partition! [transfer split]
   ;; The two fixtures write independent literal facts to disjoint databases.

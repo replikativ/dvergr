@@ -64,3 +64,26 @@ then repeat on released artifacts. Exercise a late mount, divergent helpers,
 a concurrent human change, a process loss after the first dispatch, a revoked
 review and retirement with a pending read. Preserve the refusal suite on
 Datahike 0.8.2080 separately from the guarded writer on 0.8.2083.
+
+## Restoring a Run
+
+A v5 checkpoint records two version maps with exactly the same keys. The
+`:checkpoint/bases` map names the versions reached at the step gap.
+`:checkpoint/review-basis` names the original parent version and physical
+store identity for every inherited registration, including unchanged
+dependencies. Both maps contribute to the checkpoint's content id. An
+embedded host may opt a borrowed mount into checkpointing by supplying its
+`:native` provider and setting `:dvergr.agent.checkpoint/durable?` in its
+metadata. That permission allows the checkpoint owner to pin and sweep
+this provider. It gives no permission to publish changes to its branch.
+
+At restore the host presents both maps to Spindel. The private step versions
+are pinned through admission, protecting their ancestry. The holder verifies
+the original versions, ancestry, access and complete membership before the
+successor claims the checkpoint or allocates resources. The successor starts
+at the recorded step and retains the original versions as its merge guards.
+A moved parent leaves the successor available for review. A legacy record
+with store versions but no original comparison remains readable, and is
+refused at resume on a hosted room. A new registration made inside the Run
+has no inherited comparison and prevents writing a new checkpoint at that
+gap.

@@ -36,13 +36,40 @@
               :let [p (provider-of w sid)
                     identity (provider/-identity p)
                     version (if checkpoint (:commit checkpoint)
-                                (or (parse-uuid snapshot) snapshot))]]
+                                (when (string? snapshot) (or (parse-uuid snapshot) snapshot)))]]
           (do
             (when-not (and version (or (nil? checkpoint)
                                        (and (= :datahike (:kind checkpoint))
                                             (= (get-in checkpoint [:source :store]) (second identity)))))
               (refuse! ::wrong-store "Checkpoint belongs to another store"))
             [sid {:identity identity :version version}]))))
+
+(declare entries)
+
+(defn with-review!
+  "Lend a frozen, open decision through a synchronous host operation.
+   No holder or settlement authority moves to the borrower."
+  [{:keys [world state] :as source} parent consume]
+  (locking scopes
+    (when-not (and (identical? source (get @scopes world))
+                   (identical? parent (:parent-world source))
+                   (= :open (:status @state)) (:frozen? @state))
+      (refuse! ::unavailable "Review is not an open decision of this parent"))
+    (swap! state update :readers (fnil inc 0)))
+  (try (consume (entries source))
+       (finally (swap! state update :readers dec))))
+
+(defn- continue-cut! [source parent cut!]
+  (with-review!
+    source parent
+    (fn [delta]
+      (when (some (comp nil? :before val) delta)
+        (refuse! ::unavailable "Continuation requires every inherited registration"))
+      (let [side (fn [k]
+                   (update-vals delta (fn [pair]
+                                        (let [{:keys [reg version]} (get pair k)]
+                                          {:identity (:identity reg) :version version}))))]
+        (cut! (when (seq delta) {:begin (side :after) :review-basis (side :before)}))))))
 
 (defn open!
   "Take one store cut. inherit! copies host metadata only. The caller holds
@@ -52,11 +79,17 @@
         h (world/host w)
         _ (check-parent! w)
         cut (cond-> {}
+              (:review-basis opts) (assoc :review-basis (:review-basis opts))
               init-state (assoc :init-state init-state)
               (seq bases) (assoc :begin (origins w bases provider-of)))
-        {child :world excluded :excluded} (if (and h (:run-world? opts))
-                                            (world/run-cut! h parent cut)
-                                            {:world (stores/fork! w cut) :excluded #{}})
+        fork! (fn [restore]
+                (let [cut (merge cut restore)]
+                  (if (and h (:run-world? opts))
+                    (world/run-cut! h parent cut)
+                    {:world (stores/fork! w cut) :excluded #{}})))
+        {child :world excluded :excluded} (if-let [source (:continuation opts)]
+                                            (continue-cut! source w fork!)
+                                            (fork! nil))
         f (assoc (select-keys opts [:meta :journal :before-cleanup :on-discard :metas :forget!])
                  :world child :excluded excluded :host h :parent-world w :parent parent :id (random-uuid)
                  :state (atom {:status :open}))]
@@ -184,6 +217,7 @@
   "Assign the sole decision to the durable owner after the runtime joined."
   [{:keys [state world] :as f} owner on-settled]
   (locking scopes
+    (when (pos? (:readers @state 0)) (refuse! ::settling "Review is still in use"))
     (when-not owner (refuse! ::invalid-owner "An owner is required"))
     (when-not (sp/complete? world) (refuse! ::runtime-live "The runtime still owns this workspace"))
     (when (seq (children world)) (refuse! ::open-children "Settle children before transfer"))
@@ -222,6 +256,7 @@
 (defn- claim! [{:keys [state world] :as f} operation owner]
   (locking scopes
     (let [prior @state]
+      (when (pos? (:readers prior 0)) (refuse! ::settling "Review is still in use"))
       (when (pos? (:active-edits prior 0))
         (refuse! ::settling "Workspace edits are still in progress"))
       (case (:status prior)

@@ -6,7 +6,7 @@
             [hasch.core :as hasch]
             [yggdrasil.protocols :as yp]))
 
-(def version 4)
+(def version 5)
 
 (def record-keys
   #{:checkpoint/version :checkpoint/run :checkpoint/control-room :checkpoint/step
@@ -42,15 +42,17 @@
                    3 (conj record-keys :checkpoint/outputs-nudged? :checkpoint/delegation-policy)
                    4 (conj record-keys :checkpoint/outputs-nudged? :checkpoint/delegation-policy
                            :checkpoint/authority)
+                   5 (conj record-keys :checkpoint/outputs-nudged? :checkpoint/delegation-policy
+                           :checkpoint/authority :checkpoint/review-basis)
                    (invalid! "Unsupported checkpoint version" {:version v}))]
     (when-not (and (map? record) (= required (set (keys record))))
       (invalid! "Checkpoint record keys" {:keys (when (map? record) (set (keys record)))}))
-    (when (and (#{3 4} v)
-               (not (or (and (= v 4) (nil? (:checkpoint/delegation-policy record)))
+    (when (and (#{3 4 5} v)
+               (not (or (and (#{4 5} v) (nil? (:checkpoint/delegation-policy record)))
                         (and (map? (:checkpoint/delegation-policy record))
                              (portable/data-value? (:checkpoint/delegation-policy record))))))
       (invalid! "Invalid delegation policy" {}))
-    (when (= v 4)
+    (when (or (= v 4) (and (= v 5) (some? (:checkpoint/authority record))))
       (let [{:keys [capability-refs deadline-at] :as authority} (:checkpoint/authority record)]
         (when-not (and (map? authority) (seq authority)
                        (every? #{:capability-refs :deadline-at} (keys authority))
@@ -59,7 +61,7 @@
                        (or (not (contains? authority :deadline-at)) (integer? deadline-at)))
           (invalid! "Invalid checkpoint authority" {}))))
     (when (or (and (= v 2) (not (true? (:checkpoint/outputs-nudged? record))))
-              (and (#{3 4} v) (not (boolean? (:checkpoint/outputs-nudged? record)))))
+              (and (#{3 4 5} v) (not (boolean? (:checkpoint/outputs-nudged? record)))))
       (invalid! "Invalid output reminder state" {})))
   (let [{:checkpoint/keys [run control-room step agent task limits conversation bases id]} record]
     (when-not (and (uuid? run) (keyword? control-room) (uuid? id))
@@ -76,6 +78,15 @@
          (catch Throwable t (invalid! "Checkpoint conversation manifest" {:error (ex-message t)})))
     (when-not (and (map? bases) (every? (fn [[sid b]] (and (string? sid) (base? b))) bases))
       (invalid! "Checkpoint bases" {:bases bases}))
+    (when (= 5 (:checkpoint/version record))
+      (let [original (:checkpoint/review-basis record)]
+        (when-not (and (map? original) (= (set (keys bases)) (set (keys original)))
+                       (every? (fn [{:keys [identity version] :as entry}]
+                                 (and (= #{:identity :version} (set (keys entry)))
+                                      (some? identity) (portable/data-value? identity)
+                                      (or (uuid? version) (and (string? version) (seq version)))))
+                               (vals original)))
+          (invalid! "Checkpoint review basis" {}))))
     (when-not (= id (record-id record))
       (invalid! "Checkpoint id does not hash" {:id id})))
   record)
@@ -87,7 +98,7 @@
    Run's host capability scope (`dvergr.agent.evaluators/offered`; absent
    when the Run had none), and `:deadline-at`, its deadline in epoch ms."
   [{:keys [run control-room step agent task limits conversation bases outputs-nudged? delegation-policy
-           authority]}]
+           authority review-basis]}]
   (let [record {:checkpoint/version 1
                 :checkpoint/run run
                 :checkpoint/control-room control-room
@@ -100,6 +111,11 @@
         ;; Preserve existing encodings for unrestricted runs. Older
         ;; readers must refuse a delegated resume they cannot constrain.
         record (cond
+                 (some? review-basis) (assoc record :checkpoint/version 5
+                                             :checkpoint/review-basis review-basis
+                                             :checkpoint/authority (not-empty authority)
+                                             :checkpoint/delegation-policy delegation-policy
+                                             :checkpoint/outputs-nudged? (boolean outputs-nudged?))
                  (seq authority) (assoc record :checkpoint/version 4
                                         :checkpoint/authority authority
                                         :checkpoint/delegation-policy delegation-policy
