@@ -510,7 +510,9 @@
    h #((:with-fence! h)
        (fn []
          (authorize! h parent r state)
-         (own-review! h (get-in state [:authority :actor]) parent state
+         ;; A prepared decision owns its new holder even if the source
+         ;; decision borrowed one from the stopped workspace.
+         (own-review! h (get-in state [:authority :actor]) parent (dissoc state :borrowed?)
                       (stores/prepare! (review/retained retention) (:ctx parent)
                                        resolve! {:bindings bindings}))))))
 

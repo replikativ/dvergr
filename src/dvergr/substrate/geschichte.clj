@@ -347,7 +347,7 @@
 
 (defn select-workspace!
   "HOST API: select one registered Geschichte system of world `w` by its
-   exact string id. This is resolution, NOT authorization. It neither
+   exact string id. Returns the id. This is resolution, NOT authorization. It neither
    changes registry ownership nor returns a connection/capability. The
    selection is world state, so a fork inherits it. Missing selections
    never fall back to another repo. Validation is a snapshot, not a lease
@@ -355,7 +355,8 @@
   [w id]
   (assert-selection-id! id)
   (selected-system! id (system-at w id))
-  (spindel/assoc-in-world! w selection-path id))
+  (spindel/assoc-in-world! w selection-path id)
+  id)
 
 (defn- legacy-workspace-id [w]
   (let [repos (sort (keep (fn [[sid meta]] (when (= :repo (:type meta)) sid))
@@ -516,12 +517,12 @@
   (if (and world (systems/versioned? world) (not (canonical-scope? workspace)))
     (do (assert-workspace-current! workspace)
         (systems/with-canonical!
-         world sid
-         (fn [system]
-           (let [native (merge (workspace-descriptor world system)
-                               (select-keys workspace [:sid :system-id]))]
-             (binding [*canonical-workspace* {:workspace native :owner (Thread/currentThread)}]
-               (f native))))))
+          world sid
+          (fn [system]
+            (let [native (merge (workspace-descriptor world system)
+                                (select-keys workspace [:sid :system-id]))]
+              (binding [*canonical-workspace* {:workspace native :owner (Thread/currentThread)}]
+                (f native))))))
     (f workspace)))
 
 (defn current-workspace

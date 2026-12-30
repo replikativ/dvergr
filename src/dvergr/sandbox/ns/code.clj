@@ -76,8 +76,9 @@
   [{:keys [workspace-resolver filesystem-resolver]} path]
   (let [filesystem (filesystem-resolver)
         path (mfs/resolve filesystem (str (or path ".")))]
-    (if-let [{:keys [mount system workspace filesystem]} (mounts/repository-at filesystem path)]
-      (assoc (if workspace (of-repository workspace) (of-filesystem filesystem system)) :root mount)
+    (if-let [{:keys [mount system workspace filesystem check-read!]} (mounts/repository-at filesystem path)]
+      (assoc (if workspace (of-repository workspace) (of-filesystem filesystem system))
+             :root mount :check-read! check-read!)
       (if-let [{:keys [mount]} (mounts/owning-mount filesystem path)]
         (refused! (str mount " is not a repository") {:path path})
         (assoc (of-repository (workspace-resolver)) :root "/")))))
@@ -173,7 +174,8 @@
                                                   (finally (reset! now nil)))
                                              ::closed))]
                  ;; It was closed for another one before this got the lock.
-                 (if (= ::closed answer) (recur) answer))))))
+                 (if (= ::closed answer) (recur)
+                     (do (when-let [check (:check-read! source)] (check)) answer)))))))
 
 ;; ---------------------------------------------------------------------------
 ;; Answers

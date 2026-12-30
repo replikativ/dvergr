@@ -10,6 +10,7 @@
             [geschichte.repo :as repo]
             [dvergr.runtime.ctx :as rctx]
             [dvergr.substrate.systems :as systems]
+            [dvergr.test-world :as tw]
             [muschel.fs :as fs]
             [org.replikativ.spindel.core :as spindel]
             [yggdrasil.adapters.geschichte :as gy]
@@ -250,20 +251,24 @@
           (is (= before (snapshot conn))))))))
 
 (deftest parent-workspace-object-and-descriptor-are-not-child-capabilities
-  (with-repositories [owned-id other-id]
-    (fn [room repositories]
-      (let [{:keys [system conn]} (get repositories owned-id)
-            workspace (gs/workspace-for-system! *w* system)
+  (tw/with-room! {:systems {owned-id {:type :repo} other-id {:type :repo}}}
+    (fn [room]
+      (let [w (:ctx room)
+            _ (gs/select-workspace! w other-id)
+            system (get (systems/registered w) owned-id)
+            conn (gy/connection system)
+            workspace (gs/workspace-for-system! w system)
             before (snapshot conn)
             fork (d/fork-room room {:isolation :ctx})]
         (try
-          (is (= ::gs/workspace-unavailable
-                 (error-type #(files/write-to! fork system {"out/parent.md" {:text "refuse parent capability"}} {}))))
+          (doseq [handle [system (:system workspace)]]
+            (is (= ::gs/workspace-unavailable
+                   (error-type #(files/write-to! fork handle {"out/parent.md" {:text "refuse parent capability"}} {})))))
           (is (= ::gs/workspace-unavailable
                  (error-type #(forks/commit-paths-in-workspace!
                                fork workspace {"/absent.md" nil} "Refuse parent descriptor" {}))))
           (is (= before (snapshot conn)))
-          (is (= other-id (gs/selected-system-id *w*)))
+          (is (= other-id (gs/selected-system-id w)))
           (finally (d/discard fork)))))))
 
 (deftest explicit-publication-recovers-lost-ack-only-in-its-owned-target
