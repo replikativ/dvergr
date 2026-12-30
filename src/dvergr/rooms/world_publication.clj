@@ -120,7 +120,7 @@
                    (= parent [(:id room) incarnation (sp/world-id ctx)])
                    (= entries (:entries plan))
                    (= writes (set (for [[sid {:keys [before after]}] entries
-                                         :when (not= before after)] sid)))
+                                        :when (not= before after)] sid)))
                    (= reads (apply disj (set (keys entries)) writes)))
       (refuse! ::invalid-review "The room, retained entries or guards do not match the review"))
     (cond-> {:id id :parent parent :fork fork :writes writes :reads reads :plan plan}
@@ -166,27 +166,27 @@
    sessions and backend operations can no longer publish or lose their roots."
   ([directory room id quiescent?] (recover! directory room id quiescent? {}))
   ([directory {:keys [ctx incarnation] :as room} id quiescent? bindings]
-  (exclusive
-   directory
-   (fn [dir]
-     (let [{:keys [approval recoveries] :as row} (read-record dir id)
-           {:keys [parent plan]} approval]
-       (when-not (and (:id room) incarnation (= [(:id room) incarnation] (vec (take 2 parent))))
-         (refuse! ::wrong-room "The durable room identity changed"))
-       (when-not (true? (quiescent? row))
-         (refuse! ::unsettled "Prior physical operations must end before reconciliation"))
-       (let [started (update row :recoveries conj {:session stores/session :status :retaining})
-             _ (persist! dir started)
-             protection (last (filter #(= :recovered (:status %)) recoveries))
-             prior (merge plan (select-keys protection [:session :roots]))
-             result @(if (seq bindings)
-                       (stores/recover! ctx prior {:bindings bindings})
-                       (stores/recover! ctx prior))
-             report (assoc (select-keys result [:status :observations :roots]) :session stores/session)]
+   (exclusive
+    directory
+    (fn [dir]
+      (let [{:keys [approval recoveries] :as row} (read-record dir id)
+            {:keys [parent plan]} approval]
+        (when-not (and (:id room) incarnation (= [(:id room) incarnation] (vec (take 2 parent))))
+          (refuse! ::wrong-room "The durable room identity changed"))
+        (when-not (true? (quiescent? row))
+          (refuse! ::unsettled "Prior physical operations must end before reconciliation"))
+        (let [started (update row :recoveries conj {:session stores/session :status :retaining})
+              _ (persist! dir started)
+              protection (last (filter #(= :recovered (:status %)) recoveries))
+              prior (merge plan (select-keys protection [:session :roots]))
+              result @(if (seq bindings)
+                        (stores/recover! ctx prior {:bindings bindings})
+                        (stores/recover! ctx prior))
+              report (assoc (select-keys result [:status :observations :roots]) :session stores/session)]
          ;; On a lost journal acknowledgment, both the old and new holds
          ;; may be needed. Give the host the new holder even on failure.
-         (try (persist! dir (assoc row :recoveries (conj recoveries report)))
-              (catch Exception e
-                (throw (ex-info "Recovery journal write failed"
-                                {:type ::uncertain :id id :recovery result} e))))
-         result))))))
+          (try (persist! dir (assoc row :recoveries (conj recoveries report)))
+               (catch Exception e
+                 (throw (ex-info "Recovery journal write failed"
+                                 {:type ::uncertain :id id :recovery result} e))))
+          result))))))

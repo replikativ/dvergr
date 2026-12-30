@@ -31,6 +31,7 @@
             [dvergr.system.forks :as forks]
             [org.replikativ.spindel.core :as spindel]
             [dvergr.rooms.settlement :as settlement]
+            [dvergr.rooms.world :as world]
             [dvergr.substrate.home-lock :as home-lock]
             [replikativ.logging :as log]
             [yggdrasil.gc :as ygg-gc]
@@ -1775,26 +1776,35 @@
                 "; discard the fork")
            {:type ::merge-not-permitted :room/id room-id :systems systems}))
 
+(defn- external-host [fork]
+  (when-let [h (world/host (:world fork))]
+    (when (and (:authorize h) (identical? h (world/host (:parent-world fork))))
+      h)))
+
 (defn assert-merge-permitted!
   "Check exact retained versions and current write permission before settlement."
   [slug fork]
-  (let [room-id (merge-room-id slug)
-        changes (merge-changes fork)]
-    (when-let [refused (seq (refused-systems room-id changes))]
-      (throw (merge-not-permitted room-id (vec refused))))))
+  (let [changes (merge-changes fork)]
+    (if-let [h (external-host fork)]
+      (world/check-authority! h (settlement/entries fork))
+      (let [room-id (merge-room-id slug)]
+        (when-let [refused (seq (refused-systems room-id changes))]
+          (throw (merge-not-permitted room-id (vec refused))))))))
 
 (defn assert-system-merge-permitted!
   "`assert-merge-permitted!` for system `sid` alone, against the grants as
    they are now: the guard immediately before its durable merge (F8, the
    recheck at the substrate frontier). Returns true when permitted."
   [slug fork sid]
-  (let [room-id (merge-room-id slug)
-        may-write? (system-write-check room-id false)]
-    (or (may-write? sid)
-        (let [changes (merge-changes fork)]
-          (when (seq (refused-systems room-id (select-keys changes [sid])))
-            (throw (merge-not-permitted room-id [sid])))
-          true))))
+  (if-let [h (external-host fork)]
+    (world/check-authority! h (select-keys (settlement/entries fork) [sid]))
+    (let [room-id (merge-room-id slug)
+          may-write? (system-write-check room-id false)]
+      (or (may-write? sid)
+          (let [changes (merge-changes fork)]
+            (when (seq (refused-systems room-id (select-keys changes [sid])))
+              (throw (merge-not-permitted room-id [sid])))
+            true)))))
 
 (defn assert-fork-merge-permitted!
   "Fresh room-grant preflight for an adopted settlement leaf (a layer `Fork`
@@ -1809,7 +1819,10 @@
   (when-not (and (:world fork) (uuid? (:id fork)) (:state fork))
     (throw (ex-info "Merge permission check requires a layer Fork"
                     {:type ::invalid-fork-handle})))
-  (let [room-id (:room/id (sdb/room-by-slug slug))]
+  (let [h (external-host fork)
+        room-id (if h
+                  (when (= slug (get-in h [:room :slug])) (get-in h [:room :incarnation]))
+                  (:room/id (sdb/room-by-slug slug)))]
     (when-not room-id
       (throw (ex-info "Cannot resolve the adopted world's origin room"
                       {:type ::merge-not-permitted :room/slug slug})))
@@ -1822,9 +1835,11 @@
                          (throw (ex-info "Cannot inspect the selected world's merge delta"
                                          {:type ::merge-not-permitted :room/id room-id} error))))
           changes (select-keys changes (:systems descriptor))]
-      (when-let [refused (seq (refused-systems room-id changes))]
-        (throw (ex-info "The selected world changed systems its origin room may no longer write"
-                        {:type ::merge-not-permitted :room/id room-id :systems (vec refused)}))))))
+      (if h
+        (world/check-authority! h (settlement/entries fork))
+        (when-let [refused (seq (refused-systems room-id changes))]
+          (throw (ex-info "The selected world changed systems its origin room may no longer write"
+                          {:type ::merge-not-permitted :room/id room-id :systems (vec refused)})))))))
 
 (defn- start-gc!
   "Start one system's GC: `gc-system!` answers a partial-cps computation,

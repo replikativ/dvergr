@@ -240,13 +240,23 @@
                         (assoc m sid (assoc spec :meta meta :provider (ygg/world-store handle)))))
                     registrations apps)]
         (.put sealed ctx true)
-        (stores/set-access-check! ctx #(room/access? ctx %))
-        (doseq [sid (into (set (map key apps))
-                          (:members (journal/room-state (:directory opts))))]
-          (let [binding (or (get inventory sid) (refuse! ::missing-registration sid))]
-            (stores/register! ctx sid (:provider binding))
-            (swap! state assoc-in [sid :registration] binding)))
-        (room/admit! root (assoc opts :registrations inventory))))))
+        (try
+          (stores/set-access-check! ctx #(room/access? ctx %))
+          (doseq [sid (into (set (map key apps))
+                            (:members (journal/room-state (:directory opts))))]
+            (let [binding (or (get inventory sid) (refuse! ::missing-registration sid))]
+              (stores/register! ctx sid (:provider binding))
+              (swap! state assoc-in [sid :registration] binding)))
+          (room/admit! root (assoc opts :registrations inventory))
+          (catch Throwable error
+            ;; A bound host retains the root for startup retry. Until then
+            ;; the constructor owns it and must initiate physical cleanup.
+            (when-not (room/host ctx)
+              (.put sealed ctx :rejected)
+              (try
+                (when-let [k (stores/holder ctx)] (stores/close! k))
+                (catch Throwable cleanup (.addSuppressed error cleanup))))
+            (throw error)))))))
 
 (defn- require-host! [w sid]
   (or (room/host (require-world! w "store access")) (refuse! ::missing-host sid)))
@@ -274,12 +284,12 @@
   "Read the retained fork base, never the parent's later head."
   [w sid f]
   (room/with-grant!
-   (require-host! w sid) sid :read
-   (fn []
-     (let [edited (stores/changes w)
-           snapshot (if (contains? @edited sid) edited (stores/changes w [sid]))]
-       (when (get-in @snapshot [sid :before])
-         (stores/view-change snapshot sid :before #(realized-data (f %))))))))
+    (require-host! w sid) sid :read
+    (fn []
+      (let [edited (stores/changes w)
+            snapshot (if (contains? @edited sid) edited (stores/changes w [sid]))]
+        (when (get-in @snapshot [sid :before])
+          (stores/view-change snapshot sid :before #(realized-data (f %))))))))
 
 (defn edit!
   "Run a retryable operation on a private writer. No external effects."
@@ -295,26 +305,32 @@
     (when-not (and (identical? w (:ctx (:room h))) (not (spindel/in-run?)))
       (refuse! ::not-canonical sid))
     (room/with-grant!
-     h sid :write
-     (fn []
-       (room/assert-canonical-write! h sid)
-       (let [handle (get (registered w application-types) sid)]
-         (when-not (and handle (contains? (stores/versions w) sid))
-           (refuse! ::missing-registration sid))
-         (try (f handle)
-              (finally (stores/refresh! w))))))))
+      h sid :write
+      (fn []
+        (room/assert-canonical-write! h sid)
+        (let [handle (get (registered w application-types) sid)]
+          (when-not (and handle (contains? (stores/versions w) sid))
+            (refuse! ::missing-registration sid))
+          (try (f handle)
+               (finally (stores/refresh! w))))))))
 
 (defn unload!
   "Join the application holder before the native preparation owner may
    release a connection. A pending operation keeps the owner installed."
   [w]
+  (when (= :rejected (.get sealed w))
+    (when-let [k (stores/holder w)]
+      (stores/close! k)
+      (stores/retry! k)
+      (when-not (= :deleted (:status (stores/await-closed k 10000)))
+        (refuse! ::pending-unload nil)))
+    (.put sealed w :unloaded))
   (when-let [h (room/host w)]
     (when-not (and (identical? w (:ctx (:room h)))
                    (= :unloaded (:status (room/unload! h)))
                    (or (nil? (:leases h)) (empty? @(:leases h))))
       (refuse! ::pending-unload nil))
     (.put sealed w :unloaded)))
-
 
 (defn versions [w]
   (stores/versions (require-world! w "versions")))
@@ -340,8 +356,8 @@
   "Read the immutable checkpoint where a registration was first attached."
   [w sid f]
   (room/with-grant!
-   (require-host! w sid) sid :read
-   (fn []
-     (let [edited (stores/changes w)
-           snapshot (if (contains? @edited sid) edited (stores/changes w [sid]))]
-       (stores/view-change snapshot sid :origin #(realized-data (f %)))))))
+    (require-host! w sid) sid :read
+    (fn []
+      (let [edited (stores/changes w)
+            snapshot (if (contains? @edited sid) edited (stores/changes w [sid]))]
+        (stores/view-change snapshot sid :origin #(realized-data (f %)))))))
