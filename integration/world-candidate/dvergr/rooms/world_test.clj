@@ -7,6 +7,7 @@
             [dvergr.resource :as budget]
             [dvergr.room.store.datahike :as control]
             [dvergr.rooms.world :as world]
+            [dvergr.rooms.settlement :as settlement]
             [dvergr.rooms.world-publication :as journal]
             [dvergr.scheduler.occurrence :as occurrence]
             [dvergr.scheduler.schema :as schedule]
@@ -207,3 +208,78 @@
        (is (= :unloaded (:status (world/unload! reopened))))
        (is (= 4 (count (set @actions))))
        (is (every? #(= :release (first %)) @actions))))))
+
+(defn- open-scope [room & [opts]]
+  (settlement/open! room (merge {:meta {:room-id :work}
+                                 :inherit! systems/inherit!
+                                 :provider-of systems/provider :metas systems/metas} opts)))
+
+(deftest transfer-one-claim-and-retry-only-the-hook
+  (fixture
+   (fn [{:keys [room dbs]}]
+     (let [scope (open-scope room)
+           w (:world scope)
+           calls (atom 0)]
+       (systems/edit! w :base #(do (d/transact % [{:n 42}]) :ok))
+       (settlement/freeze! scope)
+       (sp/release-world! w)
+       (sp/await-complete w 10000 nil)
+       (settlement/transfer! scope :alice nil)
+       (is (= 42 (settlement/view! w :base :after #(d/q '[:find ?n . :where [?e :n ?n]] %))))
+       (is (= ::settlement/not-owner (refusal #(settlement/settle! scope :merge {:owner :bob}))))
+       (let [result (settlement/settle! scope :merge
+                                        {:owner :alice
+                                         :on-merge (fn [_]
+                                                     (when (= 1 (swap! calls inc))
+                                                       (throw (ex-info "Lost reply" {}))))})
+             head (d/commit-id @(:base dbs))]
+         (is (= :merged (:status result)))
+         (is (= :failed (:hook-status result)))
+         (is (:acknowledged? (settlement/retry! scope)))
+         (is (:acknowledged? (settlement/retry! scope)))
+         (is (= 2 @calls))
+         (is (= head (d/commit-id @(:base dbs))))
+         (is (= ::settlement/settled (refusal #(settlement/settle! scope :discard {:owner :alice})))))))))
+
+(deftest restore-exact-private-version
+  (fixture
+   (fn [{:keys [room]}]
+     (let [scope (open-scope room)
+           w (:world scope)]
+       (systems/edit! w :base #(do (d/transact % [{:n 1}]) :ok))
+       (let [basis (get (stores/versions w) :base)]
+         (systems/edit! w :base #(do (d/transact % [{:n 2}]) :ok))
+         (let [restored (open-scope room {:bases {:base {:snapshot (str basis)}}})]
+           (is (= basis (get (stores/versions (:world restored)) :base)))
+           (is (:acknowledged? (settlement/settle! scope :discard {})))
+           (is (= #{1} (systems/read! (:world restored) :base
+                                      #(set (d/q '[:find [?x ...] :where [?e :n ?x]] %)))))
+           (is (:acknowledged? (settlement/settle! restored :discard {})))))))))
+
+(deftest partition-retains-one-authority
+  (fixture
+   (fn [{:keys [room host]}]
+     (let [scope (open-scope room)
+           w (:world scope)
+           actor :owner
+           claim {:owner actor}
+           split {:changes #{:base} :attachment #{:attached}}]
+       (systems/edit! w :base #(do (d/transact % [{:n 42}]) :ok))
+       (world/attach! host {:ctx w} :attached)
+       (settlement/freeze! scope)
+       (sp/release-world! w)
+       (sp/await-complete w 10000 nil)
+       (settlement/transfer! scope actor nil)
+       (is (= ::settlement/invalid-partition
+              (refusal #(settlement/partition! scope split claim))))
+       (let [opts (assoc claim :independent? (fn [entries partition]
+                                               (and (= (set (keys entries)) #{:base :attached})
+                                                    (= partition split))))
+             parts (settlement/partition! scope split opts)]
+         (is (= parts (settlement/partition! scope split opts)))
+         (is (= ::settlement/partitioned (refusal #(settlement/settle! scope :merge claim))))
+         (is (:acknowledged? (settlement/settle! (:attachment parts) :discard claim)))
+         (is (settlement/retained? w))
+         (is (:acknowledged? (settlement/settle! (:changes parts) :merge claim)))
+         (is (not (settlement/retained? w)))
+         (is (= #{:base} (set (keys (stores/versions (:ctx room)))))))))))

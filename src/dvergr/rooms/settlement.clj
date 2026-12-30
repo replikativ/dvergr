@@ -1,0 +1,346 @@
+(ns dvergr.rooms.settlement
+  "Ownership of a room fork's decision and cleanup. Only Spindel's retained
+   changes cross the boundary. Spending authority stays on the control ledger."
+  (:require [clojure.set :as set]
+            [dvergr.rooms.world :as world]
+            [org.replikativ.spindel.core :as sp]
+            [org.replikativ.spindel.stores :as stores]
+            [org.replikativ.spindel.stores.store :as provider])
+  (:import [java.nio.charset StandardCharsets]
+           [java.util UUID]))
+
+;; Every record here owns either an open workspace or an outstanding obligation.
+;; Remove it only after acknowledgment. A partition has one shared holder.
+(defonce ^:private scopes (atom {}))
+
+(defn- refuse! [type message]
+  (throw (ex-info message {:type type})))
+
+(defn- root [f] (or (:root f) f))
+
+(defn status [{:keys [state]}]
+  (select-keys @state [:status :operation :owner :cleanup :hook-status :acknowledged?
+                       :close-report :last-error :hook-error :pending-children]))
+
+(defn- children [parent]
+  (filterv #(identical? parent (:parent-world %)) (vals @scopes)))
+
+(defn- check-parent! [parent]
+  (when (or (sp/released? parent)
+            (when-let [p (get @scopes parent)] (not= :open (:status (status p)))))
+    (refuse! ::parent-ended "Parent workspace is closed to new work")))
+
+(defn- origins [w bases provider-of]
+  (into {}
+        (for [[sid {:keys [snapshot checkpoint]}] bases
+              :let [p (provider-of w sid)
+                    identity (provider/-identity p)
+                    version (if checkpoint (:commit checkpoint)
+                                (or (parse-uuid snapshot) snapshot))]]
+          (do
+            (when-not (and version (or (nil? checkpoint)
+                                       (and (= :datahike (:kind checkpoint))
+                                            (= (get-in checkpoint [:source :store]) (second identity)))))
+              (refuse! ::wrong-store "Checkpoint belongs to another store"))
+            [sid {:identity identity :version version}]))))
+
+(defn open!
+  "Take one store cut. inherit! copies host metadata only. The caller holds
+   any source checkpoint pins through construction."
+  [parent {:keys [bases inherit! provider-of init-state] :as opts}]
+  (let [w (:ctx parent)
+        h (world/host w)
+        _ (check-parent! w)
+        child (stores/fork! w (cond-> {}
+                                init-state (assoc :init-state init-state)
+                                (seq bases) (assoc :begin (origins w bases provider-of))))
+        f (assoc (select-keys opts [:meta :journal :before-cleanup :on-discard :metas :forget!])
+                 :world child :parent-world w :parent parent :id (random-uuid)
+                 :state (atom {:status :open}))]
+    (try
+      (when h
+        (world/begin-scope! h (:id f))
+        (world/bind! h child))
+      (when inherit! (inherit! w child))
+      (locking scopes
+        (check-parent! w)
+        (swap! scopes assoc child f))
+      f
+      (catch Throwable error
+        (world/unbind! child)
+        (stores/close! child)
+        (when h (world/end-scope! h (:id f)))
+        (throw error)))))
+
+(defn- retained [f]
+  (when-let [p (:retention @(:state (root f)))]
+    (let [{:keys [status error changes]} @p]
+      (if (= :retained status) changes (throw error)))))
+
+(defn retained? [world]
+  (boolean (some-> (get @scopes world) :state deref :retention)))
+
+(defn- changes [f]
+  (let [w (:world f)
+        delta (or (retained f)
+                  (let [written (set (keys @(stores/changes w)))
+                        reads (set/difference (set (keys (stores/versions w))) written)]
+                    (stores/changes w reads)))]
+    (if-let [scope (:systems f)]
+      (stores/select-changes delta scope)
+      delta)))
+
+(defn entries [f] @(changes f))
+
+(defn versions [w]
+  (if (retained? w)
+    (update-vals (entries (get @scopes w)) #(get-in % [:after :version]))
+    (stores/versions w)))
+
+(defn view!
+  "A scoped immutable side, including after the runtime closed."
+  [w sid side f]
+  (let [source (or (get @scopes w) (refuse! ::settled "Workspace was released"))
+        delta (changes source)
+        read #(stores/view-change delta sid side f)]
+    (when (get-in @delta [sid side])
+      (if-let [h (world/host w)]
+        (world/with-grant! h sid :read read)
+        (read)))))
+
+(defn freeze!
+  "Pin the full cut after work joined and before releasing the engine world."
+  [{:keys [state] :as f}]
+  (locking state
+    (when-not (or (:frozen? @state) (= :discard (:operation @state))
+                  (:acknowledged? @state))
+      (let [delta (changes f)]
+        (when (seq @delta)
+          (let [p (stores/retain! delta)]
+            (swap! state assoc :retention p)
+            (retained f)))
+        (swap! state assoc :frozen? true
+               :membership (set (for [[sid {:keys [before]}] @delta :when before] sid)))))
+    f))
+
+(defn describe [f]
+  (let [{:keys [id meta systems leaf]} f
+        {:keys [locators]} @(:state f)]
+    (merge {:fork/id id :meta meta :partition-of (get-in f [:root :id]) :leaf leaf
+            :systems systems :locators (or locators
+                                          (when-not (:acknowledged? @(:state f))
+                                            (update-vals (entries f)
+                                                         (fn [{:keys [before after]}]
+                                                           {:base (:version before)
+                                                            :version (:version after)
+                                                            :identity (get-in after [:reg :identity])}))))}
+           (status f))))
+
+(defn- journal! [f event]
+  (when-let [write! (:journal f)]
+    (write! (assoc (describe f) :event event))))
+
+(defn leaf-id [fork-id key]
+  ;; Keep the durable ids of components named before a rolling upgrade.
+  (UUID/nameUUIDFromBytes
+   (.getBytes (pr-str [:org.replikativ.spindel.yggdrasil/leaf fork-id key]) StandardCharsets/UTF_8)))
+
+(defn transfer!
+  "Assign the sole decision to the durable owner after the runtime joined."
+  [{:keys [state world] :as f} owner on-settled]
+  (locking scopes
+    (when-not owner (refuse! ::invalid-owner "An owner is required"))
+    (when-not (sp/complete? world) (refuse! ::runtime-live "The runtime still owns this workspace"))
+    (when (seq (children world)) (refuse! ::open-children "Settle children before transfer"))
+    (when-not (= :open (:status @state)) (refuse! ::fork-not-open "Fork has an owner"))
+    (swap! state assoc :status :transferred :owner owner :on-settled on-settled))
+  f)
+
+(defn partition!
+  "Split the decision, never the wallet. The host must certify independence
+   before splitting edits across separate decisions."
+  [{:keys [id state world metas] :as f} leaves {:keys [owner on-settled independent?]}]
+  (let [delta (entries f)
+        all (set (keys delta))
+        parts (vals leaves)
+        writes (set (for [[sid {:keys [before after]}] delta :when (not= before after)] sid))]
+    (when-not (and (map? leaves) (seq leaves) (every? #(and (set? %) (seq %)) parts)
+                   (= all (apply set/union parts)) (= (count all) (reduce + (map count parts))))
+      (refuse! ::invalid-partition "Partition must cover each registration exactly once"))
+    (when (and (> (count (filter #(seq (set/intersection writes %)) parts)) 1)
+               (not (and independent? (true? (independent? delta leaves)))))
+      (refuse! ::invalid-partition "Separate decisions require independent edits"))
+    (locking scopes
+      (when-not (= owner (:owner @state)) (refuse! ::not-owner "Only the owner may partition"))
+      (cond
+        (= leaves (:partition @state)) (:leaves @state)
+        (not= :transferred (:status @state)) (refuse! ::partitioned "Decision is unavailable")
+        :else
+        (let [nodes (into {}
+                          (for [[k systems] leaves]
+                            [k (assoc f :id (leaf-id id k) :root f :leaf k :systems systems
+                                      :state (atom {:status :transferred :owner owner
+                                                    :on-settled (or on-settled (:on-settled @state))}))]))]
+          (swap! state assoc :status :partitioned :partition leaves :leaves nodes)
+          nodes)))))
+
+(defn- claim! [{:keys [state world] :as f} operation owner]
+  (locking scopes
+    (let [prior @state]
+      (case (:status prior)
+        :partitioned (refuse! ::partitioned "A partition can only settle by its leaves")
+        :settling (refuse! ::settling "Already settling")
+        :incomplete (refuse! ::incomplete "Reconcile the previous outcome first")
+        (:merged :discarded) (refuse! ::settled "Already settled")
+        nil)
+      (when-not (= owner (:owner prior)) (refuse! ::not-owner "Another owner holds this decision"))
+      (when (= operation :merge)
+        (check-parent! (:parent-world f))
+        (when (seq (children world)) (refuse! ::open-children "Settle children before merging")))
+      (swap! state assoc :status :settling :operation operation)
+      prior)))
+
+(defn- publish-changes! [{:keys [parent parent-world world state meta] :as f} opts]
+  (when-let [delta (retained f)]
+    (let [delta (if (:systems f) (changes f) delta)
+          writes (set (for [[sid {:keys [before after]}] @delta :when (not= before after)] sid))
+          metadata ((:metas f) world)]
+      (when (seq writes)
+        (when-let [guard (:guard opts)]
+          (doseq [sid writes]
+            (when-not (true? (guard sid (get metadata sid)))
+              (refuse! ::guard-refused "A store failed its merge guard"))))
+        (let [h (or (world/host parent-world)
+                    (refuse! ::guard-refused "A durable room host is required for publication"))
+              decision (world/frozen! h parent (:id f) (:room-id meta) delta
+                                      (:holder @(:retention @(:state (root f))))
+                                      (:membership @(:state (root f))))
+              _ (swap! state assoc :decision decision)
+              result (if (identical? parent-world (:ctx (:room h)))
+                       (let [order (vec (sort-by str
+                                                 (filter (fn [sid]
+                                                           (let [{:keys [before after]} (get @delta sid)]
+                                                             (or before (not= (:version after) (get-in after [:reg :origin])))))
+                                                         writes)))
+                             p (world/proposal h decision order)]
+                         (world/publish! h p (:state p)))
+                       (world/land! h parent decision (:state decision)))]
+          (case (:status result)
+            :landed (swap! state assoc :landed? true)
+            :conflict (refuse! ::conflicts "The reviewed parent moved")
+            (refuse! ::incomplete "Publication requires reconciliation")))))))
+
+(defn- cleanup! [{:keys [state world] :as f}]
+  (let [{:keys [callbacks operation]} @state
+        r (root f)
+        all? (or (nil? (:root f))
+                 (every? #(#{:merged :discarded} (:status (status %))) (vals (:leaves @(:state r)))))]
+    (when-let [decision (:decision @state)]
+      (world/release-review! (world/host world) decision))
+    (when (and all? (not= :done (:cleanup @state)))
+      (when-let [close (:close callbacks)]
+        (when-let [report (close)]
+          (swap! state assoc :close-report report)
+          (refuse! ::incomplete "The runtime still holds the workspace")))
+      (when-let [before (:before-cleanup r)] (before {:operation operation}))
+      (doseq [resource (remove nil? [world (some-> @(:state r) :retention deref :holder)])]
+        (when-not (= :deleted (:status (stores/await-closed
+                                        (stores/close! resource) (or (:deadline-ms callbacks) 10000))))
+          (refuse! ::incomplete "Store cleanup remains pending"))))
+    (swap! state assoc :cleanup :done)
+    all?))
+
+(defn- finish! [{:keys [state id world] :as f}]
+  (locking state
+    (let [{:keys [operation callbacks on-settled]} @state
+          hook (if (= operation :merge) (:on-merge callbacks) (or (:on-discard callbacks) (:on-discard f)))
+          payload {:fork/id id :status (:status @state) :operation operation :reason (:reason callbacks)}]
+      (try
+        (let [all? (cleanup! f)]
+          (when-not (= :completed (:hook-status @state))
+            (when (and hook (not (:hook-done? @state)))
+              (hook payload)
+              (swap! state assoc :hook-done? true))
+            (when on-settled (on-settled payload))
+            (swap! state assoc :hook-status :completed))
+          (journal! f :settled)
+          (swap! state assoc :acknowledged? true)
+          (when all?
+            (swap! scopes dissoc world)
+            (when-let [h (world/host world)] (world/end-scope! h (:id (root f))))
+            (world/unbind! world)
+            (when-let [forget! (:forget! f)] (forget! world))))
+        (catch Throwable t
+          (swap! state assoc :last-error t)
+          (if (= :done (:cleanup @state))
+            (swap! state assoc :hook-status :failed :hook-error t)
+            (swap! state assoc :cleanup :failed)))))
+    (status f)))
+
+(declare dispose-children!)
+
+(defn settle!
+  "Claim once, stop work, run the business checks, decide, then clean up.
+   An uncertain backend outcome never restarts a live workspace."
+  [{:keys [state world] :as f} operation {:keys [owner stop restart precheck] :as opts}]
+  (let [prior (claim! f operation owner)]
+    (try
+      (journal! f :claimed)
+      (when stop
+        (when-let [open (stop)]
+          (throw (ex-info "Fork failed to stop" {:type ::precheck-refused :open open}))))
+      (if (= operation :merge)
+        (do
+          (when precheck (precheck f))
+          (freeze! f)
+          (publish-changes! f opts))
+        (when (seq (dispose-children! world :parent-discarded (:deadline-ms opts)))
+          (refuse! ::children-settling "Descendant cleanup remains pending")))
+      (let [locators (:locators (describe f))]
+        (swap! state assoc :locators locators))
+      (swap! state assoc :status (if (= operation :merge) :merged :discarded)
+             :cleanup :pending :hook-status :pending :callbacks opts)
+      (finish! f)
+      (catch Throwable t
+        (let [h (world/host world)
+              id (get-in @state [:decision :state :id])
+              unknown? (or (:landed? @state) (= ::incomplete (:type (ex-data t)))
+                           (and h (get-in @(:state h) [:pending id])))]
+          (if unknown?
+            (do (swap! state assoc :status :incomplete :callbacks opts)
+                (throw (ex-info "A prior dispatch requires reconciliation" {:type ::incomplete} t)))
+            (do
+              (when-let [decision (:decision @state)] (world/release-review! h decision))
+              (when (and (:retention @state) (not (:retention prior)))
+                (stores/close! (:holder @(:retention @state))))
+              (reset! state prior)
+              (when restart (restart))
+              (throw (ex-info "Settlement was refused" {:type ::refused :reason :precheck} t)))))))))
+
+(defn retry!
+  "Retry only a decided outcome's cleanup and acknowledgment."
+  [f]
+  (when-not (#{:merged :discarded} (:status (status f)))
+    (refuse! ::incomplete "Reconcile before retrying cleanup"))
+  (if (:acknowledged? (status f)) (status f) (finish! f)))
+
+(defn abandon!
+  "Shutdown can abandon ordinary work. A transferred or uncertain
+   decision stays owned and must be reconciled."
+  [f]
+  (and (= :open (:status (status f)))
+       (:acknowledged? (settle! f :discard {:reason :parent-ended}))))
+
+(defn dispose-children! [parent reason deadline-ms]
+  (into {}
+        (keep (fn [child]
+                (try
+                  (let [result (case (:status (status child))
+                                 :open (settle! child :discard {:reason reason :deadline-ms deadline-ms})
+                                 (:merged :discarded) (retry! child)
+                                 (status child))]
+                    (when-not (:acknowledged? result)
+                      [(:id child) (assoc result :meta (:meta child))]))
+                  (catch Throwable t
+                    [(:id child) (assoc (status child) :meta (:meta child) :last-error t)]))))
+        (children parent)))
