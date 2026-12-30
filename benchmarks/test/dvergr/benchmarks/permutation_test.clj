@@ -7,7 +7,7 @@
             [dvergr.benchmarks.coding-workspace :as workspace]
             [dvergr.benchmarks.permutation :as p]
             [dvergr.chat.agent :as chat-agent]
-            [dvergr.discourse :as d]
+            [dvergr.test-world :as tw]
             [dvergr.model.chat :as model-chat]
             [dvergr.model.providers :as providers]
             [dvergr.room.registry :as registry]
@@ -95,57 +95,52 @@
 (deftest coding-fixture-through-real-tool-and-world-lifecycle
   (doseq [fail? [false true]]
     ;; a store with a ledger: the coder runs on a grant
-    (let [room (d/make-room {:ctx (ctx/world) :id :coding-fixture-run :store (ts/ledger-store :coding-fixture-run)})
-          team (roster/make-agent (roster/make-roster)
-                                  {:id :coder :tools #{:clojure_eval}
-                                   :model-policy {:provider :test :model "stub"}
-                                   :program {:kind :llm :max-model-steps 3 :auto-compact? false}})
-          calls (atom 0)
-          tool-result (atom nil)
-          test-source "(ns permutation-repair-test (:require [clojure.test :refer [deftest is]]))\n(deftest identity-check (is (= {} (org.replikativ.spindel.incremental.permutation/compose))))\n"
-          code (str "(spit " (pr-str p/source-path) " " (pr-str p/original-source) ") "
-                    "(spit " (pr-str p/test-path) " " (pr-str test-source) ") "
-                    "(require 'org.replikativ.spindel.incremental.permutation :reload) "
-                    "(load-string (slurp " (pr-str p/test-path) ")) "
-                    "(clojure.test/run-tests 'permutation-repair-test)")]
-      (try
-        (spindel/with-world (:ctx room)
-          (let [ws (catalog-workspace/ensure-workspace! room)]
-            (fs/write-string! (g/filesystem ws) "/README" "Permutation benchmark baseline" false)
-            (doseq [argv [["add" "."] ["commit" "-m" "Parent fixture"]]]
-              (is (zero? (:exit (g/execute-git ws argv))))))
-          (with-redefs [providers/ensure-initialized! (constantly nil)
-                        chat-agent/messages->api-format (fn [messages _ _] messages)
-                        model-chat/chat
-                        (fn [messages _]
-                          (if (= 1 (swap! calls inc))
-                            {:content "" :tool-calls [{:id "repair" :name "clojure_eval" :input {:code code}}]
-                             :usage {:input-tokens 0 :output-tokens 0} :stop-reason :tool-use}
-                            (do
-                              (reset! tool-result
-                                      (:message/content
-                                       (last (filter #(= :tool-result (:message/role %)) messages))))
-                              (if fail?
-                                (throw (ex-info "Provider failed after repair" {}))
-                                {:content "Saved repair and tests." :tool-calls nil
-                                 :usage {:input-tokens 0 :output-tokens 0} :stop-reason :end-turn}))))]
-            (let [computation (evaluation/evaluate room team :coder (p/definition) (p/evaluator)
-                                                   (ts/granted room team :coder (p/definition)
-                                                               {:world-setup (p/world-setup)}))
-                  result (spindel/value computation)]
-              (let [receipt (:attempt-receipt result)
-                    persisted (first (store/-list-attempts (:store room) (:id room) {}))]
-                (is (= (if fail? :failed :completed) (:attempt/status receipt)))
-                (is (= (if fail? 0.0 1.0) (:attempt/reward receipt)))
-                (doseq [summary [":test 1" ":pass 1" ":fail 0" ":error 0"]]
-                  (is (str/includes? (str @tool-result) summary) (str @tool-result)))
-                (is (= p/original-source
-                       (get-in persisted [:attempt/evidence :artifacts :files p/source-path :source])))
-                (is (= test-source
-                       (get-in persisted [:attempt/evidence :artifacts :files p/test-path :source])))
-                (is (nil? (registry/lookup (get-in result [:run/result :run/world]))))
-                (is (nil? (fs/stat (g/filesystem (g/current-workspace (:ctx room))) p/source-path)))
-                (is (nil? (fs/stat (g/filesystem (g/current-workspace (:ctx room))) p/test-path)))
-                (is (= 2 @calls))))))
-        (finally
-          (d/close-room! room))))))
+    (tw/with-room!
+      {:id :coding-fixture-run :systems {"room-repo-attempt" {:type :repo :files {"README" "Permutation benchmark baseline"}}}}
+      (fn [room]
+        (let [team (roster/make-agent (roster/make-roster)
+                                      {:id :coder :tools #{:clojure_eval}
+                                       :model-policy {:provider :test :model "stub"}
+                                       :program {:kind :llm :max-model-steps 3 :auto-compact? false}})
+              calls (atom 0)
+              tool-result (atom nil)
+              test-source "(ns permutation-repair-test (:require [clojure.test :refer [deftest is]]))\n(deftest identity-check (is (= {} (org.replikativ.spindel.incremental.permutation/compose))))\n"
+              code (str "(spit " (pr-str p/source-path) " " (pr-str p/original-source) ") "
+                        "(spit " (pr-str p/test-path) " " (pr-str test-source) ") "
+                        "(require 'org.replikativ.spindel.incremental.permutation :reload) "
+                        "(load-string (slurp " (pr-str p/test-path) ")) "
+                        "(clojure.test/run-tests 'permutation-repair-test)")]
+          (spindel/with-world (:ctx room)
+            (with-redefs [providers/ensure-initialized! (constantly nil)
+                          chat-agent/messages->api-format (fn [messages _ _] messages)
+                          model-chat/chat
+                          (fn [messages _]
+                            (if (= 1 (swap! calls inc))
+                              {:content "" :tool-calls [{:id "repair" :name "clojure_eval" :input {:code code}}]
+                               :usage {:input-tokens 0 :output-tokens 0} :stop-reason :tool-use}
+                              (do
+                                (reset! tool-result
+                                        (:message/content
+                                         (last (filter #(= :tool-result (:message/role %)) messages))))
+                                (if fail?
+                                  (throw (ex-info "Provider failed after repair" {}))
+                                  {:content "Saved repair and tests." :tool-calls nil
+                                   :usage {:input-tokens 0 :output-tokens 0} :stop-reason :end-turn}))))]
+              (let [computation (evaluation/evaluate room team :coder (p/definition) (p/evaluator)
+                                                     (ts/granted room team :coder (p/definition)
+                                                                 {:world-setup (p/world-setup)}))
+                    result (spindel/value computation)]
+                (let [receipt (:attempt-receipt result)
+                      persisted (first (store/-list-attempts (:store room) (:id room) {}))]
+                  (is (= (if fail? :failed :completed) (:attempt/status receipt)))
+                  (is (= (if fail? 0.0 1.0) (:attempt/reward receipt)))
+                  (doseq [summary [":test 1" ":pass 1" ":fail 0" ":error 0"]]
+                    (is (str/includes? (str @tool-result) summary) (str @tool-result)))
+                  (is (= p/original-source
+                         (get-in persisted [:attempt/evidence :artifacts :files p/source-path :source])))
+                  (is (= test-source
+                         (get-in persisted [:attempt/evidence :artifacts :files p/test-path :source])))
+                  (is (nil? (registry/lookup (get-in result [:run/result :run/world]))))
+                  (is (nil? (fs/stat (g/filesystem (g/current-workspace (:ctx room))) p/source-path)))
+                  (is (nil? (fs/stat (g/filesystem (g/current-workspace (:ctx room))) p/test-path)))
+                  (is (= 2 @calls)))))))))))

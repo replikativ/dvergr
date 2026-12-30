@@ -5,7 +5,6 @@
   (:require [clojure.string :as str]
             [clojure.edn :as edn]
             [datahike.api :as db]
-            [dvergr.agent.checkpoint :as checkpoint]
             [dvergr.agent.environment :as environment]
             [dvergr.agent.evaluation :as evaluation]
             [dvergr.agent.experiment.funding :as funding]
@@ -13,15 +12,14 @@
             [dvergr.agent.roster :as roster]
             [dvergr.agent.run :as run]
             [dvergr.benchmarks.coding-workspace :as capture]
-            [dvergr.discourse :as discourse]
             [dvergr.room.registry :as registry]
             [dvergr.room.store :as store]
-            [dvergr.room.store.memory :as memory]
             [dvergr.rooms.forks :as forks]
-            [dvergr.runtime.ctx :as runtime]
+            [dvergr.rooms.settlement :as settlement]
+            [dvergr.rooms.ephemeral :as ephemeral]
+            [geschichte.query :as query]
             [dvergr.runtime.host :as host]
             [dvergr.substrate.geschichte :as workspace]
-            [dvergr.substrate.systems :as systems]
             [geschichte.bytes :as bytes]
             [geschichte.repo :as repo]
             [org.replikativ.foerster.core :as infer]
@@ -208,8 +206,11 @@
                     (throw (ex-info "Retained workspace discard failed" report)))))
     (swap! worlds conj fork)
     {:summary summary :fork fork
-     :checkpoint {"workspace" (checkpoint/geschichte-origin
-                               (workspace/current-system (:ctx fork)))}}))
+     :checkpoint {"workspace" (settlement/view! (:ctx fork) "workspace" :after
+                                                (fn [db]
+                                                  {:version 1 :kind :datahike :commit (db/commit-id db)
+                                                   :source {:store (get-in db [:config :store :id])
+                                                            :repository (:geschichte.repo/id (query/repository db))}}))}}))
 
 (defn- prefix! [room {:keys [captures] :as lifetime}]
   (let [summary (attempt-summary
@@ -218,10 +219,8 @@
         prefix (retain! lifetime summary)]
     (when-not (= 1.0 (:reward summary))
       (throw (ex-info "The sandbox prefix did not produce its observation" summary)))
-    ;; A later write gives the retained parent a different worktree. Children
-    ;; must select the physical checkpoint to see what the prefix read.
-    (let [h (workspace/current-system (:ctx (:fork prefix)))]
-      (repo/write! (workspace/gy-connection h) (subs source-path 1) (bytes/utf8 "999")))
+    ;; The held fork is an immutable proposal. The root still has the
+    ;; original source, so children must explicitly select this checkpoint.
     prefix))
 
 (defn- propose! [proposer request]
@@ -314,7 +313,7 @@
                              (assoc (measure/get-value particle) :posterior-weight weight))
                            particles weights)
                       (sort-by (juxt (comp :strategy :action) :run-id)) vec)
-        attempts (store/-list-attempts (:store room) (:id room) {})
+        attempts (store/-list-attempts (:store room) (store/conversation-id room) {})
         prefix (first (filter #(= :prefix (get-in % [:attempt/agent :agent/id])) attempts))
         candidate-attempts (remove #(= (:attempt/id prefix) (:attempt/id %)) attempts)
         prefix-summary (assoc (retained-report prefix)
@@ -375,29 +374,22 @@
          (on-close! #(when-not @store-in-use? (db/delete-database config)))
          (let [conn (db/connect config)]
            (on-close! #(when-not @store-in-use? (db/release conn)))
-           (let [ctx (runtime/world)
-                 room (try
-                        (discourse/make-room {:id (keyword (str "coding-" (random-uuid)))
-                                              :ctx ctx :store (memory/make)})
-                        (catch Throwable e
-                          (try (spindel/release-world! ctx)
-                               (spindel/await-complete ctx)
-                               (catch Throwable cleanup (.addSuppressed e cleanup)))
-                          (throw e)))]
-             (vreset! store-in-use? true)
-             (on-close! #(do
-                           (when-let [open (discourse/close-room! room)]
-                             (throw (ex-info "Benchmark room is still using its store"
-                                             (assoc open :database-config config))))
-                           (vreset! store-in-use? false)))
-             (repo/init! conn)
-             (repo/write! conn (subs source-path 1) (bytes/utf8 committed))
-             (repo/stage-all! conn)
-             (repo/commit! conn {:message "Seed quote-order fixture" :author "coding benchmark"})
-             (spindel/with-world (:ctx room)
-               (systems/register! (:ctx room) (gy/create conn {:system-name "workspace"}) :repo)
-               (workspace/select-workspace! (:ctx room) "workspace")
-               (experiment! room conn proposer method)))))))))
+           (repo/init! conn)
+           (repo/write! conn (subs source-path 1) (bytes/utf8 committed))
+           (repo/stage-all! conn)
+           (repo/commit! conn {:message "Seed quote-order fixture" :author "coding benchmark"})
+           (try
+             (ephemeral/with-room!
+               (keyword (str "coding-" (random-uuid)))
+               {"workspace" [(gy/create conn {:system-name "workspace"}) :repo]}
+               (fn [room]
+                 (spindel/with-world (:ctx room)
+                   (workspace/select-workspace! (:ctx room) "workspace")
+                   (experiment! room conn proposer method))))
+             (catch Throwable e
+               (when (= ::ephemeral/pending (:type (ex-data e)))
+                 (vreset! store-in-use? true))
+               (throw e)))))))))
 
 (defn -main [& [method]]
   (prn (run! scripted-proposer (keyword (or method "enumerate"))))

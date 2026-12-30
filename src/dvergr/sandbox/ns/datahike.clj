@@ -807,13 +807,13 @@
                              (let [args (mapv #(get values % %) inputs)]
                                (if opts? (cons (assoc (first resolved) :args args) (rest resolved)) args)))]
         (sdh/with-snapshots!
-         snapshots
-         (fn [values]
-           (let [result (untrusted #(apply f (replace-inputs values)))]
-             (case sym
-               (datoms seek-datoms) (seal (vec result))
-               entity (seal (when result (into {} result)))
-               (sealed-result sym (if (seq? result) (vec result) result))))))))))
+          snapshots
+          (fn [values]
+            (let [result (untrusted #(apply f (replace-inputs values)))]
+              (case sym
+                (datoms seek-datoms) (seal (vec result))
+                entity (seal (when result (into {} result)))
+                (sealed-result sym (if (seq? result) (vec result) result))))))))))
 
 (defn- scoped-call? [sym args]
   (or (sdh/bound-database? (first args))

@@ -33,6 +33,7 @@
             [dvergr.rooms.facts :as facts]
             [dvergr.chat.context :as chat-context]
             [dvergr.substrate.paths :as paths]
+            [dvergr.substrate.systems :as systems]
             [malli.json-schema :as mjs]
             [jsonista.core :as json]
             [dvergr.agent.room-context :as room-context]
@@ -161,6 +162,25 @@
   [dmn]
   (if-let [sandbox (repl/session-sandbox dmn)] {:sandbox sandbox} {}))
 
+(defn- execute-coding-tool
+  "A host file command edits a private cut and publishes it once. The
+   authorization room remains the root. A Run token operates only in its
+   existing world, and arbitrary evaluation never gets a publication scope."
+  [tname input {:keys [execution-ctx principal] :as options}]
+  (let [call (fn [w] (tools/execute tname input (tools/make-context (assoc options :execution-ctx w))))]
+    (if (and (#{"write_file" "edit_file" "clojure_edit"} tname)
+             (or (principal/local? principal) (= :human (:principal/kind principal)))
+             (systems/versioned? execution-ctx)
+             (not (systems/parent-world? execution-ctx)))
+      (systems/host-edit!
+       execution-ctx
+       (fn [w]
+         (let [result (call w)]
+           (when-not (= :success (:type result))
+             (throw (ex-info (or (:error result) "File command failed") {:type ::file-command-failed})))
+           result)))
+      (call execution-ctx))))
+
 (defn- run-coding-tool
   "Run registry tool `tname` in `room` for `principal`, authorized first (its
    action on the room: `tools/authz-request`; `clojure_eval` is `:admin`).
@@ -169,9 +189,7 @@
    namespace (`dvergr.mcp.repl`), and the sandbox extensions the daemon's
    MCP config names (`session-opts`)."
   [dmn principal selection room tname input]
-  (let [execute      tools/execute
-        make-context tools/make-context
-        authz-request tools/authz-request
+  (let [authz-request tools/authz-request
         ensure-ctx!  room-context/ensure-ctx!
         repl?        (and selection (= "clojure_eval" tname))]
     (ops/check! dmn principal (authz-request tname nil input room))
@@ -195,13 +213,12 @@
                 resource/*spend-wallet* (if-let [scope (principal/run-scope principal)]
                                           (:spend-wallet scope)
                                           resource/*spend-wallet*)]
-        (execute tname input (make-context {:sci-ctx  sci-ctx
-                                            :db-conn  (:db-conn cctx)
-                                            :chat-ctx cctx
-                                            :execution-ctx (:ctx room)
-                                              ;; `execute` authorizes for it again
-                                            :principal principal
-                                            :authz-room room}))))))
+        (execute-coding-tool tname input {:sci-ctx sci-ctx
+                                          :db-conn (:db-conn cctx)
+                                          :chat-ctx cctx
+                                          :execution-ctx (:ctx room)
+                                          :principal principal
+                                          :authz-room room})))))
 
 (defn- coding-tool [tname tdef]
   (let [annotations (surface/tool-annotations tname)]

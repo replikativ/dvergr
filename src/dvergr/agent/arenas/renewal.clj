@@ -2,7 +2,7 @@
   "State-backed renewal-intervention arena.
 
    The account, evidence and proposed plan live in the evaluation Run's
-   fork-local Room store. Conserved review capacity lives in the durable
+   private knowledge base. Conserved review capacity lives in the durable
    control Room's Kontor book. A candidate can therefore speculate on business
    state without copying or rolling back the authority it spent doing so."
   (:require [clojure.edn :as edn]
@@ -14,7 +14,10 @@
             [dvergr.agent.run :as run]
             [dvergr.resource :as resource]
             [dvergr.room.store :as store]
-            [dvergr.room.store.datahike :as datahike-store]
+            [dvergr.agent.room-context :as room-context]
+            [dvergr.substrate.datahike :as sdh]
+            [dvergr.system.rooms :as rooms]
+            [dvergr.rooms.settlement :as settlement]
             [dvergr.tools :as tools]
             [hasch.core :as hasch])
   (:import [java.util UUID]))
@@ -233,13 +236,13 @@
     :basis (:setup/basis setup-ref)
     :prepare
     (fn [{:keys [room]}]
-      (when-not (dvergr.room.store.datahike/datahike-store? (:store room))
-        (throw (ex-info "Renewal arena requires a fork-local Datahike Room store"
-                        {:type ::datahike-world-required
-                         :room/id (:id room)})))
-      (let [conn (:conn (:store room))]
-        (d/transact conn schema)
-        (d/transact conn seed-tx)
+      (let [conn (rooms/room-kb-conn (:ctx room) (room-context/room-system-id room))]
+        (when-not (sdh/bound-database? conn)
+          (throw (ex-info "Renewal requires a private knowledge base" {:type ::datahike-world-required})))
+        (sdh/edit! conn (fn [writer]
+                          (d/transact writer schema)
+                          (d/transact writer seed-tx)
+                          :seeded))
         {:arena/content-id arena-content-id
          :account/id account-id
          :signal/ids #{sales-signal-id support-signal-id}}))}))
@@ -278,7 +281,7 @@
             [?e :arena/id ?id]
             [?e :arena/kind ?kind]
             [?e :arena/version ?version]]
-          @conn arena-content-id)))
+          conn arena-content-id)))
 
 (defn- load-account [conn]
   (d/q '[:find (pull ?e [:renewal.account/id
@@ -287,7 +290,7 @@
                          :renewal.account/days-remaining]) .
          :in $ ?id
          :where [?e :renewal.account/id ?id]]
-       @conn account-id))
+       conn account-id))
 
 (defn- signals [conn]
   (d/q '[:find [(pull ?e [:renewal.signal/id
@@ -300,7 +303,7 @@
          :where
          [?a :renewal.account/id ?account]
          [?e :renewal.signal/account ?a]]
-       @conn account-id))
+       conn account-id))
 
 (defn- plan [conn id]
   (d/q '[:find (pull ?e [:renewal.plan/id
@@ -312,7 +315,7 @@
                          {:renewal.plan/evidence [:renewal.signal/id]}]) .
          :in $ ?id
          :where [?e :renewal.plan/id ?id]]
-       @conn id))
+       conn id))
 
 (defn- expected-decision [account signals]
   (let [critical (some #(and (= :support (:renewal.signal/source %))
@@ -350,15 +353,12 @@
     :required ["account" "risk" "action" "evidence"]}
    :execute
    (fn [{:keys [account risk action evidence]} ctx]
-     (let [conn (:db-conn ctx)
+     (let [conn (:kb-conn ctx)
            control-room (:control-room ctx)
            run-id (:run-id ctx)]
-       (when-not (and conn control-room (uuid? run-id))
+       (when-not (and (sdh/bound-database? conn) control-room (uuid? run-id))
          (reject! "renewal_plan requires a Run-scoped Datahike/Kontor context"
                   {:run/id run-id}))
-       (when-not (exact-arena? conn)
-         (reject! "renewal_plan is unavailable outside the exact renewal arena"
-                  {:arena/content-id arena-content-id}))
        (let [evidence-values (when (sequential? evidence) (vec evidence))
              parsed-evidence (when evidence-values
                                (mapv parse-evidence-uuid evidence-values))]
@@ -367,8 +367,13 @@
                         (= 2 (count (distinct parsed-evidence))))
            (reject! "renewal_plan requires exactly two distinct signal UUIDs"
                     {:evidence evidence}))
-         (let [account-row (load-account conn)
-               signal-rows (signals conn)
+         (let [[account-row signal-rows]
+               (sdh/with-db! conn
+                 (fn [db]
+                   (when-not (exact-arena? db)
+                     (reject! "renewal_plan requires the exact renewal arena"
+                              {:arena/content-id arena-content-id}))
+                   [(load-account db) (signals db)]))
                supplied-evidence (set parsed-evidence)
                expected-evidence (into #{} (map :renewal.signal/id) signal-rows)
                expected (expected-decision account-row signal-rows)
@@ -389,17 +394,22 @@
                           control-room run-id
                           {:id charge-id :resources {review-unit 1}
                            :actor (:actor ctx)})]
-             (d/transact
-              conn
-              [{:renewal.plan/id plan-id
-                :renewal.plan/account [:renewal.account/id account-id]
-                :renewal.plan/run-id run-id
-                :renewal.plan/risk (:risk expected)
-                :renewal.plan/action (:action expected)
-                :renewal.plan/evidence
-                (mapv (fn [id] [:renewal.signal/id id])
-                      (sort-by str expected-evidence))
-                :renewal.plan/status :proposed}])
+             (sdh/edit! conn
+                        (fn [writer]
+                          (when-not (and (exact-arena? @writer) (= account-row (load-account @writer))
+                                         (= (set signal-rows) (set (signals @writer))))
+                            (reject! "Renewal evidence changed" {:run/id run-id}))
+                          (d/transact writer
+                                      [{:renewal.plan/id plan-id
+                                        :renewal.plan/account [:renewal.account/id account-id]
+                                        :renewal.plan/run-id run-id
+                                        :renewal.plan/risk (:risk expected)
+                                        :renewal.plan/action (:action expected)
+                                        :renewal.plan/evidence
+                                        (mapv (fn [id] [:renewal.signal/id id])
+                                              (sort-by str expected-evidence))
+                                        :renewal.plan/status :proposed}])
+                          :recorded))
              (let [value {:plan/id plan-id
                           :charge/id charge-id
                           :receipt/id (:id receipt)}]
@@ -542,7 +552,8 @@
     :observe
     (fn [{control-room :room world-room :world/room
           setup-evidence :setup/evidence run-id :run-id result :result}]
-      (let [conn (some-> world-room :store :conn)
+      (let [sid (when world-room
+                  (some-> (rooms/writable-kbs (:incarnation control-room)) first :path rooms/kb-system-name))
             control-conn (some-> control-room :store :conn)
             plan-id (plan-id run-id)
             snapshot (observation/snapshot
@@ -565,13 +576,15 @@
             children (attach-specialist-results children messages)
             receipt (store/-resource-receipt (:store control-room)
                                              (charge-id run-id))
-            plan-count (when conn
-                         (d/q '[:find (count ?plan) .
-                                :where [?plan :renewal.plan/id]]
-                              @conn))]
+            [proposed plan-count]
+            (when sid
+              (settlement/view! (:ctx world-room) sid :after
+                                (fn [db]
+                                  [(plan db plan-id)
+                                   (d/q '[:find (count ?plan) . :where [?plan :renewal.plan/id]] db)])))]
         {:setup setup-evidence
          :result (:run/value result)
-         :plan (when conn (plan conn plan-id))
+         :plan proposed
          :plan-count (or plan-count 0)
          :root (some #(when (= run-id (:run/id %)) %) runs)
          :children children
