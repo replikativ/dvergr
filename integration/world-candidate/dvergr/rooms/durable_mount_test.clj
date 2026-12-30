@@ -6,6 +6,7 @@
             [dvergr.rooms.world :as world]
             [dvergr.rooms.world-test :as wt]
             [yggdrasil.adapters.datahike :as dh]
+            [dvergr.substrate.datahike :as sdh]
             [dvergr.substrate.geschichte :as gs]
             [dvergr.substrate.home-lock :as home]
             [dvergr.substrate.paths :as paths]
@@ -145,3 +146,45 @@
              (is (not (contains? (:catalog @(:state fresh)) :borrowed)))
              (is (= :unloaded (:status (world/unload! fresh)))))
            (finally (d/release conn true) (d/delete-database cfg))))))))
+
+(deftest promote-a-staged-database-and-reopen
+  (let [dir (.toFile (Files/createTempDirectory "dvergr-stage-" (make-array FileAttribute 0)))
+        old (paths/home-override)
+        slug "late-database"]
+    (paths/set-home! (.getPath dir))
+    (try
+      (let [{:keys [room-id room-ctx]}
+            (with-redefs-fn {#'gs/import-seed! (fn [& _] (throw (ex-info "offline" {})))}
+              #(rooms/provision-room! {:slug slug :name "Late database" :type :internal}))
+            root (open! room-ctx slug)
+            h (world/host room-ctx)
+            child (world/workspace! h root :agent)
+            peer (world/workspace! h root :peer)
+            w (:ctx child)
+            db (rooms/create-room-db! w room-id "new" :schema-flexibility :read)
+            sid (-> (rooms/room-data-dbs w room-id) first :path rooms/data-system-name)
+            read-x #(sdh/with-db!
+                     % (fn [view] (d/q '[:find ?x . :where [_ :x ?x]] view)))]
+        (is db)
+        (is (empty? (rooms/room-data-dbs room-id)))
+        (is (nil? (rooms/room-db-conn room-ctx room-id "new")))
+        (is (nil? (rooms/room-db-conn (:ctx peer) room-id "new")))
+        (is (true? (:writable? (rooms/room-database-by-name w room-id "new"))))
+        (sdh/edit! db (fn [writer] (d/transact writer [{:x 42}]) :ok))
+        (is (= 42 (read-x db)))
+        (let [r (world/review! h root child :human)
+              p (world/proposal h r [sid])]
+          (is (= :landed (:status (world/publish! h p (:state p)))))
+          (world/release-review! h r))
+        (is (= ["new"] (mapv :slug (rooms/room-data-dbs room-id))))
+        (is (= 42 (read-x (rooms/room-db-conn room-ctx room-id "new"))))
+        (is (nil? (rooms/room-db-conn (:ctx peer) room-id "new")))
+        (doseq [workspace [child peer]]
+          (is (= :deleted (:status (stores/await-closed (stores/close! (:ctx workspace)) 10000)))))
+        (stop!)
+        (rooms/hydrate-room! (db/room-by-slug slug) {})
+        (let [again (open! (rooms/room-ctx-for room-id) slug)]
+          (is (= 42 (read-x (rooms/room-db-conn (:ctx again) room-id "new"))))))
+      (finally
+        (try (stop!) (finally (paths/set-home! old)))
+        (run! #(.delete %) (reverse (file-seq dir)))))))

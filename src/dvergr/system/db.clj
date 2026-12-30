@@ -97,6 +97,7 @@
    {:db/ident :grant/room       :db/valueType :db.type/ref     :db/cardinality :db.cardinality/one}
    {:db/ident :grant/system     :db/valueType :db.type/ref     :db/cardinality :db.cardinality/one}
    {:db/ident :grant/permission :db/valueType :db.type/keyword :db/cardinality :db.cardinality/one} ; :owner | :read | :read-write
+   {:db/ident :grant/staged?    :db/valueType :db.type/boolean :db/cardinality :db.cardinality/one}
    {:db/ident :grant/created    :db/valueType :db.type/instant :db/cardinality :db.cardinality/one}
 
    ;; --- Fork rows (spec F6a): one per `:ctx` fork, written through Spindel's
@@ -695,18 +696,47 @@
       (transact! conn [[:db/retractEntity [:system/id sid]]])
       true)))
 
-(defn systems-for-room
-  "The systems attached to a room, each as `{:system … :permission …}`.
-   This is the resolver the sandbox/KB tools consult to know which stores a room
-   may read/write."
-  ([room-id] (systems-for-room @(get-conn) room-id))
-  ([db room-id]
-   (->> (d/q '[:find (pull ?se [*]) ?perm
+(defn mounts-for-room
+  "Host inventory. Staged owner grants are private until durable activation."
+  [db room-id]
+  (mapv (fn [[sys grant]]
+          (cond-> {:system sys :permission (:grant/permission grant)}
+            (:grant/staged? grant) (assoc :staged? true)))
+        (d/q '[:find (pull ?se [*]) (pull ?g [:grant/permission :grant/staged?])
                :in $ ?r
                :where [?g :grant/room ?re] [?re :room/id ?r]
-               [?g :grant/system ?se] [?g :grant/permission ?perm]]
-             db room-id)
-        (mapv (fn [[sys perm]] {:system sys :permission perm})))))
+               [?g :grant/system ?se] [?g :grant/permission _]]
+             db room-id)))
+
+(defn systems-for-room
+  "Discover committed attachments only."
+  ([room-id] (systems-for-room @(get-conn) room-id))
+  ([db room-id] (filterv (complement :staged?) (mounts-for-room db room-id))))
+
+(defn stage-data!
+  "Reserve a private database and its authority together. Called under the
+   publication fence with an initialized store and an unguessable fresh id."
+  [room-id {:keys [system-id name scope owner-id]}]
+  (transact! (get-conn)
+             [(cond-> {:db/id -1 :system/id system-id :system/type :data
+                       :system/name name :system/scope scope :system/created (now)}
+                owner-id (assoc :system/owner [:party/id owner-id]))
+              {:grant/id (random-uuid) :grant/room [:room/id room-id] :grant/system -1
+               :grant/permission :owner :grant/staged? true :grant/created (now)}]))
+
+(defn activate-grants!
+  "Make exactly the approved staged databases discoverable in one transaction.
+   Existing grants need no update. A replay after a lost reply is a no-op."
+  [room-id ids]
+  (let [conn (get-conn)
+        db @conn
+        staged (d/q '[:find [?g ...] :in $ ?room [?sid ...]
+                      :where [?r :room/id ?room] [?s :system/id ?sid]
+                      [?g :grant/system ?s] [?g :grant/room ?r]
+                      [?g :grant/staged? true] [?g :grant/permission :owner]]
+                    db room-id (vec ids))]
+    (when (seq staged)
+      (transact! conn (mapv #(vector :db/retract % :grant/staged? true) staged)))))
 
 (defn systems-for-room-of-type
   "Attached systems of a given `:system/type` (e.g. :kb or :repo) for a room."
