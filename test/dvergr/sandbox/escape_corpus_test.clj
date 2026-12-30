@@ -33,6 +33,8 @@
             [dvergr.room.store.memory :as mem]
             [dvergr.substrate.paths :as paths]
             [dvergr.system.db :as sdb]
+            [dvergr.system.rooms :as system-rooms]
+            [dvergr.substrate.home-lock :as home-lock]
             [datahike.api :as dh]
             [dvergr.orchestration.skills :as skills]
             [dvergr.sandbox :as sandbox]
@@ -139,8 +141,12 @@
                     (spindel/with-world ec
                       (some-> (rreg/lookup (rstore/slug->room-id created)) d/close-room!)))))))))
       (finally
-        (paths/set-home! prev)
-        (sdb/reset-conn!)))))
+        ;; A closed room can still own a versioned host. Unload it while
+        ;; its registry and exclusive home lock still belong to this test.
+        (system-rooms/release-room-stores!)
+        (sdb/reset-conn!)
+        (home-lock/release!)
+        (paths/set-home! prev)))))
 
 (deftest sensitive-path-policy-covers-every-branch
   ;; The pattern was wrapped across three lines; a Clojure regex literal is not

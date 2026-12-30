@@ -23,6 +23,7 @@
             [dvergr.substrate.paths :as paths]
             [dvergr.system.db :as system-db]
             [dvergr.system.rooms :as system-rooms]
+            [dvergr.substrate.home-lock :as home-lock]
             [dvergr.tools :as tools]
             [kontor.governance :as kontor-governance]
             [org.replikativ.spindel.core :as spindel]))
@@ -39,7 +40,6 @@
     (try
       (paths/set-home! test-home)
       (system-db/reset-conn!)
-      (system-rooms/clear-room-ctxs!)
       (let [slug (str "renewal-arena-" (random-uuid))
             room-id (rooms/create-room! {:slug slug :title "Renewal arena" :parent-id false})
             live (registry/lookup room-id)]
@@ -49,8 +49,9 @@
         (when-let [live @room]
           (try (kontor-governance/ungovern! (:conn (:store live)))
                (finally (discourse/close-room! live))))
-        (system-rooms/clear-room-ctxs!)
+        (system-rooms/release-room-stores!)
         (system-db/reset-conn!)
+        (home-lock/release!)
         (paths/set-home! original-home)
         (delete-tree! test-home)))))
 
