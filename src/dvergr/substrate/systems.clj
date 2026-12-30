@@ -156,7 +156,7 @@
 (defn unregister! [w sid]
   (let [state (record-of (require-world! w "unregister!"))]
     (locking state
-      (when (versioned? w) (refuse! ::requires-retirement sid))
+      (when (and (versioned? w) (not= :unloaded (.get sealed w))) (refuse! ::requires-retirement sid))
       (contains? (first (swap-vals! state dissoc sid)) sid))))
 
 (defn parent-world? [w] (.containsKey fork-parents w))
@@ -283,3 +283,31 @@
   "Run a retryable operation on a private writer. No external effects."
   [w sid f]
   (room/edit! (require-host! w sid) {:ctx w} sid #(realized-data (f %))))
+
+(defn with-canonical!
+  "Trusted host dispatch for an operation that owns its own durable receipt
+   and conditional write. Invoke f once, under the publication fence. Refresh
+   the root even after an ambiguous result. Never supply this to user code."
+  [w sid f]
+  (let [h (require-host! w sid)]
+    (when-not (and (identical? w (:ctx (:room h))) (not (spindel/in-run?)))
+      (refuse! ::not-canonical sid))
+    (room/with-grant!
+     h sid :write
+     (fn []
+       (let [handle (get (registered w application-types) sid)]
+         (when-not (and handle (contains? (stores/versions w) sid))
+           (refuse! ::missing-registration sid))
+         (try (f handle)
+              (finally (stores/refresh! w))))))))
+
+(defn unload!
+  "Join the application holder before the native preparation owner may
+   release a connection. A pending operation keeps the owner installed."
+  [w]
+  (when-let [h (room/host w)]
+    (when-not (and (identical? w (:ctx (:room h)))
+                   (= :unloaded (:status (room/unload! h)))
+                   (or (nil? (:leases h)) (empty? @(:leases h))))
+      (refuse! ::pending-unload nil))
+    (.put sealed w :unloaded)))

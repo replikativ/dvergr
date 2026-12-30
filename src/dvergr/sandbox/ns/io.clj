@@ -780,8 +780,8 @@
                                id (if owner
                                     (some-> (:system owner) sys-rooms/runtime-system-id)
                                     (when workspace
-                                      (sys-rooms/connection-system-id
-                                       (:world workspace) (:conn workspace))))]
+                                      (or (:system-id workspace)
+                                          (sys-rooms/connection-system-id (:world workspace) (:conn workspace)))))]
                            (next (cond-> effect
                                    owner (assoc-in [:resource :mount] (:mount owner))
                                    (:system owner) (assoc-in [:resource :system] (:system owner))

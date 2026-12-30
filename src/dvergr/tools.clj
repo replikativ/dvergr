@@ -443,6 +443,7 @@
                                :system-id (srooms/runtime-system-id (:system owner))))
       {:path (str path)
        :system-id (or (:system-id ctx)
+                      (get-in ctx [:workspace :system-id])
                       (srooms/connection-system-id (get-in ctx [:workspace :world])
                                                    (get-in ctx [:workspace :conn])))})))
 

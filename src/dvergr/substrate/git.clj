@@ -6,6 +6,7 @@
   (:require [yggdrasil.adapters.git :as git-adapter]
             [yggdrasil.protocols :as p]
             [dvergr.substrate.systems :as systems]
+            [dvergr.rooms.settlement :as settlement]
             [dvergr.substrate.paths :as paths]
             [clojure.java.io :as io]
             [clojure.java.shell :as shell]
@@ -302,24 +303,18 @@
   [git-sys]
   (p/working-path git-sys))
 
-(defn current-git-system
-  "Find the registered git system (type `:git`) of world `w`.
-
-   When `w` is a fork, the git system stored under the same id is the
-   forked one — pointing at the child's worktree — so its `working-path`
-   returns the per-fork workspace.
-
-   When `w` holds more than one git system (e.g. a multi-repo room), prefer
-   the room's OWN repo — its system-id is `room-repo-<dir>` (see
-   system/rooms/repo-system-name). Falls back to the first git system.
-
-   Returns the git system, or nil if no git system is registered."
-  [w]
+(defn- git-id [w]
   (let [gits (sort (keep (fn [[sid meta]] (when (= :git (:type meta)) sid))
                          (systems/metas w)))]
-    (some->> (or (first (filter #(str/starts-with? (str %) "room-repo-") gits))
-                 (first gits))
-             (systems/system w))))
+    (or (first (filter #(str/starts-with? (str %) "room-repo-") gits))
+        (first gits))))
+
+(defn current-git-system
+  "The native Git handle of a standalone bootstrap world. Versioned worlds
+   have exact commits and expose no host checkout."
+  [w]
+  (when-not (systems/versioned? w)
+    (some->> (git-id w) (systems/system w))))
 
 (defn current-worktree-path
   "Working-tree filesystem path of the registered git system of world `w`.
@@ -340,7 +335,7 @@
         exit (.waitFor proc)]
     {:exit exit :out out}))
 
-(defn diff-since-fork
+(defn- native-diff
   "Compute the diff that a fork world's branch has accumulated over
    its parent branch. Used by `dvergr.discourse/propose-merge!` to
    build a payload the human (or another agent) can scan before
@@ -358,7 +353,6 @@
       :files          [\"side.txt\" \"x.clj\" …] ; changed file paths
       :empty?         false}                    ; true when no diff"
   [fork-ctx]
-  ;; the parent is the world dvergr forked (`dvergr.substrate.systems/fork!`)
   (let [in-ctx current-git-system
         fork-sys (in-ctx fork-ctx)]
     (when fork-sys
@@ -406,6 +400,37 @@
          :stat          (when (zero? (:exit stat-r)) (:out stat-r))
          :files         files
          :empty?        (empty? files)}))))
+
+(defn diff-since-fork
+  "Diff the child's exact commit against the retained fork base. Repository
+   paths stay inside the provider callback."
+  [w]
+  (if-not (systems/versioned? w)
+    (native-diff w)
+    (when-let [sid (git-id w)]
+      (let [retained? (settlement/retained? w)
+            base (if retained?
+                   (settlement/view! w sid :before :commit)
+                   (systems/read-base! w sid :commit))
+            read (if retained?
+                   (fn [f] (settlement/view! w sid :after f))
+                   (fn [f] (systems/read! w sid f)))]
+        (when-not base
+          (throw (ex-info "Git review requires an inherited checkpoint"
+                          {:type ::missing-base :system/id sid})))
+        (read
+         (fn [{:keys [dir commit]}]
+           (let [range (str base ".." commit)
+                 git git-adapter/checkpoint-git
+                 files (git dir "diff" "--name-only" "-z" range "--")
+                 names (if (empty? files) [] (str/split files #"\x00"))]
+             {:branch commit :parent-branch base :worktree-path nil
+              :commits (mapv (fn [line]
+                               (let [[sha subject] (str/split line #"\t" 2)]
+                                 {:sha sha :subject subject}))
+                             (remove str/blank? (str/split-lines (git dir "log" "--format=%h%x09%s" range "--"))))
+              :stat (git dir "diff" "--stat" range "--")
+              :files names :empty? (empty? names)})))))))
 
 ;; ---------------------------------------------------------------------------
 ;; Utilities

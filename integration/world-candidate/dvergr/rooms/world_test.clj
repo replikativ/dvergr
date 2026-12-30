@@ -30,17 +30,21 @@
 (defn- refusal [f]
   (try (f) nil (catch clojure.lang.ExceptionInfo e (:type (ex-data e)))))
 
-(defn- fixture [f]
+(defn room-fixture
+  "Exercise the admitted host with optional application stores. Each setup
+   gets a fresh connection and returns a native system."
+  [extra f]
   (let [dir (.toFile (Files/createTempDirectory "world-room-" (make-array FileAttribute 0)))
         registry (conn :write)
         evidence (conn :write)
-        dbs {:base (conn :read) :attached (conn :read)}
+        dbs (merge {:base (conn :read) :attached (conn :read)}
+                   (update-vals extra (fn [_] (conn :write))))
         id (random-uuid)
         chat-id (random-uuid)
         actions (atom [])
         mounts (into {} (for [[sid db] dbs]
                           [sid {:system-id (random-uuid) :owned? (= sid :base)
-                                :provider (y/world-store (dh/create db))
+                                :provider (when-not (contains? extra sid) (y/world-store (dh/create db)))
                                 :release! #(swap! actions conj [:release sid %])
                                 :delete! #(swap! actions conj [:delete sid %])}]))
         room {:id :transport :incarnation id :ctx (sp/world) :meta (atom {})}
@@ -52,7 +56,7 @@
       (d/transact registry sdb/schema)
       (d/transact registry [{:room/id id :room/slug "transport"}])
       (doseq [[sid {:keys [system-id owned?]}] mounts]
-        (d/transact registry [{:system/id system-id :system/name (name sid) :system/type :kb}])
+        (d/transact registry [{:system/id system-id :system/name (name sid) :system/type (get-in extra [sid :type] :kb)}])
         (d/transact registry [{:grant/id (if owned? grant (random-uuid))
                                :grant/room [:room/id id] :grant/system [:system/id system-id]
                                :grant/permission (if owned? :owner :read-write)}]))
@@ -61,6 +65,8 @@
                                    {:room/slug "transport" :room/type :internal})])
       (budget/install-connection! evidence (:id room) chat-id)
       (d/transact evidence schedule/schema)
+      (doseq [[sid {:keys [type setup]}] extra]
+        (systems/register! (:ctx room) (setup (get dbs sid)) type {:id sid}))
       (systems/register! (:ctx room) (dh/create (:base dbs)) :kb {:id :base})
       (systems/register! (:ctx room) (dh/create evidence) :msgs {:id :control})
       (let [root (assoc room :store (control/make evidence))
@@ -74,6 +80,8 @@
         (governance/ungovern! evidence)
         (run! #(d/release % true) (concat (vals dbs) [registry evidence]))
         (run! #(.delete %) (reverse (file-seq dir)))))))
+
+(defn- fixture [f] (room-fixture {} f))
 
 (deftest retirement-fences-inflight-reads
   (fixture
