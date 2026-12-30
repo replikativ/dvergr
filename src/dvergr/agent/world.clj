@@ -238,6 +238,9 @@
                                                     ::systems/merge-base-lost ::systems/merge-base-lost
                                                     ::workspace/moved ::workspace/moved
                                                     ::unsettled-forks ::unsettled-forks
+                                                    ::d/merge-refused (if (= :parent-moved (:reason (ex-data t)))
+                                                                        :parent-moved
+                                                                        :automatic-merge-failed)
                                                     :automatic-merge-failed)
                                             t)]
             (if (= :review (:status failure)) (unsettled world failure) failure)))))))

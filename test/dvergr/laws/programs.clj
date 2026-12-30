@@ -510,6 +510,23 @@
     (:failed :cancelled) (= :discarded (:run/settlement-status r))
     false))
 
+(defn- reject-stale-write!
+  "The trial owns its reviews. Reject only an intact, unmerged addition
+   after a sibling writer landed. The normal barrier still checks the
+   final durable discard and that the rejected file never reached the room."
+  [room mine {:keys [id kind task settlement]}]
+  (when (and (= :sci-write kind) (= :automatic settlement)
+             (= [:completed :review :parent-moved]
+                ((juxt :run/status :run/settlement-status :run/settlement-reason) (record-of room id)))
+             (some #(and (= :sci-write (:kind %))
+                         (= :merged (:run/settlement-status (record-of room (:id %))))) mine))
+    (when-let [fork (some #(when (= id (:run-id @(:meta %))) %) (d/unsettled-forks room))]
+      (let [files (mapcat :files (vals (reviews/fork-diff fork)))
+            {:keys [path before after]} (first files)]
+        (when (and (= 1 (count files)) (= path (str (:marker task) ".txt"))
+                   (nil? before) (:content after) (:ok? (reviews/discard! fork)))
+          id)))))
+
 (defn- settle-runs
   "L-terminal for the Runs of `room` this trial started, and their children:
    each is terminal and settled as its policy says once its result arrived
@@ -519,6 +536,7 @@
   (let [mine (filter #(and (identical? room (:room %)) (not (:checked? %))) (:runs s))
         ids (map :id mine)
         kids (children-of room ids)
+        rejected (set (keep #(reject-stale-write! room mine %) mine))
         expect (concat (map (fn [r] [(:id r) (:settlement r) r]) mine)
                        (map (fn [k] [(:run/id k) (or (:run/settlement-policy k) :automatic) {:id (:run/id k) :child? true :parent (:run/parent k)}]) kids))
         ;; hire! is durability-first: once it returned, the record exists
@@ -536,6 +554,12 @@
                                       :run id :kind (:kind rec) :child? (:child? rec) :via (:via rec)
                                       :concurrent (count (:concurrent rec)) :depth (:depth rec)
                                       :record (select-keys r [:run/status :run/settlement-status])})
+                        (rejected id)
+                        (if (= [:completed :discarded :review-rejected]
+                               ((juxt :run/status :run/settlement-status :run/settlement-reason) r))
+                          s
+                          (violation s {:law :L-terminal :what "a reviewed sibling did not record its rejection" :run id}))
+
                         (and (not (:child? rec)) (not (settlement-ok? policy r)))
                         (violation s {:law :L-terminal :what "a Run settled against its policy" :run id :policy policy
                                       :record (select-keys r [:run/status :run/settlement-status])})

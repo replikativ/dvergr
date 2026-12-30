@@ -141,7 +141,7 @@ violations and the seed.
 
 | Law | What it checks |
 |---|---|
-| L-terminal | A Run whose result arrived is terminal (`:completed`, `:failed` or `:cancelled`) and settled as its policy says: `:merged` or `:discarded`, never `:open`. Its children are settled too. A merge never moves a terminal Run back. |
+| L-terminal | A Run whose result arrived is terminal (`:completed`, `:failed` or `:cancelled`). After a sibling write lands, a stale automatic addition can remain in review with reason `:parent-moved`. The trial checks its retained file, explicitly rejects it and verifies the durable rejection. At the barrier every Run and child must be merged or discarded. A merge never moves a terminal Run back. |
 | L-answer (R1) | Every hire, await, cancel, ask, fan-out, race, quorum and resident step answers within 30 s. The answer is the value its program implies, or the error of the handler that threw. A request fails only when a handler it reached threw. |
 | L-alive | A participant whose handler threw still replies to the next message. A resident whose step failed still answers the next step. |
 | L-conserve | On a room with a ledger, every funded Run's wallet closes and the root wallet then holds what was minted. A daemon trial's fork returns its grant to the base room. A funded hire that the room can afford is admitted. |
