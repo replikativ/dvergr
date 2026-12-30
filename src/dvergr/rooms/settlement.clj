@@ -274,6 +274,34 @@
       (swap! state assoc :status :settling :operation operation)
       prior)))
 
+(defn prepare-into!
+  "Apply V16 to a fresh private sibling. This spends no settlement
+   authority and returns no approval for either review."
+  [{:keys [host parent-world state] :as source} sibling resolve!]
+  (let [target (:ctx sibling)]
+    (when-not (and host (identical? host (world/host target))
+                   (identical? parent-world (:parent-world (get @scopes target)))
+                   (not (identical? target (:world source)))
+                   (empty? (:excluded source)))
+      (refuse! ::wrong-parent "Preparation requires a sibling with the same authority"))
+    (with-review!
+      source parent-world
+      (fn [_]
+        (with-edit!
+          target :prepare
+          (fn []
+            (let [review (world/frozen! host sibling (:id source) (get-in source [:meta :room-id])
+                                        (retained source) (:holder @(:retention @state))
+                                        (:membership @state) #{})]
+              (try
+                (let [prepared (world/prepare! host sibling review resolve!)]
+                  (try
+                    (let [outcome (world/land! host sibling prepared (:state prepared))]
+                      (when-not (= :landed (:status outcome))
+                        (refuse! ::conflicts "The prepared target moved")))
+                    (finally (world/release-review! host prepared))))
+                (finally (world/release-review! host review))))))))))
+
 (defn- publish-changes! [{:keys [parent parent-world world state meta] :as f} opts]
   (when-let [delta (retained f)]
     (let [delta (if (:systems f) (changes f) delta)
@@ -472,9 +500,20 @@
 (defn retry!
   "Retry only a decided outcome's cleanup and acknowledgment."
   [f]
-  (when-not (#{:merged :discarded} (:status (status f)))
-    (refuse! ::incomplete "Reconcile before retrying cleanup"))
-  (if (:acknowledged? (status f)) (status f) (finish! f)))
+  (let [state (:state f)]
+    (loop []
+      (let [{:keys [status acknowledged? finishing?] :as prior} @state]
+        (cond
+          (not (#{:merged :discarded} status))
+          (refuse! ::incomplete "Reconcile before retrying cleanup")
+
+          ;; An in-flight callback may itself be waiting for its caller to
+          ;; leave a control room. Observe pending work without joining it
+          ;; under a room-close lock or consuming its acknowledgment twice.
+          (or acknowledged? finishing?) (dvergr.rooms.settlement/status f)
+
+          (compare-and-set! state prior (assoc prior :finishing? true)) (finish! f)
+          :else (recur))))))
 
 (defn abandon!
   "Shutdown can abandon ordinary work. A transferred or uncertain
