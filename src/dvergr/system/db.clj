@@ -17,12 +17,14 @@
    on the fly — the durable record lives here; the live runtime attach/detach
    happens on the room's yggdrasil composite (spindel `register!` / `detach!`).
    Generalises simmis's `is.simm.model.system-db` from `:kb/*` to any `:system/*`."
-  (:require [clojure.edn :as edn]
+  (:require [clojure.core.async :as async]
+            [clojure.edn :as edn]
             [clojure.java.io :as io]
             [clojure.string :as str]
             [datahike.api :as d]
             [dvergr.chat.schema :as cschema]
             [dvergr.portable :as portable]
+            [dvergr.rooms.completion :as completion]
             [dvergr.runtime.threads :as threads]
             [dvergr.substrate.home-lock :as home-lock]
             [dvergr.substrate.paths :as paths]
@@ -173,7 +175,7 @@
 (defonce ^:private publication-lock (Object.))
 
 (defn with-publication-fence! [f]
-  (locking publication-lock (f)))
+  (completion/call! #(locking publication-lock (f))))
 
 (defn- transact!
   "`d/transact` on the system DB without the caller's bindings: a Datahike
@@ -182,7 +184,18 @@
    long as the process, so a Run writing its fork row kept its continuation,
    world and room reachable after its room closed."
   [conn tx]
-  (with-publication-fence! (fn [] (threads/call-unbound #(d/transact conn tx)))))
+  (with-publication-fence!
+    (fn []
+      (threads/call-unbound
+       (fn []
+         ;; Datahike can wrap an interrupted deref as a writer exception.
+         ;; Wait on a plain completion signal, then consume the already
+         ;; realized native result to preserve the exact failure semantics.
+         (let [completed (promise)
+               result (d/transact! conn tx)]
+           (async/take! result (fn [_] (deliver completed true)))
+           (completion/wait! completed)
+           @result))))))
 
 (defn get-conn
   "The system-DB connection, creating + migrating the store on first use."
