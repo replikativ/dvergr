@@ -1221,8 +1221,12 @@
   {'doc 'clojure.repl 'dir 'clojure.repl 'apropos 'clojure.repl 'find-doc 'clojure.repl
    'source 'clojure.repl 'pst 'clojure.repl 'help 'sandbox})
 
-(defn- shortcut? [v]
-  (boolean (::shortcut (meta (if (instance? clojure.lang.IDeref v) @v v)))))
+(defn- shortcut? [sci-ctx v]
+  ;; A user Var can have been defined in a since-retired ancestor.
+  ;; Its value belongs to the interpreter being inspected or rebound.
+  (boolean (::shortcut (meta (if (instance? clojure.lang.IDeref v)
+                               (sci/call-with-context sci-ctx #(deref v))
+                               v)))))
 
 (defn- add-repl-shortcuts!
   "Put `repl-shortcuts` into `user`: `(doc agent/hire!)`, `(dir dvergr.agent)`,
@@ -1235,7 +1239,7 @@
                         (into {} (for [[sym from] repl-shortcuts
                                        :let [v (get-in nss [from sym])
                                              current (get-in nss ['user sym])]
-                                       :when (and v (or (nil? current) (shortcut? current)))]
+                                       :when (and v (or (nil? current) (shortcut? sci-ctx current)))]
                                    [sym (vary-meta v assoc ::shortcut true)])))))
 
 (defn- add-reflection-ns!
@@ -1577,7 +1581,7 @@
   (when sci-ctx
     {:vars       (try (->> (ns-publics-in-sci sci-ctx 'user)
                            ;; the REPL tools `user` starts with are not its defs
-                           (remove (comp shortcut? val))
+                           (remove #(shortcut? sci-ctx (val %)))
                            (map (comp str key)) sort vec)
                       (catch Throwable _ []))
      :namespaces (try (->> (ns-overview-data sci-ctx) (map :ns) (remove #{"user"}) sort vec)

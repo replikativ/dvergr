@@ -2,6 +2,7 @@
   "The sandbox exposes a drift-free overview of its integrated namespaces."
   (:require [clojure.test :refer [deftest is testing]]
             [dvergr.sandbox :as sandbox]
+            [sci.core :as sci]
             [dvergr.runtime.ctx :as runtime]
             [org.replikativ.spindel.core :as spindel]))
 
@@ -39,4 +40,22 @@
         (sandbox/setup-agent-namespaces! sci-ctx ec)
         (is (= :mine (ev "(help)")) "a rebind keeps a definition of one's own")
         (is (= ["help"] (:vars (sandbox/sandbox-status sci-ctx)))))
+      (finally (spindel/release-world! ec)))))
+
+(deftest a-later-run-keeps-a-variable-named-dir-after-the-first-run-retires
+  (let [ec (runtime/world)]
+    (try
+      (spindel/with-world ec
+        (let [base (sandbox/fork-for-session ec)
+              first-run (sci/fork base)]
+          (sandbox/setup-agent-namespaces! first-run ec)
+          (sci/eval-string* first-run "(def dir \"project\")")
+          (let [next-run (sci/fork first-run)]
+            (sci/retire! first-run)
+            (try
+              (is (= ["dir"] (:vars (sandbox/sandbox-status next-run))))
+              (sandbox/setup-agent-namespaces! next-run ec)
+              (is (= "project" (sci/eval-string* next-run "dir")))
+              (is (= ["dir"] (:vars (sandbox/sandbox-status next-run))))
+              (finally (sci/retire! next-run))))))
       (finally (spindel/release-world! ec)))))
