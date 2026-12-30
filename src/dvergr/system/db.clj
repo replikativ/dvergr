@@ -658,8 +658,8 @@
     (fn []
       (let [conn     (get-conn)
             _ (when (d/q '[:find ?g . :in $ ?s
-                            :where [?se :system/id ?s] [?g :grant/system ?se]
-                            [?g :grant/staged? true]] @conn system-id)
+                           :where [?se :system/id ?s] [?g :grant/system ?se]
+                           [?g :grant/staged? true]] @conn system-id)
                 (throw (ex-info "A provisional store cannot be shared" {:type ::staged})))
             existing (d/q '[:find ?g . :in $ ?r ?s
                             :where [?g :grant/room ?re] [?re :room/id ?r]
@@ -708,14 +708,14 @@
   ([room-id] (mounts-for-room @(get-conn) room-id))
   ([db room-id]
    (mapv (fn [[sys grant]]
-          (cond-> {:system sys :permission (:grant/permission grant)}
-            (:grant/discarded? grant) (assoc :discarded? true)
-            (:grant/staged? grant) (assoc :staged? true)))
-        (d/q '[:find (pull ?se [*]) (pull ?g [:grant/permission :grant/staged? :grant/discarded?])
-               :in $ ?r
-               :where [?g :grant/room ?re] [?re :room/id ?r]
-               [?g :grant/system ?se] [?g :grant/permission _]]
-             db room-id))))
+           (cond-> {:system sys :permission (:grant/permission grant)}
+             (:grant/discarded? grant) (assoc :discarded? true)
+             (:grant/staged? grant) (assoc :staged? true)))
+         (d/q '[:find (pull ?se [*]) (pull ?g [:grant/permission :grant/staged? :grant/discarded?])
+                :in $ ?r
+                :where [?g :grant/room ?re] [?re :room/id ?r]
+                [?g :grant/system ?se] [?g :grant/permission _]]
+              db room-id))))
 
 (defn systems-for-room
   "Discover committed attachments only."
@@ -786,7 +786,7 @@
       (transact! conn (vec (mapcat #(cond-> [[:db/retract % :grant/staged? true]]
                                       (:grant/discarded? (d/entity db %))
                                       (conj [:db/retract % :grant/discarded? true]))
-                                    staged))))))
+                                   staged))))))
 
 (defn systems-for-room-of-type
   "Attached systems of a given `:system/type` (e.g. :kb or :repo) for a room."

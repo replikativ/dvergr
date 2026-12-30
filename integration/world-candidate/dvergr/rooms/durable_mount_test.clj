@@ -139,8 +139,8 @@
          (try
            (d/transact (:registry h) [{:system/id id :system/name "borrowed" :system/type :kb}])
            (d/transact (:registry h) [{:grant/id (random-uuid) :grant/permission :read
-                                      :grant/system [:system/id id]
-                                      :grant/room [:room/id (:incarnation room)]}])
+                                       :grant/system [:system/id id]
+                                       :grant/room [:room/id (:incarnation room)]}])
            (world/stage! h :borrowed (systems/mount (dh/create conn) :kb spec))
            (is (= :unloaded (:status (world/unload! h))))
            (let [fresh (initial opts)]
@@ -170,7 +170,7 @@
             db (rooms/create-room-db! w room-id "new" :schema-flexibility :read)
             sid (-> (rooms/room-data-dbs w room-id) first :path rooms/data-system-name)
             read-x #(sdh/with-db!
-                     % (fn [view] (d/q '[:find ?x . :where [_ :x ?x]] view)))]
+                      % (fn [view] (d/q '[:find ?x . :where [_ :x ?x]] view)))]
         (is db)
         (is (thrown? Exception (db/attach! room-id (:system-id provisional) :read)))
         (is (= ::rooms/unpublished-grant
@@ -207,8 +207,8 @@
         (rooms/hydrate-room! (db/room-by-slug slug) {})
         (let [again (open! (rooms/room-ctx-for room-id) slug)]
           (is (= "traffic.txt" (:fs.node/name (drive/resolve-path
-                                                (drive/room-drive-conn (:ctx again) room-id)
-                                                "web/traffic.txt"))))
+                                               (drive/room-drive-conn (:ctx again) room-id)
+                                               "web/traffic.txt"))))
           (is (= 42 (read-x (rooms/room-db-conn (:ctx again) room-id "new"))))))
       (finally
         (try (stop!) (finally (paths/set-home! old)))

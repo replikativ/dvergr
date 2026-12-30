@@ -1,15 +1,26 @@
 # Controlled room qualification
 
-Run with a Spindel checkout supporting preparation, adoption and activation.
-The local override comes last, after any transitive or guarded aliases.
+Run from the repository root with the same dependencies as the daemon.
 
 ```sh
-clojure -J-Xmx1400m -Sdeps '{:aliases {:candidate {:override-deps {org.replikativ/spindel {:local/root "../spindel"}}}}}' \
-  -M:world-candidate:guarded-writer:candidate:world-candidate-test
+clojure -X:deps prep
+clojure -J-Xmx1600m -M:world-candidate:world-candidate-test
 ```
 
-The suite uses the production Datahike control store and registry schema,
-Run lifecycle, scheduler receipts and Kontor wallet. It owns disposable
-databases. The default daemon is still isolated on its previous Spindel pin.
-Qualification also requires a cold copy of a real room, the external policy
-fence and a released-artifact run before enabling a consumer.
+The suite uses disposable stores. It exercises the production registry,
+Run lifecycle, scheduler receipts, Kontor wallet and durable publication
+journal. See the [versioned room contract](../../doc/world-rooms.md) for
+ownership, cutover and reopening requirements.
+
+Check the writer compatibility boundary in separate JVMs. The first run
+uses Datahike 0.8.2080 and must refuse a missing guarded writer. The
+second uses 0.8.2083 and must publish with an exact expected head.
+
+```sh
+clojure -M:world-versions:world-versions-test
+clojure -M:world-versions:guarded-writer:world-versions-test
+```
+
+Before release replace the candidate Git coordinates with published artifacts
+and repeat all three commands and the main suite. For a real deployment,
+qualify migration on a cold copy under exclusive home ownership first.

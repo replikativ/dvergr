@@ -33,8 +33,8 @@
           {#'db/get-conn (constantly control)
            #'db/all-rooms (fn [] [{:room/id room-id :room/slug slug}])
            #'db/mounts-for-room (fn [_] [{:system {:system/id repo-id :system/type :repo :system/scope "/fixture/repo"
-                                                    :system/repository-profile :fixture/knowledge}}
-                                          {:system {:system/id msgs-id :system/type :msgs :system/scope "/fixture/msgs"}}])
+                                                   :system/repository-profile :fixture/knowledge}}
+                                         {:system {:system/id msgs-id :system/type :msgs :system/scope "/fixture/msgs"}}])
            #'rooms/msgs-cfg (constantly msgs-cfg)
            #'g/repository-config (constantly repo-cfg)
            ;; the room worlds hydration makes, to see what they hold

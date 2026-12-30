@@ -1,7 +1,8 @@
 # Versioned room contract
 
-This is the candidate contract for a single host controlling a durable room.
-The current daemon still follows [section 6](spec-v2.md) until qualification.
+The 0.3 daemon uses this contract for a single host controlling a durable
+room. It supersedes the first-access branch model in [section 6](spec-v2.md).
+The application and the host must agree on who controls each provider.
 Test and migrate on a cold copy with no live predecessor, no unresolved
 legacy settlement and an inventory of protected backend versions. Preserve
 the original room and journal. Once any candidate publication starts, recover
@@ -45,6 +46,42 @@ forward on that copy.
    dead-session roots. Delete owned physical data only after this barrier.
    Release attached providers without deleting them. Resume unfinished
    retirement at startup with the same effect identities.
+
+## Using a Memory
+
+A host acquires the native providers once. A child inherits an immutable
+map of registrations at the fork cut. A later attachment to the parent
+leaves an existing child unchanged. A new Run inherits the authorized
+registrations present at its own cut. A detached Memory can be excluded
+from that new cut. Revocation after admission blocks use and publication.
+
+* In a Spindel spin or task use `dvergr.substrate.systems/query` with
+  a system id and a pure reader. A spin tracks its dependencies. In a
+  private task use `systems/write` with a retryable writer.
+* On a host use `systems/read!` or `systems/edit!` with an explicit world.
+  A callback returns realized data. Keep native handles, lazy database
+  cursors and external effects outside the callback result. A trusted
+  command against the root can use `systems/host-edit!` after checking
+  policy. It works in a private child and waits for settlement. A pending
+  scope must be reconciled before another attempt.
+* For an already granted database call `ensure-granted-data!` or
+  `ensure-granted-kb!` on the canonical host. A database created inside
+  a private workspace instead has a staged owner grant. It remains hidden
+  from ordinary discovery and enrollment until approved publication.
+  A discarded provisional database is reclaimed only with evidence
+  of unload, exact ownership, physical identity and absence of other holds.
+* To combine divergent work, retain the source review, call
+  `dvergr.rooms.world/prepare!` with a resolver and inspect the new
+  decision. Approve its exact state. A subsequent target move invalidates
+  that approval. Release each review separately. A proposal-only mount
+  requires a separate host decision. Business books replay against the
+  target under their required resolver. Wallets and Run evidence always
+  stay in the control room.
+
+The [controlled room suite](../integration/world-candidate) exercises these
+boundaries with the production dependencies. A world can protect versions
+without granting authority to publish them. Publication across stores may
+stop after a prefix. The host retains evidence and reconciles each effect.
 
 ## Release migration inventory
 

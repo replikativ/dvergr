@@ -63,8 +63,8 @@
   (systems/with-canonical! (:ctx room) kb-sid
     (fn [{:keys [conn]}]
       (let [db (:db-after (dh/with @conn (mapv (fn [i] {:gc/key (str "branch-" i) :gc/value i}) (range n))))]
-      (dv/force-branch! db :gc-dead #{:db})
-      (dv/delete-branch! conn :gc-dead)))))
+        (dv/force-branch! db :gc-dead #{:db})
+        (dv/delete-branch! conn :gc-dead)))))
 
 (defn- current-and-history
   "The KB's current value, the values its history index keeps, and the
