@@ -28,6 +28,7 @@
             [dvergr.agent.conversation-capture :as capture]
             [dvergr.agent.checkpoint.record :as record]
             [dvergr.room.evidence :as evidence]
+            [dvergr.rooms.world :as world]
             [dvergr.room.store :as store]
             [dvergr.runtime.byte-pool :as byte-pool]
             [dvergr.runtime.host :as host]
@@ -121,7 +122,9 @@
                                                        :source {:store (get-in db [:config :store :id])
                                                                 :repository (:geschichte.repo/id (gquery/repository db))}}})))
                       :datahike (when (and (uuid? version)
-                                           (not (false? (get-in @(:conn h) [:config :commit-graph?]))))
+                                           (systems/read! w sid
+                                                          #(and (= version (dh/commit-id %))
+                                                                (not (false? (get-in % [:config :commit-graph?]))))))
                                   {:snapshot (str version)})
                       :git (when (and (string? version) (seq version)) {:snapshot version})
                       nil)]
@@ -301,13 +304,18 @@
   "The embedded root handles or daemon identity that owns the checkpoint."
   [control-room]
   (if (::embedded (:store control-room))
-    {:stores (embedded-stores control-room)}
+    {:stores (embedded-stores control-room) :host (world/host (:ctx control-room))}
     (let [slug (or (some-> control-room :meta deref :origin-slug) (:slug control-room)
                    (store/room-id->slug (:id control-room)))]
       {:slug slug :room-id (some-> (sdb/room-by-slug slug) :room/id)})))
 
 (defn- durable-handle [{:keys [slug stores]} sid]
   (if stores (get stores sid) (first (forks/room-system slug sid))))
+
+(defn- with-pin-grant! [host sid action f]
+  ;; Daemon pins already use registry write checks. An embedded provider
+  ;; lease can outlive its grant, especially after a Memory is detached.
+  (if host (world/with-grant! host sid action f) (f)))
 
 (defn- pin-targets
   "`[[sid base handle] …]` of `bases` to pin: those of systems the durable
@@ -331,7 +339,7 @@
   [durable record]
   (host/refuse-in-body! "checkpoint/pin-bases!" {})
   (let [pin (pin-name record)]
-    (into {} (map (fn [[sid base h]] [sid (pin! h base pin)]))
+    (into {} (map (fn [[sid base h]] [sid (with-pin-grant! (:host durable) sid :write #(pin! h base pin))]))
           (pin-targets durable (:checkpoint/bases record)))))
 
 (defn unpin-bases!
@@ -342,7 +350,7 @@
   (let [pin (pin-name record)]
     (into {}
           (map (fn [[sid base h]]
-                 [sid (try (boolean (unpin! h base pin))
+                 [sid (try (with-pin-grant! (:host durable) sid :write #(boolean (unpin! h base pin)))
                            (catch Throwable t
                              (log/warn ::pin-not-deleted "A superseded checkpoint pin was not deleted; the sweep removes it" {:pin pin :sid sid :error (ex-message t)})
                              false))]))
@@ -420,10 +428,10 @@
         inventories (into {} (keep (fn [room] (some->> (inventory room) (vector room))))
                           (distinct (map :room listed)))
         deleted (into []
-                      (keep (fn [{:keys [room producer id handle pin sid]}]
+                      (keep (fn [{:keys [room producer id handle pin sid host]}]
                               (when-let [{:keys [held]} (get inventories room)]
                                 (when-not (or (contains? held id) (contains? live producer))
-                                  (try (when (delete-pin! handle pin) {:sid sid :pin pin})
+                                  (try (when (with-pin-grant! host sid :write #(delete-pin! handle pin)) {:sid sid :pin pin})
                                        (catch Throwable t
                                          (log/warn ::pin-not-deleted "An unneeded checkpoint pin was not deleted; the next sweep tries again" {:pin pin :sid sid :error (ex-message t)})
                                          nil))))))
@@ -438,11 +446,14 @@
   (host/refuse-in-body! "checkpoint/sweep-embedded!" {})
   (when-not (::embedded (:store room))
     (throw (ex-info "Expected embedded room" {:type ::not-embedded})))
-  (let [listed (vec (for [[sid handle] (embedded-stores room)
-                          pin (listed-pins handle)
+  (let [host (world/host (:ctx room))
+        listed (vec (for [[sid handle] (embedded-stores room)
+                          pin (try (with-pin-grant! host sid :read #(vec (listed-pins handle)))
+                                   (catch clojure.lang.ExceptionInfo e
+                                     (when-not (= ::world/revoked (:type (ex-data e))) (throw e))))
                           :let [parsed (parse-pin pin)]
                           :when (= (:id room) (:room parsed))]
-                      (assoc parsed :pin pin :sid sid :handle handle)))]
+                      (assoc parsed :pin pin :sid sid :handle handle :host host)))]
     (sweep-listed! listed (fn [_] (store/-checkpoint-inventory (:store room) (store/conversation-id room))))))
 
 (defn sweep-pins!
@@ -515,7 +526,7 @@
                                    :checkpoint/id (:checkpoint/id record)}
                                   %)
             h (durable-handle @durable sid)]
-        (when-not (try (and h (base-available? h base))
+        (when-not (try (and h (with-pin-grant! (:host @durable) sid :read #(base-available? h base)))
                        (catch Throwable t (throw (unavailable t))))
           (throw (unavailable nil)))))))
 
