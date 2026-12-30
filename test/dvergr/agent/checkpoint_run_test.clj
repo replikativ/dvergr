@@ -32,7 +32,8 @@
             [geschichte.repo :as repo]
             [geschichte.workspace :as gworkspace]
             [org.replikativ.spindel.core :as spindel]
-            [org.replikativ.spindel.yggdrasil :as ygg]
+            [org.replikativ.spindel.stores :as stores]
+            [org.replikativ.spindel.stores.yggdrasil :as ygg]
             [yggdrasil.adapters.datahike :as dh-adapter]
             [yggdrasil.adapters.git :as git-adapter]
             [yggdrasil.protocols :as yp]
@@ -201,63 +202,47 @@
         (is (every? false? (vals superseded)) (pr-str superseded))))
     (is (nil? (held r id)) "a completed Run holds no checkpoint")))
 
-(deftest a-native-git-repository-keeps-its-own-nested-fork-basis
-  (let [r (room! "ckpt-nested-git")
-        dir (seed-repo! (str *base* "/nested-git-system"))
+(defn- with-git-cut! [f]
+  (let [dir (seed-repo! (str *base* "/nested-" (random-uuid)))
         sid "ckpt-nested-git-system"
-        sys (sgit/create-git-system :repo-path dir :worktrees-dir (str *base* "/nested-git-worktrees")
-                                    :system-name sid)
-        rw (:ctx (:room r))]
-    (systems/register! rw sys :repo {:id sid})
+        sys (sgit/create-git-system :repo-path dir :worktrees-dir (str dir "-trees") :system-name sid)
+        root (spindel/world)]
+    (ygg/register! root sid sys)
     (try
-      (let [parent (systems/fork! rw {})]
+      (let [parent (stores/fork! root)]
+        (try (f sid root parent)
+             (finally (stores/await-closed (stores/close! parent) 10000))))
+      (finally (stores/await-closed (stores/close! root) 10000)))))
+
+(deftest a-native-git-repository-keeps-its-own-nested-fork-basis
+  (with-git-cut!
+    (fn [sid root parent]
+      (let [head (spindel/value
+                  (spindel/with-world parent
+                    (spindel/task
+                     (stores/write sid
+                                   (fn [worktree]
+                                     (spit (io/file worktree "parent.txt") "parent changes")
+                                     (git! worktree "add" ".")
+                                     (git! worktree "commit" "-qm" "parent edit")
+                                     (git! worktree "rev-parse" "HEAD"))))))
+            child (stores/fork! parent)]
         (try
-          (let [pw (:world parent)
-                ph (systems/system pw sid)
-                worktree (#'git-adapter/current-wt (:repo-path ph) (:worktrees-dir ph) (:current-branch ph))]
-            (spit (io/file worktree "parent.txt") "parent changes")
-            (git! worktree "add" ".")
-            (git! worktree "commit" "-qm" "parent edit")
-            (let [child (systems/fork! pw {})]
-              (try
-                (is (= (git! worktree "rev-parse" "HEAD")
-                       (yp/snapshot-id (systems/system (:world child) sid))))
-                (finally (ygg/discard! child {})))))
-          (finally (ygg/discard! parent {}))))
-      (finally (systems/unregister! rw sid)))))
+          (is (= head (get (stores/versions child) sid)))
+          (is (not= head (get (stores/versions root) sid)))
+          (finally (stores/await-closed (stores/close! child) 10000)))))))
 
 (deftest a-dirty-git-worktree-is-not-checkpointed
-  (let [r (room! "ckpt-git")
-        dir (seed-repo! (str *base* "/git-system"))
-        sid "ckpt-git-system"
-        sys (sgit/create-git-system :repo-path dir :worktrees-dir (str *base* "/git-worktrees") :system-name sid)
-        rw (:ctx (:room r))
-        _ (systems/register! rw sys :repo {:id sid})
-        at-2 (atom nil)]
-    (try
-      (let [[_ result]
-            (run-steps!
-             r [(fn [c _] (say c "step 0") :continue)
-                (fn [c opts]
-                  ;; A native Git store registered as :repo still uses its own adapter.
-                  (let [h (systems/system (work-world opts) sid)
-                        wt (#'git-adapter/current-wt (:repo-path h) (:worktrees-dir h) (:current-branch h))]
-                    (spit (io/file wt "dirty.txt") "dirty\n"))
-                  (say c "step 1")
-                  :continue)
-                (fn [c opts]
-                  (let [record (held r (:run-id opts))]
-                    (reset! at-2 {:record record :pins (pins-of r record)}))
-                  (say c "done")
-                  :complete)])
-            {:keys [record pins]} @at-2]
-        (is (= :completed (:run/status result)) (pr-str (select-keys result [:run/status :run/error])))
-        (is (= 0 (:checkpoint/step record)) "no checkpoint at the dirty gap: the previous one stays")
-        (is (= {:snapshot (git! dir "rev-parse" "HEAD")} (get-in record [:checkpoint/bases sid]))
-            "the clean gap recorded the Git head")
-        (is (true? (get pins sid)) "and pinned it as a ref")
-        (is (every? true? (vals pins)) (pr-str pins)))
-      (finally (systems/unregister! rw sid)))))
+  (with-git-cut!
+    (fn [sid _ parent]
+      (let [prior (stores/versions parent)]
+        (is (thrown? Exception
+                     (spindel/value
+                      (spindel/with-world parent
+                        (spindel/task
+                         (stores/write sid (fn [worktree]
+                                             (spit (io/file worktree "dirty.txt") "dirty"))))))))
+        (is (= prior (stores/versions parent)) "The exact previous clean checkpoint stays selected")))))
 
 (deftest a-store-without-its-commit-graph-is-not-checkpointed
   (let [r (room! "ckpt-nocg")

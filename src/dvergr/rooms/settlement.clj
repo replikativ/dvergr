@@ -19,7 +19,7 @@
 (defn- root [f] (or (:root f) f))
 
 (defn status [{:keys [state]}]
-  (select-keys @state [:status :operation :owner :cleanup :hook-status :acknowledged?
+  (select-keys @state [:status :operation :reason :owner :cleanup :hook-status :acknowledged?
                        :close-report :last-error :hook-error :pending-children]))
 
 (defn- children [parent]
@@ -205,7 +205,9 @@
         :partitioned (refuse! ::partitioned "A partition can only settle by its leaves")
         :settling (refuse! ::settling "Already settling")
         :incomplete (refuse! ::incomplete "Reconcile the previous outcome first")
-        (:merged :discarded) (refuse! ::settled "Already settled")
+        (:merged :discarded) (if (:finishing? prior)
+                               (refuse! ::settling "Settlement is completing")
+                               (refuse! ::settled "Already settled"))
         nil)
       (when-not (= owner (:owner prior)) (refuse! ::not-owner "Another owner holds this decision"))
       (when (= operation :merge)
@@ -282,7 +284,7 @@
     (let [{:keys [operation callbacks on-settled]} @state
           hook (if (= operation :merge) (:on-merge callbacks) (or (:on-discard callbacks) (:on-discard f)))
           payload {:fork/id id :status (:status @state) :operation operation :reason (:reason callbacks)
-                   :hosted? (boolean (:host f)) :adopted (:adopted @state)}]
+                   :hosted? (boolean (:host f)) :adopted (:adopted @state) :leaf (:leaf f)}]
       (try
         (let [all? (cleanup! f)]
           (when-not (= :completed (:hook-status @state))
@@ -303,7 +305,8 @@
           (if (= :done (:cleanup @state))
             (swap! state assoc :hook-status :failed :hook-error t)
             (swap! state assoc :cleanup (if (#{::incomplete ::children-settling} (:type (ex-data t)))
-                                          :pending :failed))))))
+                                          :pending :failed))))
+        (finally (swap! state dissoc :finishing?))))
     (status f)))
 
 (defn settle!
@@ -323,7 +326,7 @@
       (let [locators (:locators (describe f))]
         (swap! state assoc :locators locators))
       (swap! state assoc :status (if (= operation :merge) :merged :discarded)
-             :cleanup :pending :hook-status :pending :callbacks opts)
+             :cleanup :pending :hook-status :pending :finishing? true :reason (:reason opts) :callbacks opts)
       (finish! f)
       (catch Throwable t
         (let [h (world/host world)
@@ -368,6 +371,33 @@
                :locators (:locators (describe f)) :done (:published receipt))))
     (when-not (= :merged (:status @state)) (refuse! ::incomplete "No interrupted decision"))
     (if (:acknowledged? @state) (status f) (finish! f))))
+
+(defn resolve-partial!
+  "Explicitly accept the observed prefix and discard the unlanded remainder.
+   The callback must acknowledge the business consequences and wallet outcome.
+   This cannot turn a partial publication into a successful merge or remove
+   anything already visible in a canonical store."
+  [{:keys [state host] :as f} owner confirm!]
+  (locking state
+    (when-not (= owner (:owner @state)) (refuse! ::not-owner "Another owner holds this decision"))
+    (when-not (and (= :merge (:operation @state)) (= :incomplete (:status @state)))
+      (refuse! ::incomplete "No unresolved publication"))
+    (let [id (get-in @state [:decision :state :id])
+          {:keys [receipt]}
+          (world/reconcile!
+           host id
+           (fn [row observations]
+             (let [moves (get-in row [:approval :plan :order])]
+               (and (not (contains? (:activation @(:state host)) id))
+                    (some #(#{:pending :undispatched} (get observations %)) moves)
+                    (every? #(#{:included :pending :undispatched} (get observations %)) moves)
+                    (true? (confirm! row observations))))))]
+      (when-not (= :reconciled (:status receipt))
+        (refuse! ::incomplete "No explicit settlement of the partial result"))
+      (swap! state assoc :operation :discard :status :discarded :cleanup :pending
+             :hook-status :pending :reason :reconciled-prefix
+             :locators (:locators (describe f)) :done (:published receipt))
+      (finish! f))))
 
 (defn retry!
   "Retry only a decided outcome's cleanup and acknowledgment."

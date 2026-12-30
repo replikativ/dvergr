@@ -603,33 +603,21 @@
           (finally (deliver unblock true)))
         (is (:ok? (deref discarding 5000 {})))))))
 
-(deftest a-merge-resolution-reads-back-a-lost-write-and-does-not-replay
+(deftest a-reconciliation-cannot-overwrite-a-later-parent-edit
   (let [{:keys [room conn cfg]} (datahike-room "ack-merge-resolution")
         entity (dh/q '[:find ?e . :in $ ?slug :where [?e :room/slug ?slug]]
                      @conn (room-store/room-id->slug (:id room)))
-        real-system systems/system
-        real-transact dh/transact
-        title #(-> (dh/datoms @conn :eavt entity :chat/title) first :v)
-        resolve! (#'forks/resolution-hook room [{:system ::title-store :entity entity
-                                                 :attr :chat/title :theirs "theirs" :resolved "ours"}])
-        writes (atom 0)]
+        fork (d/fork-room room {:isolation :ctx})
+        title #(-> (dh/datoms @conn :eavt entity :chat/title) first :v)]
     (try
-      (dh/transact conn [[:db/add entity :chat/title "theirs"]])
-      (with-redefs [systems/system (fn [context sid]
-                                     (if (= sid ::title-store) {:conn conn} (real-system context sid)))
-                    dh/transact (fn [connection tx]
-                                  (let [result (real-transact connection tx)]
-                                    (if (= :db.fn/cas (ffirst tx))
-                                      (do (swap! writes inc) (throw (ex-info "lost write acknowledgment" {})))
-                                      result)))]
-        (is (thrown-with-msg? clojure.lang.ExceptionInfo #"lost write acknowledgment" (resolve!)))
-        (is (= "ours" (title)))
-        (resolve!)
-        (dh/transact conn [[:db/add entity :chat/title "new parent edit"]])
-        (resolve!)
-        (is (= 1 @writes))
-        (is (= "new parent edit" (title))))
-      (finally (d/close-room! room) (dh/release conn) (dh/delete-database cfg)))))
+      (with-redefs [forks/fork-conflicts (constantly [{:system ::title-store :entity entity
+                                                       :attr :chat/title :theirs "theirs" :ours "ours"}])]
+        (doseq [edit ["theirs" "new parent edit"]]
+          (dh/transact conn [[:db/add entity :chat/title edit]])
+          (is (= ::forks/preparation-required (:type (forks/reconcile-merge! fork))))
+          (is (= edit (title)))
+          (is (= :open (d/fork-status fork)))))
+      (finally (d/discard fork) (d/close-room! room) (dh/release conn) (dh/delete-database cfg)))))
 
 (defn- evaluate-with-effects! [room perform-effects!]
   (let [original @#'program/execute-program]
