@@ -284,7 +284,7 @@
   (ensure-room! h workspace)
   (when (identical? (:ctx workspace) (:ctx (:room h)))
     (refuse! ::wrong-room "Canonical attachment requires a durable decision"))
-  (with-grant! h sid :write
+  (with-grant! h sid :read
     #(stores/register! (:ctx workspace) sid (get-in @(:registrations h) [sid :provider]))))
 
 (defn read! [h workspace sid f]

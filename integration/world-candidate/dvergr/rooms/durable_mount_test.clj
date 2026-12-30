@@ -95,3 +95,20 @@
            (world/release-review! host review))
          (is (= original (d/commit-id @conn)))
          (is (not (systems/has? (:ctx room) sid))))))))
+
+(deftest read-only-attachment
+  (wt/room-fixture
+   {}
+   (fn [{:keys [host room registry dbs]}]
+     (let [child (world/workspace! host room :worker)
+           w (:ctx child)
+           id (:system-id (systems/registration w :attached))]
+       (try
+         (let [grant (d/q '[:find ?g . :in $ ?id :where [?s :system/id ?id] [?g :grant/system ?s]]
+                          @registry id)]
+           (d/transact registry [[:db/add grant :grant/permission :read]]))
+         (systems/attach! w :attached)
+         (is (= (d/commit-id @(:attached dbs)) (systems/read! w :attached d/commit-id)))
+         (is (= ::world/revoked (try (systems/edit! w :attached (constantly :unexpected)) nil
+                                     (catch clojure.lang.ExceptionInfo e (:type (ex-data e))))))
+         (finally (stores/await-closed (stores/close! w) 10000)))))))
