@@ -164,6 +164,14 @@
 ;; (`:datahike/head-conflict` once the retries ran out).
 (defonce ^:private conn-lock (Object.))
 
+;; One writer process owns a home. A publication must observe the same
+;; authorization and canonical inputs through dispatch. Room-local locks
+;; would not exclude changes to a Memory shared by two rooms.
+(defonce ^:private publication-lock (Object.))
+
+(defn with-publication-fence! [f]
+  (locking publication-lock (f)))
+
 (defn- transact!
   "`d/transact` on the system DB without the caller's bindings: a Datahike
    writer keeps the binding frame of the last transaction made through it
@@ -171,7 +179,7 @@
    long as the process, so a Run writing its fork row kept its continuation,
    world and room reachable after its room closed."
   [conn tx]
-  (threads/call-unbound #(d/transact conn tx)))
+  (with-publication-fence! (fn [] (threads/call-unbound #(d/transact conn tx)))))
 
 (defn get-conn
   "The system-DB connection, creating + migrating the store on first use."
