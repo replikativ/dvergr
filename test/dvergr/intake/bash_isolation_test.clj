@@ -109,7 +109,7 @@
   (let [h (world/host (:ctx parent))
         changes (stores/changes (:ctx fork))
         {:keys [changes holder]} @(stores/retain! changes)
-        review (world/frozen! h parent (random-uuid) :reviewer changes holder (set (keys @changes)))
+        review (world/frozen! h parent (random-uuid) :reviewer changes holder (set (keys @changes)) #{})
         resolve! (fn [{:keys [before target after writer]}]
                    (when (or (repo/read (delay before) "new.txt") (repo/read (delay target) "new.txt"))
                      (throw (ex-info "Destination is no longer absent" {})))
