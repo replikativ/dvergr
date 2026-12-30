@@ -176,7 +176,7 @@
   mfs/FS
   (-resolve [_ path] (mfs/-resolve @resolved path))
   (-cwd [_] (mfs/-cwd @resolved))
-  (-cd! [_ path] (mfs/-cd! @resolved path))
+  (-cd! [this path] (authorized-read this path #(mfs/-cd! @resolved path)))
   (-exists? [this path] (authorized-read this path #(mfs/-exists? @resolved path)))
   (-stat [this path] (authorized-read this path #(mfs/-stat @resolved path)))
   (-list-dir [this path] (authorized-read this path #(some-> (mfs/-list-dir @resolved path) vec)))

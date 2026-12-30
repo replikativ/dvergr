@@ -373,7 +373,7 @@
                 ;; `:jail {:mirror dir :current atom}`: real programs, under
                 ;; bubblewrap over a mirror of a project (dvergr.intake.jail)
                 :fallback-host (if jail
-                                 (jail/host (host.jvm/make) filesystem (when (map? workspace) (:conn workspace))
+                                 (jail/host (host.jvm/make) filesystem (when (map? workspace) (or (:conn workspace) workspace))
                                             (:mirror jail) (:current jail))
                                  (host.jvm/make))
                 ;; Git over the workspace's repository: muschel's builtin, locked
