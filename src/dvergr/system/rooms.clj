@@ -1197,8 +1197,10 @@
                   (try
                     (when (seq schema) (d/transact conn (vec schema)))
                     (sdb/stage-data! room-id grant)
-                    (systems/stage! (:ctx root) sid (dh-adapter/create conn {:system-name sid}) :data
-                                    {:system-id id :owned? false :release! release! :meta {:grant grant}})
+                    (let [adapter (dh-adapter/create conn {:system-name sid})]
+                      (systems/stage! (:ctx root) sid adapter :data
+                                      {:system-id id :owned? false :native adapter
+                                       :release! release! :meta {:grant grant}}))
                     (systems/attach! w sid)
                     (sdh/room-database w sid)
                     (catch Throwable error

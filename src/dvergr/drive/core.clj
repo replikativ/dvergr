@@ -13,6 +13,10 @@
   (:require [datahike.api :as d]
             [dvergr.drive.blobs :as blobs]
             [dvergr.effects :as effects]
+            [dvergr.rooms.world :as world]
+            [dvergr.rooms.settlement :as settlement]
+            [dvergr.substrate.systems :as systems]
+            [org.replikativ.spindel.core :as sp]
             [dvergr.system.rooms :as srooms]
             [dvergr.substrate.datahike :as sdh]
             [clojure.string :as str]
@@ -69,6 +73,38 @@
 
 (defn set-conn-resolver! [f] (reset! conn-resolver f))
 
+(defn- host-root [w room-id]
+  (when-let [h (world/host w)]
+    (when (identical? w (get-in h [:room :ctx]))
+      (when-not (and (= room-id (get-in h [:room :incarnation]))
+                     (not (sp/in-run?))
+                     (or (nil? (sp/current-world)) (identical? w (sp/current-world))))
+        (throw (ex-info "Drive upload requires the owning host" {:type ::wrong-host})))
+      (:room h))))
+
+(defn- host-upload!
+  "A trusted channel operation has one workspace and one receipt. Keep a
+   settlement handle on an uncertain outcome for a host retry or recovery."
+  [room apply!]
+  (let [scope (settlement/open! room {:inherit! systems/inherit! :metas systems/metas
+                                      :forget! systems/forget-world-state!
+                                      :meta {:room-id (:id room)}})
+        w (:world scope)]
+    (try
+      (let [result (sp/with-world w (apply! w))
+            report (settlement/settle! scope :merge {})]
+        (when-not (:acknowledged? report)
+          (throw (ex-info "Drive settlement is pending" {:type ::pending})))
+        result)
+      (catch Throwable error
+        (when (= :open (:status (settlement/status scope)))
+          (try (settlement/settle! scope :discard {})
+               (catch Throwable cleanup (.addSuppressed error cleanup))))
+        (if (:acknowledged? (settlement/status scope))
+          (throw error)
+          (throw (ex-info "Reconcile the existing drive operation before retry"
+                          {:type ::pending :scope scope} error)))))))
+
 (defn ensure-room-drive!
   "The room's drive tree conn: the host resolver when installed, else the
    room-owned datahike system (forks/merges with the room; grant persisted),
@@ -76,8 +112,15 @@
   [w room-id & {:keys [owner-id]}]
   (or (when-let [f @conn-resolver] (f room-id))
       (room-drive-conn w room-id)
-      (srooms/create-room-db! w room-id drive-db-name
-                              :schema fs-node-schema :owner-id owner-id)))
+      (if-let [root (host-root w room-id)]
+        (do
+          (host-upload! root (fn [child]
+                               (srooms/create-room-db! child room-id drive-db-name
+                                                       :schema fs-node-schema :owner-id owner-id)
+                               :created))
+          (room-drive-conn w room-id))
+        (srooms/create-room-db! w room-id drive-db-name
+                                :schema fs-node-schema :owner-id owner-id))))
 
 ;; =============================================================================
 ;; The tree API — the contract every consumer programs against
@@ -248,5 +291,9 @@
             (effects/deny! {:effect :db/transact
                             :resource {:system-id system-id}}
                            :trunk-write-policy reason))
-        dir  (ensure-path! conn (vec dir-segs))]
-    (put-file! conn dir name bytes :mime mime :source source)))
+        put! (fn [tree]
+               (let [dir (ensure-path! tree (vec dir-segs))]
+                 (put-file! tree dir name bytes :mime mime :source source)))]
+    (if-let [root (and (sdh/bound-database? conn) (host-root w room-id))]
+      (host-upload! root (fn [child] (put! (room-drive-conn child room-id))))
+      (put! conn))))
