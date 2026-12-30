@@ -1893,13 +1893,9 @@
 ;; drops it. Its settlement claim is a host record in its meta.
 ;;
 ;; `:ctx` — a host fork of the parent's world, owned by the parent's root
-;; scope, made by Spindel's yggdrasil layer (`org.replikativ.spindel.yggdrasil`):
-;; the layer records each store's base at the fork and branches a store the
-;; first time the fork resolves it. The fork room owns its world and runs a
-;; runtime owner of its own (F9: the parent's, fork-local, is retired in the
-;; fork). The layer's settlement record is the one claim (F3): merge (stop,
-;; precheck, merge, close: F5), discard, and the layer's own discard when the
-;; parent's world ends (F11).
+;; scope. Spindel captures immutable store versions. The private workspace
+;; owns no connection to the control store. Dvergr owns settlement, review,
+;; publication and cleanup. The fork has its own runtime owner (F9).
 
 ;; F6a: the durable fork rows, wallets and store grants of `:ctx` forks are
 ;; `dvergr.system.forks`.
@@ -3271,6 +3267,9 @@
 
 (defn- merge-ctx!
   [parent fork {:keys [force? precheck guard workspace-lock deadline-ms] :as opts}]
+  (when (:store fork)
+    (throw (ex-info "Private workspaces cannot settle a control store"
+                    {:type :dvergr.room.evidence/evidence-in-settlement})))
   (let [f (fork-handle fork)
         d (or deadline-ms default-close-deadline-ms)
         origin-slug (or (:origin-slug @(:meta fork)) (:slug parent))

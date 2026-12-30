@@ -12,9 +12,9 @@
             [dvergr.orchestration.daemon :as daemon]
             [dvergr.principal :as principal]
             [dvergr.substrate.paths :as paths]
+            [dvergr.substrate.systems :as systems]
             [dvergr.system.db :as sdb]
-            [dvergr.system.rooms :as rooms]
-            [org.replikativ.spindel.core :as spindel]))
+            [dvergr.system.rooms :as rooms]))
 
 (def ^:dynamic *daemon* nil)
 
@@ -49,9 +49,9 @@
 
 (defn- overwrite!
   "Write one entity, then overwrite its value `n` times."
-  [{:keys [room id]} n]
-  (spindel/with-world (:ctx room)
-    (let [conn (rooms/room-kb-conn (:ctx room) id)]
+  [{:keys [room kb-sid]} n]
+  (systems/with-canonical! (:ctx room) kb-sid
+    (fn [{:keys [conn]}]
       (dh/transact conn schema)
       (dotimes [i n]
         (dh/transact conn [{:gc/key "k" :gc/value i}])))))
@@ -59,20 +59,20 @@
 (defn- dead-branch-garbage!
   "Leave orphaned index blobs in the room's KB store, as a dead fork branch
    does: write `n` entities onto a branch of the KB, then delete the branch."
-  [{:keys [room id]} n]
-  (spindel/with-world (:ctx room)
-    (let [conn (rooms/room-kb-conn (:ctx room) id)
-          db (:db-after (dh/with @conn (mapv (fn [i] {:gc/key (str "branch-" i) :gc/value i}) (range n))))]
+  [{:keys [room kb-sid]} n]
+  (systems/with-canonical! (:ctx room) kb-sid
+    (fn [{:keys [conn]}]
+      (let [db (:db-after (dh/with @conn (mapv (fn [i] {:gc/key (str "branch-" i) :gc/value i}) (range n))))]
       (dv/force-branch! db :gc-dead #{:db})
-      (dv/delete-branch! conn :gc-dead))))
+      (dv/delete-branch! conn :gc-dead)))))
 
 (defn- current-and-history
   "The KB's current value, the values its history index keeps, and the
    number of commits reachable from its head (history collapse deletes the
    commits before its cutoff)."
-  [{:keys [room id]}]
-  (spindel/with-world (:ctx room)
-    (let [conn (rooms/room-kb-conn (:ctx room) id)]
+  [{:keys [room kb-sid]}]
+  (systems/with-canonical! (:ctx room) kb-sid
+    (fn [{:keys [conn]}]
       [(dh/q '[:find ?v . :where [?e :gc/key "k"] [?e :gc/value ?v]] @conn)
        (set (dh/q '[:find [?v ...] :where [?e :gc/key "k"] [?e :gc/value ?v]] (dh/history @conn)))
        (count (async/<!! (dv/branch-history conn)))])))

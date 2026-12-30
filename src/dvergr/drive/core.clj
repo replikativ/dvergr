@@ -14,7 +14,6 @@
             [dvergr.drive.blobs :as blobs]
             [dvergr.effects :as effects]
             [dvergr.rooms.world :as world]
-            [dvergr.rooms.settlement :as settlement]
             [dvergr.substrate.systems :as systems]
             [org.replikativ.spindel.core :as sp]
             [dvergr.system.rooms :as srooms]
@@ -82,29 +81,6 @@
         (throw (ex-info "Drive upload requires the owning host" {:type ::wrong-host})))
       (:room h))))
 
-(defn- host-upload!
-  "A trusted channel operation has one workspace and one receipt. Keep a
-   settlement handle on an uncertain outcome for a host retry or recovery."
-  [room apply!]
-  (let [scope (settlement/open! room {:inherit! systems/inherit! :metas systems/metas
-                                      :forget! systems/forget-world-state!
-                                      :meta {:room-id (:id room)}})
-        w (:world scope)]
-    (try
-      (let [result (sp/with-world w (apply! w))
-            report (settlement/settle! scope :merge {})]
-        (when-not (:acknowledged? report)
-          (throw (ex-info "Drive settlement is pending" {:type ::pending})))
-        result)
-      (catch Throwable error
-        (when (= :open (:status (settlement/status scope)))
-          (try (settlement/settle! scope :discard {})
-               (catch Throwable cleanup (.addSuppressed error cleanup))))
-        (if (:acknowledged? (settlement/status scope))
-          (throw error)
-          (throw (ex-info "Reconcile the existing drive operation before retry"
-                          {:type ::pending :scope scope} error)))))))
-
 (defn ensure-room-drive!
   "The room's drive tree conn: the host resolver when installed, else the
    room-owned datahike system (forks/merges with the room; grant persisted),
@@ -114,7 +90,7 @@
       (room-drive-conn w room-id)
       (if-let [root (host-root w room-id)]
         (do
-          (host-upload! root (fn [child]
+          (systems/host-edit! (:ctx root) (fn [child]
                                (srooms/create-room-db! child room-id drive-db-name
                                                        :schema fs-node-schema :owner-id owner-id)
                                :created))
@@ -295,5 +271,5 @@
                (let [dir (ensure-path! tree (vec dir-segs))]
                  (put-file! tree dir name bytes :mime mime :source source)))]
     (if-let [root (and (sdh/bound-database? conn) (host-root w room-id))]
-      (host-upload! root (fn [child] (put! (room-drive-conn child room-id))))
+      (systems/host-edit! (:ctx root) (fn [child] (put! (room-drive-conn child room-id))))
       (put! conn))))

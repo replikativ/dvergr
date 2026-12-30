@@ -173,6 +173,10 @@
                      % (fn [view] (d/q '[:find ?x . :where [_ :x ?x]] view)))]
         (is db)
         (is (thrown? Exception (db/attach! room-id (:system-id provisional) :read)))
+        (is (= ::rooms/unpublished-grant
+               (try (world/enroll! h sid) nil
+                    (catch clojure.lang.ExceptionInfo e (:type (ex-data e))))))
+        (is (not (contains? (:members @(:state h)) sid)))
         (is (empty? (rooms/room-data-dbs room-id)))
         (is (nil? (rooms/room-db-conn room-ctx room-id "new")))
         (is (nil? (rooms/room-db-conn (:ctx peer) room-id "new")))
