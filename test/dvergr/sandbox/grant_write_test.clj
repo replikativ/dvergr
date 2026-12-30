@@ -26,6 +26,8 @@
             [dvergr.effects :as effects]
             [dvergr.rooms.files :as files]
             [dvergr.rooms.forks :as forks]
+            [dvergr.rooms.settlement :as settlement]
+            [dvergr.rooms.world :as room-world]
             [dvergr.tools :as tools]
             [dvergr.room.registry :as registry]
             [dvergr.rooms :as droom]
@@ -36,8 +38,7 @@
             [dvergr.system.rooms :as srooms]
             [kontor.governance :as governance]
             [dvergr.substrate.systems :as systems]
-            [org.replikativ.spindel.core :as spindel]
-            [org.replikativ.spindel.stores :as stores]))
+            [org.replikativ.spindel.core :as spindel]))
 
 (def ^:private world (atom nil))
 
@@ -162,7 +163,7 @@
   (let [{:keys [a b ec live-room]} @world
         before (systems/registered ec)]
     (in-room :b #(dh/transact (srooms/room-kb-conn (spindel/current-world) (:room-id b)) [{:entity/title "live-grant-note"}]))
-    (stores/refresh! ec)
+    (systems/refresh! ec)
     (is (= {:ok true}
            (ev "(contains? (set (d/q '[:find [?t ...] :where [_ :entity/title ?t]] @(room/db \"room-b-kb\"))) \"live-grant-note\")")))
     (with-redefs [substrate-datahike/connect (fn [& _] (throw (AssertionError. "Repeated attach acquired another lease")))]
@@ -179,9 +180,55 @@
                             (spindel/value attempt 5000 ::timeout))))
     (try
       (sdb/detach! (:room-id a) (:kb-id b))
+      (is (= ::room-world/revoked
+             (try (systems/refresh! ec)
+                  (catch clojure.lang.ExceptionInfo e (:type (ex-data e))))))
       (is (thrown? clojure.lang.ExceptionInfo
                    (srooms/ensure-granted-kb! (:room-id a) (:kb-id b))))
       (finally (sdb/attach! (:room-id a) (:kb-id b) :read)))))
+
+(deftest a-shared-input-needs-a-fresh-cut-after-external-publication
+  (let [{:keys [a c ec live-room]} @world
+        stale (discourse/fork-room live-room {:isolation :ctx :clone-participants? false})
+        sees-update? (fn [w]
+                       (substrate-datahike/with-db!
+                         (srooms/room-kb-conn w (:room-id a) "room-c-kb")
+                         #(contains? (set (dh/q '[:find [?t ...] :where [_ :entity/title ?t]] %))
+                                     "external-publication")))]
+    (try
+      (files/write! stale {"fresh-cut.txt" {:text "stale"}} {})
+      (let [reviewed (forks/state-token stale)]
+        ;; C publishes independently. A changed a different store, but
+        ;; every input to the decision is guarded, including C's KB.
+        (in-room :c #(dh/transact (srooms/room-kb-conn (spindel/current-world) (:room-id c))
+                                  [{:entity/title "external-publication"}]))
+        (is (false? (sees-update? ec)))
+        (is (empty? (forks/fork-conflicts stale)))
+        (let [refused (try (forks/merge-into! live-room stale reviewed) nil
+                           (catch clojure.lang.ExceptionInfo e e))]
+          (is (= {:type ::discourse/merge-refused :landed? false}
+                 (select-keys (ex-data refused) [:type :landed?])))
+          (is (= ::settlement/conflicts (some-> refused ex-cause ex-cause ex-data :type))))
+        (is (thrown-with-msg? clojure.lang.ExceptionInfo #"No such file"
+                              (files/read-file live-room "fresh-cut.txt" {})))
+        (is (= ::systems/not-canonical
+               (spindel/with-world (:ctx stale)
+                 (try (systems/refresh! ec)
+                      (catch clojure.lang.ExceptionInfo e (:type (ex-data e)))))))
+        (is (= :refreshed (systems/refresh! ec)))
+        (is (true? (sees-update? ec)))
+        (is (false? (sees-update? (:ctx stale))))
+        (is (= reviewed (forks/state-token stale)))
+        (is (seq (forks/fork-conflicts stale)))
+        (is (false? (:ok? (forks/merge! stale :expect-state reviewed))))
+        (with-approved-edit live-room
+          (fn [fresh]
+            (is (true? (sees-update? (:ctx fresh))))
+            (files/write! fresh {"fresh-cut.txt" {:text "fresh"}} {})))
+        (is (= "fresh" (:text (files/read-file live-room "fresh-cut.txt" {})))))
+      (finally
+        (when (registry/lookup (:id stale)) (discourse/discard stale))
+        (systems/refresh! ec)))))
 
 (deftest a-kb-attached-read-refuses-every-write
   (let [before (titles :b)
@@ -212,7 +259,7 @@
   (testing "and A still reads it"
     (in-room :b #(dh/transact (srooms/room-kb-conn (spindel/current-world) (get-in @world [:b :room-id]))
                               [{:entity/title "b-note"}]))
-    (stores/refresh! (:ec @world))
+    (systems/refresh! (:ec @world))
     ;; B's KB is shared by the tests of this namespace: ask for this test's note
     (is (= {:ok true}
            (ev "(contains? (set (d/q '[:find [?t ...] :where [_ :entity/title ?t]] @(room/db \"room-b-kb\"))) \"b-note\")")))
@@ -358,7 +405,7 @@
     (srooms/ensure-granted-kb! room-uuid (:kb-id c))
     (in-room :c #(dh/transact (srooms/room-kb-conn (spindel/current-world) (get-in @world [:c :room-id]))
                               [{:entity/title "c-victim"}]))
-    (stores/refresh! (:ctx room))
+    (systems/refresh! (:ctx room))
     (try
       (let [in-room (sandbox-in (:ctx room))
             refused-merge (fn [code]
@@ -420,6 +467,9 @@
                    (in-fork "(contains? (set (d/q '[:find [?t ...] :where [_ :entity/title ?t]] @room/*kb*)) \"own-from-nested\")")))
             (in-room (str "(room/discard! " (pr-str (:slug fork)) ")")))))
       (finally
+        ;; C's owner advanced its store above. The independent room A
+        ;; intentionally holds its old read guard until the host refreshes.
+        (systems/refresh! (:ec @world))
         (spindel/with-world (:ctx room)
           (try (governance/ungovern! (:conn (:store room))) (catch Throwable _))
           (discourse/close-room! room))))))

@@ -101,6 +101,21 @@ from that new cut. Revocation after admission blocks use and publication.
   target under their required resolver. Wallets and Run evidence always
   stay in the control room.
 
+### Refreshing a shared Memory
+
+When room C publishes to a Memory also mounted in room A, A continues to
+read its original version. Trying to publish an A decision based on that
+version can already fail at the canonical guard, even before A refreshes.
+This includes a decision that only changed a different store.
+
+On A's trusted host, call `(systems/refresh! (:ctx room-a))` before opening
+a new Run. The host checks room admission and read access to every root
+registration under the publication fence. It reads the canonical heads in
+sequence and returns `:refreshed`. A new Run can now read C's update.
+Existing children keep their original versions and stale approvals remain
+invalid. Rerun work that depended on an outdated input. For mergeable
+edits, prepare against the new target and review the combined result again.
+
 The [controlled room suite](../integration/world-candidate) exercises these
 boundaries with the production dependencies. A world can protect versions
 without granting authority to publish them. Publication across stores may

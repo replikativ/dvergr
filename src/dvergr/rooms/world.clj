@@ -184,6 +184,27 @@
                         value))]
          (if (= action :write) (with-fence! invoke) (invoke))))))
 
+(defn refresh!
+  "Follow the current canonical heads at the host root. Hold the same
+   fence as publication and verify authority on every head we read."
+  [{:keys [with-fence! registry room] :as h}]
+  (admitted!
+   h (fn []
+       (with-fence!
+         (fn []
+           (require-active! h)
+           (let [root (:ctx room)
+                 grants (fn []
+                          (let [db @registry]
+                            (into {} (for [sid (keys (stores/versions root))]
+                                       [sid (grant-at! h db sid :read)]))))
+                 before (grants)]
+             (stores/refresh! root)
+             (require-active! h)
+             (when-not (= before (grants))
+               (refuse! ::revoked "Authorization changed during refresh"))
+             :refreshed))))))
+
 (defn- providers [h sids]
   (update-vals (select-keys @(:registrations h) sids) :provider))
 
