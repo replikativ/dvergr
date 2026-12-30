@@ -8,14 +8,16 @@
             [dvergr.discourse :as d]
             [dvergr.rooms.forks :as forks]
             [dvergr.room.registry :as registry]
-            [dvergr.substrate.systems :as systems]
+            [dvergr.substrate.geschichte :as gs]
+            [org.replikativ.spindel.stores :as stores]
             [geschichte.repo :as repo]
             [org.replikativ.spindel.core :as spindel]))
 
 (defn- discard-during-owner-cleanup [cascade?]
   (#'fixture/with-room-workspace
    (fn [room conn]
-     (#'fixture/commit! conn "still readable")
+     (#'fixture/commit! conn "base")
+     (stores/refresh! (:ctx room))
      (let [parent (if cascade? (d/fork-room room {:isolation :ctx}) room)
            initial-branches (db/branches conn)
            team (roster/make-agent (roster/make-roster)
@@ -27,17 +29,19 @@
          (let [handle (program/hire-prepared-in!
                        room parent team :candidate {:task :work :settlement :review}
                        (fn [{work-room :room register! :register-cleanup!}]
-                         (let [workspace (:conn (systems/system (:ctx work-room) "workspace"))]
+                         (let [workspace (gs/workspace-by-id! (:ctx work-room) "workspace")]
+                           (gs/edit-workspace! workspace #(#'fixture/commit! % "still readable"))
                            (register! (fn []
                                         (deliver entered work-room)
                                         @release
                                         (deliver read-value
-                                                 (String. ^bytes (repo/read workspace "state.md")
-                                                          "UTF-8")))))))
+                                                 (gs/read-workspace! workspace #(String. ^bytes (repo/read % "state.md") "UTF-8"))))))))
                fork (deref entered 5000 nil)]
            (when (is (some? fork) "the owner reached its host cleanup")
-             (let [branches (db/branches conn)]
-               (is (> (count branches) (count initial-branches)) "the Run holds a real overlay")
+             (let [versions (stores/versions (:ctx fork))
+                   holder (stores/holder (:ctx fork))]
+               (is (not= (stores/versions (:ctx room)) versions) "the Run pins a new, private version")
+               (is (= "base" (String. ^bytes (repo/read conn "state.md") "UTF-8")))
                (let [target (if cascade? parent fork)]
                  (try
                    (let [error (with-redefs [d/default-close-deadline-ms 0]
@@ -46,12 +50,13 @@
                      (is (= ::d/run-drain-timeout (:type (ex-data error))))
                      (is (= :open (d/fork-status target))))
                    (is (false? (spindel/released? (:ctx fork))))
-                   (is (= branches (db/branches conn)) "the overlay is held through the blocked cleanup")
+                   (is (= versions (stores/versions (:ctx fork))) "the private version survives blocked cleanup")
                    (finally (deliver release true)))
                  (is (= "still readable" (deref read-value 5000 nil)))
                  (is (= :completed (:run/status (deref handle 5000 nil))))
                  (is (= :discarded (:outcome (d/discard-outcome target)))))
-               (is (= initial-branches (db/branches conn)) "the overlay was deleted after cleanup"))))
+               (is (= :deleted (:status (stores/await-closed holder 5000))))
+               (is (= initial-branches (db/branches conn)) "private writes leave no work branch"))))
          (finally
            (deliver release true)
            (when cascade?
@@ -105,6 +110,7 @@
   (#'fixture/with-room-workspace
    (fn [room conn]
      (#'fixture/commit! conn "base")
+     (stores/refresh! (:ctx room))
      (let [team (roster/make-agent (roster/make-roster) {:id :candidate :program {:kind :echo}})
            entered (promise)
            release (promise)
@@ -113,12 +119,12 @@
            handle (program/hire-prepared-in!
                    room room team :candidate {:task :work :settlement :review}
                    (fn [{work-room :room register! :register-cleanup!}]
-                     (let [workspace (:conn (systems/system (:ctx work-room) "workspace"))]
-                       (#'fixture/commit! workspace "candidate")
+                     (let [workspace (gs/workspace-by-id! (:ctx work-room) "workspace")]
+                       (gs/edit-workspace! workspace #(#'fixture/commit! % "candidate"))
                        (register! (fn []
                                     (deliver entered work-room)
                                     @release
-                                    (#'fixture/commit! workspace "final")
+                                    (gs/edit-workspace! workspace #(#'fixture/commit! % "final"))
                                     (deliver finished true))))))
            fork (deref entered 5000 nil)]
        (try

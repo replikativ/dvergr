@@ -20,7 +20,8 @@
             [geschichte.query :as query]
             [geschichte.repo :as repo]
             [muschel.fs :as fs]
-            [org.replikativ.spindel.core :as spindel]))
+            [org.replikativ.spindel.core :as spindel]
+            [org.replikativ.spindel.stores :as stores]))
 
 (use-fixtures :each test-model/with-scripted-model)
 
@@ -95,6 +96,7 @@
                                       {(evaluation/evaluator-ref scorer) scorer}
                                       options))]
        (commit-files! conn "Current guide marker")
+       (stores/refresh! (:ctx room))
        (with-redefs [providers/ensure-initialized! (constantly nil)
                      chat-agent/messages->api-format (fn [messages _ _] messages)
                      model-chat/chat (fn [messages _]
