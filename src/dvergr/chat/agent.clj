@@ -403,9 +403,18 @@
       (log/info :agent/turn-cancelled "Agent turn cancelled")
       :cancelled)
     (catch Exception e
-      (log/error :agent/turn-error "Agent turn error" {:error e})
-      (record-failure! (failure-of-exception e))
-      :error)))
+      (let [failure (failure-of-exception e)
+            data (cond-> {}
+                   (uuid? (:run-id opts)) (assoc :run (:run-id opts))
+                   (int? (:turn-number opts)) (assoc :turn (:turn-number opts)))]
+        (record-failure! failure)
+        ;; The verdict may contain provider text. Keep it out of the log,
+        ;; and do not page operators for an expected refusal before egress.
+        (if (= :budget-dollars (:limit failure))
+          (log/info :agent/dispatch-refused "The wallet could not cover the dispatch" data)
+          (log/error :agent/turn-error "Agent turn failed"
+                     (assoc data :exception (.getName (class e)))))
+        :error))))
 
 (defn- run-model-step!
   "The model call of `run-agent-turn!` and what follows it: its answer

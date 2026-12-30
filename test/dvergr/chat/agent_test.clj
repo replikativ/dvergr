@@ -7,6 +7,7 @@
             [dvergr.chat.outcome :as outcome]
             [dvergr.chat.accounting :as accounting]
             [datahike.api :as dh]
+            [dvergr.substrate.log :as log]
             [dvergr.tools :as tools]
             [dvergr.tools.llm-call :as llm-call]
             [dvergr.model.provider :as provider]
@@ -45,6 +46,35 @@
    :tool-calls []
    :usage {}
    :stop-reason :stop})
+
+(deftest turn-logs-distinguish-refusal-from-provider-failure
+  (let [ctx (make-chat "turn-logs")
+        run (random-uuid)
+        opts {:run-id run :turn-number 2 :provider :test :model "stub" :tools {} :auto-compact? false}
+        turn (fn [e]
+               (let [failure (volatile! nil)]
+                 (binding [agent/*turn-failure* failure]
+                   (with-redefs [agent/messages->api-format (fn [messages _ _] messages)
+                                 model-chat/tracked-chat (fn [& _] (throw e))]
+                     (let [{:keys [logs value]} (log/with-logs (agent/run-agent-turn! ctx opts))]
+                       (is (= :error value))
+                       (is (not (str/includes? (pr-str logs) "private")))
+                       [@failure (mapv #(select-keys % [:level :id :data])
+                                       (filter #(or (= :error (:level %)) (= :agent/dispatch-refused (:id %))) logs))])))))]
+    (try
+      (testing "a wrapped wallet refusal still counts as a model budget verdict"
+        (let [refusal (ex-info "private" {:type :dvergr.resource.dispatch/insufficient-funds})]
+          (is (= [{:kind :model :limit :budget-dollars :cause "budget exhausted"}
+                  [{:level :info :id :agent/dispatch-refused :data {:run run :turn 2}}]]
+                 (turn (ex-info "private wrapper" {} refusal))))))
+      (testing "budget words in provider text never suppress an error"
+        (let [[failure logs] (turn (java.io.IOException. "private budget exhausted"))]
+          (is (= :infrastructure (:kind failure)))
+          (is (= "private budget exhausted" (:cause failure)))
+          (is (= [{:level :error :id :agent/turn-error
+                   :data {:run run :turn 2 :exception "java.io.IOException"}}]
+                 logs))))
+      (finally (close-chat! ctx)))))
 
 (deftest dispatch-correlates-each-tool-call
   (let [ctx (make-chat "tool-correlation")
