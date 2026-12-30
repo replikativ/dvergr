@@ -316,19 +316,19 @@
 ;; ============================================================================
 
 ;; Host + session are cached in the chat-ctx's spindel state. The cache
-;; key is the Geschichte workspace id (or legacy fallback path). A fork's new
-;; Datahike branch gets its own host/session while the parent's remains cached.
+;; key is the Geschichte workspace id (or legacy fallback path). Each
+;; admitted world gets a separate host even when its checkpoint is inherited.
 (defn- session-path [workspace] [:dvergr/bash-session workspace])
 (defn- host-path    [workspace chat-id] [:dvergr/bash-host workspace chat-id])
 
 (defn- locked-git
-  "Muschel's Git builtin for the repository of `conn`, under its
+  "Muschel's Git builtin for `workspace`, under its
    `geschichte/workspace-lock`: a shell `git add`/`commit` cannot interleave
    with dvergr's own add-then-commit sequences (a `room_write` batch)."
-  [conn]
+  [workspace]
   (let [git (muschel-git/make {})]
     (fn [argv filesystem env]
-      (locking (geschichte/workspace-lock conn)
+      (locking (geschichte/workspace-lock workspace)
         (git argv filesystem env)))))
 
 (defn make-host
@@ -373,12 +373,12 @@
                 ;; `:jail {:mirror dir :current atom}`: real programs, under
                 ;; bubblewrap over a mirror of a project (dvergr.intake.jail)
                 :fallback-host (if jail
-                                 (jail/host (host.jvm/make) filesystem (when (map? workspace) (:conn workspace))
+                                 (jail/host (host.jvm/make) filesystem (when (map? workspace) (or (:conn workspace) workspace))
                                             (:mirror jail) (:current jail))
                                  (host.jvm/make))
                 ;; Git over the workspace's repository: muschel's builtin, locked
                 :builtins (cond-> builtins
-                            (map? workspace) (assoc "git" (locked-git (:conn workspace))))
+                            (map? workspace) (assoc "git" (locked-git workspace)))
                 :fallback-allowlist (into (set fallback-allowlist) (some-> (:current jail) deref :commands))})
       {::session-key (if (map? workspace) (:id workspace) (random-uuid))})))
 

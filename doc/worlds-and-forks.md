@@ -1,6 +1,11 @@
 # Worlds, forks and state
 
-Status: built. This page is where every kind of state lives and whether it forks
+For Dvergr 0.3 use the [versioned room contract](world-rooms.md). It
+supersedes descriptions below of live connections, branches on first use
+and the former Spindel Yggdrasil namespace. The control store stays on the
+host. Application stores fork as immutable versions.
+
+This historical overview describes where each kind of state lives and whether it forks
 (first part), the fork contract shared by Yggdrasil, Spindel, Dvergr and Simmis
 (second part), and how Run worlds, savepoints and budgets are instances of the
 spindel primitives (third part). The on-disk layout of a home, moved and copied

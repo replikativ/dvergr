@@ -7,9 +7,9 @@ clojure -M:world-versions
 clojure -M:world-versions:world-versions-test
 ```
 
-The aliases isolate this experiment from dvergr's production dependencies.
-The code exercises the room fields needed for review. The full Room runtime,
-wallet, boot recovery and canonical publication remain on the existing path.
+The aliases isolate the adapter checks from Dvergr's production dependencies.
+They load the production review and publication functions from src. Use the
+[controlled room tests](../world-candidate) for the scheduler and ledger.
 
 For approved publication from a canonical root see [the journal and
 recovery contract](PUBLICATION.md). The private workflow below targets

@@ -24,10 +24,54 @@
             [dvergr.room.store.datahike :as datahike-store]
             [dvergr.runtime.ctx :as rctx]
             [dvergr.substrate.systems :as systems]
+            [dvergr.test-world :as tw]
             [dvergr.system.forks :as forks]
             [dvergr.agent.wait-support :refer [await!]]
+            [geschichte.repo :as repo]
             [org.replikativ.spindel.core :as spindel]
+            [yggdrasil.adapters.datahike :as datahike]
+            [yggdrasil.adapters.datahike.versions :as versions]
+            [yggdrasil.adapters.geschichte :as geschichte]
             [yggdrasil.adapters.git :as git-adapter]))
+
+(deftest native-run-pins-share-the-world-store-branch-registry
+  (let [config {:store {:backend :memory :id (random-uuid)}
+                :schema-flexibility :write :keep-history? true :commit-graph? true}
+        registry! versions/with-branch-registry!]
+    (dh/create-database config)
+    (let [conn (dh/connect config)]
+      (try
+        (repo/init! conn)
+        (let [workspace (geschichte/create conn)]
+          (doseq [[system base] [[(datahike/create conn) {:snapshot (str (dh/commit-id @conn))}]
+                                 [workspace {:checkpoint (checkpoint/geschichte-origin workspace)}]]]
+            (let [pin (str checkpoint/pin-prefix (random-uuid))
+                  create! #(checkpoint/pin! system base pin)
+                  drop! #(checkpoint/unpin! system base pin)
+                  blocked? (atom true)
+                  results (atom [])]
+              ;; Simulate interruption before entry. Observe the result inside
+              ;; the real registry lock, including collision and absence checks.
+              (with-redefs [versions/with-branch-registry!
+                            (fn [c f]
+                              (if-not (identical? conn c)
+                                (registry! c f)
+                                (do
+                                  (when @blocked? (throw (InterruptedException.)))
+                                  (registry! c #(let [result (f)]
+                                                  (swap! results conj result)
+                                                  result)))))]
+                (is (thrown? InterruptedException (create!)))
+                (reset! blocked? false)
+                (is (= :created (create!)))
+                (reset! blocked? true)
+                (is (thrown? InterruptedException (drop!)))
+                (reset! blocked? false)
+                (is (= :confirmed (create!)))
+                (is (true? (drop!)))
+                (is (false? (drop!)))
+                (is (= [:created :confirmed true false] @results))))))
+        (finally (dh/release conn) (dh/delete-database config))))))
 
 ;; ---------------------------------------------------------------------------
 ;; Git
@@ -184,6 +228,42 @@
         (is (= (:snapshot base) (git! dir "rev-parse" (checkpoint/git-pin-ref other))))
         (is (zero? (:listed (checkpoint/sweep-embedded! local)))))
       (finally (d/close-room! room) (dh/release conn)))))
+
+(deftest revoked-borrowed-provider-keeps-its-checkpoint-until-reauthorized
+  (let [dir (fresh-repo (tmp-dir "embedded-borrowed-") "repo")
+        h (git-adapter/create dir {:system-name "repo"})
+        sid "repo"
+        id :borrowed-pin
+        system-id (random-uuid)
+        active? (atom true)
+        read! (atom 0)
+        mount (systems/mount h :git {:native h :system-id system-id :meta {::checkpoint/durable? true}
+                                     :owned? false :proposal-only? true :release! (constantly nil)})
+        base {:snapshot (git! dir "rev-parse" "HEAD")}
+        record {:checkpoint/control-room id :checkpoint/run (random-uuid)
+                :checkpoint/id (random-uuid) :checkpoint/bases {sid base}}
+        pin (checkpoint/pin-name record)]
+    (tw/with-room!
+      {:id id :registrations {sid mount}
+       :world-spec {:authorize (fn [_ _ name uuid _]
+                                 (when (and @active? (= name sid) (= uuid system-id))
+                                   {:revision uuid}))}}
+      (fn [room]
+        (let [owner (update room :store checkpoint/embedded-store)
+              durable (#'checkpoint/durable-room owner)
+              list-pins @#'checkpoint/listed-pins]
+          (is (= {sid :created} (checkpoint/pin-bases! durable record)))
+          (reset! active? false)
+          (with-redefs-fn {#'checkpoint/listed-pins (fn [lease] (swap! read! inc) (list-pins lease))}
+            (fn []
+              (is (zero? (:listed (checkpoint/sweep-embedded! owner))))
+              (is (zero? @read!) "detached providers must not be queried")))
+          (is (thrown? clojure.lang.ExceptionInfo (checkpoint/pin-bases! durable record)))
+          (is (= {sid false} (checkpoint/unpin-bases! durable record)))
+          (is (= (:snapshot base) (git! dir "rev-parse" (checkpoint/git-pin-ref pin))))
+          (reset! active? true)
+          (is (= [{:sid sid :pin pin}] (:deleted (checkpoint/sweep-embedded! owner))))
+          (is (zero? (:listed (checkpoint/sweep-embedded! owner)))))))))
 
 (def ^:private team
   (roster/make-agent

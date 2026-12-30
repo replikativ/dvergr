@@ -8,6 +8,7 @@
             [dvergr.agent.room-context :as room-context]
             [dvergr.chat.context :as cc]
             [dvergr.discourse :as d]
+            [dvergr.rooms.settlement :as settlement]
             [dvergr.discourse.llm :as llm]
             [dvergr.room.store.memory :as memory]
             [dvergr.runtime.ctx :as rctx]
@@ -112,7 +113,7 @@
     (fn [r parent-i]
       (let [key (interpreters/key-of parent-i)
             before (count (entries-of key))]
-        (with-redefs [dvergr.substrate.systems/fork! (fn [& _] (throw (ex-info "injected" {})))]
+        (with-redefs [settlement/open! (fn [& _] (throw (ex-info "injected" {})))]
           (is (thrown-with-msg? clojure.lang.ExceptionInfo #"injected" (d/fork-room r {:isolation :ctx}))))
         (is (= before (count (entries-of key)))
             "the batch registered before the failed world fork is dropped")))))
@@ -139,9 +140,9 @@
       (let [key (interpreters/key-of parent-i)
             before (count (entries-of key))
             born (atom nil)
-            engine-fork! dvergr.substrate.systems/fork!
+            engine-fork! settlement/open!
             log d/log]
-        (with-redefs [dvergr.substrate.systems/fork! (fn [& args] (let [f (apply engine-fork! args)] (reset! born (:world f)) f))
+        (with-redefs [settlement/open! (fn [& args] (let [f (apply engine-fork! args)] (reset! born (:world f)) f))
                       d/log (fn [room] (if (and @born (identical? room r)) (throw (ex-info "injected" {})) (log room)))]
           (is (thrown-with-msg? clojure.lang.ExceptionInfo #"injected" (d/fork-room r {:isolation :ctx}))))
         (is (= before (count (entries-of key))) "the batch is dropped")

@@ -32,26 +32,32 @@
   (or (gs/current-workspace (:ctx room))
       (throw (ex-info "Room has no workspace" {:type ::no-workspace :room (:id room)}))))
 
-(defn- git
-  "Run Git `argv` in `room`'s workspace; with `remote?`, with network transport."
-  [room argv & {:keys [remote?]}]
-  (let [{:keys [conn]} (gs/current-workspace (:ctx room))]
-    (command/execute (cond-> {:conn conn :root "/" :config (atom {})
-                              :repo-relative #(let [p (str %)]
-                                                (if (contains? #{"." "/"} p) "" (str/replace p #"^/+" "")))}
-                       remote? (assoc :remote-ops transport/operations))
-                     (vec argv))))
+(defn- git-at [conn argv remote?]
+  (command/execute (cond-> {:conn conn :root "/" :config (atom {})
+                            :repo-relative #(let [p (str %)]
+                                              (if (contains? #{"." "/"} p) "" (str/replace p #"^/+" "")))}
+                     remote? (assoc :remote-ops transport/operations))
+                   (vec argv)))
 
-(defn- git! [room argv & opts]
-  (let [{:keys [exit stdout stderr] :as r} (apply git room argv opts)]
-    (when-not (zero? exit)
-      (throw (ex-info (str "git " (first argv) " failed: " (str/trim (str stderr)))
-                      {:type ::git-failed :argv argv :exit exit})))
-    (assoc r :stdout (str stdout))))
+(defn- git [room argv]
+  (let [ws (gs/current-workspace (:ctx room))]
+    (if (= "tag" (first argv))
+      (gs/with-canonical! ws #(git-at (:conn %) argv false))
+      (gs/read-workspace! ws #(git-at % argv false)))))
+
+(defn- checked [argv {:keys [exit stdout stderr] :as r}]
+  (when-not (zero? exit)
+    (throw (ex-info (str "git " (first argv) " failed: " (str/trim (str stderr)))
+                    {:type ::git-failed :argv argv :exit exit})))
+  (assoc r :stdout (str stdout)))
+
+(defn- git! [room argv] (checked argv (git room argv)))
+
+(defn- head-of [{:keys [exit stdout]}]
+  (when (zero? exit) (str/trim (str stdout))))
 
 (defn- head [room]
-  (let [{:keys [exit stdout]} (git room ["rev-parse" "HEAD"])]
-    (when (zero? exit) (str/trim (str stdout)))))
+  (head-of (git room ["rev-parse" "HEAD"])))
 
 (defn- local-source [source]
   (let [path (str/replace (str source) #"^file://" "")
@@ -66,28 +72,32 @@
    the remote's default branch. Tags the imported commit `import-tag`. Returns
    `{:source :commit :files n}`."
   [room source & {:keys [branch]}]
-  (let [{:keys [conn]} (workspace! room)]
-    (when (head room)
-      (throw (ex-info "The room's workspace already has history; import into a new room"
-                      {:type ::not-empty :room (:id room)})))
-    (if-let [path (local-source source)]
-      (glocal/import! conn path (cond-> {:clone? true} branch (assoc :branch branch)))
-      (do
-        (when branch
-          (throw (ex-info "A remote import takes the remote's default branch"
-                          {:type ::remote-branch-unsupported :branch branch})))
-        (when-not (re-find #"^(https?://|ssh://|[\w.-]+@[\w.-]+:)" (str source))
-          (throw (ex-info (str "Not a local Git checkout or a remote URL: " source)
-                          {:type ::unknown-source :source source})))
-        (git! room ["remote" "add" "origin" (str source)])
-        (git! room ["pull" "origin"] :remote? true)))
-    (let [commit (or (head room)
-                     (throw (ex-info "The source has no commit to import"
-                                     {:type ::empty-source :source source})))]
-      (git! room ["tag" import-tag])
-      {:source (str source)
-       :commit commit
-       :files (count (str/split-lines (:stdout (git! room ["ls-files"]))))})))
+  (gs/with-canonical!
+    (workspace! room)
+    (fn [{:keys [conn]}]
+      (let [current-head #(head-of (git-at conn ["rev-parse" "HEAD"] false))
+            command! (fn [args] (checked args (git-at conn args (= "pull" (first args)))))]
+        (when (current-head)
+          (throw (ex-info "The room's workspace already has history; import into a new room"
+                          {:type ::not-empty :room (:id room)})))
+        (if-let [path (local-source source)]
+          (glocal/import! conn path (cond-> {:clone? true} branch (assoc :branch branch)))
+          (do
+            (when branch
+              (throw (ex-info "A remote import takes the remote's default branch"
+                              {:type ::remote-branch-unsupported :branch branch})))
+            (when-not (re-find #"^(https?://|ssh://|[\w.-]+@[\w.-]+:)" (str source))
+              (throw (ex-info (str "Not a local Git checkout or a remote URL: " source)
+                              {:type ::unknown-source :source source})))
+            (command! ["remote" "add" "origin" (str source)])
+            (command! ["pull" "origin"])))
+        (let [commit (or (current-head)
+                         (throw (ex-info "The source has no commit to import"
+                                         {:type ::empty-source :source source})))]
+          (command! ["tag" import-tag])
+          {:source (str source)
+           :commit commit
+           :files (count (str/split-lines (:stdout (command! ["ls-files"]))))})))))
 
 (defn- check-source! [source]
   (when-not (or (local-source source)
@@ -130,8 +140,9 @@
       (throw (ex-info "The room was not imported from a repository (no import tag)"
                       {:type ::not-imported :room (:id room)}))))
   (let [w (:ctx room)
+        workspace (gs/current-workspace w)
         effect {:effect :git/commit
-                :resource {:system-id (srooms/connection-system-id w (:conn (gs/current-workspace w)))
+                :resource {:system-id (or (:system-id workspace) (srooms/connection-system-id w (:conn workspace)))
                            :message "Changes for export"}}]
     (when-let [reason (srooms/room-effect-write-refusal w room effect)]
       (effects/deny! effect :trunk-write-policy reason))

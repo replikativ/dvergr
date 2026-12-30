@@ -21,14 +21,14 @@
    the superseded record's pins are deleted. A failed write costs
    resumability, never progress. `preflight!` checks, before a resume claims
    a record, that its bases still load."
-  (:require [clojure.edn :as edn]
-            [clojure.java.shell :as shell]
+  (:require [clojure.java.shell :as shell]
             [clojure.string :as str]
             [datahike.api :as dh]
             [datahike.versioning :as dv]
             [dvergr.agent.conversation-capture :as capture]
-            [dvergr.portable :as portable]
+            [dvergr.agent.checkpoint.record :as record]
             [dvergr.room.evidence :as evidence]
+            [dvergr.rooms.world :as world]
             [dvergr.room.store :as store]
             [dvergr.runtime.byte-pool :as byte-pool]
             [dvergr.runtime.host :as host]
@@ -37,133 +37,22 @@
             [dvergr.system.db :as sdb]
             [dvergr.system.forks :as forks]
             [geschichte.workspace :as gworkspace]
-            [hasch.core :as hasch]
-            [org.replikativ.spindel.yggdrasil :as ygg]
+            [org.replikativ.spindel.stores :as stores]
+            [geschichte.query :as gquery]
             [replikativ.logging :as log]
-            [yggdrasil.adapters.git :as git-adapter]
+            [yggdrasil.adapters.datahike.versions :as versions]
             [yggdrasil.protocols :as yp]
             [dvergr.room.registry :as rreg]
             [dvergr.substrate.load :as load]))
 
-(def version 4)
-
-(def record-keys
-  #{:checkpoint/version :checkpoint/run :checkpoint/control-room :checkpoint/step
-    :checkpoint/agent :checkpoint/task :checkpoint/limits :checkpoint/conversation
-    :checkpoint/bases :checkpoint/id})
-
-(defn- invalid! [message data]
-  (throw (ex-info message (assoc data :type ::invalid-checkpoint))))
-
-(defn record-id
-  "The checkpoint id of `record`: the content hash of the record without it."
-  [record]
-  (hasch/uuid (dissoc record :checkpoint/id)))
-
-(defn base?
-  "A base in the layer's form: `{:snapshot id}` (a Datahike physical commit, a
-   Git head, a Geschichte logical commit the fork recorded) or
-   `{:checkpoint origin}` (a Geschichte workspace origin)."
-  [b]
-  (and (map? b) (= 1 (count b))
-       (if (contains? b :checkpoint)
-         (yp/checkpoint-origin? (:checkpoint b))
-         (let [s (:snapshot b)] (and (string? s) (seq s))))))
-
-(defn validate!
-  "Return `record` when it is a well-formed checkpoint record whose id
-   hashes; else throw `::invalid-checkpoint`."
-  [record]
-  (let [v (:checkpoint/version record)
-        required (case v
-                   1 record-keys
-                   2 (conj record-keys :checkpoint/outputs-nudged?)
-                   3 (conj record-keys :checkpoint/outputs-nudged? :checkpoint/delegation-policy)
-                   4 (conj record-keys :checkpoint/outputs-nudged? :checkpoint/delegation-policy
-                           :checkpoint/authority)
-                   (invalid! "Unsupported checkpoint version" {:version v}))]
-    (when-not (and (map? record) (= required (set (keys record))))
-      (invalid! "Checkpoint record keys" {:keys (when (map? record) (set (keys record)))}))
-    (when (and (#{3 4} v)
-               (not (or (and (= v 4) (nil? (:checkpoint/delegation-policy record)))
-                        (and (map? (:checkpoint/delegation-policy record))
-                             (portable/data-value? (:checkpoint/delegation-policy record))))))
-      (invalid! "Invalid delegation policy" {}))
-    (when (= v 4)
-      (let [{:keys [capability-refs deadline-at] :as authority} (:checkpoint/authority record)]
-        (when-not (and (map? authority) (seq authority)
-                       (every? #{:capability-refs :deadline-at} (keys authority))
-                       (or (not (contains? authority :capability-refs))
-                           (and (map? capability-refs) (portable/data-value? capability-refs)))
-                       (or (not (contains? authority :deadline-at)) (integer? deadline-at)))
-          (invalid! "Invalid checkpoint authority" {}))))
-    (when (or (and (= v 2) (not (true? (:checkpoint/outputs-nudged? record))))
-              (and (#{3 4} v) (not (boolean? (:checkpoint/outputs-nudged? record)))))
-      (invalid! "Invalid output reminder state" {})))
-  (let [{:checkpoint/keys [run control-room step agent task limits conversation bases id]} record]
-    (when-not (and (uuid? run) (keyword? control-room) (uuid? id))
-      (invalid! "Checkpoint identity" {}))
-    (when-not (and (integer? step) (not (neg? step)))
-      (invalid! "Checkpoint step must be a non-negative integer" {:step step}))
-    (when-not (and (map? agent) (portable/data-value? agent))
-      (invalid! "Checkpoint AgentDef must be plain data" {}))
-    (when-not (portable/data-value? task)
-      (invalid! "Checkpoint task must be plain data" {}))
-    (when-not (and (map? limits) (portable/data-value? limits))
-      (invalid! "Checkpoint limits must be a plain map" {}))
-    (try (capture/validate-manifest! conversation)
-         (catch Throwable t (invalid! "Checkpoint conversation manifest" {:error (ex-message t)})))
-    (when-not (and (map? bases) (every? (fn [[sid b]] (and (string? sid) (base? b))) bases))
-      (invalid! "Checkpoint bases" {:bases bases}))
-    (when-not (= id (record-id record))
-      (invalid! "Checkpoint id does not hash" {:id id})))
-  record)
-
-(defn make-record
-  "A validated checkpoint record of the gap after model step `step` (0-based)
-   of Run `run`, recorded by `control-room`. `authority` bounds a successor
-   (`dvergr.agent.program/resume!`): `:capability-refs`, the refs of the
-   Run's host capability scope (`dvergr.agent.evaluators/offered`; absent
-   when the Run had none), and `:deadline-at`, its deadline in epoch ms."
-  [{:keys [run control-room step agent task limits conversation bases outputs-nudged? delegation-policy
-           authority]}]
-  (let [record {:checkpoint/version 1
-                :checkpoint/run run
-                :checkpoint/control-room control-room
-                :checkpoint/step step
-                :checkpoint/agent agent
-                :checkpoint/task task
-                :checkpoint/limits (or limits {})
-                :checkpoint/conversation conversation
-                :checkpoint/bases bases}
-        ;; Preserve existing encodings for unrestricted runs. Older
-        ;; readers must refuse a delegated resume they cannot constrain.
-        record (cond
-                 (seq authority) (assoc record :checkpoint/version 4
-                                        :checkpoint/authority authority
-                                        :checkpoint/delegation-policy delegation-policy
-                                        :checkpoint/outputs-nudged? (boolean outputs-nudged?))
-                 delegation-policy (assoc record :checkpoint/version 3
-                                          :checkpoint/delegation-policy delegation-policy
-                                          :checkpoint/outputs-nudged? (boolean outputs-nudged?))
-                 outputs-nudged? (assoc record :checkpoint/version 2 :checkpoint/outputs-nudged? true)
-                 :else record)
-        record (assoc record :checkpoint/id (record-id record))]
-    (validate! record)
-    (when-not (= record (edn/read-string (portable/canonical-edn record)))
-      (invalid! "Checkpoint record does not round-trip through EDN" {}))
-    record))
-
-(defn encode
-  "The durable form of `record` (`:run/checkpoint`): canonical EDN, the same
-   whatever printer vars the calling thread binds."
-  [record]
-  (portable/canonical-edn record))
-
-(defn decode
-  "The record of durable `:run/checkpoint` string `s`, or nil."
-  [s]
-  (when s (edn/read-string s)))
+(def version record/version)
+(def record-keys record/record-keys)
+(def record-id record/record-id)
+(def base? record/base?)
+(def validate! record/validate!)
+(def make-record record/make-record)
+(def encode record/encode)
+(def decode record/decode)
 
 (defn run-record
   "The checkpoint record durable `run` holds, or nil."
@@ -200,74 +89,58 @@
          (not-any? #(contains? #{\+ \- \U} (first %))
                    (remove str/blank? (str/split-lines (:out subs)))))))
 
-(defn- git-worktree
-  "The worktree of Git system handle `h` (its current branch's)."
-  [h]
-  (#'git-adapter/current-wt (:repo-path h) (:worktrees-dir h) (:current-branch h)))
-
-(defn- commit-graph?
-  "Whether the Datahike store of handle `h` keeps its commit graph (a commit
-   loads by id: what a pin and a historical overlay need). Default true."
-  [h]
-  (not (false? (get-in @(:conn h) [:config :commit-graph?]))))
-
 (defn geschichte-origin
   "The exact repository database origin of Geschichte handle `h`."
   [h]
   (systems/geschichte-origin h))
 
-(defn- branched-base
-  "`{:base b}` of system handle `h`, which the Run world branched, or
-   `{:inexact reason}`."
-  [h]
-  (case (yp/system-type h)
-    :datahike (if (commit-graph? h)
-                {:base {:snapshot (str (yp/snapshot-id h))}}
-                {:inexact :commit-graph-disabled})
-    ;; never the logical commit `snapshot-id` names: it leaves out the
-    ;; worktree and the index
-    :geschichte (let [origin (try (geschichte-origin h) (catch Throwable _ nil))]
-                  (if (yp/checkpoint-origin? origin)
-                    {:base {:checkpoint origin}}
-                    {:inexact :no-origin}))
-    :git (let [head (yp/snapshot-id h)]
-           (if (and (string? head) (seq head) (git-clean? (git-worktree h)))
-             {:base {:snapshot head}}
-             {:inexact :git-unclean}))
-    {:inexact :unsupported-system}))
-
 (defn exact-bases
-  "The bases of Run work world `w` at a turn gap, as host work:
-   `{:bases {sid base}}`, plus `:inexact {sid reason}` when a system has no
-   exact base now (that gap is then not checkpointed). A system the Run world
-   branched (`systems/held`) is read from its handle; one it did not branch
-   keeps the base the layer recorded at the fork (`ygg/snapshot-ids`). A
-   system registered in the Run world itself has no base (its parent does
-   not hold it) and is left out. `durable` (sid → the durable Room's handle,
-   or nil) checks a Datahike system's commit graph where the Run world holds
-   no handle."
+  "Checkpoint the exact versions visible to the Run. A repository origin
+   includes its physical database commit, index and worktree."
   [w durable]
   (host/refuse-in-body! "checkpoint/exact-bases" {})
   (let [parent (systems/parent-world w)
-        held (systems/held w)]
+        versions (stores/versions w)
+        ;; Freeze writes *and* unchanged inputs in one Spindel cut. A newly
+        ;; attached sid lacks an inherited basis, so refuse the gap rather
+        ;; than silently omitting a dependency the Run may have read.
+        entries (when (and parent (seq versions))
+                  (let [written (set (keys @(stores/changes w)))]
+                    @(stores/changes w (remove written (keys versions)))))]
     (reduce-kv
-     (fn [acc sid token]
-       (cond
-         (and parent (not (systems/has? parent sid))) acc
-         (contains? held sid)
-         (let [{:keys [base inexact]} (branched-base (get held sid))]
-           (if base (assoc-in acc [:bases sid] base) (assoc-in acc [:inexact sid] inexact)))
-         (nil? token) (assoc-in acc [:inexact sid] :no-base)
-         :else
-         (let [h (durable sid)]
-           (if (and h (= :datahike (yp/system-type h)) (not (commit-graph? h)))
-             (assoc-in acc [:inexact sid] :commit-graph-disabled)
-             (assoc-in acc [:bases sid] (if (map? token) {:checkpoint token} {:snapshot (str token)}))))))
-     {:bases {}}
-     (ygg/snapshot-ids w))))
+     (fn [acc sid version]
+       (if (and parent (nil? (get-in entries [sid :before])))
+         (assoc-in acc [:inexact sid] :late-registration)
+         (let [h (durable sid)
+               type (when h (yp/system-type h))
+               base (case type
+                      :geschichte
+                      (systems/read! w sid
+                                     (fn [db]
+                                       (when (and (= version (dh/commit-id db))
+                                                  (not (false? (get-in db [:config :commit-graph?]))))
+                                         {:checkpoint {:version 1 :kind :datahike :commit version
+                                                       :source {:store (get-in db [:config :store :id])
+                                                                :repository (:geschichte.repo/id (gquery/repository db))}}})))
+                      :datahike (when (and (uuid? version)
+                                           (systems/read! w sid
+                                                          #(and (= version (dh/commit-id %))
+                                                                (not (false? (get-in % [:config :commit-graph?]))))))
+                                  {:snapshot (str version)})
+                      :git (when (and (string? version) (seq version)) {:snapshot version})
+                      nil)]
+           (if base
+             (assoc-in acc [:bases sid] base)
+             (assoc-in acc [:inexact sid] (if type :no-base :unsupported-system))))))
+     (cond-> {:bases {}}
+       entries (assoc :review-basis
+                      (update-vals entries (fn [{:keys [before]}]
+                                             {:identity (get-in before [:reg :identity])
+                                              :version (:version before)}))))
+     (if entries (update-vals entries #(get-in % [:after :version])) versions))))
 
 ;; ---------------------------------------------------------------------------
-;; Pins (§4.3)
+;; Checkpoint pins
 
 (def pin-prefix
   "The name prefix of every pin branch (`dvergr.system.rooms`'s boot cleanup
@@ -302,26 +175,31 @@
   (throw (ex-info "A pin of that name names another commit"
                   {:type ::pin-conflict :pin pin :head head :wanted wanted})))
 
+;; Native Run pins share Datahike's branch registry with Spindel's private
+;; roots. Take its lock inside any host grant, only for synchronous native
+;; operations on this connection, including confirmation after a collision.
+(defn- create-pin! [conn pin branch commit create!]
+  (versions/with-branch-registry!
+    conn
+    (fn []
+      (try (create!) :created
+           (catch Throwable t
+             (if (already-exists? t)
+               (let [head (branch-head (:store @conn) branch)]
+                 (if (= head commit) :confirmed (conflict! pin head commit)))
+               (throw t)))))))
+
 (defn- pin-datahike! [h pin s]
   (let [branch (keyword pin)
         commit (or (parse-uuid s)
                    (throw (ex-info "A Datahike base names no commit uuid" {:type ::unpinnable :base s})))]
-    (try (yp/branch! h branch commit) :created
-         (catch Throwable t
-           (if (already-exists? t)
-             (let [head (branch-head (:store @(:conn h)) branch)]
-               (if (= head commit) :confirmed (conflict! pin head commit)))
-             (throw t))))))
+    (create-pin! (:conn h) pin branch commit #(yp/branch! h branch commit))))
 
 (defn- pin-geschichte! [h pin origin]
   (let [conn (gs/gy-connection h)
         db (gworkspace/resolve-checkpoint conn origin)]
-    (try (gworkspace/fork-at-checkpoint! conn pin origin db) :created
-         (catch Throwable t
-           (if (already-exists? t)
-             (let [head (branch-head (:store @conn) (gworkspace/branch-key pin))]
-               (if (= head (:commit origin)) :confirmed (conflict! pin head (:commit origin))))
-             (throw t))))))
+    (create-pin! conn pin (gworkspace/branch-key pin) (:commit origin)
+                 #(gworkspace/fork-at-checkpoint! conn pin origin db))))
 
 (defn- pin-git! [h pin commit]
   (let [dir (:repo-path h)
@@ -361,13 +239,17 @@
   [h pin]
   (case (yp/system-type h)
     :datahike (let [branch (keyword pin)]
-                (boolean (when (contains? (set (yp/branches h)) branch)
-                           (yp/delete-branch! h branch)
-                           true)))
+                (versions/with-branch-registry!
+                  (:conn h)
+                  #(boolean (when (contains? (set (yp/branches h)) branch)
+                              (yp/delete-branch! h branch)
+                              true))))
     :geschichte (let [conn (gs/gy-connection h)]
-                  (boolean (when (contains? (set (gworkspace/list conn)) (gworkspace/branch-key pin))
-                             (gworkspace/remove! conn pin)
-                             true)))
+                  (versions/with-branch-registry!
+                    conn
+                    #(boolean (when (contains? (set (gworkspace/list conn)) (gworkspace/branch-key pin))
+                                (gworkspace/remove! conn pin)
+                                true))))
     :git (zero? (:exit (git (:repo-path h) "update-ref" "-d" (git-pin-ref pin))))
     false))
 
@@ -419,20 +301,31 @@
 (defn- embedded-stores [room]
   (let [world (:ctx room)
         metadata (systems/metas world)]
-    (into {} (filter (fn [[sid _]] (true? (::durable? (get metadata sid)))))
-          (systems/held world))))
+    ;; A borrowed provider can be inherited from the agent's workspace
+    ;; without being a member of the control room. The owning host must
+    ;; explicitly authorize checkpoint pins and supply the matching lease.
+    (into (into {} (for [[sid {:keys [native meta]}] (systems/registrations world)
+                         :when (and native (true? (::durable? meta)))]
+                     [sid native]))
+          (filter (fn [[sid _]] (true? (::durable? (get metadata sid)))))
+          (systems/registered world))))
 
 (defn- durable-room
   "The embedded root handles or daemon identity that owns the checkpoint."
   [control-room]
   (if (::embedded (:store control-room))
-    {:stores (embedded-stores control-room)}
+    {:stores (embedded-stores control-room) :host (world/host (:ctx control-room))}
     (let [slug (or (some-> control-room :meta deref :origin-slug) (:slug control-room)
                    (store/room-id->slug (:id control-room)))]
       {:slug slug :room-id (some-> (sdb/room-by-slug slug) :room/id)})))
 
 (defn- durable-handle [{:keys [slug stores]} sid]
   (if stores (get stores sid) (first (forks/room-system slug sid))))
+
+(defn- with-pin-grant! [host sid action f]
+  ;; Daemon pins already use registry write checks. An embedded provider
+  ;; lease can outlive its grant, especially after a Memory is detached.
+  (if host (world/with-grant! host sid action f) (f)))
 
 (defn- pin-targets
   "`[[sid base handle] …]` of `bases` to pin: those of systems the durable
@@ -456,7 +349,7 @@
   [durable record]
   (host/refuse-in-body! "checkpoint/pin-bases!" {})
   (let [pin (pin-name record)]
-    (into {} (map (fn [[sid base h]] [sid (pin! h base pin)]))
+    (into {} (map (fn [[sid base h]] [sid (with-pin-grant! (:host durable) sid :write #(pin! h base pin))]))
           (pin-targets durable (:checkpoint/bases record)))))
 
 (defn unpin-bases!
@@ -467,7 +360,7 @@
   (let [pin (pin-name record)]
     (into {}
           (map (fn [[sid base h]]
-                 [sid (try (boolean (unpin! h base pin))
+                 [sid (try (with-pin-grant! (:host durable) sid :write #(boolean (unpin! h base pin)))
                            (catch Throwable t
                              (log/warn ::pin-not-deleted "A superseded checkpoint pin was not deleted; the sweep removes it" {:pin pin :sid sid :error (ex-message t)})
                              false))]))
@@ -545,10 +438,10 @@
         inventories (into {} (keep (fn [room] (some->> (inventory room) (vector room))))
                           (distinct (map :room listed)))
         deleted (into []
-                      (keep (fn [{:keys [room producer id handle pin sid]}]
+                      (keep (fn [{:keys [room producer id handle pin sid host]}]
                               (when-let [{:keys [held]} (get inventories room)]
                                 (when-not (or (contains? held id) (contains? live producer))
-                                  (try (when (delete-pin! handle pin) {:sid sid :pin pin})
+                                  (try (when (with-pin-grant! host sid :write #(delete-pin! handle pin)) {:sid sid :pin pin})
                                        (catch Throwable t
                                          (log/warn ::pin-not-deleted "An unneeded checkpoint pin was not deleted; the next sweep tries again" {:pin pin :sid sid :error (ex-message t)})
                                          nil))))))
@@ -563,11 +456,14 @@
   (host/refuse-in-body! "checkpoint/sweep-embedded!" {})
   (when-not (::embedded (:store room))
     (throw (ex-info "Expected embedded room" {:type ::not-embedded})))
-  (let [listed (vec (for [[sid handle] (embedded-stores room)
-                          pin (listed-pins handle)
+  (let [host (world/host (:ctx room))
+        listed (vec (for [[sid handle] (embedded-stores room)
+                          pin (try (with-pin-grant! host sid :read #(vec (listed-pins handle)))
+                                   (catch clojure.lang.ExceptionInfo e
+                                     (when-not (= ::world/revoked (:type (ex-data e))) (throw e))))
                           :let [parsed (parse-pin pin)]
                           :when (= (:id room) (:room parsed))]
-                      (assoc parsed :pin pin :sid sid :handle handle)))]
+                      (assoc parsed :pin pin :sid sid :handle handle :host host)))]
     (sweep-listed! listed (fn [_] (store/-checkpoint-inventory (:store room) (store/conversation-id room))))))
 
 (defn sweep-pins!
@@ -617,15 +513,18 @@
 
 (defn preflight!
   "Check, read-only and before a resume writes anything, that `record`'s
-   bases can still be used (§3.2 step 4b): neither the layer's fork nor
-   `world/open!` loads a base, so an unavailable one would otherwise fail
-   the successor only at its first use, after the claim. Each base's system
+   bases can still be used. Spindel also protects and verifies the entire
+   original cut and restored step before admission. Each base's system
    must still be held by `world-parent`, the successor's world parent
    (`::checkpoint-systems-changed`), and the base must load on the durable
    Room's registered handle of it, where its pin lives
    (`::checkpoint-unavailable`). Returns nil."
   [control-room world-parent record]
   (host/refuse-in-body! "checkpoint/preflight!" {})
+  (when (and (seq (:checkpoint/bases record)) (nil? (:checkpoint/review-basis record))
+             (systems/versioned? (:ctx world-parent)))
+    (throw (ex-info "A legacy checkpoint lacks the original review basis"
+                    {:type ::missing-review-basis :checkpoint/id (:checkpoint/id record)})))
   (let [durable (delay (durable-room control-room))]
     (doseq [[sid base] (sort-by key (:checkpoint/bases record))]
       (when-not (systems/has? (:ctx world-parent) sid)
@@ -637,7 +536,7 @@
                                    :checkpoint/id (:checkpoint/id record)}
                                   %)
             h (durable-handle @durable sid)]
-        (when-not (try (and h (base-available? h base))
+        (when-not (try (and h (with-pin-grant! (:host @durable) sid :read #(base-available? h base)))
                        (catch Throwable t (throw (unavailable t))))
           (throw (unavailable nil)))))))
 
@@ -677,13 +576,14 @@
                                    (when-not (capture/too-large? e) (throw e))))]
             (let [durable (delay (durable-room control-room))
                   durable-handle (fn [sid] (durable-handle @durable sid))
-                  {:keys [bases inexact]} (exact-bases work-world durable-handle)]
+                  {:keys [bases inexact review-basis]} (exact-bases work-world durable-handle)]
               (if (seq inexact)
                 {:status :skipped :reason :inexact :systems inexact}
                 (let [record (make-record {:run run-id :control-room (:id control-room) :step step
                                            :agent agent :task task :limits limits :outputs-nudged? outputs-nudged?
                                            :delegation-policy delegation-policy :authority authority
-                                           :conversation (capture/manifest prepared) :bases bases})
+                                           :conversation (capture/manifest prepared) :bases bases
+                                           :review-basis review-basis})
                       room-id (evidence/conversation-id control-room)
                       current (run-record (store/-load-run room-store room-id run-id))]
                   (when (seq bases) (pin-bases! @durable record))

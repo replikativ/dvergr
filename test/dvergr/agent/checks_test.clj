@@ -232,7 +232,8 @@
                                (try (all-datoms dvergr.room/*kb*) (catch Throwable e (ex-message e)))
                                (try (dvergr.room/databases) (catch Throwable e (ex-message e)))])]
              {:task task
-              :attempts-seen (or (ffirst (dh/q '[:find (count ?e) :where [?e :attempt/id]] @dvergr.room/*room*)) 0)
+              :attempts-seen (try (or (ffirst (dh/q '[:find (count ?e) :where [?e :attempt/id]] @dvergr.room/*room*)) 0)
+                                  (catch Exception _ :unavailable))
               :saw-secret? (clojure.string/includes? seen \"" secret "\")}))")))
 
 (deftest a-candidate-program-cannot-read-the-check
@@ -274,8 +275,8 @@
         (is (= #{:fixed} (set (map second (get results "scripted")))))
         (is (= 2 (count probes)))
         (is (every? #(= {:draft "plain"} (:task %)) probes) "a SCI program is given the task")
-        (is (pos? (reduce max (map :attempts-seen probes)))
-            "a later cell reads the room's earlier Attempts")
+        (is (every? #{:unavailable 0} (map :attempts-seen probes))
+            "The control room's earlier Attempts are outside the candidate's world")
         (is (not-any? :saw-secret? probes) "but neither its arguments nor the room's databases hold the check")
         (is (every? #(= 0.0 (get-in % [:attempt/receipt :attempt/reward])) kept))))))
 

@@ -32,9 +32,9 @@
         (with-redefs-fn
           {#'db/get-conn (constantly control)
            #'db/all-rooms (fn [] [{:room/id room-id :room/slug slug}])
-           #'db/systems-for-room (fn [_] [{:system {:system/id repo-id :system/type :repo :system/scope "/fixture/repo"
-                                                    :system/repository-profile :fixture/knowledge}}
-                                          {:system {:system/id msgs-id :system/type :msgs :system/scope "/fixture/msgs"}}])
+           #'db/mounts-for-room (fn [_] [{:system {:system/id repo-id :system/type :repo :system/scope "/fixture/repo"
+                                                   :system/repository-profile :fixture/knowledge}}
+                                         {:system {:system/id msgs-id :system/type :msgs :system/scope "/fixture/msgs"}}])
            #'rooms/msgs-cfg (constantly msgs-cfg)
            #'g/repository-config (constantly repo-cfg)
            ;; the room worlds hydration makes, to see what they hold
@@ -89,8 +89,8 @@
 (deftest several-permission-grants-do-not-reacquire-one-system
   (fixture
    (fn [{:keys [room-id]}]
-     (let [systems-for-room db/systems-for-room opens (atom 0)]
-       (with-redefs [db/systems-for-room (fn [id] (vec (mapcat #(vector % %) (systems-for-room id))))]
+     (let [mounts-for-room db/mounts-for-room opens (atom 0)]
+       (with-redefs [db/mounts-for-room (fn [id] (vec (mapcat #(vector % %) (mounts-for-room id))))]
          (rooms/hydrate-rooms! {:repository-profiles
                                 {:fixture/knowledge {:initialize! (fn [& _] (throw (AssertionError. "No init")))
                                                      :abort-create! (fn [& _] (throw (AssertionError. "No deletion")))
@@ -120,6 +120,6 @@
                      {:room/provisioning-state :ready :room/provisioning-version 2}
                      {:room/provisioning-state :unknown :room/provisioning-version 1}]]
        (with-redefs [db/all-rooms (fn [] [(assoc intent :room/id room-id)])
-                     db/systems-for-room (fn [_] (throw (AssertionError. "Unready intent cannot open stores")))]
+                     db/mounts-for-room (fn [_] (throw (AssertionError. "Unready intent cannot open stores")))]
          (rooms/hydrate-rooms!)
          (is (thrown? clojure.lang.ExceptionInfo (rooms/room-ctx-for room-id))))))))

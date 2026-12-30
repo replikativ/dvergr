@@ -9,9 +9,19 @@
    dvergr/mail/inbox.clj."
   (:require [sci.core :as sci]
             [dvergr.substrate.systems :as systems]
+            [dvergr.substrate.datahike :as sdh]
             [dvergr.runtime.ctx :as runtime-ctx]
             [dvergr.sandbox.ns.datahike :as ns-datahike]
             [dvergr.sandbox.ns.doc :as doc]))
+
+(defn- mailbox [w]
+  (when w
+    (if (systems/versioned? w)
+      (let [ids (for [[sid m] (systems/metas w) :when (= :mail (:type m))] sid)]
+        (when (> (count ids) 1)
+          (throw (ex-info "Multiple mailboxes in one room" {:type ::ambiguous})))
+        (when-let [sid (first ids)] (sdh/room-database w sid)))
+      (:conn (systems/system w "mail")))))
 
 (defn add-mail-ns!
   "Mount dvergr.mail into the SCI ctx. `inbox` is a 0-arg LIVE resolver — call it
@@ -24,7 +34,7 @@
    fork's mailbox. The mirrored Datahike API takes them; the connection stays
    with the host."
   [sci-ctx spindel-ctx]
-  (let [mailbox-conn #(some-> (runtime-ctx/selected-world spindel-ctx) (systems/system "mail") :conn)
+  (let [mailbox-conn #(mailbox (runtime-ctx/selected-world spindel-ctx))
         conn (ns-datahike/world-connection mailbox-conn)
         handle (fn [] (when (mailbox-conn) conn))]
     (sci/add-namespace! sci-ctx 'dvergr.mail

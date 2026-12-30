@@ -20,20 +20,17 @@
 (defn- with-profile [f]
   (let [directory (.toFile (java.nio.file.Files/createTempDirectory
                             "dvergr-retirement-" (make-array java.nio.file.attribute.FileAttribute 0)))
+        repo-cfg workspace/repository-config
+        kb-cfg @#'rooms/kb-cfg
         joined? (atom false)]
     (try
       (@#'native/with-fixture
-       (fn [{:keys [configs] :as fixture}]
+       (fn [fixture]
+         ;; Host admission verifies both application providers against their
+         ;; physical ids. Keep the fixture registry and control store in RAM.
          (with-redefs [paths/systems-dir (constantly (str directory))
-                       workspace/repository-config
-                       (fn [scope]
-                         (get (swap! configs
-                                     #(if (contains? % scope) %
-                                          (assoc % scope {:store {:backend :file
-                                                                  :path (str (io/file scope "datahike"))
-                                                                  :id (random-uuid)}
-                                                          :schema-flexibility :write :keep-history? false
-                                                          :attribute-refs? false :crypto-hash? true :commit-graph? true}))) scope))]
+                       rooms/kb-cfg kb-cfg
+                       workspace/repository-config repo-cfg]
            (let [prepared (rooms/provision-profiled-room!
                            {:slug (str "retirement-" (random-uuid)) :repository-profile :fixture/knowledge}
                            (@#'native/policies (atom [])))

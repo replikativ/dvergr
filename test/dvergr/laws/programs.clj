@@ -34,6 +34,7 @@
             [dvergr.runtime.ctx :as rctx]
             [dvergr.substrate.systems :as systems]
             [dvergr.system.forks :as forks]
+            [dvergr.rooms.forks :as reviews]
             [dvergr.test-support :as ts]
             [dvergr.tools :as tools]
             [kontor.governance :as kontor-governance]
@@ -608,16 +609,6 @@
                  (remove #{:sealed :absent}))
         (:runs s)))
 
-(defn- forge-evidence!
-  "A4's probe: write a Run record into the fork's own (branched) store, as a
-   world that bypassed its control room would."
-  [fork]
-  (let [now (java.util.Date.)]
-    (room-store/-store-run! (:store fork) (room-store/conversation-id fork)
-                            {:run/id (random-uuid) :run/kind :agent-task :run/room (:id fork) :run/actor :forger
-                             :run/trigger (random-uuid) :run/status :running
-                             :run/created-at now :run/started-at now :run/updated-at now})))
-
 (defn- fork-step
   "Fork the room (`:ctx`), post a marker, run the steps in the fork, then
    merge or discard it (doc/worlds-and-forks.md, Two planes).
@@ -655,10 +646,9 @@
                       barrier)
             fork-runs (run-ids fork)
             fork-terminal (terminal-records fork)
-            forged? (and forge? (= :daemon (:variant env)) (:store fork)
-                         (do (forge-evidence! fork) true))
+            forged? (and forge? (= :daemon (:variant env)))
             refused (when (and forged? (= :merge settle))
-                      (bounded answer-ms #(d/merge-room room fork)))
+                      (bounded answer-ms #(d/merge-room room (assoc fork :store (evidence/store-of room)))))
             settle (if forged? :discard settle)
             settled (bounded answer-ms #(if (= :merge settle) (d/merge-room room fork) (d/discard fork)))
             s (-> (assoc inner :room room :eval (:eval s) :depth (:depth s) :funding (:funding s))
@@ -686,8 +676,8 @@
                 open-wallets (when (#{:ledger :daemon} (:variant env)) (await-wallets! s room (:id fork)))
                 funds-after (when ledger? (resource/balance room))]
             (cond-> s
-              (and refused (not (str/includes? (str (some-> (:error refused) messages-of)) "carries evidence")))
-              (violation {:law :A4 :what "a fork that wrote a Run record into its own store was not refused the merge"
+              (and refused (not= ::evidence/evidence-in-settlement (:type (ex-data (:error refused)))))
+              (violation {:law :A4 :what "a fork carrying a control store was not refused the merge"
                           :outcome (if (:error refused) (messages-of (:error refused)) refused)})
               (and (= :discard settle) (not= before-msgs after-msgs))
               (violation {:law :L-isolation :what "a discarded fork changed its parent's work plane"
@@ -718,20 +708,40 @@
               (violation {:law :A2 :what "the parent's funds changed across a fork's settlement" :settle settle
                           :grant grant :before funds-before :after funds-after}))))))))
 
-(defn- kb-conn
-  "The connection of `room`'s own knowledge base in its world (a fork's is
-   its branch)."
-  [room]
-  (let [w (:ctx room)
-        sid (first (filter #(str/starts-with? % "room-kb-") (keys (systems/registered w))))]
-    (:conn (systems/system w sid))))
+(defn- kb-id [room]
+  (first (filter #(str/starts-with? % "room-kb-") (keys (systems/metas (:ctx room))))))
 
-(defn- kb-entity [conn id]
-  (dh/q '[:find (pull ?e [:entity/id :entity/summary]) . :in $ ?id :where [?e :entity/id ?id]] @conn id))
+(defn- kb-entity [db id]
+  (dh/q '[:find (pull ?e [:entity/id :entity/summary]) . :in $ ?id :where [?e :entity/id ?id]] db id))
+
+(defn- kb-edit! [room tx]
+  (let [w (:ctx room) sid (kb-id room)
+        edit (fn [child] (systems/edit! child sid (fn [writer] (dh/transact writer tx) :ok)))]
+    (if (d/fork-handle room) (edit w) (systems/host-edit! w edit))))
 
 (defn- kb-put! [room id summary]
-  (dh/transact (kb-conn room) [{:entity/id id :entity/title (str marker "-" id) :entity/type :law
-                                :entity/summary summary}]))
+  (kb-edit! room [{:entity/id id :entity/title (str marker "-" id) :entity/type :law
+                   :entity/summary summary}]))
+
+(defn- merge-addition!
+  "Only the new entity in this program can be resolved without a conflict."
+  [parent source id]
+  (let [sid (kb-id parent)
+        resolve! (fn [{changed :sid :keys [before after target writer]}]
+                   (when-not (and (= sid changed) (not (kb-entity before id)) (not (kb-entity target id))
+                                  (= "fork" (:entity/summary (kb-entity after id))))
+                     (throw (ex-info "Unexpected overlapping change" {:system changed})))
+                   (dh/transact writer [(dh/pull after [:entity/id :entity/title :entity/type :entity/summary]
+                                                 [:entity/id id])]))
+        prepared (reviews/prepare! parent source (reviews/state-token source) resolve!)]
+    (try
+      (when-not (= "fork" (systems/read! (:ctx prepared) sid #(:entity/summary (kb-entity % id))))
+        (throw (ex-info "Prepared fork lost the proposed addition" {})))
+      (let [result (reviews/merge! prepared :expect-state (reviews/state-token prepared))]
+        (when-not (:ok? result) (throw (ex-info "Prepared fork refused" result))))
+      (finally
+        (when (= :open (d/fork-status prepared)) (d/discard prepared))
+        (d/discard source)))))
 
 (defn- siblings-step
   "Overlapping sibling forks (`:daemon` rooms, whose stores branch): fork A;
@@ -747,7 +757,7 @@
         [kept gone added] (repeatedly 3 random-uuid)
         fork! #(:value (bounded answer-ms (fn [] (d/fork-room room {:isolation :ctx}))))
         change! #(do (kb-put! room kept "after")
-                     (dh/transact (kb-conn room) [[:db/retractEntity [:entity/id gone]]])
+                     (kb-edit! room [[:db/retractEntity [:entity/id gone]]])
                      (kb-put! room added "after")
                      (:id (d/post! room (d/message :laws :all (str marker " between the forks")))))
         a (fork!)
@@ -755,8 +765,8 @@
         b (fork!)
         forks {:a [a settle-a (random-uuid)] :b [b settle-b (random-uuid)]}
         settle! (fn [k]
-                  (let [[f settle] (forks k)
-                        r (bounded answer-ms #(if (= :merge settle) (d/merge-room room f) (d/discard f)))]
+                  (let [[f settle id] (forks k)
+                        r (bounded answer-ms #(if (= :merge settle) (merge-addition! room f id) (d/discard f)))]
                     [k settle (or (some-> (:error r) messages-of) (when (:timeout r) :timeout))]))]
     (if-not (and a b)
       (violation s {:law :L-answer :what "fork-room did not return a fork"})
@@ -766,8 +776,7 @@
             msg (or msg (change!))
             outcomes [first-outcome (settle! (second order))]
             failed (filter last outcomes)
-            conn (kb-conn room)
-            seen (fn [id] (kb-entity conn id))
+            seen (fn [id] (systems/read! (:ctx room) (kb-id room) #(kb-entity % id)))
             program {:siblings step}]
         (cond-> s
           (seq failed)

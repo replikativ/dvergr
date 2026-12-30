@@ -13,7 +13,7 @@
             [dvergr.catalog.workspace :as ws]
             [dvergr.test-support :as test-support]
             [dvergr.effects :as effects]
-            [org.replikativ.spindel.yggdrasil :as ygg]
+            [dvergr.test-world :as tw]
             [dvergr.chat.agent :as chat-agent]
             [dvergr.model.chat :as model-chat]
             [dvergr.model.providers :as providers]
@@ -158,13 +158,24 @@
             (is (false? (:promoted? (room-wf/promote! (room-wf/bundle "competitors" files) "marketing")))))
           (finally (paths/set-home! prev)))))))
 
-(defmacro ^:private deftest-with-workspaces [test-name [parent] & body]
-  `(deftest ~test-name
-     (test-support/with-room-world [~parent] ~@body)))
+(defn- with-workspaces [f]
+  (tw/with-room! {:systems {"room-repo-fixture" {:type :repo}}}
+    (fn [root]
+      (let [open (atom [])
+            workspace (fn []
+                        (let [fork (tw/fork! (:ctx root) {})]
+                          (swap! open conj fork)
+                          (:world fork)))]
+        (try (f workspace)
+             (finally (run! tw/discard! (reverse @open))))))))
 
-(deftest-with-workspaces a-bundle-travels-as-files-and-a-manifest [parent]
-  (let [room {:id :room-workflow-export :ctx (:world (ygg/fork! parent {}))}
-        other {:id :room-workflow-import :ctx (:world (ygg/fork! parent {}))}
+(defmacro ^:private deftest-with-workspaces [test-name [workspace] & body]
+  `(deftest ~test-name
+     (with-workspaces (fn [~workspace] ~@body))))
+
+(deftest-with-workspaces a-bundle-travels-as-files-and-a-manifest [workspace]
+  (let [room {:id :room-workflow-export :ctx (workspace)}
+        other {:id :room-workflow-import :ctx (workspace)}
         fs (assoc files "calibration.edn" (pr-str calibration))]
     (ws/ensure-workspace! room)
     (ws/seed! room (into {} (map (fn [[p t]] [(str "/workflows/competitors/" p) t])) fs))
@@ -189,7 +200,7 @@
           (is (= (:bundle manifest) (str (:id (room-wf/read-dir dir)))))
           (doseq [f (reverse (file-seq (.getParentFile dir)))] (.delete f)))))))
 
-(deftest-with-workspaces a-checker-can-be-given-the-pages-the-attempt-fetched [parent]
+(deftest-with-workspaces a-checker-can-be-given-the-pages-the-attempt-fetched [workspace]
   (let [fs {"workflow.edn" (pr-str {:title "Quotes" :task "Quote a page." :capture ["/out"] :fetched true})
             "checker.clj" "(ns q (:require [clojure.string :as str]))
                            (defn check [{:keys [files fetched]}]
@@ -198,7 +209,7 @@
                                {:checks {:quote-fetched? ok} :reward (if ok 1.0 0.0)}))"
             "fixtures/README.md" "Quote a page."}
         b (room-wf/bundle "quotes" fs)
-        room {:id :room-workflow-fetched :ctx (:world (ygg/fork! parent {}))}]
+        room {:id :room-workflow-fetched :ctx (workspace)}]
     (testing "the environment records the attempt's effects"
       (let [plan (room-wf/experiment-plan b {:models ["claude-haiku-4-5"]})]
         (is (= {:record true} (get-in plan [:environments 0 :environment/world :effects])))))
@@ -344,10 +355,10 @@
                     (get "web.edn") clojure.edn/read-string)]
         (is (= ["https://dust.tt/"] (keys web)))))))
 
-(deftest-with-workspaces an-attempt-that-reached-for-the-answer-is-marked [parent]
+(deftest-with-workspaces an-attempt-that-reached-for-the-answer-is-marked [workspace]
   (let [b (room-wf/bundle "blocked2" (assoc files "workflow.edn"
                                             (pr-str {:title "C" :task "t" :capture ["/out"] :blocked-sources ["simm.is"]})))
-        room {:id :room-workflow-denials :ctx (:world (ygg/fork! parent {}))}
+        room {:id :room-workflow-denials :ctx (workspace)}
         sink (effects/make-sink)]
     (ws/ensure-workspace! room)
     (ws/seed! room {"/out/competitors.md" "Wato"})
@@ -366,7 +377,7 @@
       (is (= {:blocked 1} (:denials captured)))
       (is (false? (get-in ((:verify ev) nil evidence) [:checks :no-blocked-fetch?]))))))
 
-(deftest-with-workspaces a-bundle-with-cases-is-a-dataset [parent]
+(deftest-with-workspaces a-bundle-with-cases-is-a-dataset [workspace]
   (let [fs {"workflow.edn" (pr-str {:title "Cases" :task "Answer /docs/q.txt in /out/a.txt." :capture ["/out"]})
             "checker.clj" "(ns c) (defn check [{:keys [files gold]}]
                              (let [ok (= (:answer gold) (get files \"/out/a.txt\"))]
@@ -383,7 +394,7 @@
       (is (= ["one" "two"] (mapv #(get-in % [:environment/metadata :case]) envs)))
       (is (= 2 (count (distinct (map :environment/content-id envs))))))
     (testing "each world starts with its case's fixtures"
-      (let [room {:id :room-workflow-cases :ctx (:world (ygg/fork! parent {}))}
+      (let [room {:id :room-workflow-cases :ctx (workspace)}
             setup (get-in plan [:capabilities :world-setup])]
         ((:prepare setup) {:room room :environment (second envs)})
         (is (= "2+2" (get (ws/read-tree room "/docs") "/docs/q.txt")))))

@@ -3,8 +3,12 @@
             [datahike.api :as dh]
             [dvergr.sandbox :as sandbox]
             [dvergr.runtime.ctx :as ctx]
-            [dvergr.substrate.datahike :as sdh]
+            [dvergr.rooms.world :as world]
             [dvergr.system.forks :as forks]
+            [dvergr.substrate.systems :as systems]
+            [dvergr.test-support :as support]
+            [kontor.governance :as governance]
+            [yggdrasil.adapters.datahike :as dh-adapter]
             [dvergr.runtime.host :as host]
             [dvergr.agent.room-context :as room-context]
             [dvergr.chat.context :as chat]
@@ -12,9 +16,8 @@
             [dvergr.room.store.memory :as memory]
             [dvergr.runtime.preparation :as preparation]
             [dvergr.sandbox.extensions :as extensions]
-            [dvergr.system.rooms :as rooms]
             [org.replikativ.spindel.core :as spindel]
-            [org.replikativ.spindel.yggdrasil :as ygg]))
+            [dvergr.rooms.settlement :as settlement]))
 
 (defn- with-registry [f]
   (with-redefs-fn {#'extensions/registry (atom {})} f))
@@ -232,7 +235,7 @@
       (with-room
         (fn [_ room]
           (let [child (atom nil) events (atom []) parent-interpreter (atom nil)
-                project room-context/fork-ctx! discard ygg/discard!]
+                project room-context/fork-ctx! discard settlement/settle!]
             (extensions/register! :test/a {:version 1 :install (fn [& _])
                                            :release (fn [interpreter]
                                                       (when-not (identical? interpreter @parent-interpreter)
@@ -244,8 +247,8 @@
               (throwing-clone! room)
               (with-redefs [room-context/fork-ctx! (fn [parent fork agent]
                                                      (reset! child fork) (project parent fork agent))
-                            ygg/discard! (fn [handle & [opts]]
-                                           (swap! events conj :discard) (discard handle (or opts {})))]
+                            settlement/settle! (fn [handle operation opts]
+                                                 (swap! events conj :discard) (discard handle operation opts))]
                 (is (:clone-failure
                      (try (discourse/fork-room room {:isolation :ctx}) nil
                           (catch Exception error (ex-data error))))))
@@ -259,7 +262,7 @@
       (with-room
         (fn [_ room]
           (let [child (atom nil) fail? (atom true) events (atom []) parent-interpreter (atom nil)
-                project room-context/fork-ctx! discard ygg/discard!]
+                project room-context/fork-ctx! discard settlement/settle!]
             (try
               (extensions/register! :test/a {:version 1 :install (fn [& _])
                                              :release (fn [interpreter]
@@ -271,8 +274,8 @@
                 (throwing-clone! room)
                 (with-redefs [room-context/fork-ctx! (fn [parent fork agent]
                                                        (reset! child fork) (project parent fork agent))
-                              ygg/discard! (fn [handle & [opts]]
-                                             (swap! events conj :discard) (discard handle (or opts {})))]
+                              settlement/settle! (fn [handle operation opts]
+                                                   (swap! events conj :discard) (discard handle operation opts))]
                   (let [error (try (discourse/fork-room room {:isolation :ctx}) nil
                                    (catch Exception error error))
                         handle (discourse/fork-handle @child)]
@@ -280,12 +283,12 @@
                     (is (= 1 (count (.getSuppressed ^Throwable error))))
                     (is (= [:release] @events))
                     (is (some? (room-context/lookup (:id @child) :agent)))
-                    (is (= :open (:status (ygg/status handle))))
+                    (is (= :open (:status (settlement/status handle))))
                     (reset! fail? false)
                     (preparation/drain-room! room)
                     (is (= [:release :release :discard] @events))
                     (is (nil? (room-context/lookup (:id @child) :agent)))
-                    (is (= :discarded (:status (ygg/status handle))))))
+                    (is (= :discarded (:status (settlement/status handle))))))
                 (is (identical? @parent-interpreter (chat/sci-context parent))))
               (finally (reset! fail? false)))))))))
 
@@ -295,7 +298,7 @@
       (with-room
         (fn [_ room]
           (let [fail? (atom true) releases (atom 0) discards (atom 0) parent-interpreter (atom nil)
-                discard ygg/discard!]
+                discard settlement/settle!]
             (try
               (extensions/register! :test/a {:version 1 :install (fn [& _])
                                              :release (fn [interpreter]
@@ -304,10 +307,10 @@
               (reset! parent-interpreter
                       (chat/sci-context (room-context/ensure-ctx! room :agent {:sandbox #{:test/a}})))
               (throwing-clone! room)
-              (with-redefs [ygg/discard! (fn [handle & [opts]]
-                                           (swap! discards inc)
-                                           (when @fail? (throw (ex-info "Discard refused before mutation" {})))
-                                           (discard handle (or opts {})))]
+              (with-redefs [settlement/settle! (fn [handle operation opts]
+                                                 (swap! discards inc)
+                                                 (when @fail? (throw (ex-info "Discard refused before mutation" {})))
+                                                 (discard handle operation opts))]
                 (is (thrown? Exception (discourse/fork-room room {:isolation :ctx})))
                 (is (= 1 @releases @discards))
                 (reset! fail? false)
@@ -343,7 +346,7 @@
   (with-room
     (fn [_ room]
       (let [forks (atom 0)]
-        (with-redefs [ygg/fork! (fn [& _] (swap! forks inc))]
+        (with-redefs [settlement/open! (fn [& _] (swap! forks inc))]
           (is (= ::host/requires-host
                  (spindel/value (spindel/task
                                  (try (discourse/fork-room room {:isolation :ctx}) nil
@@ -368,16 +371,16 @@
       (with-room
         (fn [_ room]
           (let [fail? (atom true) incomplete? (atom false) discards (atom 0)
-                discard ygg/discard! disposition ygg/status]
+                discard settlement/settle! disposition settlement/status]
             (try
               (room-context/ensure-ctx! room :agent {:sandbox #{}})
               (throwing-clone! room)
-              (with-redefs [ygg/discard! (fn [handle & [opts]]
-                                           (swap! discards inc)
-                                           (when @fail? (throw (ex-info "Ambiguous disposal" {})))
-                                           (discard handle (or opts {})))
-                            ygg/status (fn [handle]
-                                         (if @incomplete? {:status :incomplete} (disposition handle)))]
+              (with-redefs [settlement/settle! (fn [handle operation opts]
+                                                 (swap! discards inc)
+                                                 (when @fail? (throw (ex-info "Ambiguous disposal" {})))
+                                                 (discard handle operation opts))
+                            settlement/status (fn [handle]
+                                                (if @incomplete? {:status :incomplete} (disposition handle)))]
                 (is (thrown? Exception (discourse/fork-room room {:isolation :ctx})))
                 (reset! fail? false)
                 (reset! incomplete? true)
@@ -390,48 +393,53 @@
               (finally (reset! fail? false) (reset! incomplete? false)))))))))
 
 (deftest failed-grant-deletion-retains-only-unacknowledged-scopes
-  (with-registry
-    (fn []
-      (with-room
-        (fn [_ room]
-          (let [fail? (atom true) deleted (atom []) discards (atom 0)
-                discard ygg/discard!
-                drop! rooms/drop-fork-grant!
-                configs (into {} (for [scope [:first-store :second-store]]
-                                   [scope {:store {:backend :memory :id (random-uuid)}
-                                           :schema-flexibility :read}]))
-                bad (assoc (discourse/echo :agent)
-                           :factory (fn [world]
-                                      (doseq [scope [:first-store :second-store]]
-                                        (sdh/provision! world
-                                                        {:cfg (configs scope)
-                                                         :schema? false :system-name (name scope)
-                                                         :system-type :data :meta {:grant {:scope scope}}
-                                                         :policy {:cleanup forks/child-only-cleanup}}))
-                                      (throw (ex-info "Clone refused after acquiring stores" {}))))]
-            (try
-              (discourse/join room bad)
-              (with-redefs [rooms/data-cfg configs
-                            ygg/discard! (fn [handle & [opts]]
-                                           (swap! discards inc) (discard handle (or opts {})))
-                            rooms/drop-fork-grant! (fn [{:keys [scope] :as grant}]
-                                                     (swap! deleted conj scope)
-                                                     (when (and (= scope :second-store) @fail?)
-                                                       (throw (ex-info "Deletion refused" {})))
-                                                     (drop! grant))]
-                (is (thrown? Exception (discourse/fork-room room {:isolation :ctx})))
-                (is (= [:first-store :second-store] @deleted))
-                (is (not (dh/database-exists? (:first-store configs))))
-                (is (dh/database-exists? (:second-store configs)))
-                (reset! fail? false)
-                (preparation/drain-room! room)
-                (is (= [:first-store :second-store :second-store] @deleted))
-                (is (not (dh/database-exists? (:second-store configs))))
-                (is (= 1 @discards)))
-              (finally
-                (reset! fail? false)
-                (doseq [cfg (vals configs) :when (dh/database-exists? cfg)]
-                  (sdh/delete-database! cfg))))))))))
+  (let [id (keyword (str "owned-" (random-uuid)))
+        w (ctx/world)
+        store (support/ledger-store id)
+        dir (.toFile (java.nio.file.Files/createTempDirectory
+                      "stage-retirement-" (make-array java.nio.file.attribute.FileAttribute 0)))
+        configs (into {} (for [sid [:first-store :second-store]]
+                           [sid {:store {:backend :memory :id (random-uuid)}
+                                 :keep-history? true :commit-graph? true :schema-flexibility :read}]))
+        fail? (atom true)
+        released (atom [])
+        deleted (atom [])
+        conn (:conn store)
+        host (systems/admit! {:id id :ctx w :meta (atom {}) :store store :incarnation (random-uuid)}
+                             {:registry conn :directory dir :registrations {}
+                              :with-fence! (fn [f] (locking deleted (f)))
+                              :quiescent? (constantly true)
+                              :authorize (fn [_ _ sid system-id _]
+                                           (when (contains? configs sid) {:revision system-id}))})]
+    (try
+      (doseq [[sid cfg] configs]
+        (dh/create-database cfg)
+        (let [db (dh/connect cfg)]
+          (systems/stage! w sid (dh-adapter/create db) :data
+                          {:system-id (random-uuid) :owned? true
+                           :release! (fn [_] (swap! released conj sid) (dh/release db true))
+                           :delete! (fn [effect-id]
+                                      (swap! deleted conj [sid effect-id])
+                                      (when (and (= sid :second-store) @fail?)
+                                        (throw (ex-info "Deletion refused" {})))
+                                      (dh/delete-database cfg))})))
+      (world/retire! host)
+      (is (thrown? Exception (world/drain! host)))
+      (is (= [:first-store :second-store] (mapv first @deleted)))
+      (is (not (dh/database-exists? (:first-store configs))))
+      (is (dh/database-exists? (:second-store configs)))
+      (reset! fail? false)
+      (is (= :retired (:status (world/drain! host))))
+      (is (= [:first-store :second-store :second-store] (mapv first @deleted)))
+      (is (= (second @deleted) (last @deleted)) "The retry uses the original effect id")
+      (is (= [:first-store :second-store] @released))
+      (is (not (dh/database-exists? (:second-store configs))))
+      (finally
+        (reset! fail? false)
+        (when (world/host w) (world/retire! host) (world/drain! host))
+        (governance/ungovern! conn)
+        (dh/release conn true)
+        (run! #(.delete %) (reverse (file-seq dir)))))))
 
 (defn- check-unpublished-child-cleanup [discard?]
   (with-registry

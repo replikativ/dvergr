@@ -9,7 +9,20 @@
             [datahike.gc-guard :as guard]
             [datahike.store :as ds]
             [dvergr.artifact :as artifact]
-            [konserve.core :as k]))
+            [konserve.core :as k]
+            [konserve.utils :as ku]))
+
+(defn- sweep-after-write! [conn]
+  ;; Konserve can give a write and an immediate sweep the same millisecond.
+  ;; Sweep only older objects. Advance past that tick so the test depends
+  ;; on the guard and the live references, even on a fast filesystem.
+  (let [stamp (ku/monotonic-now-ms)
+        start (System/nanoTime)]
+    (while (<= (ku/monotonic-now-ms) stamp)
+      (when (> (- (System/nanoTime) start) 5000000000)
+        (throw (ex-info "Konserve write clock did not advance" {:stamp stamp})))
+      (Thread/sleep 1)))
+  (set (async/<!! (gc/gc-storage! @conn))))
 
 (defn- config []
   {:store {:backend :file :id (random-uuid)
@@ -63,7 +76,7 @@
                   (fn [refs]
                     (is (guard/in-flight? sid))
                     (is (empty? (set/intersection #{(:ref a) (:ref b)}
-                                                  (set (async/<!! (gc/gc-storage! @conn)))))
+                                                  (sweep-after-write! conn)))
                         "a sweep inside the guard spares the unreferenced writes")
                     (d/transact conn [{:test/id :holder :test/texts [(:ref a) (:ref b)]}])
                     refs)))))
@@ -86,7 +99,7 @@
                                   (artifact/publish-prepared! st [orphan]
                                                               (fn [_] (throw (ex-info "fixture failure" {}))))))
             (is (not (guard/in-flight? sid)))
-            (let [swept (set (async/<!! (gc/gc-storage! @conn)))]
+            (let [swept (sweep-after-write! conn)]
               (is (contains? swept (:ref orphan)))
               (is (not (contains? swept (:ref a))))
               (is (not (contains? swept (:ref b)))))))))))

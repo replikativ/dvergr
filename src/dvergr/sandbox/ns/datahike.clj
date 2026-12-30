@@ -32,6 +32,7 @@
             [dvergr.effects :as effects]
             [dvergr.search.secondary :as secondary]
             [dvergr.system.rooms :as srooms]
+            [dvergr.substrate.datahike :as sdh]
             [dvergr.runtime.ctx :as runtime-ctx]
             [org.replikativ.spindel.core :as spindel]
             [clojure.string :as str]
@@ -86,6 +87,54 @@
 
 (defmethod print-method SandboxEntity [x ^java.io.Writer w]
   (.write w (str x)))
+
+(declare scoped-value)
+
+(defn- with-entity [snapshot eid f]
+  (sdh/with-db! snapshot (fn [db] (f (d/entity db eid)))))
+
+(deftype ScopedEntity [snapshot eid]
+  ;; Retain an identity and a checkpoint, never the entity's native DB.
+  ;; Nested references must obey the same grant on every lookup.
+  clojure.lang.ILookup
+  (valAt [this k] (.valAt this k nil))
+  (valAt [_ k not-found]
+    (with-entity snapshot eid
+      (fn [entity]
+        (let [v (get entity k absent)]
+          (if (identical? absent v) not-found (scoped-value snapshot v))))))
+  clojure.lang.IFn
+  (invoke [this k] (.valAt this k))
+  (invoke [this k not-found] (.valAt this k not-found))
+  clojure.lang.Associative
+  (containsKey [_ k] (with-entity snapshot eid #(contains? % k)))
+  (entryAt [this k]
+    (let [v (.valAt this k absent)]
+      (when-not (identical? absent v) (clojure.lang.MapEntry. k v))))
+  (assoc [_ _ _] (throw (UnsupportedOperationException. "An entity is read-only")))
+  clojure.lang.IPersistentCollection
+  (count [_] (with-entity snapshot eid count))
+  (cons [_ _] (throw (UnsupportedOperationException. "An entity is read-only")))
+  (empty [_] {})
+  (equiv [_ o] (and (instance? ScopedEntity o)
+                    (identical? snapshot (.-snapshot ^ScopedEntity o))
+                    (= eid (.-eid ^ScopedEntity o))))
+  clojure.lang.Seqable
+  (seq [_] (with-entity snapshot eid
+             (fn [entity]
+               (seq (mapv (fn [[k v]] (clojure.lang.MapEntry. k (scoped-value snapshot v))) entity)))))
+  Object
+  (equals [this o] (.equiv this o))
+  (hashCode [_] (hash [snapshot eid]))
+  (toString [_] (str "#sandbox/entity " (pr-str {:db/id eid}))))
+
+(defmethod print-method ScopedEntity [x ^java.io.Writer w] (.write w (str x)))
+
+(defn- scoped-value [source x]
+  (cond
+    (instance? datahike.impl.entity.Entity x) (ScopedEntity. source (:db/id x))
+    (set? x) (into #{} (map #(scoped-value source %)) x)
+    :else (seal x)))
 
 (defn- unseal-entity
   "The Datahike entity of a SandboxEntity, else `x`."
@@ -185,12 +234,13 @@
     (symbol? x) (with-meta x nil)
     (instance? SandboxDb x) x
     (world-connection? x) x
+    (instance? ScopedEntity x) x
     (instance? SandboxEntity x) x
     (instance? SealedSequence x) x
     (instance? datahike.impl.entity.Entity x) (SandboxEntity. x)
     (instance? datahike.datom.Datom x)
     (if (every? #(identical? % (seal %)) [(:e x) (:a x) (:v x) (:tx x) (:added x)]) x (leak! x))
-    (dbu/db? x) (SandboxDb. x)
+    (or (dbu/db? x) (sdh/snapshot? x)) (SandboxDb. x)
     (sorted? x) (leak! x) ; its comparator is a function
     (record? x) (if (contains? x :db-after) (seal (into {} x)) (leak! x)) ; a transaction report
     (map? x) (let [x (if (meta x) (with-meta x nil) x)]
@@ -233,7 +283,8 @@
   ;; downgraded or detached after the handle was handed out refuses from then on.
   clojure.lang.IDeref
   (deref [_]
-    (seal @(resolver)))
+    (let [binding (resolver)]
+      (seal (if (sdh/bound-database? binding) (sdh/snapshot binding) @binding))))
 
   sci-fork/Forkable
   (fork-value [this]
@@ -783,6 +834,50 @@
   [f]
   (binding [resolve/*symbol-resolver* sandbox-symbol-resolver] (f)))
 
+(defn- scoped-result [sym f resolved]
+  ;; A scoped DB in SCI is an immutable checkpoint token. Query evaluation
+  ;; and any index traversal must finish inside its authorized read.
+  (let [opts? (and (= sym 'q) (map? (first resolved)) (contains? (first resolved) :query))
+        inputs (if opts? (:args (first resolved)) resolved)
+        snapshots (distinct (filter sdh/snapshot? inputs))
+        source (first snapshots)]
+    (cond
+      (and (= sym 'db) (sdh/bound-database? (first inputs)))
+      (seal (sdh/snapshot (first inputs)))
+
+      (and (= sym 'entity-db) (instance? ScopedEntity (first inputs)))
+      (let [snapshot (.-snapshot ^ScopedEntity (first inputs))]
+        (sdh/with-db! snapshot (fn [_] (seal snapshot))))
+
+      (not source)
+      (throw (ex-info "Expected a database snapshot" {}))
+
+      (= sym 'filter)
+      (let [predicate (second inputs)]
+        (seal (sdh/derived source #(untrusted (fn [] (f % (fn [_ datom] (predicate source datom))))))))
+
+      (#{'history 'as-of 'since} sym)
+      (seal (sdh/derived source #(untrusted (fn [] (apply f % (rest inputs))))))
+
+      :else
+      (let [replace-inputs (fn [values]
+                             (let [args (mapv #(get values % %) inputs)]
+                               (if opts? (cons (assoc (first resolved) :args args) (rest resolved)) args)))]
+        (sdh/with-snapshots!
+          snapshots
+          (fn [values]
+            (let [result (untrusted #(apply f (replace-inputs values)))]
+              (case sym
+                (datoms seek-datoms) (seal (vec result))
+                entity (scoped-value source result)
+                (sealed-result sym (if (seq? result) (vec result) result))))))))))
+
+(defn- scoped-call? [sym args]
+  (or (instance? ScopedEntity (first args))
+      (sdh/bound-database? (first args))
+      (some sdh/snapshot? args)
+      (and (= sym 'q) (map? (first args)) (some sdh/snapshot? (:args (first args))))))
+
 (defn add-datahike-ns!
   "Mount the faithful datahike API under `datahike.api`, with lifecycle fns
    guarded to room `room-id` (resolved fork-aware under `ctx`)."
@@ -793,7 +888,11 @@
                                        [sym (fn [& args]
                                               (let [resolved (host-args sym args)]
                                                 (try
-                                                  (if (#{'datoms 'seek-datoms} sym)
+                                                  (cond
+                                                    (scoped-call? sym resolved)
+                                                    (scoped-result sym f resolved)
+
+                                                    (#{'datoms 'seek-datoms} sym)
                                                     ;; Keep the exact immutable DB value and arguments,
                                                     ;; not a consuming parent cursor or live connection.
                                                     (let [replay #(untrusted (fn [] (apply f resolved)))]
@@ -803,6 +902,7 @@
                                                                        (when (and (replayable-database? (first resolved))
                                                                                   (every? immutable-index-argument? (rest resolved)))
                                                                          replay) 0))
+                                                    :else
                                                     (let [result (untrusted #(apply f resolved))
                                                           attrs (when (and (= sym 'schema) (instance? QuerySource (first args)))
                                                                   (.-attributes ^QuerySource (first args)))]
@@ -814,14 +914,47 @@
         ;; or a map's :tx-data), so the guard sees what is transacted.
         writing   (fn [sym f conn tx]
                     (let [target (resolve-connection conn)
-                          _ (when (map? tx)
-                              (assert-no-certified-evaluation-write! nil [(dissoc tx :tx-data)]))
-                          checked (assert-no-certified-evaluation-write!
-                                   (if (= 'with sym) target @target) (tx-forms tx))
-                          tx (if (map? tx) (assoc tx :tx-data checked) checked)
-                          _ (assert-no-code-attrs! (if (= 'with sym) target @target) tx)]
+                          checked (fn [db]
+                                    (when (map? tx)
+                                      (assert-no-certified-evaluation-write! nil [(dissoc tx :tx-data)]))
+                                    (let [forms (assert-no-certified-evaluation-write! db (tx-forms tx))
+                                          tx (if (map? tx) (assoc tx :tx-data forms) forms)]
+                                      (assert-no-code-attrs! db tx)
+                                      tx))]
                       (try
-                        (sealed-result sym (untrusted #(f target tx)))
+                        (cond
+                          (and (= sym 'with) (sdh/bound-database? target))
+                          (throw (ex-info "with requires a database value" {}))
+
+                          (and (not= sym 'with) (sdh/snapshot? target))
+                          (throw (ex-info "transact requires a connection" {}))
+
+                          (sdh/bound-database? target)
+                          (let [report (sdh/transact-room!
+                                        target (fn [writer]
+                                                 (let [forms (checked @writer)]
+                                                   (untrusted #(d/transact writer forms)))))]
+                            (if (= sym 'transact!)
+                              (sealed-result sym (deliver (promise) report))
+                              (seal report)))
+
+                          (sdh/snapshot? target)
+                          (sdh/with-db! target
+                            (fn [db]
+                              (let [forms (checked db)
+                                    result (untrusted #(d/with db forms))
+                                    ;; Preserve the transaction time across repeated
+                                    ;; reads of a hypothetical version.
+                                    replay (assoc (if (map? forms) forms {:tx-data forms})
+                                                  :tx-meta (:tx-meta result))
+                                    apply-tx #(untrusted (fn [] (d/with % replay)))]
+                                (seal (assoc (into {} result)
+                                             :db-before target
+                                             :db-after (sdh/derived target #(-> % apply-tx :db-after)))))))
+
+                          :else
+                          (let [forms (checked (if (= 'with sym) target @target))]
+                            (sealed-result sym (untrusted #(f target forms)))))
                         (catch Throwable error
                           (throw (sandbox-error sym [target tx] error))))))
         data      (assoc data

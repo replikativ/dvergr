@@ -1,56 +1,26 @@
 (ns dvergr.substrate.systems
-  "The yggdrasil systems (stores) a world holds, over spindel's yggdrasil layer
-   (`org.replikativ.spindel.yggdrasil`).
+  "Host inventory and scoped application data for Dvergr rooms.
 
-   Every function takes the world as its first argument and refuses nil:
-   there is no ambient world to fall back to (port step 5b, simmis P6). A
-   room's world is `(:ctx room)`; host work running in `offload` passes
-   `spindel/current-world`.
-
-   Registration records plain metadata with the layer: `:type`, dvergr's
-   system type (`:msgs` `:kb` `:repo` `:data` `:book` `:mail`), and
-   `:merge-rank`, the order in which a fork's settlement merges its systems
-   (repo 0, book 1, datahike stores 2: the stores that can refuse at merge
-   time go first).
-
-   These are host operations: the layer refuses them in a body and on a
-   thread that is processing a world (B7).
-
-   Store lifetime stays dvergr's (L6): the layer drops its references when
-   a world completes, so dvergr keeps its own record of the systems it
-   registered in a world (handle and metadata, until `unregister!`). Once
-   the world is complete (a closed room), every query here answers from that
-   record, so the room's stores can still be released or retired; a closed
-   fork that is not settled answers from the layer too (its holder lives
-   until settlement, F11), and from the world state retained at its close
-   (`retain-world-state!`), so it stays reviewable.
-
-   Forks dvergr makes (`fork!`, a `:ctx` fork room) are layer forks; dvergr
-   remembers each one's parent world (`parent-world`)."
+   Preparation acquires native leases. Admission binds the application's
+   immutable versions to the root only after preparation has succeeded.
+   A workspace inherits membership at its cut and never a native handle.
+   Control databases stay with the host."
   (:require [datahike.api :as dh]
+            [dvergr.rooms.world :as room]
+            [dvergr.rooms.settlement :as settlement]
+            [dvergr.rooms.world-publication :as journal]
             [geschichte.query :as gquery]
-            [geschichte.workspace :as gworkspace]
             [org.replikativ.spindel.core :as spindel]
-            [org.replikativ.spindel.yggdrasil :as ygg]
+            [org.replikativ.spindel.stores :as stores]
+            [org.replikativ.spindel.stores.yggdrasil :as ygg]
             [yggdrasil.adapters.geschichte :as gy]
             [yggdrasil.protocols :as yp])
   (:import [java.util Collections Map WeakHashMap]))
 
-;; world -> atom {sid {:handle h :meta m}}: what dvergr registered there and
-;; has not unregistered (weakly held, by identity)
 (defonce ^:private ^Map records (Collections/synchronizedMap (WeakHashMap.)))
-
-;; world -> #{sid}: what dvergr unregistered from the world once it was
-;; complete and the layer still lists, which the layer can no longer be told
-;; (weakly held; guarded by itself, the layer read included; a sid leaves once
-;; the layer no longer lists it, the world once none is left: `prune!`)
-(defonce ^:private ^Map unregistered (WeakHashMap.))
-
-;; world -> the portable part of its state as it was when its runtime closed
-;; (`retained-paths` only; weakly held, and dropped at settlement:
-;; `forget-world-state!`). Never the whole state: world state may hold host
-;; objects (a shell session closing over its chat context, which reaches the
-;; world), and a weak-key value that reaches its own key keeps it forever.
+;; A sealed world can never go back to boot-time handle access, even after
+;; the host is detached. A value in this weak map must not retain its key.
+(defonce ^:private ^Map sealed (Collections/synchronizedMap (WeakHashMap.)))
 (defonce ^:private ^Map retained-states (Collections/synchronizedMap (WeakHashMap.)))
 
 ;; the world-state paths a closed world is still read at (plain data):
@@ -65,40 +35,6 @@
   (locking records
     (or (.get records w)
         (let [a (atom {})] (.put records w a) a))))
-
-(defn- prune!
-  "Under the `unregistered` lock: the sids dvergr unregistered from complete
-   world `w` that `layer` (the layer's systems of `w`, read under the same
-   lock) still lists, forgetting the others: the layer of a complete world
-   only drops systems."
-  [w layer]
-  (when-let [sids (.get unregistered w)]
-    (let [sids (into #{} (filter #(contains? layer %)) sids)]
-      (if (empty? sids) (.remove unregistered w) (.put unregistered w sids))
-      sids)))
-
-(defn- unmasked
-  "The layer's systems of complete world `w` less what dvergr unregistered
-   there. The layer is read and the mask applied in one critical section: a
-   mask is only forgotten once the layer no longer lists its sid, so no
-   reader holds a layer view older than the mask's removal."
-  [w]
-  (locking unregistered
-    (let [layer (ygg/systems w)]
-      (apply dissoc layer (prune! w layer)))))
-
-(defn- mask!
-  "Remember that `sid` was unregistered from complete world `w`, when the
-   layer still lists it and it was not unregistered before (one critical
-   section with the layer read, as `unmasked`). True when it was remembered
-   now."
-  [w sid]
-  (locking unregistered
-    (let [layer (ygg/systems w)
-          sids (or (prune! w layer) #{})]
-      (when (and (contains? layer sid) (not (contains? sids sid)))
-        (.put unregistered w (conj sids sid))
-        true))))
 
 (defn- complete? [w] (spindel/complete? w))
 
@@ -115,44 +51,6 @@
   {:repo 0 :book 1})
 
 (defn merge-rank [type] (get merge-ranks type 2))
-
-(defn- locate-geschichte-workspace [{:keys [handle]}]
-  (when-let [workspace-id (gy/workspace-id handle)]
-    {:workspace-id workspace-id}))
-
-(defn register!
-  "Registers `sys` in world `w` as a system of dvergr `type` and returns its
-   id. `opts`: `:id` (default the system's own id), `:policy` (the layer's
-   settlement hooks) and `:meta` (more plain data, e.g. a grant). Refused for
-   an id `w` already has."
-  ([w sys type] (register! w sys type nil))
-  ([w sys type {:keys [id policy meta]}]
-   (require-world! w "register!")
-   (let [meta (merge {:type type :merge-rank (merge-rank type)} meta)
-         policy (if (= :geschichte (yp/system-type sys))
-                  (merge {:locate locate-geschichte-workspace} policy)
-                  policy)
-         sid (ygg/register! w sys (cond-> {:meta meta}
-                                    id (assoc :id id)
-                                    policy (assoc :policy policy)))]
-     (swap! (record-of w) assoc sid {:handle sys :meta meta})
-     sid)))
-
-(defn unregister!
-  "Drops system `sid` from `w`, the world that registered it. The store's
-   lifetime stays the caller's. True when it was registered.
-
-   Of a complete world the layer takes no unregistration, and it drops its
-   own entry for the world only later, off this thread (on the world's
-   completion, or when an unsettled fork settles): dvergr remembers the
-   unregistration, so the system is gone from every query here at once."
-  [w sid]
-  (require-world! w "unregister!")
-  (let [layer? (if (complete? w)
-                 (mask! w sid)
-                 (ygg/unregister! w sid))
-        [before _] (swap-vals! (record-of w) dissoc sid)]
-    (boolean (or layer? (contains? before sid)))))
 
 (defn retain-path!
   "Declare that world state at `path` (plain data) is read after the world's
@@ -188,7 +86,11 @@
   "Drop what was retained of `w`'s state at its close: its fork settled, and
    nothing reviews it any more. Returns nil."
   [w]
-  (when w (.remove retained-states w))
+  (when w
+    (.remove retained-states w)
+    (when (.containsKey fork-parents w)
+      (.remove records w)
+      (room/unbind! w)))
   nil)
 
 (defn- retained-at [state path]
@@ -222,159 +124,312 @@
      :source {:store (get-in db [:config :store :id])
               :repository (:geschichte.repo/id (gquery/repository db))}}))
 
-(defn- layer-view [w sid]
-  (try
-    (ygg/view w sid)
-    (catch clojure.lang.ExceptionInfo error
-      (when-not (= ::ygg/no-view (:type (ex-data error)))
-        (throw error)))))
-
-(defn- workspace-bases [parent explicit]
-  (let [inherited (some-> (ygg/fork-of parent) ygg/locators)]
-    (reduce-kv
-     (fn [bases sid {:keys [type]}]
-       (if (or (not= :repo type) (contains? bases sid))
-         bases
-         (let [handle (layer-view parent sid)
-               base (cond
-                      (gy/connection handle) {:checkpoint (geschichte-origin handle)}
-                      (not (satisfies? yp/SystemIdentity handle)) (get-in inherited [sid :base]))]
-           (cond-> bases base (assoc sid base)))))
-     (or explicit {})
-     (ygg/systems parent))))
-
-(defn fork!
-  "A layer fork of `parent` (`org.replikativ.spindel.yggdrasil/fork!`)
-   whose parent dvergr remembers (`parent-world`). Implicit Geschichte
-   bases capture the current workspace or reuse the unopened parent's base.
-   An explicit base always takes precedence. Returns the layer's `Fork`."
-  [parent opts]
-  (require-world! parent "fork!")
-  (let [fork (ygg/fork! parent (update opts :bases #(workspace-bases parent %)))]
-    (.put fork-parents (:world fork) (java.lang.ref.WeakReference. parent))
-    fork))
-
 (defn parent-world
   "The world `w` was forked from when dvergr made the fork (`fork!`), else
    nil."
   [w]
   (some-> (.get fork-parents w) (.get)))
 
-(defn metas
-  "{sid meta} of the systems `w` holds (of a complete world: those the
-   layer still holds for it, an unsettled fork's, and those dvergr
-   registered there, less what dvergr unregistered since)."
-  [w]
-  (require-world! w "metas")
-  (if (complete? w)
-    (merge (unmasked w) (update-vals @(record-of w) :meta))
-    (ygg/systems w)))
+(def application-types #{:kb :repo :data :git :book :mail})
 
-(defn has?
-  "Whether `w` holds system `sid`."
-  [w sid]
-  (contains? (metas w) sid))
+(defn versioned? [w]
+  (require-world! w "versioned?")
+  (or (.containsKey sealed w) (some? (room/host w))))
 
-(defn system
-  "The handle `w` uses for system `sid`, or nil when `w` holds no such
-   system. In a fork the first call branches the store (the layer's
-   `system`)."
-  [w sid]
-  (when (has? w sid)
-    (or (when (complete? w) (get-in @(record-of w) [sid :handle]))
-        (ygg/system w sid))))
+(defn- refuse! [type sid]
+  (throw (ex-info "Room store operation refused" {:type type :system/id sid})))
 
-(defn view
-  "A read-only view of system `sid` in `w` that never branches, or nil when
-   `w` holds no such system. An unopened Geschichte checkpoint gives its
-   frozen worktree, in the same shape as a logical commit's tree."
-  [w sid]
-  (when (has? w sid)
-    (or (when (complete? w) (get-in @(record-of w) [sid :handle]))
-        (try
-          (ygg/view w sid)
-          (catch clojure.lang.ExceptionInfo error
-            (if-let [origin (when (= ::ygg/no-view (:type (ex-data error)))
-                              (some-> (ygg/fork-of w) ygg/locators (get sid) :base :checkpoint))]
-              (let [conn (some (fn [ancestor] (gy/connection (layer-view ancestor sid)))
-                               (take-while some? (iterate parent-world (parent-world w))))]
-                (when-not conn
-                  (throw (ex-info "Checkpoint view requires its source workspace"
-                                  {:type ::no-workspace-source :system/id sid})))
-                (gquery/worktree (gworkspace/resolve-checkpoint conn origin)))
-              (throw error)))))))
+(defn register!
+  "Stage a native lease on the host. Registration during preparation is
+   reversible. Once admitted, a new mount requires a host decision."
+  ([w sys type] (register! w sys type nil))
+  ([w sys type {:keys [id meta policy]}]
+   (require-world! w "register!")
+   (let [sid (or id (yp/system-id sys))
+         state (record-of w)
+         row {:handle sys :policy policy
+              :meta (assoc meta :type type :merge-rank (merge-rank type))}]
+     (locking state
+       (when (versioned? w) (refuse! ::requires-attachment sid))
+       (when (contains? @state sid) (refuse! ::already-registered sid))
+       (swap! state assoc sid row))
+     sid)))
 
-(defn held
-  "{sid handle} of the systems `w` holds a handle of, without branching
-   anything: in the world that registered them, every system; in a fork,
-   those it registered or has branched already (an unbranched inherited
-   system has only a read-only view, which is left out). For checks over
-   a world's systems that must not make a fork branch all of them."
-  [w]
-  (into {}
-        (keep (fn [[sid _]]
-                (let [v (try (or (when (complete? w) (get-in @(record-of w) [sid :handle]))
-                                 (layer-view w sid))
-                             (catch Throwable _ nil))]
-                  (when (satisfies? yp/SystemIdentity v) [sid v]))))
-        (metas w)))
+(defn unregister! [w sid]
+  (let [state (record-of (require-world! w "unregister!"))]
+    (locking state
+      (when (and (versioned? w) (not= :unloaded (.get sealed w))) (refuse! ::requires-retirement sid))
+      (contains? (first (swap-vals! state dissoc sid)) sid))))
+
+(defn parent-world? [w] (.containsKey fork-parents w))
 
 (defn registered
-  "{sid handle} of the systems `w` holds, or of those whose `:type` is in
-   `types` (a set). Resolves each one: in a fork that branches every system
-   it returns, so callers that need one system name it (`system`) and
-   checks over all of them use `held`."
+  "Host administration only. A child never receives a native lease."
   ([w] (registered w nil))
   ([w types]
-   (into {}
-         (keep (fn [[sid meta]]
-                 (when (or (nil? types) (contains? types (:type meta)))
-                   [sid (system w sid)])))
-         (metas w))))
+   (require-world! w "registered")
+   (if (parent-world? w)
+     {}
+     (let [h (room/host w)
+           late (when (and h (identical? w (get-in h [:room :ctx])) (room/active? h))
+                  (for [[sid {:keys [native meta]}] @(:registrations h)
+                        :when (and native (or (nil? types) (types (:type meta)))
+                                   (contains? (:members @(:state h)) sid))]
+                    [sid native]))]
+       (into (into {} late)
+             (for [[sid {:keys [handle meta]}] @(record-of w)
+                   :when (and handle (or (nil? types) (types (:type meta))))]
+               [sid handle]))))))
 
-(defn merge-base
-  "The merge base of Datahike system handle `h`'s branch `branch` and
-   `parent-ref` (the parent's branch, or the commit it is at): their common
-   ancestor through the commit graph, or nil."
-  [h branch parent-ref]
-  (yp/common-ancestor h branch parent-ref))
+(defn held [w]
+  (if (versioned? w) {} (registered w)))
 
-(defn assert-merge-bases!
-  "Refuse the merge of fork world `fork-w` into its parent world `parent-w`
-   (`::merge-base-lost`, nothing written) when a Datahike store the fork
-   branched has no merge base with the parent's: the store's merge would add
-   the fork's datoms without a base and lose its retractions without a
-   signal (port step 7, D-7m M1; a history cut removes the common ancestor).
-   Read-only, host work on the stopped fork. Every `:ctx` merge runs it first
-   in its layer precheck (`dvergr.discourse/merge-room`), forced ones too:
-   Run worlds, review merges, the reconciler, client and sandbox merges.
-   Clamping a cut to the oldest ancestor an open fork or a held checkpoint
-   needs (M2) belongs to the change that allows room-history cuts."
-  [parent-w fork-w]
-  (let [parent-held (held parent-w)
-        parent-bases (delay (ygg/snapshot-ids parent-w))]
-    (doseq [[sid h] (sort-by (comp str key) (held fork-w))
-            :when (and (= :datahike (yp/system-type h)) (has? parent-w sid))]
-      (let [parent-ref (if-let [ph (get parent-held sid)]
-                         (yp/current-branch ph)
-                         (get @parent-bases sid))]
-        (when-not (merge-base h (yp/current-branch h) parent-ref)
-          (throw (ex-info (str "A store the fork branched has no merge base with its parent's (" sid
-                               "): its history was cut; the merge is refused")
-                          {:type ::merge-base-lost :sid sid})))))))
+(defn system [w sid]
+  (when-not (versioned? w)
+    (get-in @(record-of w) [sid :handle])))
 
-(defn abandon!
-  "Daemon stop (F11): the layer's `abandon!` of `fork`. Its settlement record
-   leaves the process without cleanup or hooks, so the end of its parent's
-   world does not discard it and its branches and stores stay for boot
-   cleanup (F6a). Returns true, or false when a settlement took the record
-   first (the layer refuses with `::ygg/settling` or `::ygg/settled`). Call
-   it before the fork's world closes: that close is the end of its own
-   forks' parent."
-  [fork]
-  (try (ygg/abandon! fork)
-       true
-       (catch clojure.lang.ExceptionInfo e
-         (if (#{::ygg/settling ::ygg/settled} (:type (ex-data e)))
-           false
-           (throw e)))))
+(defn registrations
+  "The host's inventory includes pending providers. Membership is separate."
+  [w]
+  (require-world! w "registrations")
+  (if-let [host (room/host w)]
+    @(:registrations host)
+    (into {} (keep (fn [[sid {:keys [registration]}]]
+                     (when registration [sid registration]))) @(record-of w))))
+
+(defn registration [w sid] (get (registrations w) sid))
+(defn provider [w sid] (:provider (registration w sid)))
+
+(defn metas [w]
+  (require-world! w "metas")
+  (let [state @(record-of w)]
+    (if (and (versioned? w) (not (complete? w)))
+      (let [inventory (registrations w)]
+        (into {} (for [sid (keys (stores/versions w))
+                       :let [reg (get inventory sid)]]
+                   [sid (merge (get-in state [sid :meta]) (:meta reg)
+                               {:system-id (:system-id reg)})])))
+      (update-vals state :meta))))
+
+(defn has? [w sid] (contains? (metas w) sid))
+
+(defn inherit!
+  "Remember only the memberships in the Spindel cut. Hold no connections."
+  [parent child]
+  (let [entries (stores/versions child)
+        h (room/host parent)]
+    ;; An ephemeral room can still fork pure engine state.
+    (when (and (nil? h)
+               (or (seq entries) (seq @(record-of parent)) (versioned? parent)))
+      (refuse! ::missing-host nil))
+    (when h (.put sealed child true))
+    (.put fork-parents child (java.lang.ref.WeakReference. parent))
+    (when h (room/bind! h child))
+    (reset! (record-of child)
+            (into {} (for [sid (keys entries)]
+                       [sid {:registration (registration parent sid)
+                             :meta (get (metas parent) sid)}])))
+    child))
+
+(defn admit!
+  "Bind prepared systems once. The host supplies durable registry identity,
+   ownership and lifecycle callbacks for every application store. Providers
+   for pending mounts may also be present, without becoming members."
+  [{:keys [ctx] :as root} {:keys [registrations] :as opts}]
+  (let [state (record-of (require-world! ctx "admit!"))]
+    (locking state
+      (when (versioned? ctx) (refuse! ::already-admitted nil))
+      (let [apps (filter (fn [[_ row]] (application-types (:type (:meta row)))) @state)
+            inventory
+            (reduce (fn [m [sid {:keys [handle meta policy]}]]
+                      (let [spec (get m sid)]
+                        (when-not (and (uuid? (:system-id spec)) (not (:provider spec)))
+                          (refuse! ::invalid-registration sid))
+                        (when (and (= :book (:type meta)) (not (fn? (:prepare! policy))))
+                          (refuse! ::missing-book-resolver sid))
+                        (assoc m sid (cond-> (assoc spec :meta meta :provider (ygg/world-store handle))
+                                       (:prepare! policy) (assoc :prepare! (:prepare! policy))))))
+                    registrations apps)]
+        (.put sealed ctx true)
+        (try
+          (stores/set-access-check! ctx #(room/access? ctx %))
+          ;; A grant may have been promoted just before the process stopped.
+          ;; Journal membership decides the cut until activation is reconciled.
+          (doseq [sid (if-let [prior (journal/room-state (:directory opts))]
+                        (:members prior)
+                        (remove (:staged opts #{}) (map key apps)))]
+            (let [binding (or (get inventory sid) (refuse! ::missing-registration sid))]
+              (stores/register! ctx sid (:provider binding))
+              (swap! state assoc-in [sid :registration] binding)))
+          (room/admit! root (assoc opts :registrations inventory))
+          (catch Throwable error
+            ;; A bound host retains the root for startup retry. Until then
+            ;; the constructor owns it and must initiate physical cleanup.
+            (when-not (room/host ctx)
+              (.put sealed ctx :rejected)
+              (try
+                (when-let [k (stores/holder ctx)] (stores/close! k))
+                (catch Throwable cleanup (.addSuppressed error cleanup))))
+            (throw error)))))))
+
+(defn- require-host! [w sid]
+  (or (room/host (require-world! w "store access")) (refuse! ::missing-host sid)))
+
+(def ^:private floats-class (class (float-array 0)))
+(def ^:private doubles-class (class (double-array 0)))
+
+(defn ^:no-doc realized-data [v]
+  ;; Do this inside the lease and, for writes, before installing the result.
+  (cond
+    (bytes? v) (aclone ^bytes v)
+    (instance? floats-class v) (aclone ^floats v)
+    (instance? doubles-class v) (aclone ^doubles v)
+    (symbol? v) (with-meta v nil)
+    (or (nil? v) (string? v) (number? v) (boolean? v) (keyword? v)
+        (uuid? v) (char? v)) v
+    (inst? v) (java.util.Date. (inst-ms v))
+    (and (map? v) (not (record? v)))
+    (into {} (map (fn [[k x]] [(realized-data k) (realized-data x)])) v)
+    (vector? v) (mapv realized-data v)
+    (set? v) (into #{} (map realized-data) v)
+    (list? v) (apply list (map realized-data v))
+    :else (refuse! ::unsafe-result nil)))
+
+(defmacro query
+  "Tracked read in a spin or snapshot in a task, including inference particles.
+   Like read!, the callback must be pure and return data."
+  [sid f]
+  `(let [f# ~f] (stores/query ~sid (fn [db#] (realized-data (f# db#))))))
+
+(defmacro write
+  "Private edit from a task. Validate results before each attempt installs."
+  [sid f]
+  `(let [f# ~f] (stores/write ~sid (fn [writer#] (realized-data (f# writer#))))))
+
+(defn read!
+  "Read an immutable database. Return realized data while access is held."
+  [w sid f]
+  (room/read! (require-host! w sid) {:ctx w} sid #(realized-data (f %))))
+
+(defn read-base!
+  "Read the retained fork base, never the parent's later head."
+  [w sid f]
+  (room/with-grant!
+    (require-host! w sid) sid :read
+    (fn []
+      (let [edited (stores/changes w)
+            snapshot (if (contains? @edited sid) edited (stores/changes w [sid]))]
+        (when (get-in @snapshot [sid :before])
+          (stores/view-change snapshot sid :before #(realized-data (f %))))))))
+
+(defn edit!
+  "Run a retryable operation on a private writer. No external effects."
+  [w sid f]
+  (settlement/with-edit!
+    w :edit (fn [] (room/edit! (require-host! w sid) {:ctx w} sid #(realized-data (f %))))))
+
+(defn- canonical-host! [w]
+  (let [h (require-host! w nil)]
+    (when-not (and (identical? w (get-in h [:room :ctx]))
+                   (not (spindel/in-run?))
+                   (or (nil? (spindel/current-world)) (identical? w (spindel/current-world))))
+      (refuse! ::not-canonical nil))
+    h))
+
+(defn refresh!
+  "Have a trusted room host follow the current canonical versions before
+   opening another workspace. Existing children and decisions keep their
+   original inputs. Requires read authority over the entire root."
+  [w]
+  (room/refresh! (canonical-host! w)))
+
+(defn host-edit!
+  "Apply an authorized host command once in a temporary child of the root.
+   The caller checks command policy. Store grants and the reviewed basis
+   are rechecked during settlement. Reconcile a pending scope before retry."
+  [w apply!]
+  (let [room (:room (canonical-host! w))
+        scope (settlement/open! room {:inherit! inherit! :metas metas
+                                      :forget! forget-world-state!
+                                      :meta {:room-id (:id room)}})
+        w (:world scope)]
+    (try
+      (let [result (spindel/with-world w (realized-data (apply! w)))
+            report (settlement/settle! scope :merge {})]
+        (when-not (:acknowledged? report)
+          (throw (ex-info "Room settlement is pending" {:type ::pending})))
+        result)
+      (catch Throwable error
+        (when (= :open (:status (settlement/status scope)))
+          (try (settlement/settle! scope :discard {})
+               (catch Throwable cleanup (.addSuppressed error cleanup))))
+        (if (:acknowledged? (settlement/status scope))
+          (throw error)
+          (throw (ex-info "Reconcile the existing room operation before retry"
+                          {:type ::pending :scope scope} error)))))))
+
+(defn with-canonical!
+  "Trusted host dispatch for an operation that owns its own durable receipt
+   and conditional write. Invoke f once, under the publication fence. Refresh
+   the root even after an ambiguous result. Never supply this to user code."
+  [w sid f]
+  (let [h (require-host! w sid)]
+    (when-not (and (identical? w (:ctx (:room h))) (not (spindel/in-run?)))
+      (refuse! ::not-canonical sid))
+    (room/with-grant!
+      h sid :write
+      (fn []
+        (room/assert-canonical-write! h sid)
+        (let [handle (or (:native (registration w sid)) (get (registered w application-types) sid))]
+          (when-not (and handle (contains? (stores/versions w) sid))
+            (refuse! ::missing-registration sid))
+          (try (f handle)
+               (finally (stores/refresh! w))))))))
+
+(defn unload!
+  "Join the application holder before the native preparation owner may
+   release a connection. A pending operation keeps the owner installed."
+  [w]
+  (when (= :rejected (.get sealed w))
+    (when-let [k (stores/holder w)]
+      (stores/close! k)
+      (stores/retry! k)
+      (when-not (= :deleted (:status (stores/await-closed k 10000)))
+        (refuse! ::pending-unload nil)))
+    (.put sealed w :unloaded))
+  (when-let [h (room/host w)]
+    (when-not (and (identical? w (:ctx (:room h)))
+                   (= :unloaded (:status (room/unload! h)))
+                   (or (nil? (:leases h)) (empty? @(:leases h))))
+      (refuse! ::pending-unload nil))
+    (.put sealed w :unloaded)))
+
+(defn versions [w]
+  (stores/versions (require-world! w "versions")))
+
+(defn mount
+  "Construct a provider and its host policy without registering it."
+  [system type spec]
+  (when-not (application-types type) (refuse! ::invalid-mount (:system-id spec)))
+  (let [meta (assoc (:meta spec) :type type :merge-rank (merge-rank type))]
+    (assoc spec :provider (ygg/world-store system) :meta meta)))
+
+(defn stage!
+  "Hold a new provider for the host without attaching it to any world."
+  [w sid system type spec]
+  (room/stage! (require-host! w sid) sid (mount system type spec)))
+
+(defn attach!
+  "Install an already authorized provider in one private workspace."
+  [w sid]
+  (settlement/with-edit! w :attach #(room/attach! (require-host! w sid) {:ctx w} sid)))
+
+(defn read-origin!
+  "Read the immutable checkpoint where a registration was first attached."
+  [w sid f]
+  (room/with-grant!
+    (require-host! w sid) sid :read
+    (fn []
+      (let [edited (stores/changes w)
+            snapshot (if (contains? @edited sid) edited (stores/changes w [sid]))]
+        (stores/view-change snapshot sid :origin #(realized-data (f %)))))))

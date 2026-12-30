@@ -22,10 +22,11 @@
             [dvergr.tools :as tools]
             [muschel.fs.disk :as fs.disk]
             [org.replikativ.spindel.core :as spindel]
-            [org.replikativ.spindel.yggdrasil :as ygg]
+            [dvergr.test-world :as tw]
+            [dvergr.rooms.settlement :as settlement]
+            [org.replikativ.spindel.stores :as stores]
             [geschichte.repo :as repo]
-            [yggdrasil.adapters.geschichte :as gy]
-            [yggdrasil.protocols :as yp]))
+            [yggdrasil.adapters.geschichte :as gy]))
 
 (defn- with-world
   "A world whose Geschichte workspace holds /own.md, and a host directory
@@ -98,18 +99,22 @@
 (deftest a-room-resolves-its-mounts-once-and-a-fork-inherits-them
   (with-world
     (fn [{:keys [world dir]}]
-      (let [asked (atom [])]
-        (with-provider ::extra (fn [{w :world}]
-                                 (swap! asked conj w)
-                                 {"/mnt/extra" (mounts/shared (fs.disk/make dir {:mount-at "/"}))})
-          (fn []
-            (tools/execute "read_file" {:path "/mnt/extra/hello.md"} (tool-context world))
-            (tools/execute "read_file" {:path "/mnt/extra/hello.md"} (tool-context world))
-            (is (= [world] @asked) "a world resolves a room's mounts once")
-            (let [child (:world (ygg/fork! world {}))]
-              (is (= "from the mount"
-                     (:content (tools/execute "read_file" {:path "/mnt/extra/hello.md"} (tool-context child)))))
-              (is (= [world] @asked) "the fork inherits the answer"))))))))
+      (tw/with-room! {:ctx world}
+        (fn [_]
+          (let [asked (atom [])]
+            (with-provider ::extra (fn [{w :world}]
+                                     (swap! asked conj w)
+                                     {"/mnt/extra" (mounts/shared (fs.disk/make dir {:mount-at "/"}))})
+              (fn []
+                (tools/execute "read_file" {:path "/mnt/extra/hello.md"} (tool-context world))
+                (tools/execute "read_file" {:path "/mnt/extra/hello.md"} (tool-context world))
+                (is (= [world] @asked) "a world resolves a room's mounts once")
+                (let [fork (tw/fork! world {})
+                      child (:world fork)]
+                  (is (= "from the mount"
+                         (:content (tools/execute "read_file" {:path "/mnt/extra/hello.md"} (tool-context child)))))
+                  (is (= [world] @asked) "the fork inherits the answer")
+                  (tw/discard! fork))))))))))
 
 (defn- memory-system!
   "Register a drive-format tree in `world` as the system \"memory-test\"."
@@ -130,37 +135,40 @@
         ;; a merge refuses a dirty parent workspace
         (doseq [argv [["add" "."] ["commit" "-m" "own"]]]
           (is (zero? (:exit (g/execute-git workspace argv)))))
-        (with-provider ::memory (fn [_] {"/memories/team" "memory-test"})
-          (fn []
-            (testing "the world writes its own branch"
-              (is (= :success (:type (tools/execute "write_file" {:path "/memories/team/a.md" :content "a"}
-                                                    (tool-context world)))))
-              (is (= #{"a.md"} (memory-files conn)))
-              (is (= {:mount "/memories/team" :system "memory-test"}
-                     (mounts/owning-mount (:filesystem (tool-context world)) "/memories/team/a.md"))
-                  "a write there names the system"))
-            (testing "a discarded fork leaves the system as it was"
-              (let [fork (systems/fork! world {})
-                    ctx (tool-context (:world fork))]
-                (is (= :success (:type (tools/execute "write_file" {:path "/memories/team/discarded.md"
-                                                                    :content "x"} ctx))))
-                (is (= "x" (:content (tools/execute "read_file" {:path "/memories/team/discarded.md"} ctx))))
-                (is (= #{"a.md"} (memory-files conn)) "the fork wrote its own branch")
-                (ygg/discard! fork {:deadline-ms 10000})
-                (is (= #{"a.md"} (memory-files conn)))))
-            (testing "a merged fork's writes reach the system"
-              (let [fork (systems/fork! world {})
-                    sci-ctx (sci (:world fork))]
-                (eval-in (:world fork) sci-ctx "(spit \"/memories/team/merged.md\" \"m\")")
-                (is (= #{"a.md"} (memory-files conn)))
-                (is (= :merged (:status (ygg/merge! fork {}))))
-                (is (= #{"a.md" "merged.md"} (memory-files conn)))))))))))
+        (tw/with-room! {:ctx world}
+          (fn [_]
+            (with-provider ::memory (fn [_] {"/memories/team" "memory-test"})
+              (fn []
+                (testing "an admitted root changes only by an explicit decision"
+                  (let [request {:path "/memories/team/a.md" :content "a"}
+                        fork (tw/fork! world {})]
+                    (is (= :error (:type (tools/execute "write_file" request (tool-context world)))))
+                    (is (= :success (:type (tools/execute "write_file" request (tool-context (:world fork))))))
+                    (is (empty? (memory-files conn)))
+                    (is (= :merged (:status (settlement/settle! fork :merge {})))))
+                  (is (= #{"a.md"} (memory-files conn)))
+                  (is (= {:mount "/memories/team" :system "memory-test"}
+                         (mounts/owning-mount (:filesystem (tool-context world)) "/memories/team/a.md"))
+                      "a write there names the system"))
+                (testing "a discarded fork leaves the system as it was"
+                  (let [fork (tw/fork! world {})
+                        ctx (tool-context (:world fork))]
+                    (is (= :success (:type (tools/execute "write_file" {:path "/memories/team/discarded.md"
+                                                                        :content "x"} ctx))))
+                    (is (= "x" (:content (tools/execute "read_file" {:path "/memories/team/discarded.md"} ctx))))
+                    (is (= #{"a.md"} (memory-files conn)) "the fork wrote its own branch")
+                    (tw/discard! fork)
+                    (is (= #{"a.md"} (memory-files conn)))))
+                (testing "a merged fork's writes reach the system"
+                  (let [fork (tw/fork! world {})
+                        sci-ctx (sci (:world fork))]
+                    (eval-in (:world fork) sci-ctx "(spit \"/memories/team/merged.md\" \"m\")")
+                    (is (= #{"a.md"} (memory-files conn)))
+                    (is (= :merged (:status (settlement/settle! fork :merge {}))))
+                    (is (= #{"a.md" "merged.md"} (memory-files conn)))))))))))))
 
 (defn- with-notes
-  "Register a second repository in `world`, the system \"notes-test\", whose
-   merge policy commits what a fork wrote before merging it down. `world`'s
-   own workspace is selected explicitly, as a host with two repositories
-   must."
+  "Register a second repository and select the primary explicitly."
   [world f]
   (let [home (fs/create-temp-dir {:prefix "dvergr-notes-"})
         scope (str (fs/path home "store"))
@@ -168,13 +176,7 @@
                                 :source (str (fs/path home "absent")))]
     (try
       (g/select-workspace! world "mounts-test")
-      (systems/register! world system :repo
-                         {:policy {:merge (fn [{:keys [overlay]}]
-                                            (let [conn (gy/connection overlay)]
-                                              (when-not (:clean? (repo/status conn))
-                                                (repo/stage-all! conn)
-                                                (repo/commit! conn {:message "written in a fork" :author "test"})))
-                                            (yp/merge-down! overlay))}})
+      (systems/register! world system :repo)
       (f (gy/connection system))
       (finally
         (systems/unregister! world "notes-test")
@@ -200,33 +202,38 @@
               (memory-system! world)
               (with-provider ::wrong (fn [_] {"/notes" (mounts/repository "memory-test")})
                 #(is (= {} (mounts/mounts world {})))))
-            (with-provider ::notes (fn [_] {"/notes" (mounts/repository "notes-test")})
-              (fn []
-                (testing "a fork branches the repository only when it touches the mount"
-                  (let [fork (systems/fork! world {})
-                        ctx (tool-context (:world fork))]
-                    (tools/execute "read_file" {:path "/own.md"} ctx)
-                    (is (not (contains? (systems/held (:world fork)) "notes-test")))
-                    (is (= :success (:type (tools/execute "write_file" {:path "/notes/discarded.md" :content "x"} ctx))))
-                    (is (contains? (systems/held (:world fork)) "notes-test"))
-                    (is (= {:mount "/notes" :system "notes-test"}
-                           (mounts/owning-mount (:filesystem ctx) "/notes/discarded.md"))
-                        "a write there names the system")
-                    (ygg/discard! fork {:deadline-ms 10000})
-                    (is (= :error (:type (tools/execute "read_file" {:path "/notes/discarded.md"}
-                                                        (tool-context world))))
-                        "a discarded fork leaves the repository as it was")))
-                (testing "a merged fork's writes reach it, through the file tools, SCI and the shell"
-                  (let [before (committed-paths conn)
-                        fork (systems/fork! world {})
-                        w (:world fork)]
-                    (tools/execute "write_file" {:path "/notes/tool.md" :content "tool"} (tool-context w))
-                    (eval-in w (sci w) "(spit \"/notes/sci.md\" \"sci\")")
-                    (is (zero? (:exit (bash/run {:spindel-ctx w :chat-id "notes"} "echo shell > /notes/shell.md"))))
-                    (is (= :merged (:status (ygg/merge! fork {}))))
-                    (is (= #{"tool.md" "sci.md" "shell.md"} (set/difference (committed-paths conn) before)))
-                    (is (= "tool" (:content (tools/execute "read_file" {:path "/notes/tool.md"}
-                                                           (tool-context world)))))))))))))))
+            (tw/with-room! {:ctx world}
+              (fn [_]
+                (with-provider ::notes (fn [_] {"/notes" (mounts/repository "notes-test")})
+                  (fn []
+                    (testing "a fork changes the repository version only when it writes the mount"
+                      (let [fork (tw/fork! world {})
+                            ctx (tool-context (:world fork))]
+                        (tools/execute "read_file" {:path "/own.md"} ctx)
+                        (is (not (contains? @(stores/changes (:world fork)) "notes-test")))
+                        (is (= :success (:type (tools/execute "write_file" {:path "/notes/discarded.md" :content "x"} ctx))))
+                        (is (contains? @(stores/changes (:world fork)) "notes-test"))
+                        (is (= {:mount "/notes" :system "notes-test"}
+                               (mounts/owning-mount (:filesystem ctx) "/notes/discarded.md"))
+                            "a write there names the system")
+                        (tw/discard! fork)
+                        (is (= :error (:type (tools/execute "read_file" {:path "/notes/discarded.md"}
+                                                            (tool-context world))))
+                            "a discarded fork leaves the repository as it was")))
+                    (testing "a merged fork's writes reach it, through the file tools, SCI and the shell"
+                      (let [before (committed-paths conn)
+                            fork (tw/fork! world {})
+                            w (:world fork)]
+                        (tools/execute "write_file" {:path "/notes/tool.md" :content "tool"} (tool-context w))
+                        (eval-in w (sci w) "(spit \"/notes/sci.md\" \"sci\")")
+                        (is (zero? (:exit (bash/run {:spindel-ctx w :chat-id "notes"} "echo shell > /notes/shell.md"))))
+                        (let [notes (g/workspace-by-id! w "notes-test")]
+                          (is (zero? (:exit (g/execute-git notes ["add" "-A"]))))
+                          (is (zero? (:exit (g/execute-git notes ["commit" "-m" "written in a fork"])))))
+                        (is (= :merged (:status (settlement/settle! fork :merge {}))))
+                        (is (= #{"tool.md" "sci.md" "shell.md"} (set/difference (committed-paths conn) before)))
+                        (is (= "tool" (:content (tools/execute "read_file" {:path "/notes/tool.md"}
+                                                               (tool-context world)))))))))))))))))
 
 (deftest a-provider-admits-every-operation-under-its-system-mounts
   (with-world
@@ -372,19 +379,21 @@
             (reset! ready? true)
             (is (= "from the mount" (:stdout (bash/run {:spindel-ctx world :chat-id "c"} "cat /mnt/later/hello.md"))))))))))
 
-(deftest a-fork-branches-a-mounted-system-only-when-it-is-used
+(deftest a-fork-changes-a-mounted-version-only-on-write
   (with-world
     (fn [{:keys [world]}]
       (memory-system! world)
-      (with-provider ::memory (fn [_] {"/memories/team" "memory-test"})
-        (fn []
-          (let [fork (systems/fork! world {})
-                ctx (tool-context (:world fork))]
-            (is (= "the workspace's own" (:content (tools/execute "read_file" {:path "/own.md"} ctx))))
-            (is (not (contains? (systems/held (:world fork)) "memory-test")) "reading the workspace leaves it alone")
-            (tools/execute "write_file" {:path "/memories/team/b.md" :content "b"} ctx)
-            (is (contains? (systems/held (:world fork)) "memory-test"))
-            (ygg/discard! fork {:deadline-ms 10000})))))))
+      (tw/with-room! {:ctx world}
+        (fn [_]
+          (with-provider ::memory (fn [_] {"/memories/team" "memory-test"})
+            (fn []
+              (let [fork (tw/fork! world {})
+                    ctx (tool-context (:world fork))]
+                (is (= "the workspace's own" (:content (tools/execute "read_file" {:path "/own.md"} ctx))))
+                (is (not (contains? @(stores/changes (:world fork)) "memory-test")) "reading the workspace leaves it alone")
+                (tools/execute "write_file" {:path "/memories/team/b.md" :content "b"} ctx)
+                (is (contains? @(stores/changes (:world fork)) "memory-test"))
+                (tw/discard! fork)))))))))
 
 (deftest a-failing-provider-is-asked-again
   (with-world
@@ -467,29 +476,31 @@
     (fn [{:keys [world]}]
       (with-notes world
         (fn [_]
-          (let [refusal (atom :denied)]
-            (with-provider ::notes
-              {:admit (fn [{w :world}]
-                        (or (identical? w world)
-                            (when-let [reason @refusal]
-                              (throw (ex-info "No project access" {:reason reason})))))}
-              (fn [_] {"/notes" (mounts/repository "notes-test" {:working-directory? true})})
-              (fn []
-                (is (= "/notes" (:cwd (tool-context world))))
-                (let [fork (systems/fork! world {})
-                      child (:world fork)]
-                  (try
-                    (let [interpreter (sci child)]
-                      (is (= "the workspace's own" (eval-in child interpreter "(slurp \"own.md\")")))
-                      (is (thrown-with-msg? clojure.lang.ExceptionInfo #"No project access"
-                                            (eval-in child interpreter "(slurp \"/notes/a.md\")"))))
-                    (reset! refusal nil)
-                    (is (nil? (mounts/initial-directory (mounts/mounts child {}))))
-                    (reset! refusal :provider-error)
-                    (is (thrown-with-msg? clojure.lang.ExceptionInfo #"No project access"
-                                          (mounts/initial-directory (mounts/mounts child {}))))
+          (tw/with-room! {:ctx world}
+            (fn [_]
+              (let [refusal (atom :denied)]
+                (with-provider ::notes
+                  {:admit (fn [{w :world}]
+                            (or (identical? w world)
+                                (when-let [reason @refusal]
+                                  (throw (ex-info "No project access" {:reason reason})))))}
+                  (fn [_] {"/notes" (mounts/repository "notes-test" {:working-directory? true})})
+                  (fn []
                     (is (= "/notes" (:cwd (tool-context world))))
-                    (finally (ygg/discard! fork {:deadline-ms 10000}))))))))))))
+                    (let [fork (tw/fork! world {})
+                          child (:world fork)]
+                      (try
+                        (let [interpreter (sci child)]
+                          (is (= "the workspace's own" (eval-in child interpreter "(slurp \"own.md\")")))
+                          (is (thrown-with-msg? clojure.lang.ExceptionInfo #"No project access"
+                                                (eval-in child interpreter "(slurp \"/notes/a.md\")"))))
+                        (reset! refusal nil)
+                        (is (nil? (mounts/initial-directory (mounts/mounts child {}))))
+                        (reset! refusal :provider-error)
+                        (is (thrown-with-msg? clojure.lang.ExceptionInfo #"No project access"
+                                              (mounts/initial-directory (mounts/mounts child {}))))
+                        (is (= "/notes" (:cwd (tool-context world))))
+                        (finally (tw/discard! fork))))))))))))))
 
 (deftest conflicting-working-directories-fail-before-use
   (with-world
@@ -567,36 +578,78 @@
     (fn [{:keys [world]}]
       (with-notes world
         (fn [_]
-          (let [can-read? (atom true) reads (atom [])]
-            (with-provider ::review
-              {:admit (fn [request]
-                        (if (identical? world (:world request))
-                          (do (swap! reads conj (select-keys request [:action :path])) @can-read?)
-                          true))}
-              (fn [_] {"/notes" (mounts/repository "notes-test")})
+          (tw/with-room! {:ctx world}
+            (fn [_]
+              (let [can-read? (atom true) reads (atom [])]
+                (with-provider ::review
+                  {:admit (fn [request]
+                            (if (identical? world (:world request))
+                              (do (swap! reads conj (select-keys request [:action :path])) @can-read?)
+                              true))}
+                  (fn [_] {"/notes" (mounts/repository "notes-test")})
+                  (fn []
+                    (let [base (g/filesystem (g/current-workspace world))
+                          fork (tw/fork! world {})
+                          child (:world fork)
+                          read-as #(mounts/read-review-file base world {} child % "/notes/a.md")]
+                      (try
+                        (is (nil? (read-as {"/notes" :fork})))
+                        (is (not (contains? @(stores/changes child) "notes-test")))
+                        (is (= :success (:type (tools/execute "write_file" {:path "/notes/a.md" :content "draft"}
+                                                              (tool-context child)))))
+                        (let [room {:ctx child :fork-handle fork}
+                              edits (#'forks/pending-repositories room)
+                              token (forks/state-token room)]
+                          (is (= ["a.md"] (mapv :path (get edits "notes-test"))))
+                          (is (= :success (:type (tools/execute "write_file" {:path "/notes/a.md" :content "revised"}
+                                                                (tool-context child)))))
+                          (is (not= token (forks/state-token room))
+                              "another edit to the same path changes the reviewed state"))
+                        (is (nil? (read-as {})))
+                        (is (nil? (read-as {"/notes" :read})))
+                        (is (empty? @reads))
+                        (is (= "revised" (read-as {"/notes" :fork})))
+                        (is (= (repeat 2 {:action :read :path "/a.md"}) @reads))
+                        (reset! can-read? false)
+                        (is (thrown-with-msg? clojure.lang.ExceptionInfo #"not readable" (read-as {"/notes" :fork})))
+                        (finally (tw/discard! fork))))))))))))))
+
+(deftest required-providers-fail-closed-at-composition
+  (with-world
+    (fn [{:keys [world dir]}]
+      (let [fs (fs.disk/make dir {:mount-at "/"})
+            mount {"/catalog" (mounts/shared fs)}
+            reason (fn []
+                     (try (mounts/mounts world {:room-id (random-uuid) :chat-ctx {}}) nil
+                          (catch clojure.lang.ExceptionInfo e
+                            (is (= ::mounts/unavailable (:type (ex-data e))))
+                            (:reason (ex-data e)))))]
+        (doseq [per [:room :chat]]
+          (let [answer (atom nil)]
+            (with-provider ::required {:per per :required? true}
+              (fn [_] (if (= :fail @answer) (throw (ex-info "catalog unavailable" {})) @answer))
               (fn []
-                (let [base (g/filesystem (g/current-workspace world))
-                      fork (systems/fork! world {})
-                      child (:world fork)
-                      read-as #(mounts/read-review-file base world {} child % "/notes/a.md")]
-                  (try
-                    (is (nil? (read-as {"/notes" :fork})))
-                    (is (not (contains? (systems/held child) "notes-test")))
-                    (is (= :success (:type (tools/execute "write_file" {:path "/notes/a.md" :content "draft"}
-                                                          (tool-context child)))))
-                    (let [pending #(#'forks/pending-repositories {:ctx child})
-                          edits (pending)
-                          token (#'forks/review-token {:ctx child} edits)]
-                      (is (= ["a.md"] (mapv :path (get edits "notes-test"))))
-                      (is (= :success (:type (tools/execute "write_file" {:path "/notes/a.md" :content "revised"}
-                                                            (tool-context child)))))
-                      (is (not= token (#'forks/review-token {:ctx child} (pending)))
-                          "another edit to the same path changes the reviewed state"))
-                    (is (nil? (read-as {})))
-                    (is (nil? (read-as {"/notes" :read})))
-                    (is (empty? @reads))
-                    (is (= "revised" (read-as {"/notes" :fork})))
-                    (is (= [{:action :read :path "/a.md"}] @reads))
-                    (reset! can-read? false)
-                    (is (thrown-with-msg? clojure.lang.ExceptionInfo #"not readable" (read-as {"/notes" :fork})))
-                    (finally (ygg/discard! fork {:deadline-ms 10000}))))))))))))
+                (is (nil? (reason)) "No mounts requested")
+                (reset! answer :fail)
+                (is (= :provider-failed (reason)))
+                (reset! answer {"relative" "unknown"})
+                (is (= :provider-invalid (reason)))
+                (reset! answer {"/catalog" "unknown"})
+                (is (= :mount-unavailable (reason)))
+                (reset! answer mount)
+                (with-provider ::earlier (constantly mount)
+                  (fn [] (is (= :mount-conflict (reason)))))
+                (is (identical? fs (get (mounts/mounts world {:chat-ctx {}}) "/catalog"))
+                    "A provider can recover")))))))))
+
+(deftest static-shared-mounts-use-one-token-per-provider-and-object
+  (with-world
+    (fn [{:keys [world dir]}]
+      (let [shared (fs.disk/make dir {:mount-at "/"})
+            tokens #(filter (fn [[id]] (= ::static id)) (keys @@#'mounts/shared-registry))]
+        (with-provider ::static (fn [_] {"/catalog" (mounts/shared shared)})
+          (fn []
+            (dotimes [_ 6]
+              (is (identical? shared (get (mounts/mounts world {:room-id (random-uuid)}) "/catalog"))))
+            (is (= 1 (count (tokens))))))
+        (is (empty? (tokens)))))))

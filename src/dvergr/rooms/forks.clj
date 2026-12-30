@@ -5,10 +5,8 @@
    identically.
 
    Two kinds of fork (see `dvergr.discourse/fork-room`):
-   - `:isolation :ctx` — a layer fork of the room's world
-     (`org.replikativ.spindel.yggdrasil`) whose Datahike and Geschichte
-     stores branch when the fork first uses them; merging collapses those
-     branches into the parent. Review (`review`, `state-token`,
+   - `:isolation :ctx` — a room with its own Spindel store scope. A task
+     edits a private version. Approval compares exact retained entries. Review (`review`, `state-token`,
      `fork-diff`, `fork-conflicts`, `uncommitted`) reads host data, so it
      also works on a fork whose runtime was closed (F11).
    - `:isolation :none` — shares the parent world; \"merge\" is just a
@@ -23,10 +21,9 @@
             [clojure.string :as str]
             [hasch.core :as hasch]
             [dvergr.substrate.systems :as systems]
-            [org.replikativ.spindel.yggdrasil :as ygg]
+            [dvergr.rooms.settlement :as settlement]
+            [clojure.set :as set]
             [datahike.api :as datahike-api]
-            [dvergr.rooms.messages :as messages]
-            [dvergr.tools.llm-call :as llm-call]
             [yggdrasil.protocols :as yp]))
 
 (declare fork-diff)
@@ -242,7 +239,30 @@
    host data, so also of a closed or adopted fork."
   [fork]
   (when-let [f (or (:fork/handle fork) (d/fork-handle fork))]
-    (ygg/diff f)))
+    (let [w (:world f)
+          meta (systems/metas w)]
+      (into {}
+            (for [[sid {:keys [before after]}] (settlement/entries f)
+                  :when (not= before after)]
+              [sid (if (= :repo (get-in meta [sid :type]))
+                     (let [tree #(repo/worktree (delay %))
+                           from (or (settlement/view! w sid :before tree) {})
+                           to (settlement/view! w sid :after tree)]
+                       {:files (vec (for [path (sort (set/union (set (keys from)) (set (keys to))))
+                                          :when (not= (get from path) (get to path))]
+                                      {:path path :before (get from path) :after (get to path)}))})
+                     (if (nil? before)
+                       {:registration (:reg after)}
+                       (let [facts #(set (datahike-api/q
+                                          '[:find ?e ?a ?v
+                                            :where [?e ?a ?v]
+                                            [(not= :db/txInstant ?a)]] %))
+                             from (settlement/view! w sid :before facts)
+                             to (settlement/view! w sid :after facts)
+                             added (set/difference to from)
+                             removed (set/difference from to)]
+                         {:summary {:added-datoms (count added) :removed-datoms (count removed)
+                                    :entities-touched (count (set (map first (concat added removed))))}})))])))))
 
 (defn fork-conflicts
   "Per-system conflicts of a `:ctx` fork vs its parent, each tagged `:system`.
@@ -250,25 +270,21 @@
    is a fork room or an adoption node (a leaf: its systems only, P3)."
   [fork]
   (when-let [f (or (:fork/handle fork) (d/fork-handle fork))]
-    (ygg/conflicts f)))
+    (let [versions (settlement/versions (:parent-world f))]
+      (vec (for [[sid {:keys [before]}] (settlement/entries f)
+                 :when (not= (:version before) (get versions sid))]
+             {:system sid :kind :moved :base (:version before) :target (get versions sid)})))))
 
 (defn- delta-trivial?
-  "Did the FORK contribute nothing meaningful in this system? Duck-typed over
-   the yggdrasil diff records (GitDiff :files, DatahikeDiff :summary, DiffError).
-
-   For datahike we key on `:added-datoms` (the fork's OWN additions), not
-   `:entities-touched` — because diffing parent→fork in a live system also
-   reports the parent's concurrent advance as `removed`, which is a
-   merge-from-parent (staleness) concern, not the fork's work. The precise fix
-   is to diff against the merge-base (common-ancestor) so only fork-local
-   changes show; `:added-datoms` is the safe first cut until then."
+  "Compare with the immutable fork base. Retractions count as edits."
   [delta]
   (cond
     (nil? delta)               true
     (contains? delta :intents) (empty? (:intents delta))    ; a book settling by replay
     (:error delta)             false                       ; DiffError
     (contains? delta :files)   (empty? (:files delta))     ; GitDiff
-    (contains? delta :summary) (zero? (long (or (:added-datoms (:summary delta)) 0)))
+    (contains? delta :summary) (and (zero? (long (or (:added-datoms (:summary delta)) 0)))
+                                    (zero? (long (or (:removed-datoms (:summary delta)) 0))))
     :else                      false))
 
 (defn classify
@@ -295,31 +311,33 @@
     (some-> (git/held-workspace (:ctx room)) changed-paths)
     (catch Throwable _ nil)))
 
-(defn- stage-and-commit! [room workspace message]
-  (doseq [argv [["add" "."] ["commit" "-m" message]]]
-    (let [{:keys [exit stderr]} (git/execute-git workspace argv)]
-      (when-not (zero? exit)
-        (throw (ex-info (str "git " (first argv) " failed in " (:id room) ": " stderr)
-                        {:type ::workspace-commit-failed :room (:id room) :argv argv}))))))
-
-(defn commit-workspace!
-  "Commit every change in `room`'s workspace with `message`. A merge adopts
-   commits only: uncommitted files in a fork are lost on merge, and a dirty
-   parent refuses one. Returns the changed paths, or nil when clean."
-  [room message]
-  (when-let [changes (workspace-changes room)]
-    (let [workspace (git/current-workspace (:ctx room))]
-      (locking (git/workspace-lock (:conn workspace))
-        (stage-and-commit! room workspace message)))
-    changes))
-
-(defn- configured-author
+(defn configured-author
   "The author a Git commit in this repository gets: its user.name and
    user.email, as geschichte's `git commit` reads them."
   [conn]
   (let [cfg (repo/configuration conn)
         n (get cfg "user.name") e (get cfg "user.email")]
     (cond (and n e) (str n " <" e ">") n n :else "unknown")))
+
+(defn- stage-and-commit! [room workspace message]
+  (let [commit! (fn [conn]
+                  (repo/stage-all! conn)
+                  (when (seq (:staged (repo/status conn)))
+                    (str (:geschichte.commit/id
+                          (repo/commit! conn {:message message :author (configured-author conn)})))))]
+    (if (systems/parent-world (:ctx room))
+      (git/edit-workspace! workspace commit!)
+      (git/with-canonical! workspace #(commit! (:conn %))))))
+
+(defn commit-workspace!
+  "Stage and commit the selected workspace together. Return its changed
+   paths, or nil when clean."
+  [room message]
+  (when-let [changes (workspace-changes room)]
+    (let [workspace (git/current-workspace (:ctx room))]
+      (locking (git/workspace-lock workspace)
+        (stage-and-commit! room workspace message)))
+    changes))
 
 (defn commit-paths-in-workspace!
   "HOST API: commit exactly the paths of `expected` (`{path content-id}`, nil
@@ -345,94 +363,104 @@
      (when-not (identical? (:world workspace) (:ctx room))
        (throw (ex-info "The workspace descriptor is not one of this room's world"
                        {:type :dvergr.substrate.geschichte/workspace-unavailable :room (:id room)})))
-     (let [{:keys [conn]} (git/assert-workspace-current! workspace)
+     (let [_ (git/assert-workspace-current! workspace)
            rel #(str/replace (str %) #"^/+" "")
            expected (update-keys expected rel)
            paths (vec (sort (keys expected)))]
-       (locking (git/workspace-lock conn)
-         (git/assert-workspace-current! workspace)
-         (let [staged (:staged (repo/status conn))]
-           (when (seq (remove (set paths) staged))
-             (throw (ex-info (str "The workspace of " (name (:id room)) " has staged changes ("
-                                  (str/join ", " (take 5 staged)) "); commit them first")
-                             {:type ::staged-changes :room (:id room) :staged staged}))))
-         (when (seq paths)
-           (if required-subtree
-             (do (when-not (and (:noop? (:plan subtree-basis)) stage-witness)
-                   (throw (ex-info "Missing original clean subtree stage basis" {:type ::concurrent-change})))
-                 (publication/stage-subtree! conn subtree-basis required-subtree
-                                             (mapv #(str "/" %) paths) stage-witness))
-             (repo/stage! conn paths))
-           (let [index (repo/index-tree conn)
-                 staged (:staged (repo/status conn))
+       (let [commit! (fn [workspace conn]
+                       (git/assert-workspace-current! workspace)
+                       (let [staged (:staged (repo/status conn))]
+                         (when (seq (remove (set paths) staged))
+                           (throw (ex-info (str "The workspace of " (name (:id room)) " has staged changes ("
+                                                (str/join ", " (take 5 staged)) "); commit them first")
+                                           {:type ::staged-changes :room (:id room) :staged staged}))))
+                       (when (seq paths)
+                         (if required-subtree
+                           (do (when-not (and (:noop? (:plan subtree-basis)) stage-witness)
+                                 (throw (ex-info "Missing original clean subtree stage basis" {:type ::concurrent-change})))
+                               (publication/stage-subtree! conn subtree-basis required-subtree
+                                                           (mapv #(str "/" %) paths) stage-witness))
+                           (repo/stage! conn paths))
+                         (let [index (repo/index-tree conn)
+                               staged (:staged (repo/status conn))
                 ;; the content, and a regular file: a link to the same text has the same id
-                 link? #(= 0120000 (bit-and (long (or (:mode (get index %)) 0)) 0170000))
-                 differs (concat (filter #(or (not= (get expected %) (some-> (get index %) :content str))
-                                              (link? %)
-                                              (and (contains? expected-modes (str "/" %))
-                                                   (not= (get expected-modes (str "/" %))
-                                                         (:mode (get index %)))))
-                                         paths)
-                                 (remove (set paths) staged))]
-             (when (seq differs)
-               (throw (ex-info (str "Changed while it was written: " (str/join ", " differs))
-                               {:type ::concurrent-change :room (:id room) :paths (vec differs)})))
-             (let [options {:message message :author (configured-author conn)}
-                   published
-                   (when publication
-                     (let [{:keys [identity authorize! before-dispatch! validate-basis!]} publication
-                           plan (cond-> (if (contains? publication :validate-basis!)
-                                          (publication/prepare conn options (mapv #(str "/" %) paths) validate-basis!)
-                                          (publication/prepare conn options (mapv #(str "/" %) paths)))
-                                  required-subtree (assoc :required-subtree required-subtree))
-                           _ (when-not (= index (:index plan))
-                               (throw (ex-info "Staged files changed during publication preparation"
-                                               {:type ::concurrent-change :room (:id room)})))
-                           candidate (publication/receipt
-                                      plan
-                                      (select-keys identity [:publication/id :publication/intent
-                                                             :publication/actor :publication/proposal
-                                                             :publication/manifest :publication/attempt])
-                                      (into {} (map (fn [p] [(str "/" p) (get index p)])) paths))]
-                       (when-not (= identity (select-keys candidate (keys identity)))
-                         (throw (ex-info "Publication target changed before dispatch"
-                                         {:type ::publication-target-changed})))
+                               link? #(= 0120000 (bit-and (long (or (:mode (get index %)) 0)) 0170000))
+                               differs (concat (filter #(or (not= (get expected %) (some-> (get index %) :content str))
+                                                            (link? %)
+                                                            (and (contains? expected-modes (str "/" %))
+                                                                 (not= (get expected-modes (str "/" %))
+                                                                       (:mode (get index %)))))
+                                                       paths)
+                                               (remove (set paths) staged))]
+                           (when (seq differs)
+                             (throw (ex-info (str "Changed while it was written: " (str/join ", " differs))
+                                             {:type ::concurrent-change :room (:id room) :paths (vec differs)})))
+                           (let [options {:message message :author (configured-author conn)}
+                                 published
+                                 (when publication
+                                   (let [{:keys [identity authorize! before-dispatch! validate-basis!]} publication
+                                         plan (cond-> (if (contains? publication :validate-basis!)
+                                                        (publication/prepare conn options (mapv #(str "/" %) paths) validate-basis!)
+                                                        (publication/prepare conn options (mapv #(str "/" %) paths)))
+                                                required-subtree (assoc :required-subtree required-subtree))
+                                         _ (when-not (= index (:index plan))
+                                             (throw (ex-info "Staged files changed during publication preparation"
+                                                             {:type ::concurrent-change :room (:id room)})))
+                                         candidate (publication/receipt
+                                                    plan
+                                                    (select-keys identity [:publication/id :publication/intent
+                                                                           :publication/actor :publication/proposal
+                                                                           :publication/manifest :publication/attempt])
+                                                    (into {} (map (fn [p] [(str "/" p) (get index p)])) paths))]
+                                     (when-not (= identity (select-keys candidate (keys identity)))
+                                       (throw (ex-info "Publication target changed before dispatch"
+                                                       {:type ::publication-target-changed})))
                        ;; Host policy is current at the final boundary. Journal
                        ;; applying durably BEFORE the native operation can start.
-                       (publication/authorize! publication)
-                       (when-let [reason (srooms/room-effect-write-refusal
-                                          (:ctx room) room {:effect :room/write
-                                                            :resource {:system-id (srooms/connection-system-id (:ctx room) conn)}})]
-                         (throw (ex-info "Room policy changed before publication"
-                                         {:type ::publication-policy-changed :reason reason})))
-                       (git/assert-workspace-current! workspace)
-                       (before-dispatch! candidate)
-                       (publication/publish! conn plan candidate)))
-                   conditional
-                   (when (and required-subtree (nil? publication))
-                     (let [plan (assoc (repo/prepare-commit conn options)
-                                       :required-subtree required-subtree
-                                       :subtree/removed (vec removed-paths))]
-                       (when-not (every? #(and (contains? expected (rel %))
-                                               (nil? (get expected (rel %)))) removed-paths)
-                         (throw (ex-info "Invalid conditional cleanup paths" {:type ::concurrent-change})))
-                       (when-not (= index (:index plan))
-                         (throw (ex-info "Index changed before conditional publication" {:type ::concurrent-change})))
-                       (when-let [reason (srooms/room-effect-write-refusal
-                                          (:ctx room) room {:effect :room/write
-                                                            :resource {:system-id (srooms/connection-system-id (:ctx room) conn)}})]
-                         (throw (ex-info "Room policy changed before conditional publication"
-                                         {:type ::publication-policy-changed :reason reason})))
-                       (git/assert-workspace-current! workspace)
-                       (publication/commit-prepared! conn plan)))
-                   commit (cond publication (some-> (:publication/commit published) str)
-                                required-subtree (:commit conditional)
-                                (seq staged)
-                                (do (git/assert-workspace-current! workspace)
-                                    (some-> (repo/commit! conn options) :geschichte.commit/id str)))]
-               (if receipt?
-                 (cond-> {:commit commit :tree index} published (assoc :publication published))
-                 commit)))))))))
+                                     (publication/authorize! publication)
+                                     (when-let [reason (srooms/room-effect-write-refusal
+                                                        (:ctx room) room {:effect :room/write
+                                                                          :resource {:system-id (srooms/connection-system-id (:ctx room) conn)}})]
+                                       (throw (ex-info "Room policy changed before publication"
+                                                       {:type ::publication-policy-changed :reason reason})))
+                                     (git/assert-workspace-current! workspace)
+                                     (before-dispatch! candidate)
+                                     (publication/publish! conn plan candidate)))
+                                 conditional
+                                 (when (and required-subtree (nil? publication))
+                                   (let [plan (assoc (repo/prepare-commit conn options)
+                                                     :required-subtree required-subtree
+                                                     :subtree/removed (vec removed-paths))]
+                                     (when-not (every? #(and (contains? expected (rel %))
+                                                             (nil? (get expected (rel %)))) removed-paths)
+                                       (throw (ex-info "Invalid conditional cleanup paths" {:type ::concurrent-change})))
+                                     (when-not (= index (:index plan))
+                                       (throw (ex-info "Index changed before conditional publication" {:type ::concurrent-change})))
+                                     (when-let [reason (srooms/room-effect-write-refusal
+                                                        (:ctx room) room {:effect :room/write
+                                                                          :resource {:system-id (srooms/connection-system-id (:ctx room) conn)}})]
+                                       (throw (ex-info "Room policy changed before conditional publication"
+                                                       {:type ::publication-policy-changed :reason reason})))
+                                     (git/assert-workspace-current! workspace)
+                                     (publication/commit-prepared! conn plan)))
+                                 commit (cond publication (some-> (:publication/commit published) str)
+                                              required-subtree (:commit conditional)
+                                              (seq staged)
+                                              (do (git/assert-workspace-current! workspace)
+                                                  (some-> (repo/commit! conn options) :geschichte.commit/id str)))]
+                             (if receipt?
+                               (cond-> {:commit commit :tree index} published (assoc :publication published))
+                               commit)))))]
+         (locking (git/workspace-lock workspace)
+           (cond
+             (:conn workspace) (commit! workspace (:conn workspace))
+             (systems/parent-world (:ctx room))
+             (do
+               (when publication
+                 (throw (ex-info "Canonical publication requires the root workspace"
+                                 {:type ::publication-target-changed})))
+               (git/edit-workspace! workspace #(commit! workspace %)))
+             :else (git/with-canonical! workspace #(commit! % (:conn %))))))))))
 
 (defn commit-paths!
   "Commit exactly `expected` paths in the room's workspace (its world's
@@ -475,34 +503,27 @@
   "Changed paths of the selected workspace, with their status and worktree
    and index entries (content id and mode). Sorted by path, nil when clean."
   [room]
-  (some-> (git/held-workspace (:ctx room)) :conn pending-files))
+  (when-let [workspace (git/held-workspace (:ctx room))]
+    (git/read-workspace! workspace pending-files)))
 
-(defn- pending-repositories
-  "Other held repositories can commit on merge. A commit ID alone misses
-   these edits. Inspect only local handles, never branch a store to review it."
-  [fork]
-  (let [world (:ctx fork)
-        selected (:system (git/held-workspace world))]
+(defn- pending-repositories [fork]
+  (let [w (:ctx fork)
+        selected (:sid (git/held-workspace w))]
     (into (sorted-map)
-          (for [[sid system] (systems/held world)
-                :when (and (not (identical? system selected)) (= :geschichte (yp/system-type system)))
-                :let [files (pending-files (:conn (git/workspace-for-system! world system)))]
+          (for [[sid {:keys [type]}] (systems/metas w)
+                :when (and (= :repo type) (not= sid selected))
+                :let [workspace (git/workspace-by-id! w sid)
+                      files (git/read-workspace! workspace pending-files)]
                 :when (seq files)]
             [sid files]))))
 
-(defn- review-token [fork pending]
-  (let [dirty (uncommitted fork)
-        snapshots (into (sorted-map) (map (fn [[sid id]] [(str sid) (str id)]))
-                        (ygg/snapshot-ids (:ctx fork)))
-        base (cond-> snapshots dirty (assoc "workspace/uncommitted" dirty))]
-    (str (hasch/uuid (if (seq pending) [base pending] base)))))
-
 (defn state-token
-  "Pin snapshots and pending file contents, paths and modes in the selected
-   workspace and every other held repository. Host data, also on a closed fork."
+  "Compare the fork identity and its entire immutable store vector. File
+   names, staged changes, file modes and worktree contents live in those
+   versions. Reserving a Run never opens a retired or revoked repository."
   [fork]
-  (when (ctx-fork? fork)
-    (review-token fork (pending-repositories fork))))
+  (when-let [scope (d/fork-handle fork)]
+    (str (hasch/uuid [(:id scope) (settlement/versions (:ctx fork))]))))
 
 (defn review
   "Classify a fork and pin the state seen. The diff covers commits. Other
@@ -510,12 +531,14 @@
    contents. A reviewer must inspect them through its own grants."
   [fork]
   (when (ctx-fork? fork)
-    (let [pending (pending-repositories fork)
-          state (review-token fork pending)
+    (let [state (state-token fork)
+          pending (pending-repositories fork)
           diff (fork-diff fork)
           conf (fork-conflicts fork)
           uncommitted (workspace-changes fork)
           tier (classify diff conf)]
+      (when-not (= state (state-token fork))
+        (throw (ex-info "The fork changed while it was being reviewed" {:type ::fork-changed})))
       (cond-> {:tier (if (and (= :trivial tier) (or (seq uncommitted) (seq pending))) :reviewable tier)
                :diff diff :conflicts conf :uncommitted (vec uncommitted) :state state}
         (seq pending) (assoc :pending-repositories (update-vals pending count))))))
@@ -527,16 +550,41 @@
                            " (reviewed " expect-state ", now " now "); review it again")
                       {:type ::fork-changed :expected expect-state :actual now})))))
 
+(defn prepare!
+  "HOST only. Prepare an open private proposal against the current parent.
+   The resolver runs on a private writer for each moved write, with immutable
+   :before, :after and :target views. A moved guard or a thrown resolver
+   refuses the preparation. Return a separate sibling for a new review.
+   The source remains independently reviewable with its runtime stopped."
+  [parent fork expect-state resolve!]
+  (require-settleable! fork :prepare)
+  (let [source (d/fork-handle fork)]
+    (when-not (and source (identical? parent (:parent source)) (= :open (d/fork-status fork)))
+      (throw (ex-info "Proposal does not belong to this parent" {:type ::not-reviewable})))
+    (assert-state! fork expect-state)
+    (when (d/close-room! fork)
+      (throw (ex-info "Proposal has not stopped" {:type ::runtime-live})))
+    (assert-state! fork expect-state)
+    (git/assert-publication-basis! source :head)
+    (let [prepared (d/fork-room parent {:isolation :ctx :clone-participants? false})]
+      (try
+        (settlement/prepare-into! source prepared resolve!)
+        prepared
+        (catch Throwable t
+          (try (d/discard prepared)
+               (catch Throwable cleanup (.addSuppressed t cleanup)))
+          (throw t))))))
+
 (defn- merge-opts [parent fork expect-state]
-  {:workspace-lock (some-> (git/held-workspace (:ctx parent)) :conn git/workspace-lock)
+  {:workspace-lock (some-> (git/held-workspace (:ctx parent)) git/workspace-lock)
    :precheck (fn []
                (checkpoint-run-world! parent)
                (refuse-dirty-parent! parent)
-               (if-let [{:keys [conn system] :as workspace} (git/held-workspace (:ctx fork))]
-                 (locking (git/workspace-lock conn)
+               (if-let [{:keys [system] :as workspace} (git/held-workspace (:ctx fork))]
+                 (locking (git/workspace-lock workspace)
                    (when expect-state (assert-state! fork expect-state))
                    (git/assert-publication-basis! (d/fork-handle fork) (yp/system-id system) :worktree)
-                   (when (seq (changed-paths workspace))
+                   (when (and (not (settlement/retained? (:ctx fork))) (seq (changed-paths workspace)))
                      ;; Existing fork commits may publish inherited edits even when
                      ;; the tip worktree has restored them.
                      (git/assert-publication-basis! (d/fork-handle fork) :head)
@@ -606,119 +654,15 @@
     (catch Throwable t (merge-error t))))
 
 ;; ---------------------------------------------------------------------------
-;; Agent conflict reconciler — when two branches changed the SAME field
-;; differently (a genuine 3-way conflict the identity-keyed merge can't union),
-;; a one-shot agent picks the winning value per field; we force past the merge
-;; guard, then override the chosen fields in the parent.
-;; ---------------------------------------------------------------------------
-
-(def ^:private reconcile-instruction
-  (str "You are reconciling a merge between two branches of an agent workspace "
-       "that changed the SAME fields to DIFFERENT values. For EACH numbered "
-       "conflict choose which value the merged result keeps: OURS (the parent's "
-       "value) or THEIRS (the fork's value). Prefer the more correct / complete / "
-       "recent value; when truly equivalent prefer THEIRS (the fork did the "
-       "focused work). Reply one line per conflict, exactly: `N: OURS` or `N: THEIRS`."))
-
-(defn- reconcile-prompt [conflicts]
-  (str "Resolve these " (count conflicts) " field conflict(s):\n\n"
-       (str/join "\n\n"
-                 (map-indexed
-                  (fn [i c]
-                    (str (inc i) ". [" (:system c) "] " (pr-str (:entity c)) "  " (:attr c)
-                         "\n   base:   " (pr-str (:base c))
-                         "\n   OURS:   " (pr-str (:ours c))
-                         "\n   THEIRS: " (pr-str (:theirs c))))
-                  conflicts))))
-
-(defn- parse-resolutions
-  "Require one unambiguous numbered choice per conflict before allowing a forced merge."
-  [text conflicts]
-  (let [lines (remove str/blank? (str/split-lines (if (string? text) text "")))
-        numbers (map str (range 1 (inc (count conflicts))))
-        picks (into {} (for [line lines
-                             :let [[_ n pick] (re-matches #"(?i)\s*([1-9]\d*)\s*[:.)-]\s*(OURS|THEIRS)\s*" line)]
-                             :when pick]
-                         [n (str/upper-case pick)]))]
-    (when-not (and (= (count conflicts) (count lines)) (every? #(contains? picks %) numbers))
-      (throw (ex-info "Expected exactly one numbered OURS or THEIRS choice per conflict"
-                      {:type ::invalid-resolutions})))
-    (mapv (fn [n c]
-            (let [pick (get picks n)]
-              (assoc c :pick pick :resolved (if (= pick "OURS") (:ours c) (:theirs c)))))
-          numbers conflicts)))
-
-(defn- resolution-hook
-  "Apply each selected override once. Read back a lost transaction acknowledgment
-   before retrying and refuse to overwrite a later parent edit."
-  [parent resolutions]
-  (let [remaining (atom (seq (remove #(= (:resolved %) (:theirs %)) resolutions)))]
-    (fn []
-      (loop []
-        (when-let [{:keys [system entity attr resolved theirs]} (first @remaining)]
-          (let [location {:system system :entity entity :attribute attr}
-                conn (or (:conn (systems/system (:ctx parent) system))
-                         (throw (ex-info "Merge resolution store is unavailable"
-                                         (assoc location :type ::resolution-store-unavailable))))
-                values #(mapv :v (datahike-api/datoms @conn :eavt entity attr))
-                target (if (nil? resolved) [] [resolved])
-                basis (if (nil? theirs) [] [theirs])
-                current (values)]
-            (when-not (= target current)
-              (when-not (= basis current)
-                (throw (ex-info "Parent field changed before its merge resolution"
-                                (assoc location :type ::resolution-conflict))))
-              (datahike-api/transact conn
-                                     [(if (nil? resolved)
-                                        [:db/retract entity attr theirs]
-                                        [:db.fn/cas entity attr theirs resolved])])
-              (when-not (= target (values))
-                (throw (ex-info "Merge resolution was not acknowledged"
-                                (assoc location :type ::resolution-unacknowledged)))))
-            (swap! remaining next)
-            (recur)))))))
-
 (defn reconcile-merge!
-  "Merge a fork, reconciling genuine 3-way field conflicts with a one-shot agent.
-   No conflicts → a clean identity-keyed union (`merge!`). Conflicts → the agent
-   picks OURS/THEIRS per field; we force past the conflict guard, then override
-   the chosen fields in the parent. Returns
-   {:ok? true :reconciled N :resolutions [...] :rationale …} or {:ok? false :error}.
-   `:expect-state` pins it as in `merge!`."
+  "A stale proposal needs preparation and another decision. An agent may
+   propose resolutions privately through world/prepare!. Never overwrite a
+   field on an already published canonical connection."
   [fork & {:keys [expect-state]}]
-  (let [conflicts (if (merge-recovery? fork) [] (vec (fork-conflicts fork)))
-        ;; a book settling by replay conflicts on CLAIMS (a bank line, an
-        ;; invoice both sides booked): no field to pick a side of, and forcing
-        ;; would book it twice. A decision about which intents to drop.
-        claims (filterv #(= :parent (:with %)) conflicts)]
-    (cond
-      (seq claims)
-      {:ok? false
-       :error (str "The fork's book claims what the room claimed meanwhile ("
-                   (count claims) " conflict(s)); decide which of the fork's entries to drop — "
-                   "they cannot be reconciled field by field")
-       :book-conflicts claims}
-
-      (empty? conflicts)
-      (merge! fork :expect-state expect-state)
-
-      :else
-      (if-let [parent (rreg/lookup (:parent-id fork))]
-        (try
-          (when expect-state (assert-state! fork expect-state))
-          (let [call        llm-call/cheap-llm-call
-                resp        (call reconcile-instruction (reconcile-prompt conflicts) {})
-                resolutions (parse-resolutions (:text resp) conflicts)
-                resolve! (resolution-hook parent resolutions)]
-            (merge-review! parent fork (assoc (merge-opts parent fork expect-state) :force? true)
-                           (fn []
-                             (resolve!)
-                             (try (messages/refresh! parent)
-                                  (catch Throwable _ nil))))
-            {:ok? true :reconciled (count resolutions) :resolutions resolutions
-             :parent-slug (:slug parent) :rationale (:text resp)})
-          (catch Throwable t (merge-error t)))
-        {:ok? false :error "fork has no live parent in the registry"}))))
+  (if-let [conflicts (and (not (merge-recovery? fork)) (seq (fork-conflicts fork)))]
+    {:ok? false :type ::preparation-required :conflicts (vec conflicts)
+     :error "Parent advanced. Prepare and approve a new combined review."}
+    (merge! fork :expect-state expect-state)))
 
 (defn discard!
   "Discard a fork, writing the Run's final reason only after teardown joins.
@@ -800,24 +744,24 @@
   "The id leaf `leaf-key` of a partition of fork `fork-id` gets: the same for
    every call, so the owner can name its components before partitioning."
   [fork-id leaf-key]
-  (ygg/leaf-id fork-id leaf-key))
+  (settlement/leaf-id fork-id leaf-key))
 
 (def ^:private layer->dvergr
-  {::ygg/not-owner ::not-owner
-   ::ygg/settled ::settled
-   ::ygg/settling ::settling
-   ::ygg/fork-not-open ::fork-not-open
-   ::ygg/open-children ::open-children
-   ::ygg/children-settling ::settling
-   ::ygg/runtime-live ::runtime-live
-   ::ygg/parent-ended ::parent-ended
-   ::ygg/parent-not-open ::parent-ended
-   ::ygg/partitioned ::partitioned
-   ::ygg/invalid-partition ::invalid-partition
-   ::ygg/overlapping-partition ::invalid-partition
-   ::ygg/incomplete-partition ::invalid-partition
-   ::ygg/invalid-owner ::invalid-owner
-   ::ygg/incomplete ::merge-incomplete})
+  {::settlement/not-owner ::not-owner
+   ::settlement/settled ::settled
+   ::settlement/settling ::settling
+   ::settlement/fork-not-open ::fork-not-open
+   ::settlement/open-children ::open-children
+   ::settlement/children-settling ::settling
+   ::settlement/runtime-live ::runtime-live
+   ::settlement/parent-ended ::parent-ended
+   ::settlement/parent-not-open ::parent-ended
+   ::settlement/partitioned ::partitioned
+   ::settlement/invalid-partition ::invalid-partition
+   ::settlement/overlapping-partition ::invalid-partition
+   ::settlement/incomplete-partition ::invalid-partition
+   ::settlement/invalid-owner ::invalid-owner
+   ::settlement/incomplete ::merge-incomplete})
 
 (defn- adoption-error
   "A dvergr exception for the layer's `e` (P4: callers never match the
@@ -825,13 +769,13 @@
   [e extra]
   (let [{t :type :as data} (ex-data e)]
     (cond
-      (= ::ygg/refused t)
+      (= ::settlement/refused t)
       (let [cause (ex-cause e)]
         (ex-info (str "The settlement was refused: " (or (some-> cause ex-message) (name (:reason data))))
                  (merge {:type ::merge-refused :landed? false :reason (:reason data)} extra) e))
       (contains? layer->dvergr t)
       (ex-info (ex-message e)
-               (merge {:type (layer->dvergr t) :landed? (= ::ygg/incomplete t)} (dissoc data :type) extra) e)
+               (merge {:type (layer->dvergr t) :landed? (= ::settlement/incomplete t)} (dissoc data :type) extra) e)
       (and t (= (namespace ::d/x) (namespace t))) (if (seq extra) (ex-info (ex-message e) (merge data extra) e) e)
       (and t (= (namespace ::x) (namespace t))) (if (seq extra) (ex-info (ex-message e) (merge data extra) e) e)
       :else (ex-info (str "Adoption failed: " (ex-message e))
@@ -888,7 +832,7 @@
         (let [receipt (prepare! (assoc (d/settlement-descriptor h) :fork/owner new-owner))]
           (vreset! prepared {:prepared? true :receipt receipt})
           (translating @prepared
-                       (ygg/transfer! h new-owner (cond-> {} on-settled (assoc :on-settled on-settled))))
+                       (settlement/transfer! h new-owner on-settled))
           (let [parent (rreg/lookup (:parent-id fork))
                 run-id (some-> fork :meta deref :run-id)
                 projection-error (when (and parent run-id)
@@ -913,12 +857,12 @@
    the standing hook for the leaves. Returns the tree: the adoption node
    with `:fork/partitions` (leaf nodes, by leaf key)."
   ([adoption leaves] (partition-adoption! adoption leaves {}))
-  ([adoption leaves {:keys [on-settled]}]
+  ([adoption leaves {:keys [on-settled independent?]}]
    (let [h (:fork/handle adoption)
          owner (:fork/owner (d/settlement-descriptor h))
-         made (try (ygg/partition! h leaves (cond-> {:owner owner} on-settled (assoc :on-settled on-settled)))
+         made (try (settlement/partition! h leaves (cond-> {:owner owner :independent? independent?} on-settled (assoc :on-settled on-settled)))
                    (catch clojure.lang.ExceptionInfo e
-                     (throw (if (= ::ygg/partitioned (:type (ex-data e)))
+                     (throw (if (= ::settlement/partitioned (:type (ex-data e)))
                               (ex-info "The adoption is partitioned already, into other leaves"
                                        {:type ::invalid-partition :leaves leaves} e)
                               (adoption-error e {})))))]
@@ -933,7 +877,7 @@
   (rreg/lookup (:fork/room-id node)))
 
 (defn- settled-node [node h operation]
-  (let [{:keys [hook-status status]} (ygg/status h)]
+  (let [{:keys [hook-status status]} (settlement/status h)]
     (assoc node
            :fork/descriptor (d/settlement-descriptor h)
            :fork/settlement {:status (cond (= :incomplete status) :incomplete
@@ -978,19 +922,19 @@
        #(translating {}
                      (case operation
                        :merge
-                       (ygg/merge! h {:owner owner
-                                      :precheck (fn [_]
-                                                  (when prepare! (prepare! descriptor))
-                                                  (git/assert-publication-basis! h :head))
-                                      :guard (fn [sid _]
-                                               (when origin-slug
-                                                 (srooms/assert-system-merge-permitted! origin-slug h sid))
-                                               (git/assert-publication-basis! h sid :head)
-                                               true)
-                                      :on-merge (fn [p] (hook :merge p))})
+                       (settlement/settle! h :merge {:owner owner
+                                                     :precheck (fn [_]
+                                                                 (when prepare! (prepare! descriptor))
+                                                                 (git/assert-publication-basis! h :head))
+                                                     :guard (fn [sid _]
+                                                              (when origin-slug
+                                                                (srooms/assert-system-merge-permitted! origin-slug h sid))
+                                                              (git/assert-publication-basis! h sid :head)
+                                                              true)
+                                                     :on-merge (fn [p] (hook :merge p))})
                        :discard
                        (do (when prepare! (prepare! descriptor))
-                           (ygg/discard! h {:owner owner :on-discard (fn [p] (hook :discard p))})))))
+                           (settlement/settle! h :discard {:owner owner :on-discard (fn [p] (hook :discard p))})))))
      (settled-node node h operation))))
 
 (defn retry-settlement-commit!
@@ -999,16 +943,16 @@
   [node]
   (let [h (:fork/handle node)
         owner (:fork/owner (d/settlement-descriptor h))
-        {:keys [status hook-status]} (ygg/status h)]
+        {:keys [status hook-status]} (settlement/status h)]
     (when-not (and (#{:merged :discarded} status) (#{:failed :completed} hook-status))
       (throw (ex-info "Fork has no landed settlement commit to recover"
                       {:type ::not-commit-recoverable :status status})))
     (when (= :failed hook-status)
-      (translating {} (ygg/recover! h {:owner owner})))
+      (translating {} (settlement/retry! h)))
     (settled-node node h (get-in node [:fork/settlement :operation]))))
 
 (defn- terminal? [h]
-  (contains? #{:merged :discarded} (:status (ygg/status h))))
+  (contains? #{:merged :discarded} (:status (settlement/status h))))
 
 (defn release-adoption!
   "Release a whole adoption once every record of it settled: a settled

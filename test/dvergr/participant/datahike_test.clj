@@ -8,6 +8,9 @@
             [dvergr.participant.workspace :as ws]
             [dvergr.room.store.datahike :as store]
             [dvergr.runtime.ctx :as ctx]
+            [dvergr.rooms.ephemeral :as ephemeral]
+            [dvergr.substrate.geschichte :as workspace]
+            [yggdrasil.adapters.geschichte :as gy]
             [dvergr.test-support :as support]
             [geschichte.repo :as repo]))
 
@@ -141,3 +144,42 @@
            (is (= 4 (p/ask! fresh address :total)))
            (is (= :duplicate (p/tell! fresh address :one 4)))
            (finally (p/close! fresh))))))))
+
+(deftest approved-programs-use-the-admitted-workspace
+  (let [cfg (assoc workspace/repository-options :store {:backend :memory :id (random-uuid)})
+        _ (dh/create-database cfg)
+        conn (dh/connect cfg)]
+    (try
+      (repo/init! conn {:name sid})
+      (commit! conn "{}")
+      (ephemeral/with-room! :project {sid [(gy/create conn {:system-name sid}) :repo]}
+        (fn [room]
+          (let [ws (workspace/workspace-by-id! (:ctx room) sid)
+                commit (workspace/with-canonical! ws #(commit! (:conn %) counter))
+                ref (:program (ws/describe room sid commit path))
+                pin (str "refs/dvergr-residents/" commit)
+                child (d/fork-room room {:isolation :ctx :clone-participants? false})]
+            (try
+              (is (= counter (:source (ws/describe child sid commit path))))
+              (is (thrown? Exception (ws/load-policy! child ref)))
+              (is (thrown? Exception (ws/load-policy! room (assoc ref :sha256 "changed"))))
+              (is (nil? (get (repo/refs conn) pin)))
+              (let [journal (pd/journal room (random-uuid) #(and (= address %1) (= ref %2)))
+                    controller #(p/controller {:speaker :user :rooms {:project room} :addresses #{address}
+                                               :journals {address journal}})
+                    first-c (controller)]
+                (try
+                  (p/install! first-c address {:program ref})
+                  (is (= :accepted (p/tell! first-c address :one 7)))
+                  (finally (p/close! first-c)))
+                (let [second-c (controller)]
+                  (try
+                    (p/restore! second-c address)
+                    (is (= 7 (p/ask! second-c address :total)))
+                    (is (= :duplicate (p/tell! second-c address :one 7)))
+                    (finally (p/close! second-c)))))
+              (is (= commit (get (repo/refs conn) pin)))
+              (is (nil? (workspace/read-workspace!
+                         (workspace/workspace-by-id! (:ctx child) sid) #(get (repo/refs %) pin))))
+              (finally (d/discard child))))))
+      (finally (dh/release conn) (dh/delete-database cfg)))))

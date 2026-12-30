@@ -9,6 +9,7 @@
             [dvergr.orchestration.daemon :as daemon]
             [dvergr.substrate.paths :as paths]
             [dvergr.system.db :as sdb]
+            [dvergr.system.rooms :as srooms]
             [dvergr.test-support :as support]
             [jsonista.core :as j])
   (:import (java.io BufferedReader BufferedWriter InputStreamReader OutputStreamWriter)
@@ -99,6 +100,14 @@
       (is (re-find #"Wrote" (text (rpc "tools/call" {:name "write_file"
                                                      :arguments {:path "/wiki/a.md" :content "# a"}}))))
       (is (= "# a" (text (rpc "tools/call" {:name "read_file" :arguments {:path "/wiki/a.md"}}))))
+      (testing "the temporary host workspace cannot bypass the trunk policy"
+        (try
+          (srooms/set-trunk-write-policy! (constantly :fork-only))
+          (is (re-find #"writes through forks"
+                       (text (rpc "tools/call" {:name "write_file"
+                                                :arguments {:path "/wiki/a.md" :content "forbidden"}}))))
+          (finally (srooms/set-trunk-write-policy! nil)))
+        (is (= "# a" (text (rpc "tools/call" {:name "read_file" :arguments {:path "/wiki/a.md"}})))))
       (is (re-find #"room pinned only"
                    (text (rpc "tools/call" {:name "read_file" :arguments {:path "/x" :room "smoke"}}))))
       (finally (close)))))

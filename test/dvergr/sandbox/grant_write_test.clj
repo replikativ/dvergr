@@ -26,6 +26,8 @@
             [dvergr.effects :as effects]
             [dvergr.rooms.files :as files]
             [dvergr.rooms.forks :as forks]
+            [dvergr.rooms.settlement :as settlement]
+            [dvergr.rooms.world :as room-world]
             [dvergr.tools :as tools]
             [dvergr.room.registry :as registry]
             [dvergr.rooms :as droom]
@@ -82,7 +84,7 @@
         (sdb/attach! (:room-id a) (:system/id ledger) :read)
         (srooms/ensure-granted-kb! (:room-id a) (:kb-id b))
         (srooms/ensure-granted-kb! (:room-id a) (:kb-id c))
-        (#'srooms/register-system-into! ec ledger)
+        (srooms/ensure-granted-data! (:room-id a) (:system/id ledger))
         (f))
       (finally
         (srooms/set-grant-permits! nil)
@@ -102,7 +104,9 @@
             (paths/set-home! original-home)))
         (delete-tree! home)))))
 
-(use-fixtures :once with-rooms)
+(use-fixtures :once (fn [f]
+                      (with-redefs-fn {#'gs/import-seed! (fn [& _] (throw (ex-info "Offline test fixture" {})))}
+                        #(with-rooms f))))
 
 (defn- ev
   "Evaluate `code` in room A's sandbox as a `clojure_eval` does: `{:ok v}` or
@@ -114,14 +118,40 @@
                                :execution-context ec :timeout-ms 15000)]
       (if (:success r) {:ok (:value r)} {:err (get-in r [:error :message])}))))
 
+(defn- with-approved-edit
+  "Run one agent operation in a private workspace. Publish only the reviewed
+   state, and release the private workspace even if an assertion fails."
+  [room f]
+  (let [fork (discourse/fork-room room {:isolation :ctx :clone-participants? false})]
+    (try
+      (let [value (spindel/with-world (:ctx fork) (f fork))]
+        (when-not (:err value)
+          (let [outcome (forks/merge! fork :expect-state (forks/state-token fork))]
+            (is (:ok? outcome) (pr-str (select-keys outcome [:error :type])))))
+        value)
+      (finally
+        (when (registry/lookup (:id fork)) (discourse/discard fork))))))
+
+(defn- edit [code]
+  (let [{:keys [live-room sci-ctx]} @world]
+    (with-approved-edit live-room
+      (fn [fork]
+        ;; Exercise the handles acquired by the original session. Their
+        ;; scoped database resolver must follow the current descendant.
+        (let [result (sandbox/eval-code sci-ctx
+                                        (str "(require '[datahike.api :as d] '[dvergr.room :as room]) " code)
+                                        :execution-context (:ctx fork) :timeout-ms 15000)]
+          (if (:success result) {:ok (:value result)} {:err (get-in result [:error :message])}))))))
+
 (defn- in-room [k f]
   (spindel/with-world (get-in @world [k :room-ctx]) (f)))
 
 (defn- titles
   "The `:entity/title`s in the KB of room `k`, read on the host."
   [k]
-  (in-room k #(set (dh/q '[:find [?t ...] :where [_ :entity/title ?t]]
-                         @(srooms/room-kb-conn (spindel/current-world) (get-in @world [k :room-id]))))))
+  (in-room k #(substrate-datahike/with-db!
+                (srooms/room-kb-conn (spindel/current-world) (get-in @world [k :room-id]))
+                (fn [db] (set (dh/q '[:find [?t ...] :where [_ :entity/title ?t]] db))))))
 
 (defn- message-contents []
   (in-room :a #(set (dh/q '[:find [?c ...] :where [_ :message/content ?c]]
@@ -133,6 +163,7 @@
   (let [{:keys [a b ec live-room]} @world
         before (systems/registered ec)]
     (in-room :b #(dh/transact (srooms/room-kb-conn (spindel/current-world) (:room-id b)) [{:entity/title "live-grant-note"}]))
+    (systems/refresh! ec)
     (is (= {:ok true}
            (ev "(contains? (set (d/q '[:find [?t ...] :where [_ :entity/title ?t]] @(room/db \"room-b-kb\"))) \"live-grant-note\")")))
     (with-redefs [substrate-datahike/connect (fn [& _] (throw (AssertionError. "Repeated attach acquired another lease")))]
@@ -142,16 +173,62 @@
     (is (identical? ec (:ctx live-room)))
     (is (identical? live-room (registry/lookup (:id live-room))))
     (is (every? (fn [[id adapter]]
-                  (identical? adapter (systems/system ec id))) before))
+                  (identical? adapter (get (systems/registered ec) id))) before))
     (let [attempt (spindel/with-world ec
                     (spindel/task (srooms/ensure-granted-kb! (:room-id a) (:kb-id b))))]
       (is (thrown-with-msg? clojure.lang.ExceptionInfo #"requires a host thread"
                             (spindel/value attempt 5000 ::timeout))))
     (try
       (sdb/detach! (:room-id a) (:kb-id b))
+      (is (= ::room-world/revoked
+             (try (systems/refresh! ec)
+                  (catch clojure.lang.ExceptionInfo e (:type (ex-data e))))))
       (is (thrown? clojure.lang.ExceptionInfo
                    (srooms/ensure-granted-kb! (:room-id a) (:kb-id b))))
       (finally (sdb/attach! (:room-id a) (:kb-id b) :read)))))
+
+(deftest a-shared-input-needs-a-fresh-cut-after-external-publication
+  (let [{:keys [a c ec live-room]} @world
+        stale (discourse/fork-room live-room {:isolation :ctx :clone-participants? false})
+        sees-update? (fn [w]
+                       (substrate-datahike/with-db!
+                         (srooms/room-kb-conn w (:room-id a) "room-c-kb")
+                         #(contains? (set (dh/q '[:find [?t ...] :where [_ :entity/title ?t]] %))
+                                     "external-publication")))]
+    (try
+      (files/write! stale {"fresh-cut.txt" {:text "stale"}} {})
+      (let [reviewed (forks/state-token stale)]
+        ;; C publishes independently. A changed a different store, but
+        ;; every input to the decision is guarded, including C's KB.
+        (in-room :c #(dh/transact (srooms/room-kb-conn (spindel/current-world) (:room-id c))
+                                  [{:entity/title "external-publication"}]))
+        (is (false? (sees-update? ec)))
+        (is (empty? (forks/fork-conflicts stale)))
+        (let [refused (try (forks/merge-into! live-room stale reviewed) nil
+                           (catch clojure.lang.ExceptionInfo e e))]
+          (is (= {:type ::discourse/merge-refused :landed? false}
+                 (select-keys (ex-data refused) [:type :landed?])))
+          (is (= ::settlement/conflicts (some-> refused ex-cause ex-cause ex-data :type))))
+        (is (thrown-with-msg? clojure.lang.ExceptionInfo #"No such file"
+                              (files/read-file live-room "fresh-cut.txt" {})))
+        (is (= ::systems/not-canonical
+               (spindel/with-world (:ctx stale)
+                 (try (systems/refresh! ec)
+                      (catch clojure.lang.ExceptionInfo e (:type (ex-data e)))))))
+        (is (= :refreshed (systems/refresh! ec)))
+        (is (true? (sees-update? ec)))
+        (is (false? (sees-update? (:ctx stale))))
+        (is (= reviewed (forks/state-token stale)))
+        (is (seq (forks/fork-conflicts stale)))
+        (is (false? (:ok? (forks/merge! stale :expect-state reviewed))))
+        (with-approved-edit live-room
+          (fn [fresh]
+            (is (true? (sees-update? (:ctx fresh))))
+            (files/write! fresh {"fresh-cut.txt" {:text "fresh"}} {})))
+        (is (= "fresh" (:text (files/read-file live-room "fresh-cut.txt" {})))))
+      (finally
+        (when (registry/lookup (:id stale)) (discourse/discard stale))
+        (systems/refresh! ec)))))
 
 (deftest a-kb-attached-read-refuses-every-write
   (let [before (titles :b)
@@ -182,6 +259,7 @@
   (testing "and A still reads it"
     (in-room :b #(dh/transact (srooms/room-kb-conn (spindel/current-world) (get-in @world [:b :room-id]))
                               [{:entity/title "b-note"}]))
+    (systems/refresh! (:ec @world))
     ;; B's KB is shared by the tests of this namespace: ask for this test's note
     (is (= {:ok true}
            (ev "(contains? (set (d/q '[:find [?t ...] :where [_ :entity/title ?t]] @(room/db \"room-b-kb\"))) \"b-note\")")))
@@ -207,27 +285,32 @@
       (is (= {:ok (count before)} (ev "(count (room/recent-messages 100))"))))))
 
 (deftest write-granted-databases-keep-writing
+  (testing "an agent cannot dispatch canonical writes from the root"
+    (is (re-find #"private workspace" (:err (ev "(d/transact room/*kb* [{:entity/title \"canonical\"}])"))))
+    (is (not (contains? (titles :a) "canonical"))))
   (testing "the room's own KB"
-    (is (= {:ok 2} (ev "(count (:tx-data (d/transact room/*kb* [{:entity/title \"a-own\"}])))")))
+    (is (= {:ok 2} (edit "(count (:tx-data (d/transact room/*kb* [{:entity/title \"a-own\"}])))")))
     (is (contains? (titles :a) "a-own")))
   (testing "a KB attached :read-write, by name and by connect"
-    (is (= {:ok 2} (ev "(count (:tx-data (d/transact (room/db \"room-c-kb\") [{:entity/title \"c-by-db\"}])))")))
-    (is (= {:ok 2} (ev "(count (:tx-data (d/transact (d/connect {:store {:id \"room-c-kb\"}}) [{:entity/title \"c-by-connect\"}])))")))
-    (is (= {:ok 2} (ev "(count (:tx-data (d/transact (room/kb \"room-c-kb\") [{:entity/title \"c-by-kb\"}])))")))
+    (is (= {:ok 2} (edit "(count (:tx-data (d/transact (room/db \"room-c-kb\") [{:entity/title \"c-by-db\"}])))")))
+    (is (= {:ok 2} (edit "(count (:tx-data (d/transact (d/connect {:store {:id \"room-c-kb\"}}) [{:entity/title \"c-by-connect\"}])))")))
+    (is (= {:ok 2} (edit "(count (:tx-data (d/transact (room/kb \"room-c-kb\") [{:entity/title \"c-by-kb\"}])))")))
     (is (every? (titles :c) ["c-by-db" "c-by-connect" "c-by-kb"])))
   (testing "a data DB the room creates, and a scratch database"
-    (is (= {:ok 4} (ev "(d/create-database {:store {:backend :file :id \"notes\"}})
+    (is (= {:ok 4} (edit "(d/create-database {:store {:backend :file :id \"notes\"}})
                         (count (:tx-data (d/transact (d/connect {:store {:id \"notes\"}})
                                                      [{:db/ident :n/x :db/valueType :db.type/string :db/cardinality :db.cardinality/one}])))")))
     (is (= {:ok 4} (ev "(d/create-database {:store {:backend :mem :id \"scratch\"}})
                         (count (:tx-data (d/transact (d/connect {:store {:backend :mem :id \"scratch\"}})
                                                      [{:db/ident :n/x :db/valueType :db.type/string :db/cardinality :db.cardinality/one}])))")))
-    (is (= {:ok true} (ev "(d/delete-database {:store {:id \"notes\"}})")) "and deletes its own")))
+    (is (re-find #"Retire a mounted database through its host"
+                 (:err (ev "(d/delete-database {:store {:id \"notes\"}})"))))))
 
 (deftest a-data-db-attached-read-is-neither-written-nor-deleted
   (let [c-ledger #(in-room :c (fn [] (srooms/room-db-conn (spindel/current-world) (get-in @world [:c :room-id]) "c-ledger")))]
     (is (read-only? (ev "(d/transact (room/db \"c-ledger\") [{:db/ident :x/y :db/valueType :db.type/string :db/cardinality :db.cardinality/one}])")))
-    (is (= {:ok false} (ev "(d/delete-database {:store {:id \"c-ledger\"}})")))
+    (is (re-find #"Retire a mounted database through its host"
+                 (:err (ev "(d/delete-database {:store {:id \"c-ledger\"}})"))))
     (is (some? (c-ledger)) "C's data DB is still there")
     (is (nil? (:x/y (dh/schema @(c-ledger)))))
     (is (= {:ok true} (ev "(d/database-exists? {:store {:id \"c-ledger\"}})")) "and A still sees it")))
@@ -319,10 +402,10 @@
         fork-of (fn [] (spindel/with-world (:ctx room)
                          (discourse/fork-room room {:isolation :ctx})))]
     (sdb/attach! room-uuid (:kb-id c) :read-write)
-    (spindel/with-world (:ctx room)
-      (#'srooms/register-system-into! (:ctx room) {:system/type :kb :system/scope (:kb-path c)}))
+    (srooms/ensure-granted-kb! room-uuid (:kb-id c))
     (in-room :c #(dh/transact (srooms/room-kb-conn (spindel/current-world) (get-in @world [:c :room-id]))
                               [{:entity/title "c-victim"}]))
+    (systems/refresh! (:ctx room))
     (try
       (let [in-room (sandbox-in (:ctx room))
             refused-merge (fn [code]
@@ -384,6 +467,9 @@
                    (in-fork "(contains? (set (d/q '[:find [?t ...] :where [_ :entity/title ?t]] @room/*kb*)) \"own-from-nested\")")))
             (in-room (str "(room/discard! " (pr-str (:slug fork)) ")")))))
       (finally
+        ;; C's owner advanced its store above. The independent room A
+        ;; intentionally holds its old read guard until the host refreshes.
+        (systems/refresh! (:ec @world))
         (spindel/with-world (:ctx room)
           (try (governance/ungovern! (:conn (:store room))) (catch Throwable _))
           (discourse/close-room! room))))))
@@ -397,7 +483,7 @@
                                         (contains? #{:read-write :merge :owner} permission))))
       (sdb/attach! (:room-id a) (:kb-id b) :merge)
       (is (= {:ok [true 2]}
-             (ev "[(:writable? (first (filter #(= \"room-b-kb\" (:name %)) (room/databases))))
+             (edit "[(:writable? (first (filter #(= \"room-b-kb\" (:name %)) (room/databases))))
                    (count (:tx-data (d/transact (room/db \"room-b-kb\") [{:entity/title \"b-merge\"}])))]")))
       (is (contains? (titles :b) "b-merge"))
       (testing "a handle asks at every write: a downgrade holds at once"
@@ -432,14 +518,15 @@
       (is (= {:ok true} (ev "(set? (set (d/q '[:find [?t ...] :where [_ :entity/title ?t]] @trunk-held)))")))
       (is (contains? (set @calls) [(:room-id a) (:kb-id a)]))
       (testing "another attached system is unaffected"
-        (is (:ok (ev "(d/transact (room/db \"room-c-kb\") [{:entity/title \"unrestricted-attached\"}])")))
+        (is (:ok (edit "(d/transact (room/db \"room-c-kb\") [{:entity/title \"unrestricted-attached\"}])")))
         (is (contains? (titles :c) "unrestricted-attached"))
-        (spindel/with-world ec
-          (is (= :success
-                 (:type ((:execute (get @tools/registry "knowledge_add"))
-                         {:title "unrestricted-tool"}
-                         {:kb-conn (srooms/room-kb-conn (spindel/current-world) (:room-id a) "room-c-kb")
-                          :room-id (:room-id a) :execution-ctx ec})))))
+        (with-approved-edit (:live-room @world)
+          (fn [fork]
+            (is (= :success
+                   (:type ((:execute (get @tools/registry "knowledge_add"))
+                           {:title "unrestricted-tool"}
+                           {:kb-conn (srooms/room-kb-conn (:ctx fork) (:room-id a) "room-c-kb")
+                            :room-id (:room-id a) :execution-ctx (:ctx fork)}))))))
         (is (contains? (titles :c) "unrestricted-tool")))
       (testing "the system predicate includes the trunk policy"
         (spindel/with-world ec
@@ -447,12 +534,12 @@
                        (str "room-kb-" (.getName (io/file (:kb-path a)))))))))
       (finally (srooms/set-trunk-write-policy! nil)))
     (testing "removing the policy restores held handles"
-      (is (:ok (ev "(d/transact trunk-held [{:entity/title \"trunk-restored\"}])")))
+      (is (:ok (edit "(d/transact trunk-held [{:entity/title \"trunk-restored\"}])")))
       (is (contains? (titles :a) "trunk-restored")))
     (testing "an installed hook returning nil keeps normal writes"
       (try
         (srooms/set-trunk-write-policy! (fn [_ _] nil))
-        (is (:ok (ev "(d/transact trunk-held [{:entity/title \"nil-policy\"}])")))
+        (is (:ok (edit "(d/transact trunk-held [{:entity/title \"nil-policy\"}])")))
         (finally (srooms/set-trunk-write-policy! nil))))))
 
 (deftest fork-only-world-writes-and-merges
@@ -514,23 +601,30 @@
       (is (= "accepted" (:text (files/read-file room "policy.txt" {}))))
       (spindel/with-world (:ctx room)
         (is (= #{"fork-accepted"}
-               (set (dh/q '[:find [?t ...] :where [_ :entity/title ?t]] @(srooms/room-kb-conn (spindel/current-world) rid))))))
+               (substrate-datahike/with-db! (srooms/room-kb-conn (spindel/current-world) rid)
+                 #(set (dh/q '[:find [?t ...] :where [_ :entity/title ?t]] %))))))
       (finally
         (srooms/set-trunk-write-policy! nil)
         (spindel/with-world (:ctx room)
           (try (governance/ungovern! (:conn (:store room))) (catch Throwable _)))
         (discourse/close-room! room)))))
 
-(defn- with-policy-room [slug f]
-  (let [room (registry/lookup (droom/create-room! {:slug slug :title slug :parent-id false}))
-        rid (:room/id (sdb/room-by-slug slug))]
-    (try
-      (spindel/with-world (:ctx room) (f room rid))
-      (finally
-        (srooms/set-trunk-write-policy! nil)
-        (spindel/with-world (:ctx room)
-          (try (governance/ungovern! (:conn (:store room))) (catch Throwable _)))
-        (discourse/close-room! room)))))
+(defn- with-policy-room
+  ([slug f] (with-policy-room slug nil f))
+  ([slug other f]
+   (let [{:keys [room-ctx room-id]} (srooms/provision-room! {:slug slug :name slug})
+         _ (when other
+             (let [id (:repo-id other)
+                   repo (:system (some #(when (= id (get-in % [:system :system/id])) %)
+                                       (sdb/systems-for-room (:room-id other))))]
+               (sdb/attach! room-id id :read-write)
+               (#'srooms/register-system-into! room-ctx repo)))
+         room (droom/register-prepared-room! room-id)]
+     (try
+       (spindel/with-world room-ctx (f room room-id))
+       (finally
+         (srooms/set-trunk-write-policy! nil)
+         (discourse/close-room! room))))))
 
 (deftest working-context-shell-obeys-trunk-policy
   (with-policy-room
@@ -538,8 +632,9 @@
     (fn [room rid]
       (let [working (turn/new-working-ctx {:execution-ctx (:ctx room) :room-id rid})
             sci (chat/sci-context-in working (:ctx room))
-            conn (:conn (gs/current-workspace (:ctx room)))
-            before (grepo/head-commit conn)]
+            ws (gs/current-workspace (:ctx room))
+            head #(gs/read-workspace! ws (comp :geschichte.commit/id grepo/head-commit))
+            before (head)]
         (try
           (srooms/set-trunk-write-policy! (fn [r _] (when (= r rid) :fork-only)))
           (doseq [command ["echo refused > /shell-policy.txt" "git add ." "git commit -m refused"]]
@@ -547,11 +642,19 @@
                                                      (pr-str command) ")"))]
               (is (false? (:success result)))
               (is (re-find #"this room's workflow writes through forks" (get-in result [:error :message])))))
-          (is (nil? (get (grepo/worktree conn) "shell-policy.txt")))
-          (is (= before (grepo/head-commit conn)))
+          (is (nil? (get (gs/read-workspace! ws grepo/worktree) "shell-policy.txt")))
+          (is (= before (head)))
           (srooms/set-trunk-write-policy! nil)
-          (is (:success (sandbox/eval-code sci "(babashka.process/shell \"echo allowed > /shell-policy.txt\")")))
-          (is (some? (get (grepo/worktree conn) "shell-policy.txt")))
+          (with-approved-edit room
+            (fn [fork]
+              (let [w (:ctx fork)
+                    session (turn/new-working-ctx {:execution-ctx w :room-id rid})
+                    child (chat/sci-context-in session w)]
+                (try
+                  (let [result (sandbox/eval-code child "(require '[babashka.process :as p]) (p/shell \"echo allowed > /shell-policy.txt\")")]
+                    (is (:success result) (pr-str (:error result))))
+                  (finally (chat/release-sci-in! session w))))))
+          (is (some? (get (gs/read-workspace! ws grepo/worktree) "shell-policy.txt")))
           (finally (chat/release-sci-in! working (:ctx room))))))))
 
 (deftest daemon-uploads-check-the-target-drive-before-mutation
@@ -586,30 +689,29 @@
     "policy-export"
     (fn [room rid]
       (let [workspace (gs/current-workspace (:ctx room))
-            conn (:conn workspace)]
-        (is (zero? (:exit (gs/execute-git workspace ["tag" room-repo/import-tag]))))
-        (mfs/write-string! (gs/filesystem workspace) "/export-policy.txt" "pending" false)
-        (let [before (grepo/head-commit conn)
-              staged (:staged (grepo/status conn))]
+            head #(gs/read-workspace! workspace (comp :geschichte.commit/id grepo/head-commit))
+            index #(gs/read-workspace! workspace (comp :staged grepo/status))]
+        (gs/with-canonical! workspace
+          (fn [native]
+            (is (zero? (:exit (gs/execute-git native ["tag" room-repo/import-tag]))))
+            (mfs/write-string! (gs/filesystem native) "/export-policy.txt" "pending" false)))
+        (let [before (head)
+              staged (index)]
           (srooms/set-trunk-write-policy! (fn [r _] (when (= rid r) :fork-only)))
           (is (thrown-with-msg? clojure.lang.ExceptionInfo #"this room's workflow writes through forks"
                                 (room-repo/export room)))
-          (is (= before (grepo/head-commit conn)))
-          (is (= staged (:staged (grepo/status conn))))
+          (is (= before (head)))
+          (is (= staged (index)))
           (srooms/set-trunk-write-policy! nil)
           (is (some #(= "export-policy.txt" (:path %)) (:files (room-repo/export room)))))))))
 
 (deftest file-and-git-gates-target-one-repository
   (with-policy-room
-    "policy-two-repos"
+    "policy-two-repos" (:b @world)
     (fn [room rid]
       (let [other (:b @world)
             other-id (:repo-id other)
-            own-system (srooms/repo-system-name (:path (first (srooms/room-repos rid))))
-            other-system (:system (some #(when (= other-id (get-in % [:system :system/id])) %)
-                                        (sdb/systems-for-room (:room-id other))))]
-        (sdb/attach! rid other-id :read-write)
-        (#'srooms/register-system-into! (:ctx room) other-system)
+            own-system (srooms/repo-system-name (:path (first (srooms/room-repos rid))))]
         (gs/select-workspace! (:ctx room) own-system)
         (let [workspace (gs/current-workspace (:ctx room))]
           (let [sci (sandbox/fork-for-session (:ctx room))]
@@ -619,13 +721,18 @@
             (spindel/with-world nil
               (is (string? (:commit (files/write! room {"repo-a-host.txt" {:text "allowed"}}
                                                   {:boundary (tools/effect-boundary {:room room})})))))
-            (doseq [code ["(spit \"/repo-a-sci.txt\" \"allowed\")"
-                          "(require '[babashka.fs :as fs]) (fs/create-dir \"/repo-a-dir\")"
-                          "(dvergr.skills/author! \"repo-a-skill\" {:description \"d\"} \"body\")"
-                          "(dvergr.skills/lift! \"repo-a-lifted\" \"source\" \"body\")"
-                          "(dvergr.skills/promote! \"repo-a-skill\" \"reviewer\" \"2026-10-16\")"
-                          "(require '[git :as git]) (git/add \"repo-a-sci.txt\") (git/commit \"allowed\")"]]
-              (is (:success (sandbox/eval-code sci code)) code))
+            (with-approved-edit room
+              (fn [fork]
+                (let [private (sandbox/fork-for-session (:ctx fork))]
+                  (sandbox/setup-agent-namespaces! private (:ctx fork) :room-id rid)
+                  (doseq [code ["(spit \"/repo-a-sci.txt\" \"allowed\")"
+                                "(require '[babashka.fs :as fs]) (fs/create-dir \"/repo-a-dir\")"
+                                "(dvergr.skills/author! \"repo-a-skill\" {:description \"d\"} \"body\")"
+                                "(dvergr.skills/lift! \"repo-a-lifted\" \"source\" \"body\")"
+                                "(dvergr.skills/promote! \"repo-a-skill\" \"reviewer\" \"2026-10-16\")"
+                                "(require '[git :as git]) (git/add \"repo-a-sci.txt\") (git/commit \"allowed\")"]]
+                    (is (:success (sandbox/eval-code private code)) code)))))
+            (sandbox/eval-code sci "(require '[git :as git])")
             (is (= "allowed" (:text (files/read-file room "repo-a.txt" {}))))
             (is (true? (get-in (sandbox/eval-code sci "(get (dvergr.skills/all) \"repo-a-skill\")")
                                [:value :vetted])))
@@ -646,7 +753,7 @@
                   (is (re-find #"this room's workflow writes through forks"
                                (get-in (sandbox/eval-code other-sci code) [:error :message])))))
               (finally (gs/select-workspace! (:ctx room) own-system)))
-            (let [own-id (srooms/connection-system-id (:ctx room) (:conn workspace))]
+            (let [own-id (:system-id workspace)]
               (is (some? own-id))
               (srooms/set-trunk-write-policy! (fn [r s] (when (and (= rid r) (= own-id s)) :fork-only))))
             (is (thrown-with-msg? clojure.lang.ExceptionInfo #"this room's workflow writes through forks"
@@ -658,7 +765,34 @@
               (is (re-find #"this room's workflow writes through forks"
                            (get-in (sandbox/eval-code sci code) [:error :message]))))
             (is (= "allowed" (:text (files/read-file room "repo-a.txt" {}))))
-            (is (nil? (get (grepo/worktree (:conn workspace)) "skills/refused-skill.md")))
-            (is (nil? (get (grepo/worktree (:conn workspace)) "skills/refused-lifted.md")))
+            (is (nil? (get (gs/read-workspace! workspace grepo/worktree) "skills/refused-skill.md")))
+            (is (nil? (get (gs/read-workspace! workspace grepo/worktree) "skills/refused-lifted.md")))
             (is (false? (get-in (sandbox/eval-code sci "(get (dvergr.skills/all) \"repo-a-lifted\")")
                                 [:value :vetted])))))))))
+
+(deftest knowledge-edit-checks-the-attempt-after-effect-admission
+  (let [{:keys [live-room a]} @world]
+    (with-approved-edit live-room
+      (fn [fork]
+        (let [conn (srooms/room-kb-conn (:ctx fork) (:room-id a) "room-a-kb")
+              add! #((:execute (get @tools/registry "knowledge_add"))
+                     {:title "Concurrent mention" :summary %}
+                     {:kb-conn conn :room-id (:room-id a) :execution-ctx (:ctx fork)})
+              edit! substrate-datahike/edit!]
+          (doseq [n [1 2]]
+            ;; Schedule a competing create, then a competing increment, between
+            ;; the tool's initial read and acquisition of its private writer.
+            (let [entered? (atom false)
+                  result (with-redefs [substrate-datahike/edit!
+                                       (fn [target f]
+                                         (when (compare-and-set! entered? false true)
+                                           (is (= :success (:type (add! "winner")))))
+                                         (edit! target f))]
+                           (add! "stale"))]
+              (is (= :error (:type result)))
+              (is (re-find #"Knowledge changed" (str (:error result))))
+              (is (= #{[n "winner"]}
+                     (substrate-datahike/with-db! conn
+                       #(dh/q '[:find ?n ?s
+                                :where [?e :entity/title "Concurrent mention"]
+                                [?e :entity/mention-count ?n] [?e :entity/summary ?s]] %)))))))))))

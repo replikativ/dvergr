@@ -2,7 +2,7 @@
   "A fork is settled once: the merge or discard that claims it first settles
    it, in both isolation modes; the other does nothing and its caller reports
    the winner. A `:ctx` fork's claim is its layer settlement record (spec F3,
-   `org.replikativ.spindel.yggdrasil`): held while the settlement runs,
+   `dvergr.rooms.settlement`): held while the settlement runs,
    back to `:open` after a refusal before any store changed, terminal once
    the stores landed (its hooks run after, retried by a later merge)."
   (:require [clojure.test :refer [deftest is testing]]
@@ -14,7 +14,7 @@
             [dvergr.rooms.forks :as forks]
             [dvergr.runtime.ctx :as rctx]
             [dvergr.sandbox.work :as sandbox-work]
-            [org.replikativ.spindel.yggdrasil :as ygg]))
+            [dvergr.rooms.settlement :as settlement]))
 
 (defn- room [id] (d/room id (rctx/world)))
 
@@ -241,11 +241,11 @@
             (is (= ::d/merge-recovery-required (:type (ex-data e))))
             (is (= :merged (get-in (ex-data e) [:settlement :decision]))))
           (is (= {:op :merged :parent (:id parent)} (d/settlement fork)))
-          (is (= :failed (:hook-status (ygg/status (d/fork-handle fork)))))
+          (is (= :failed (:hook-status (settlement/status (d/fork-handle fork)))))
           (is (identical? fork (rreg/lookup (:id fork))) "its hook did not unregister it")
           (is (= :lost (:outcome (d/discard-outcome fork))) "a discard cannot take it")
           (is (= parent (d/merge-room parent fork)) "a retry reruns the hook")
-          (is (= :completed (:hook-status (ygg/status (d/fork-handle fork)))))
+          (is (= :completed (:hook-status (settlement/status (d/fork-handle fork)))))
           (is (nil? (rreg/lookup (:id fork))))
           (is (thrown-with-msg? clojure.lang.ExceptionInfo #"was already merged"
                                 (d/merge-room parent fork)))))

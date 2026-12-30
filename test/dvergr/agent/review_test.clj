@@ -13,6 +13,12 @@
             [dvergr.agent.roster :as roster]
             [dvergr.agent.run :as run]
             [dvergr.room.store :as store]
+            [dvergr.runtime.bus :as bus]
+            [dvergr.rooms.history :as history]
+            [dvergr.system.forks :as lifecycle]
+            [dvergr.resource :as resource]
+            [dvergr.test-support :as support]
+            [org.replikativ.spindel.stores :as stores]
             [dvergr.model.chat :as model-chat]
             [dvergr.catalog :as catalog]
             [dvergr.catalog.wiki-gen :as gen]
@@ -21,7 +27,9 @@
             [dvergr.discourse :as d]
             [muschel.fs]
             [dvergr.ops :as ops]
-            [dvergr.rooms.forks]
+            [dvergr.rooms.forks :as forks]
+            [dvergr.substrate.systems :as systems]
+            [geschichte.repo :as repo]
             [dvergr.orchestration.daemon :as daemon]
             [dvergr.principal :as principal]
             [dvergr.substrate.paths :as paths]
@@ -39,7 +47,7 @@
         (try
           (binding [*daemon* dmn] (f))
           (finally
-            (try (daemon/stop! dmn) (catch Exception _))
+            (is (= :stopped (daemon/stop! dmn)))
             (sdb/reset-conn!)
             (paths/set-home! prev-home)))))))
 
@@ -260,36 +268,52 @@
         rb (review/review! (r) (fork-id b) spec)
         _ (post! "after B")]
     (is (:merged (op :room/merge {:room a :expect-state (:review/state-token ra)})))
-    (is (:merged (op :room/merge {:room b :expect-state (:review/state-token rb)})))
-    (is (= {"/wiki/a.md" "a\n" "/wiki/b.md" "b\n"} (catalog/read-tree (r) "/wiki")))
-    (is (= #{(:review/id ra) (:review/id rb)} (set (map :review/id (review/reviews (r)))))
-        "each Review once")))
+    (let [original (ops/resolve-room *daemon* b)
+          resolve! (fn [{:keys [before target after writer]}]
+                     (when (or (repo/read (delay before) "wiki/b.md") (repo/read (delay target) "wiki/b.md"))
+                       (throw (ex-info "Addition conflicts" {})))
+                     (repo/write! writer "wiki/b.md" (repo/read (delay after) "wiki/b.md"))
+                     (repo/stage! writer ["wiki/b.md"])
+                     (repo/commit! writer {:message "Review addition"}))
+          _ (is (thrown? Exception (forks/prepare! (r) original (:review/state-token rb)
+                                                   (fn [_] (throw (ex-info "Refused" {}))))))
+          prepared (forks/prepare! (r) original (:review/state-token rb) resolve!)
+          rc (review/review! (r) (:id prepared) spec)]
+      (is (= {"/wiki/a.md" "a\n"} (catalog/read-tree (r) "/wiki")))
+      (is (= (:review/state-token rb) (forks/state-token original)))
+      (is (false? (:ok? (forks/merge! prepared :expect-state (:review/state-token rb)))))
+      (is (:ok? (forks/merge! prepared :expect-state (:review/state-token rc))))
+      (is (= {"/wiki/a.md" "a\n" "/wiki/b.md" "b\n"} (catalog/read-tree (r) "/wiki")))
+      (is (= #{(:review/id ra) (:review/id rb) (:review/id rc)} (set (map :review/id (review/reviews (r)))))
+          "each Review once")
+      (d/discard original))))
 
 (deftest kb-review-reads-the-merge-base-and-composes-with-paths
   (let [room (:id (op :room/create {:title "rv-kb" :slug "rv-kb"}))
         parent (ops/resolve-room *daemon* room)
         rid (:room/id (sdb/room-by-slug "rv-kb"))
-        registry-id (spindel/with-world (:ctx parent)
-                      (let [conn (rooms/room-kb-conn (:ctx parent) rid)]
-                        (dh/transact conn kb-pages/schema)
-                        (dh/transact conn (mapv #(cond-> (update % :db/id + 10000)
-                                                   (:block/parent %) (update :block/parent + 10000))
-                                                kb-pages/fixture))
-                        (:system/id (:system (first (sdb/systems-for-room-of-type rid :kb))))))
+        system (:system (first (sdb/systems-for-room-of-type rid :kb)))
+        sid (rooms/kb-system-name (:system/scope system))
+        registry-id (:system/id system)
+        _ (systems/with-canonical!
+            (:ctx parent) sid
+            (fn [{:keys [conn]}]
+              (dh/transact conn kb-pages/schema)
+              (dh/transact conn (mapv #(cond-> (update % :db/id + 10000)
+                                         (:block/parent %) (update :block/parent + 10000))
+                                      kb-pages/fixture))))
         fork-name (:id (op :room/fork {:room room}))
         fork (ops/resolve-room *daemon* fork-name)
         spec {:review/checks [[:diff/only-paths ["wiki/"]]
                               [:diff/only-kb-pages {:system registry-id
                                                     :kinds #{:wiki/atom :wiki/overview :wiki/index}}]]
               :review/on-pass :propose}]
-    (spindel/with-world (:ctx parent)
-      (dh/transact (rooms/room-kb-conn (:ctx parent) rid) [{:db/id 10300 :S.Page/title "Concurrent notes" :S.Page/kind :note}]))
-    (spindel/with-world (:ctx fork)
-      (dh/transact (rooms/room-kb-conn (:ctx fork) rid) [{:db/id 10104 :block/content "<p>Edited</p>" :block/references 10100}]))
+    (systems/with-canonical! (:ctx parent) sid
+      #(dh/transact (:conn %) [{:db/id 10300 :S.Page/title "Concurrent notes" :S.Page/kind :note}]))
+    (systems/edit! (:ctx fork) sid #(do (dh/transact % [{:db/id 10104 :block/content "<p>Edited</p>" :block/references 10100}]) :ok))
     (let [rv (review/review! parent (:id fork) spec)]
       (is (every? :pass? (:review/checks rv)) (pr-str (:review/checks rv))))
-    (spindel/with-world (:ctx fork)
-      (dh/transact (rooms/room-kb-conn (:ctx fork) rid) [{:db/id 10100 :grant/permission :owner}]))
+    (systems/edit! (:ctx fork) sid #(do (dh/transact % [{:db/id 10100 :grant/permission :owner}]) :ok))
     (let [rv (review/review! parent (:id fork) spec)]
       (is (not (get-in rv [:review/checks 1 :pass?])))
       (is (= [{:entity 10100 :attribute :grant/permission}]
@@ -338,18 +362,20 @@
         (with-redefs [dvergr.agent.workflow/candidates
                       (fn [_]
                         {:team (roster/make-agent (roster/make-roster {:id :scope/test})
-                                                  {:id :echo :prompt "Echo" :tools #{} :program {:kind :echo}})
+                                                  {:id :echo :prompt "Echo" :tools #{} :sandbox #{}
+                                                   :program {:kind :sci
+                                                             :source (str "(ns review.write) (defn main [_] (spit "
+                                                                          (pr-str (str "/" changed)) " \"Scoped change\"))")
+                                                             :entrypoint 'review.write/main :args [] :timeout-ms 30000}})
                          :ids [:echo]})]
           (let [started (dvergr.agent.workflow/start
                          parent {:task "prepare" :principal caller :daemon dmn
                                  :workflow/writes {:repo declared}
                                  :review {:review/checks [] :review/on-pass :merge}})
                 rs (spindel/value (:task started))
-                world (get-in (first rs) [:run/result :run/world])
-                _ (op :room/write {:room (name world) :files {changed {:text "Scoped change"}}})
                 [row] ((:finish started) rs)
                 rv (:decision row)]
-            (is (= expected (:review/decision rv)) suffix)
+            (is (= expected (:review/decision rv)) (pr-str [suffix (:review/reasons rv) (:review/checks rv)]))
             (is (= (assoc scope :kb {}) (get-in rv [:review/effective-policy :review/write-scope])))
             (is (= {:repo declared} (get-in rv [:review/effective-policy :review/declared-writes])))
             (is (= scope (get-in rv [:review/effective-policy :review/delegation-scope])))
@@ -371,3 +397,119 @@
     (is (= {:pass? false :evidence {:files 3 :max 2}}
            (review/run-check [:diff/max-files 2] ctx)))
     (is (:pass? (review/run-check [:diff/max-files 3] ctx)))))
+
+(deftest interrupted-import-is-replayed-only-for-the-landed-decision
+  (doseq [write? [false true]]
+    (let [[parent id] (room-with-fork (str "rv-history-" write?) {} (when write? {"wiki/h.md" "hello"}))
+          child (ops/resolve-room *daemon* id)
+          fid (:id (d/fork-handle child))
+          _ (support/mint! parent {:id (random-uuid) :resources {resource/microdollars 3M}})
+          _ (lifecycle/grant! parent fid (:ctx parent) (:ctx child) {resource/microdollars 1M})
+          wallet (:wallet (sdb/fork-row fid))
+          m (d/post! child (d/message :operator nil "first"))
+          reply (d/post! child (into {:type :agent/reply} (d/message :helper nil "second" (:id m))))
+          ids #{(:id m) (:id reply)}
+          imported #(filterv (comp ids :id) (d/log parent))
+          append! bus/append-log!
+          write-row! sdb/write-fork-row!]
+      (is (thrown? Exception (history/capture parent fid [(assoc m :content (atom 0))])))
+      (is (= :funded (:funding wallet)))
+      (with-redefs [d/fork-merged! (fn [& _] (throw (ex-info "interrupted before import" {})))
+                    sdb/write-fork-row! (fn [i row]
+                                          (write-row! i row)
+                                          (when (and (= i fid) (= :history-only (get-in row [:plan :kind]))
+                                                     (= :settling (:status row)))
+                                            (throw (ex-info "lost dispatch ack" {}))))]
+        (is (false? (:ok? (forks/merge! child)))))
+      (let [{:keys [plan status]} (sdb/fork-row fid)]
+        (is (= :settling status))
+        (is (= (if write? :world-publication :history-only) (:kind plan)))
+        (is (= 2 (count (get-in plan [:history :entries]))))
+        (is (empty? (imported)))
+        (with-redefs [sdb/open-fork-rows (fn [] [(assoc-in (sdb/fork-row fid) [:plan :room 1] (random-uuid))])]
+          (is (= [] (lifecycle/cleanup-fork-rows! {})) "another incarnation cannot accept this history")
+          (is (empty? (imported))))
+        (with-redefs [sdb/open-fork-rows (fn [] [(sdb/fork-row fid)])]
+          (with-redefs [bus/append-log! (fn [b entries]
+                                          (append! b (take 1 entries))
+                                          (throw (ex-info "interrupted mid-import" {})))]
+            (is (= [] (lifecycle/cleanup-fork-rows! {}))))
+          (is (= [(:id m)] (mapv :id (imported))))
+          (is (= [fid] (lifecycle/cleanup-fork-rows! {})))))
+      (is (= [m reply] (imported)))
+      (is (= [:user/message :agent/reply] (mapv :type (imported))))
+      (is (= ids (set (map :id (store/-list-messages (:store parent) (d/conversation-id parent)
+                                                     {:message-ids (vec ids)})))))
+      (is (every? bus/history? (imported)))
+      (is (record? (first (imported))))
+      (is (not (record? (second (imported)))))
+      (is (= :cleaned (:status (sdb/fork-row fid))))
+      (is (nil? (get-in (sdb/fork-row fid) [:plan :history])))
+      (is (= wallet (:wallet (sdb/fork-row fid))))
+      (is (:ok? (forks/merge! child)) (some-> (d/fork-handle child) :state deref :hook-error ex-message))
+      (is (= [m reply] (imported))))))
+
+(deftest interrupted-merge-waits-for-its-one-retained-holder
+  (let [[_ id] (room-with-fork "rv-interrupt" {} {"wiki/h.md" "hello"})
+        child (ops/resolve-room *daemon* id)
+        retain! stores/retain!
+        entered (promise)
+        gate (promise)
+        done (promise)
+        worker (Thread. (bound-fn []
+                          (let [result (forks/merge! child)]
+                            (deliver done [result (.isInterrupted (Thread/currentThread))]))))]
+    (with-redefs [stores/retain! (fn [delta]
+                                   (if (identical? worker (Thread/currentThread))
+                                     (do (deliver entered (retain! delta)) gate)
+                                     (retain! delta)))]
+      (.start worker)
+      (let [underlying (deref entered 10000 nil)]
+        (when (is (some? underlying))
+          (try
+            (.interrupt worker)
+            (is (= :pending (deref done 100 :pending)))
+            (finally (deliver gate @underlying)))
+          (let [[outcome interrupted?] (deref done 15000 nil)]
+            (is (:ok? outcome) (pr-str outcome))
+            (is interrupted?)
+            (is (= :deleted (:status (stores/await-closed (stores/close! (:holder @gate)) 2000))))))))
+    (.join worker 5000)
+    (is (not (.isAlive worker)))))
+
+(deftest an-uncertain-history-commit-needs-an-exact-receipt-before-live-recovery
+  (let [[parent id] (room-with-fork "rv-unknown-history" {} {})
+        child (ops/resolve-room *daemon* id)
+        fid (:id (d/fork-handle child))
+        message (d/post! child (d/message :helper nil "pending"))
+        imports #(count (filter (fn [entry] (= (:id message) (:id entry))) (d/log parent)))
+        write! sdb/write-fork-row!
+        read! sdb/fork-row
+        attempts (atom 0)
+        confirms (atom 0)
+        confirm! (fn [row observations]
+                   (swap! confirms inc)
+                   (and (= fid (:fork/id row)) (= :history-only (get-in row [:plan :kind]))
+                        (= {} observations)))]
+    (with-redefs [sdb/write-fork-row! (fn [i row]
+                                        (write! i row)
+                                        (when (and (= i fid) (= :history-only (get-in row [:plan :kind]))
+                                                   (= :settling (:status row)))
+                                          (swap! attempts inc)
+                                          (throw (ex-info "Lost ACK" {}))))
+                  sdb/fork-row (fn [i]
+                                 (if (and (= i fid) (pos? @attempts))
+                                   (throw (ex-info "Readback unavailable" {}))
+                                   (read! i)))]
+      (is (false? (:ok? (forks/merge! child)))))
+    (is (= :incomplete (d/fork-status child)))
+    (doseq [row [nil (assoc-in (read! fid) [:plan :room 1] (random-uuid))]]
+      (with-redefs [sdb/fork-row (constantly row)]
+        (is (thrown? Exception (d/reconcile-merge! child confirm!)))))
+    (is (zero? @confirms))
+    (is (thrown? Exception (d/reconcile-merge! child (constantly false))))
+    (is (= :incomplete (d/fork-status child)))
+    (is (zero? (imports)))
+    (is (:complete? (d/reconcile-merge! child confirm!)))
+    (is (= 1 @attempts @confirms (imports)))
+    (is (= :merged (:status (read! fid))))))

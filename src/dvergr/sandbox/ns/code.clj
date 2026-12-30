@@ -20,8 +20,7 @@
             [geschichte.git.revision :as revision]
             [geschichte.repo :as repo]
             [muschel.fs :as mfs]
-            [sci.core :as sci]
-            [yggdrasil.protocols :as yp])
+            [sci.core :as sci])
   (:import [java.util.concurrent Callable ExecutionException ExecutorService Executors ThreadFactory TimeUnit TimeoutException]
            [java.util.concurrent.locks ReentrantLock]))
 
@@ -34,32 +33,33 @@
 ;; Which files
 
 (defn- version
-  "`{:files {path id} :read f}` of a tree of `conn`. A file with the same id has the
-   same bytes."
-  [conn tree]
+  "Tree metadata is plain data. Read each immutable content id through a
+   fresh, authorized operation when the project actually needs its bytes."
+  [workspace tree]
   {:files (into {} (keep (fn [[path {:keys [content mode]}]]
                            (when (and content (#{33188 33261} mode) (not (io/sensitive-name? path)))
                              [path (str content)])))
                 tree)
-   :read (fn [path] (when-let [{:keys [content]} (tree path)] (content/read-by-id conn content)))})
+   :read (fn [path]
+           (when-let [{:keys [content]} (tree path)]
+             (geschichte/read-workspace! workspace #(content/read-by-id % content))))})
 
-(defn- revision-version
-  "The version of `conn` that `revision` names: `\"start\"`, what world `w` began with,
-   or what Git calls one."
-  [w sid conn revision]
+(defn- revision-version [{:keys [world sid] :as workspace} revision]
   (if (= "start" revision)
-    (let [base (geschichte/fork-base w sid conn)]
-      (cond
-        (:worktree base) (version conn (:worktree base))
-        (:commit base) (version conn (repo/tree conn (:commit base)))
-        :else (revision-version w sid conn "HEAD")))
-    (when-let [{:geschichte.commit/keys [id]} (revision/resolve conn revision)]
-      (version conn (repo/tree conn id)))))
+    (if-let [tree (:worktree (geschichte/fork-base world sid))]
+      (version workspace tree)
+      (revision-version workspace "HEAD"))
+    (when-let [tree (geschichte/read-workspace!
+                     workspace
+                     (fn [conn]
+                       (when-let [{:geschichte.commit/keys [id]} (revision/resolve conn revision)]
+                         (repo/tree conn id))))]
+      (version workspace tree))))
 
-(defn- of-repository [w sid conn]
-  {:key (get-in @conn [:config :store :id])
-   :files (delay (version conn (repo/tree conn :worktree)))
-   :revision #(revision-version w sid conn %)})
+(defn- of-repository [workspace]
+  {:key (first (:id workspace))
+   :files (delay (version workspace (geschichte/read-workspace! workspace #(repo/tree % :worktree))))
+   :revision #(revision-version workspace %)})
 
 (defn- of-filesystem
   "A repository of which only the files may be read, not its history."
@@ -76,12 +76,12 @@
   [{:keys [workspace-resolver filesystem-resolver]} path]
   (let [filesystem (filesystem-resolver)
         path (mfs/resolve filesystem (str (or path ".")))]
-    (if-let [{:keys [mount system world conn filesystem]} (mounts/repository-at filesystem path)]
-      (assoc (if conn (of-repository world system conn) (of-filesystem filesystem system)) :root mount)
+    (if-let [{:keys [mount system workspace filesystem check-read!]} (mounts/repository-at filesystem path)]
+      (assoc (if workspace (of-repository workspace) (of-filesystem filesystem system))
+             :root mount :check-read! check-read!)
       (if-let [{:keys [mount]} (mounts/owning-mount filesystem path)]
         (refused! (str mount " is not a repository") {:path path})
-        (let [{:keys [conn system world]} (workspace-resolver)]
-          (assoc (of-repository world (str (yp/system-id system)) conn) :root "/"))))))
+        (assoc (of-repository (workspace-resolver)) :root "/")))))
 
 ;; ---------------------------------------------------------------------------
 ;; Projects, whose indexes are kept for the next question
@@ -174,7 +174,8 @@
                                                   (finally (reset! now nil)))
                                              ::closed))]
                  ;; It was closed for another one before this got the lock.
-                 (if (= ::closed answer) (recur) answer))))))
+                 (if (= ::closed answer) (recur)
+                     (do (when-let [check (:check-read! source)] (check)) answer)))))))
 
 ;; ---------------------------------------------------------------------------
 ;; Answers

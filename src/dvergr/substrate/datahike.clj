@@ -10,6 +10,11 @@
    it too — the helper IS the documented provisioning idiom, not a wrapper
    beside it."
   (:require [datahike.api :as d]
+            [datahike.versioning :as dv]
+            [datahike.datom]
+            [dvergr.rooms.world :as world]
+            [org.replikativ.spindel.stores :as stores]
+            [org.replikativ.spindel.core :as sp]
             [yggdrasil.adapters.datahike :as dh-adapter]
             [dvergr.chat.schema :as cschema]
             [dvergr.runtime.threads :as threads]
@@ -111,7 +116,10 @@
    {:pre [(or conn cfg)]}
    (when register?
      (systems/require-world! world "provision!")
-     (assert system-name "provision!: :register? true requires :system-name"))
+     (assert system-name "provision!: :register? true requires :system-name")
+     (when (systems/versioned? world)
+       (throw (ex-info "Admitted rooms require staged attachment before provisioning"
+                       {:type ::requires-attachment}))))
    (let [conn (or conn (connect! cfg))]
      (when schema?
        (cschema/ensure-full-schema! conn))
@@ -123,3 +131,103 @@
        (systems/register! world (dh-adapter/create conn {:system-name system-name}) system-type
                           (cond-> {:meta meta} policy (assoc :policy policy))))
      conn)))
+
+;; A room database identifies a registration. A native connection belongs
+;; only to the host or to the dynamic extent of a write attempt.
+(deftype RoomDatabase [world sid registration])
+(deftype Snapshot [binding version transforms])
+
+(defn room-database [w sid]
+  (when-let [id (get-in (systems/metas w) [sid :system-id])]
+    (RoomDatabase. w sid id)))
+
+(defn bound-database? [x] (instance? RoomDatabase x))
+(defn snapshot? [x] (instance? Snapshot x))
+
+(defn- current! [^RoomDatabase binding]
+  (let [owner (.-world binding)
+        ambient (sp/current-world)
+        w (cond
+            (or (nil? ambient) (identical? ambient owner)) owner
+            (sp/descendant? ambient owner) ambient
+            (and (not (sp/in-run?)) (sp/descendant? owner ambient)) owner
+            :else (throw (ex-info "Database belongs to another world" {:type ::unavailable})))
+        sid (.-sid binding)]
+    (when-not (= (.-registration binding) (get-in (systems/metas w) [sid :system-id]))
+      (throw (ex-info "Room database registration changed" {:type ::unavailable})))
+    (if (identical? owner w) binding (RoomDatabase. w sid (.-registration binding)))))
+
+(defn system-id [^RoomDatabase binding]
+  (.-registration ^RoomDatabase (current! binding)))
+
+(defn snapshot [^RoomDatabase binding]
+  (let [^RoomDatabase b (current! binding)]
+    (Snapshot. b (systems/read! (.-world b) (.-sid b) d/commit-id) [])))
+
+(defn derived [^Snapshot s transform]
+  (Snapshot. (.-binding s) (.-version s) (conj (.-transforms s) transform)))
+
+(defn- snapshot-db [^Snapshot s db]
+  (let [version (.-version s)
+        pinned (if (= version (d/commit-id db)) db (dv/commit-as-db db version))]
+    (when-not (and pinned (= version (d/commit-id pinned)))
+      (throw (ex-info "The requested snapshot is unavailable" {:type ::unavailable})))
+    (reduce (fn [db transform] (transform db)) pinned (.-transforms s))))
+
+(defn with-snapshots!
+  "Evaluate all sources under one holder and each source's live grant."
+  [snapshots f]
+  (let [sources (into {} (for [^Snapshot s snapshots] [s (current! (.-binding s))]))
+        worlds (set (map #(.-world ^RoomDatabase %) (vals sources)))
+        sids (update-vals sources #(.-sid ^RoomDatabase %))
+        ids (set (vals sids))
+        w (first worlds)
+        h (world/host w)]
+    (when-not (and h (= 1 (count worlds)))
+      (throw (ex-info "Query sources must belong to one live world" {:type ::unavailable})))
+    (letfn [(read-all [views]
+              (f (into {} (for [[s sid] sids] [s (snapshot-db s (get views sid))]))))
+            (under-grants [remaining]
+              (if-let [sid (first remaining)]
+                (world/with-grant! h sid :read #(under-grants (next remaining)))
+                (if (= 1 (count ids))
+                  (let [sid (first ids)]
+                    (stores/view-in w sid #(read-all {sid %})))
+                  (stores/view-many w ids read-all))))]
+      (under-grants (seq ids)))))
+
+(defn with-db!
+  "Resolve a database for one authorized read. Never let the view escape."
+  [x f]
+  (cond
+    (snapshot? x) (with-snapshots! [x] #(f (get % x)))
+    (bound-database? x)
+    (let [^RoomDatabase b (current! x)]
+      (systems/read! (.-world b) (.-sid b) f))
+    :else (f @x)))
+
+(defn edit!
+  "A private writer for this attempt only. The callback must be retryable."
+  [x f]
+  (if (bound-database? x)
+    (let [^RoomDatabase b (current! x)]
+      (systems/edit! (.-world b) (.-sid b) f))
+    (f x)))
+
+(defn transact-room!
+  "Prepare a report with immutable checkpoint references. Validation is
+   repeated against each attempt's actual base, inside the private writer."
+  [binding validate-and-write]
+  (let [binding (current! binding)
+        report (edit! binding
+                      (fn [conn]
+                        (let [r (validate-and-write conn)]
+                          {:db-before (d/commit-id (:db-before r))
+                           :db-after (d/commit-id (:db-after r))
+                           :tx-data (mapv (juxt :e :a :v :tx :added) (:tx-data r))
+                           :tempids (:tempids r)
+                           :tx-meta (:tx-meta r)})))]
+    (-> report
+        (update :db-before #(Snapshot. binding % []))
+        (update :db-after #(Snapshot. binding % []))
+        (update :tx-data #(mapv datahike.datom/datom-from-reader %)))))

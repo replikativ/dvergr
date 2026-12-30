@@ -1,8 +1,7 @@
 (ns dvergr.substrate.kontor-book-test
   "A room's business book settles by replay: a fork books as the root does,
    the parent renumbers what it takes in, review sees intents and the
-   parent's claims, and a claim both sides made blocks the merge. The forks
-   are Spindel's yggdrasil layer's, the book's settlement its policy hooks."
+   parent's claims, and a claim both sides made blocks the merge."
   (:require [clojure.test :refer [deftest is testing]]
             [datahike.api :as d]
             [dvergr.substrate.kontor-book :as book]
@@ -11,7 +10,9 @@
             [dvergr.test-support :as test-support]
             [kontor.book :as kbook]
             [kontor.numbering :as numbering]
-            [org.replikativ.spindel.yggdrasil :as ygg]))
+            [dvergr.rooms.world :as world]
+            [dvergr.test-world :as tw]
+            [org.replikativ.spindel.stores :as stores]))
 
 (def ^:private eur [:kontor.commodity/symbol "EUR"])
 (def ^:private ar [:kontor.account/path "Assets:Receivable"])
@@ -31,8 +32,6 @@
   (numbering/configure-journal! conn [:kontor.journal/code "SALE"]
                                 {:prefix "RE/{year}/" :reset :yearly :padding 4}))
 
-(defn- conn-in [fork] (:conn (systems/system (:world fork) "book")))
-
 (defn- sell! [conn amount date & [opts]]
   (kbook/sell! conn (merge {:debit-account ar :credit-account rev :amount amount
                             :commodity eur :effective-date date}
@@ -41,42 +40,60 @@
 (defn- numbers [conn]
   (sort (d/q '[:find [?x ...] :where [?t :kontor.transaction/sequence-number _]
                [?t :kontor.transaction/external-id ?x]]
-             (d/db conn))))
+             @conn)))
+
+(defn- review-book! [f]
+  (test-support/with-room-world [w]
+    (let [conn (book-conn)]
+      (try
+        (book/register-book! w conn "book")
+        (seed! conn)
+        (sell! conn 100 #inst "2026-03-01")
+        (tw/with-room!
+          {:ctx w}
+          (fn [room]
+            (let [h (world/host w)
+                  child (world/workspace! h room :book)]
+              (try (f conn h room child)
+                   (finally
+                     (is (= :deleted (:status (stores/await-closed (stores/close! (:ctx child)) 10000)))))))))
+        (finally (d/release conn))))))
+
+(defn- review! [conn h room child opts]
+  (systems/edit! (:ctx child) "book" (fn [writer] (sell! writer 250 #inst "2026-03-02" opts) :done))
+  (is (= (sort ["RE/2026/0001" (or (:external-id opts) "RE/2026/0002")])
+         (systems/read! (:ctx child) "book" #(vec (numbers (delay %))))))
+  (sell! conn 40 #inst "2026-03-02" opts)
+  (stores/refresh! (:ctx room))
+  (world/review! h room child :accountant))
 
 (deftest a-fork-s-book-settles-by-replay
-  (test-support/with-room-world [w]
-    (let [conn (book-conn)]
-      (book/register-book! w conn "book")
-      (seed! conn)
-      (sell! conn 100 #inst "2026-03-01")
-      (let [f (systems/fork! w {})]
-        (sell! (conn-in f) 250 #inst "2026-03-02")
-        (is (= ["RE/2026/0001" "RE/2026/0002"] (numbers (conn-in f))))
-        ;; the room books meanwhile
-        (sell! conn 40 #inst "2026-03-02")
-        (testing "review reads intents, not datoms"
-          (is (= 1 (count (get-in (ygg/diff f) ["book" :intents]))))
-          (is (empty? (ygg/conflicts f))))
-        (is (= :merged (:status (ygg/merge! f {}))))
-        (is (= ["RE/2026/0001" "RE/2026/0002" "RE/2026/0003"] (numbers conn))
-            "gapless: the fork's entry took the room's next number")))))
+  (review-book!
+   (fn [conn h room child]
+     (let [review (review! conn h room child nil)]
+       (try
+         (is (thrown? clojure.lang.ExceptionInfo (world/proposal h review ["book"])))
+         (let [prepared (world/prepare! h room review nil)]
+           (try
+             (let [p (world/proposal h prepared ["book"])]
+               (is (= :landed (:status (world/publish! h p (:state p)))))
+               (is (= ["RE/2026/0001" "RE/2026/0002" "RE/2026/0003"] (numbers conn))))
+             (finally (world/release-review! h prepared))))
+         (finally (world/release-review! h review)))))))
 
 (deftest a-bank-line-both-sides-matched-blocks-the-merge
-  (test-support/with-room-world [w]
-    (let [conn (book-conn)]
-      (book/register-book! w conn "book")
-      (seed! conn)
-      (let [f (systems/fork! w {})]
-        (sell! (conn-in f) 70 #inst "2026-03-02" {:external-id "PAY-line-7"})
-        (sell! conn 70 #inst "2026-03-02" {:external-id "PAY-line-7"})
-        (is (= [{:system "book" :key [:external-id "PAY-line-7"]}]
-               (mapv #(select-keys % [:system :key]) (ygg/conflicts f))))
-        (let [refusal (try (ygg/merge! f {}) nil
-                           (catch clojure.lang.ExceptionInfo e (ex-data e)))]
-          (is (= [::ygg/refused :conflicts] [(:type refusal) (:reason refusal)])))
-        (is (= :open (:status (ygg/status f))) "the refused merge left the fork open")
-        (is (= 1 (count (numbers conn))) "nothing was booked twice")
-        (ygg/discard! f {})))))
+  (review-book!
+   (fn [conn h room child]
+     (let [review (review! conn h room child {:external-id "PAY-line-7"})
+           head (d/commit-id @conn)]
+       (try
+         (let [refusal (try (world/prepare! h room review nil) nil
+                            (catch clojure.lang.ExceptionInfo e (ex-data e)))]
+           (is (= ::book/conflicts (:type refusal)))
+           (is (= [{:system "book" :key [:external-id "PAY-line-7"]}]
+                  (mapv #(select-keys % [:system :key]) (:conflicts refusal)))))
+         (is (= head (d/commit-id @conn)))
+         (finally (world/release-review! h review)))))))
 
 (deftest a-room-book-registers-in-the-room-world
   ;; the path a room's :book system takes when the room is hydrated: a

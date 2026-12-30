@@ -266,6 +266,8 @@ clock; everything else waits on joins.
 
 ## 6. Forks and settlement
 
+The [versioned room contract and migration inventory](world-rooms.md) tracks the candidate replacement for this section.
+
 **F1 Two kinds.** A `:none` fork is a message-only probe living in its parent's world under its own
 owner task; the parent may await its asks. A `:ctx` fork is a v2 host fork of the room's world,
 owned by the parent's root scope, plus a fork of the yggdrasil-on-v2 layer

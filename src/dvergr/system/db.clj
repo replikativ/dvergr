@@ -17,11 +17,14 @@
    on the fly — the durable record lives here; the live runtime attach/detach
    happens on the room's yggdrasil composite (spindel `register!` / `detach!`).
    Generalises simmis's `is.simm.model.system-db` from `:kb/*` to any `:system/*`."
-  (:require [clojure.edn :as edn]
+  (:require [clojure.core.async :as async]
+            [clojure.edn :as edn]
             [clojure.java.io :as io]
             [clojure.string :as str]
             [datahike.api :as d]
             [dvergr.chat.schema :as cschema]
+            [dvergr.portable :as portable]
+            [dvergr.rooms.completion :as completion]
             [dvergr.runtime.threads :as threads]
             [dvergr.substrate.home-lock :as home-lock]
             [dvergr.substrate.paths :as paths]
@@ -97,6 +100,8 @@
    {:db/ident :grant/room       :db/valueType :db.type/ref     :db/cardinality :db.cardinality/one}
    {:db/ident :grant/system     :db/valueType :db.type/ref     :db/cardinality :db.cardinality/one}
    {:db/ident :grant/permission :db/valueType :db.type/keyword :db/cardinality :db.cardinality/one} ; :owner | :read | :read-write
+   {:db/ident :grant/discarded? :db/valueType :db.type/boolean :db/cardinality :db.cardinality/one}
+   {:db/ident :grant/staged?    :db/valueType :db.type/boolean :db/cardinality :db.cardinality/one}
    {:db/ident :grant/created    :db/valueType :db.type/instant :db/cardinality :db.cardinality/one}
 
    ;; --- Fork rows (spec F6a): one per `:ctx` fork, written through Spindel's
@@ -164,6 +169,14 @@
 ;; (`:datahike/head-conflict` once the retries ran out).
 (defonce ^:private conn-lock (Object.))
 
+;; One writer process owns a home. A publication must observe the same
+;; authorization and canonical inputs through dispatch. Room-local locks
+;; would not exclude changes to a Memory shared by two rooms.
+(defonce ^:private publication-lock (Object.))
+
+(defn with-publication-fence! [f]
+  (completion/call! #(locking publication-lock (f))))
+
 (defn- transact!
   "`d/transact` on the system DB without the caller's bindings: a Datahike
    writer keeps the binding frame of the last transaction made through it
@@ -171,7 +184,18 @@
    long as the process, so a Run writing its fork row kept its continuation,
    world and room reachable after its room closed."
   [conn tx]
-  (threads/call-unbound #(d/transact conn tx)))
+  (with-publication-fence!
+    (fn []
+      (threads/call-unbound
+       (fn []
+         ;; Datahike can wrap an interrupted deref as a writer exception.
+         ;; Wait on a plain completion signal, then consume the already
+         ;; realized native result to preserve the exact failure semantics.
+         (let [completed (promise)
+               result (d/transact! conn tx)]
+           (async/take! result (fn [_] (deliver completed true)))
+           (completion/wait! completed)
+           @result))))))
 
 (defn get-conn
   "The system-DB connection, creating + migrating the store on first use."
@@ -644,19 +668,25 @@
    Idempotent on the [room system] pair (re-attaching updates the permission).
    Returns the grant uuid."
   [room-id system-id permission]
-  (let [conn     (get-conn)
-        existing (d/q '[:find ?g . :in $ ?r ?s
-                        :where [?g :grant/room ?re] [?re :room/id ?r]
-                        [?g :grant/system ?se] [?se :system/id ?s]]
-                      @conn room-id system-id)
-        id       (java.util.UUID/randomUUID)]
-    (if existing
-      (do (transact! conn [{:db/id existing :grant/permission permission}])
-          (d/q '[:find ?gid . :in $ ?g :where [?g :grant/id ?gid]] @conn existing))
-      (do (transact! conn [{:grant/id id :grant/room [:room/id room-id]
-                            :grant/system [:system/id system-id]
-                            :grant/permission permission :grant/created (now)}])
-          id))))
+  (with-publication-fence!
+    (fn []
+      (let [conn     (get-conn)
+            _ (when (d/q '[:find ?g . :in $ ?s
+                           :where [?se :system/id ?s] [?g :grant/system ?se]
+                           [?g :grant/staged? true]] @conn system-id)
+                (throw (ex-info "A provisional store cannot be shared" {:type ::staged})))
+            existing (d/q '[:find ?g . :in $ ?r ?s
+                            :where [?g :grant/room ?re] [?re :room/id ?r]
+                            [?g :grant/system ?se] [?se :system/id ?s]]
+                          @conn room-id system-id)
+            id       (java.util.UUID/randomUUID)]
+        (if existing
+          (do (transact! conn [{:db/id existing :grant/permission permission}])
+              (d/q '[:find ?gid . :in $ ?g :where [?g :grant/id ?gid]] @conn existing))
+          (do (transact! conn [{:grant/id id :grant/room [:room/id room-id]
+                                :grant/system [:system/id system-id]
+                                :grant/permission permission :grant/created (now)}])
+              id))))))
 
 (defn detach!
   "Remove the attachment of `system-id` from `room-id`. Returns true if a grant
@@ -687,18 +717,107 @@
       (transact! conn [[:db/retractEntity [:system/id sid]]])
       true)))
 
-(defn systems-for-room
-  "The systems attached to a room, each as `{:system … :permission …}`.
-   This is the resolver the sandbox/KB tools consult to know which stores a room
-   may read/write."
-  ([room-id] (systems-for-room @(get-conn) room-id))
+(defn mounts-for-room
+  "Host inventory. Staged owner grants are private until durable activation."
+  ([room-id] (mounts-for-room @(get-conn) room-id))
   ([db room-id]
-   (->> (d/q '[:find (pull ?se [*]) ?perm
-               :in $ ?r
-               :where [?g :grant/room ?re] [?re :room/id ?r]
-               [?g :grant/system ?se] [?g :grant/permission ?perm]]
-             db room-id)
-        (mapv (fn [[sys perm]] {:system sys :permission perm})))))
+   (mapv (fn [[sys grant]]
+           (cond-> {:system sys :permission (:grant/permission grant)}
+             (:grant/discarded? grant) (assoc :discarded? true)
+             (:grant/staged? grant) (assoc :staged? true)))
+         (d/q '[:find (pull ?se [*]) (pull ?g [:grant/permission :grant/staged? :grant/discarded?])
+                :in $ ?r
+                :where [?g :grant/room ?re] [?re :room/id ?r]
+                [?g :grant/system ?se] [?g :grant/permission _]]
+              db room-id))))
+
+(defn systems-for-room
+  "Discover committed attachments only."
+  ([room-id] (systems-for-room @(get-conn) room-id))
+  ([db room-id] (filterv (complement :staged?) (mounts-for-room db room-id))))
+
+(defn register-mail!
+  "Called by the daemon under the publication fence on first explicit
+   configuration. A removed grant must never be recreated on restart."
+  [room-id name scope]
+  (with-publication-fence!
+    (fn []
+      (let [conn (get-conn)
+            id (random-uuid)]
+        (when (or (some #(or (= scope (:system/scope %)) (= name (:system/name %))) (all-systems @conn))
+                  (some #(= :mail (get-in % [:system :system/type])) (mounts-for-room @conn room-id)))
+          (throw (ex-info "Mailbox identity is already in use" {:type ::conflicting-mailbox})))
+        (transact! conn [{:db/id -1 :system/id id :system/type :mail
+                          :system/name name :system/scope scope :system/created (now)}
+                         {:grant/id (random-uuid) :grant/room [:room/id room-id] :grant/system -1
+                          :grant/permission :read-write :grant/created (now)}])
+        id))))
+
+(defn stage-data!
+  "Reserve a private database and its authority together. Called under the
+   publication fence with an initialized store and an unguessable fresh id."
+  [room-id {:keys [system-id name scope owner-id]}]
+  (transact! (get-conn)
+             [(cond-> {:db/id -1 :system/id system-id :system/type :data
+                       :system/name name :system/scope scope :system/created (now)}
+                owner-id (assoc :system/owner [:party/id owner-id]))
+              {:grant/id (random-uuid) :grant/room [:room/id room-id] :grant/system -1
+               :grant/permission :owner :grant/staged? true :grant/created (now)}]))
+
+(defn mark-discarded! [room-id ids]
+  (when (seq ids)
+    (with-publication-fence!
+      (fn []
+        (let [conn (get-conn)
+              grants (d/q '[:find [?g ...] :in $ ?room [?sid ...]
+                            :where [?r :room/id ?room] [?s :system/id ?sid]
+                            [?g :grant/system ?s] [?g :grant/room ?r]
+                            [?g :grant/staged? true] [?g :grant/permission :owner]]
+                          @conn room-id (vec ids))]
+          (when (seq grants)
+            (transact! conn (mapv #(vector :db/add % :grant/discarded? true) grants))))))))
+
+(defn forget-discarded!
+  "Only after positive physical deletion, under the same registry fence."
+  [room-id system-id]
+  (let [conn (get-conn)
+        grant (d/q '[:find ?g . :in $ ?room ?sid
+                     :where [?r :room/id ?room] [?s :system/id ?sid]
+                     [?g :grant/system ?s] [?g :grant/room ?r] [?g :grant/permission :owner]
+                     [?g :grant/staged? true] [?g :grant/discarded? true]]
+                   @conn room-id system-id)]
+    (when grant
+      (transact! conn [[:db/retractEntity grant] [:db/retractEntity [:system/id system-id]]]))))
+
+(defn check-data-names!
+  "Two private stores can independently choose the same display name.
+   No committed room may acquire both."
+  [room-id ids]
+  (let [ids (set ids)
+        names (for [{:keys [system staged?]} (mounts-for-room @(get-conn) room-id)
+                    :when (and (= :data (:system/type system))
+                               (or (not staged?) (ids (:system/id system))))]
+                (:system/name system))]
+    (when-not (= (count names) (count (set names)))
+      (throw (ex-info "Database name already in use" {:type ::name-conflict})))))
+
+(defn activate-grants!
+  "Make exactly the approved staged databases discoverable in one transaction.
+   Existing grants need no update. A replay after a lost reply is a no-op."
+  [room-id ids]
+  (let [conn (get-conn)
+        db @conn
+        staged (d/q '[:find [?g ...] :in $ ?room [?sid ...]
+                      :where [?r :room/id ?room] [?s :system/id ?sid]
+                      [?g :grant/system ?s] [?g :grant/room ?r]
+                      [?g :grant/staged? true] [?g :grant/permission :owner]]
+                    db room-id (vec ids))]
+    (when (seq staged)
+      (check-data-names! room-id ids)
+      (transact! conn (vec (mapcat #(cond-> [[:db/retract % :grant/staged? true]]
+                                      (:grant/discarded? (d/entity db %))
+                                      (conj [:db/retract % :grant/discarded? true]))
+                                   staged))))))
 
 (defn systems-for-room-of-type
   "Attached systems of a given `:system/type` (e.g. :kb or :repo) for a room."
@@ -729,7 +848,7 @@
   "Statuses after which a fork row needs no boot cleanup."
   #{:merged :discarded :cleaned})
 
-(defn- edn-str [x] (pr-str x))
+(defn- edn-str [x] (portable/canonical-edn x))
 (defn- read-edn [s] (when s (edn/read-string {:default tagged-literal} s)))
 
 (defn- fork-row-out [e]

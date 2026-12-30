@@ -8,7 +8,7 @@
             [dvergr.rooms.forks :as forks]
             [dvergr.runtime.ctx :as rctx]
             [dvergr.runtime.threads :as threads]
-            [dvergr.test-support :as test-support]
+            [dvergr.test-world :as tw]
             [org.replikativ.spindel.core :as spindel]))
 
 (defn- arm!
@@ -71,23 +71,22 @@
           (finally (d/close-room! parent)))))))
 
 (deftest a-partition-of-a-transfer-cannot-release-it
-  (let [parent (d/room :fork-timers-partition (rctx/world))
-        _ (test-support/register-datahike! (:ctx parent) "room-kb-first")
-        _ (test-support/register-datahike! (:ctx parent) "room-kb-second")
-        fork (d/fork-room parent {:isolation :ctx})
-        transfer (forks/adopt! fork :owner {:prepare! (constantly :receipt)})]
-    (try
-      (let [tree (forks/partition-adoption! transfer {:a #{"room-kb-first"} :b #{"room-kb-second"}})
-            [a b] (:fork/partitions tree)
-            a (forks/settle-adoption! a :discard)]
-        (is (= ::forks/partition-cannot-release
-               (:type (ex-data (try (forks/release-adoption! a)
-                                    (catch clojure.lang.ExceptionInfo e e))))))
-        (is (some? (dvergr.room.registry/lookup (:id fork))) "the open sibling keeps the fork")
-        (let [b (forks/settle-adoption! b :discard)]
-          (forks/release-adoption! (assoc tree :fork/partitions [a b])))
-        (is (nil? (dvergr.room.registry/lookup (:id fork))) "releasing the whole tree ends it"))
-      (finally (d/close-room! parent)))))
+  (tw/with-room!
+    {:id :fork-timers-partition
+     :systems {"room-kb-first" {:type :kb} "room-kb-second" {:type :kb}}}
+    (fn [parent]
+      (let [fork (d/fork-room parent {:isolation :ctx})
+            transfer (forks/adopt! fork :owner {:prepare! (constantly :receipt)})]
+        (let [tree (forks/partition-adoption! transfer {:a #{"room-kb-first"} :b #{"room-kb-second"}})
+              [a b] (:fork/partitions tree)
+              a (forks/settle-adoption! a :discard)]
+          (is (= ::forks/partition-cannot-release
+                 (:type (ex-data (try (forks/release-adoption! a)
+                                      (catch clojure.lang.ExceptionInfo e e))))))
+          (is (some? (dvergr.room.registry/lookup (:id fork))) "the open sibling keeps the fork")
+          (let [b (forks/settle-adoption! b :discard)]
+            (forks/release-adoption! (assoc tree :fork/partitions [a b])))
+          (is (nil? (dvergr.room.registry/lookup (:id fork))) "releasing the whole tree ends it"))))))
 
 (def ^:dynamic *held* nil)
 

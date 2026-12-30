@@ -50,12 +50,6 @@
   (let [h (spindel/with-world (:ctx room) (program/hire! room team :echo opts))]
     [(program/run-id h) (spindel/with-world (:ctx room) (deref h 30000 ::timeout))]))
 
-(defn- forged-run [room]
-  (let [now (java.util.Date.)]
-    {:run/id (random-uuid) :run/kind :agent-task :run/room (:id room) :run/actor :forger
-     :run/trigger (random-uuid) :run/status :running
-     :run/created-at now :run/started-at now :run/updated-at now}))
-
 (deftest a-forks-runs-are-recorded-and-funded-in-its-control-room
   (let [room (room! "evidence-funded" 1000M)
         fork (d/fork-room room {:isolation :ctx :fork-opts {:grant {usd 50M}}})
@@ -70,8 +64,9 @@
           (is (= :completed (:run/status recorded)))
           (is (evidence/within? (:id fork) (:run/world recorded)))
           (is (= id (:run/id (run/run fork id))) "the fork's view shows it")
-          (is (nil? (room-store/-load-run (:store fork) (room-store/conversation-id fork) id))
-              "the fork's own store does not hold it"))
+          (is (nil? (:store fork)) "The fork has no control store")
+          (is (= id (:run/id (room-store/-load-run (evidence/store-of fork)
+                                                   (evidence/conversation-id fork) id)))))
         (testing "its wallet refunds the grant"
           (is (#{:sealed :absent} (:state (lifecycle/await-closed! room id 20000))))
           (is (= {usd 50M} (resource/balance fork))))
@@ -94,11 +89,10 @@
 
 (deftest a-merge-refuses-a-delta-that-carries-evidence
   (let [room (room! "evidence-refused" nil)]
-    (testing "a fork whose own store holds a Run record cannot merge (A4)"
+    (testing "a forged fork carrying a control store cannot merge (A4)"
       (let [fork (d/fork-room room {:isolation :ctx})]
         (d/post! fork (d/message :tester :all "work"))
-        (room-store/-store-run! (:store fork) (room-store/conversation-id fork) (forged-run fork))
-        (let [e (try (d/merge-room room fork) nil (catch clojure.lang.ExceptionInfo e e))]
+        (let [e (try (d/merge-room room (assoc fork :store (:store room))) nil (catch clojure.lang.ExceptionInfo e e))]
           (is (some? e))
           (is (= ::evidence/evidence-in-settlement
                  (some #(:type (ex-data %)) (take-while some? (iterate ex-cause e))))

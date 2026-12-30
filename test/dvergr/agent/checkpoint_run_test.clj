@@ -10,6 +10,7 @@
             [datahike.api :as dh]
             [datahike.versioning :as dv]
             [dvergr.agent.checkpoint :as checkpoint]
+            [dvergr.agent.checkpoint-support :as support]
             [dvergr.agent.program :as program]
             [dvergr.agent.roster :as roster]
             [dvergr.agent.run :as run]
@@ -32,7 +33,8 @@
             [geschichte.repo :as repo]
             [geschichte.workspace :as gworkspace]
             [org.replikativ.spindel.core :as spindel]
-            [org.replikativ.spindel.yggdrasil :as ygg]
+            [org.replikativ.spindel.stores :as stores]
+            [org.replikativ.spindel.stores.yggdrasil :as ygg]
             [yggdrasil.adapters.datahike :as dh-adapter]
             [yggdrasil.adapters.git :as git-adapter]
             [yggdrasil.protocols :as yp]
@@ -136,12 +138,10 @@
       [(program/run-id handle) (spindel/with-world (:ctx room) (deref handle 120000 ::timeout))])))
 
 (defn- write-kb! [r w value]
-  (let [conn (:conn (systems/system w (:kb r)))]
-    (dh/transact conn kb-schema)
-    (dh/transact conn [{:ck/key "k" :ck/value value}])
-    (dh/commit-id @conn)))
-
-(defn- workspace [r w] (gs/gy-connection (systems/system w (:repo r))))
+  (support/edit! w (:kb r)
+                 (fn [conn]
+                   (dh/transact conn kb-schema)
+                   (dh/transact conn [{:ck/key "k" :ck/value value}]))))
 
 (deftest each-gap-records-exact-bases-and-pins-them-and-supersedes-the-previous-pins
   (let [r (room! "ckpt-bases")
@@ -150,13 +150,13 @@
         (run-steps!
          r [(fn [c opts]
               (let [w (work-world opts)
-                    kb0 (write-kb! r w 0)
-                    conn (workspace r w)]
-                (repo/write! conn "committed.txt" (bytes/utf8 "committed\n"))
-                (repo/stage-all! conn)
-                (repo/commit! conn {:message "step 0" :author "checkpoint-test"})
-                (repo/write! conn "uncommitted.txt" (bytes/utf8 "uncommitted\n"))
-                (reset! s0 {:kb kb0 :origin (checkpoint/geschichte-origin (systems/system w (:repo r)))})
+                    kb0 (write-kb! r w 0)]
+                (support/edit! w (:repo r) (fn [conn]
+                                             (repo/write! conn "committed.txt" (bytes/utf8 "committed\n"))
+                                             (repo/stage-all! conn)
+                                             (repo/commit! conn {:message "step 0" :author "checkpoint-test"})
+                                             (repo/write! conn "uncommitted.txt" (bytes/utf8 "uncommitted\n"))))
+                (reset! s0 {:kb kb0 :origin (support/origin w (:repo r))})
                 (say c "step 0")
                 :continue))
             (fn [c opts]
@@ -182,6 +182,9 @@
     (let [{rec0 :record pins0 :pins} @at-1
           {rec1 :record pins1 :pins superseded :superseded} @at-2]
       (testing "after step 0: the bases name the step-0 commits"
+        (is (= 5 (:checkpoint/version rec0)))
+        (is (= (systems/versions (:ctx (:room r))) (update-vals (:checkpoint/review-basis rec0) :version)))
+        (is (= (:checkpoint/review-basis rec0) (:checkpoint/review-basis rec1)))
         (is (= 0 (:checkpoint/step rec0)))
         (is (= id (:checkpoint/run rec0)))
         (is (= {:snapshot (str (:kb @s0))} (get-in rec0 [:checkpoint/bases (:kb r)])))
@@ -201,63 +204,47 @@
         (is (every? false? (vals superseded)) (pr-str superseded))))
     (is (nil? (held r id)) "a completed Run holds no checkpoint")))
 
-(deftest a-native-git-repository-keeps-its-own-nested-fork-basis
-  (let [r (room! "ckpt-nested-git")
-        dir (seed-repo! (str *base* "/nested-git-system"))
+(defn- with-git-cut! [f]
+  (let [dir (seed-repo! (str *base* "/nested-" (random-uuid)))
         sid "ckpt-nested-git-system"
-        sys (sgit/create-git-system :repo-path dir :worktrees-dir (str *base* "/nested-git-worktrees")
-                                    :system-name sid)
-        rw (:ctx (:room r))]
-    (systems/register! rw sys :repo {:id sid})
+        sys (sgit/create-git-system :repo-path dir :worktrees-dir (str dir "-trees") :system-name sid)
+        root (spindel/world)]
+    (ygg/register! root sid sys)
     (try
-      (let [parent (systems/fork! rw {})]
+      (let [parent (stores/fork! root)]
+        (try (f sid root parent)
+             (finally (stores/await-closed (stores/close! parent) 10000))))
+      (finally (stores/await-closed (stores/close! root) 10000)))))
+
+(deftest a-native-git-repository-keeps-its-own-nested-fork-basis
+  (with-git-cut!
+    (fn [sid root parent]
+      (let [head (spindel/value
+                  (spindel/with-world parent
+                    (spindel/task
+                     (stores/write sid
+                                   (fn [worktree]
+                                     (spit (io/file worktree "parent.txt") "parent changes")
+                                     (git! worktree "add" ".")
+                                     (git! worktree "commit" "-qm" "parent edit")
+                                     (git! worktree "rev-parse" "HEAD"))))))
+            child (stores/fork! parent)]
         (try
-          (let [pw (:world parent)
-                ph (systems/system pw sid)
-                worktree (#'git-adapter/current-wt (:repo-path ph) (:worktrees-dir ph) (:current-branch ph))]
-            (spit (io/file worktree "parent.txt") "parent changes")
-            (git! worktree "add" ".")
-            (git! worktree "commit" "-qm" "parent edit")
-            (let [child (systems/fork! pw {})]
-              (try
-                (is (= (git! worktree "rev-parse" "HEAD")
-                       (yp/snapshot-id (systems/system (:world child) sid))))
-                (finally (ygg/discard! child {})))))
-          (finally (ygg/discard! parent {}))))
-      (finally (systems/unregister! rw sid)))))
+          (is (= head (get (stores/versions child) sid)))
+          (is (not= head (get (stores/versions root) sid)))
+          (finally (stores/await-closed (stores/close! child) 10000)))))))
 
 (deftest a-dirty-git-worktree-is-not-checkpointed
-  (let [r (room! "ckpt-git")
-        dir (seed-repo! (str *base* "/git-system"))
-        sid "ckpt-git-system"
-        sys (sgit/create-git-system :repo-path dir :worktrees-dir (str *base* "/git-worktrees") :system-name sid)
-        rw (:ctx (:room r))
-        _ (systems/register! rw sys :repo {:id sid})
-        at-2 (atom nil)]
-    (try
-      (let [[_ result]
-            (run-steps!
-             r [(fn [c _] (say c "step 0") :continue)
-                (fn [c opts]
-                  ;; A native Git store registered as :repo still uses its own adapter.
-                  (let [h (systems/system (work-world opts) sid)
-                        wt (#'git-adapter/current-wt (:repo-path h) (:worktrees-dir h) (:current-branch h))]
-                    (spit (io/file wt "dirty.txt") "dirty\n"))
-                  (say c "step 1")
-                  :continue)
-                (fn [c opts]
-                  (let [record (held r (:run-id opts))]
-                    (reset! at-2 {:record record :pins (pins-of r record)}))
-                  (say c "done")
-                  :complete)])
-            {:keys [record pins]} @at-2]
-        (is (= :completed (:run/status result)) (pr-str (select-keys result [:run/status :run/error])))
-        (is (= 0 (:checkpoint/step record)) "no checkpoint at the dirty gap: the previous one stays")
-        (is (= {:snapshot (git! dir "rev-parse" "HEAD")} (get-in record [:checkpoint/bases sid]))
-            "the clean gap recorded the Git head")
-        (is (true? (get pins sid)) "and pinned it as a ref")
-        (is (every? true? (vals pins)) (pr-str pins)))
-      (finally (systems/unregister! rw sid)))))
+  (with-git-cut!
+    (fn [sid _ parent]
+      (let [prior (stores/versions parent)]
+        (is (thrown? Exception
+                     (spindel/value
+                      (spindel/with-world parent
+                        (spindel/task
+                         (stores/write sid (fn [worktree]
+                                             (spit (io/file worktree "dirty.txt") "dirty"))))))))
+        (is (= prior (stores/versions parent)) "The exact previous clean checkpoint stays selected")))))
 
 (deftest a-store-without-its-commit-graph-is-not-checkpointed
   (let [r (room! "ckpt-nocg")
@@ -266,27 +253,16 @@
         _ (dh/create-database cfg)
         conn (dh/connect cfg)
         sid "ckpt-nocg-system"
-        rw (:ctx (:room r))
-        _ (systems/register! rw (dh-adapter/create conn {:system-name sid}) :data {:id sid})
-        pins (atom 0)
-        pin! checkpoint/pin!
-        at-1 (atom ::unset)]
+        w (spindel/world)
+        system (dh-adapter/create conn {:system-name sid})]
     (try
-      (with-redefs [checkpoint/pin! (fn [& args] (swap! pins inc) (apply pin! args))]
-        (let [[_ result]
-              (run-steps!
-               r [(fn [c opts]
-                    (let [h (systems/system (work-world opts) sid)]
-                      (dh/transact (:conn h) kb-schema)
-                      (dh/transact (:conn h) [{:ck/key "k" :ck/value 0}]))
-                    (say c "step 0")
-                    :continue)
-                  (fn [c opts] (reset! at-1 (held r (:run-id opts))) (say c "done") :complete)])]
-          (is (= :completed (:run/status result)))
-          (is (nil? @at-1) "no checkpoint at that gap")
-          (is (zero? @pins) "detected before any pin")))
+      (is (thrown-with-msg? clojure.lang.ExceptionInfo #"commit graph" (ygg/register! w sid system)))
+      (is (empty? (stores/versions w)))
+      (is (not-any? checkpoint/pin-branch? (yp/branches system)))
       (finally
-        (systems/unregister! rw sid)
+        (if-let [k (stores/holder w)]
+          (stores/await-closed (stores/close! k) 10000)
+          (spindel/release-world! w))
         (dh/release conn)
         (dh/delete-database cfg)))))
 
@@ -376,9 +352,8 @@
         rw (spindel/with-world (:ctx room) (world/open! room (random-uuid) :discard))
         ww (:ctx (:work rw))
         kb0 (write-kb! r ww 0)
-        conn (workspace r ww)
-        _ (repo/write! conn "a.txt" (bytes/utf8 "a\n"))
-        o0 (checkpoint/geschichte-origin (systems/system ww (:repo r)))
+        _ (support/edit! ww (:repo r) #(repo/write! % "a.txt" (bytes/utf8 "a\n")))
+        o0 (support/origin ww (:repo r))
         hk (durable r (:kb r))
         hr (durable r (:repo r))
         pin #(str checkpoint/pin-prefix "ckpt-pins." (random-uuid) "." %)
@@ -395,8 +370,8 @@
           (is (= :confirmed (checkpoint/pin! hr {:checkpoint o0} pr)))
           (testing "another commit under the same name: a conflict, the pin unchanged"
             (let [kb1 (write-kb! r ww 1)
-                  _ (repo/write! conn "a.txt" (bytes/utf8 "a1\n"))
-                  o1 (checkpoint/geschichte-origin (systems/system ww (:repo r)))]
+                  _ (support/edit! ww (:repo r) #(repo/write! % "a.txt" (bytes/utf8 "a1\n")))
+                  o1 (support/origin ww (:repo r))]
               (is (= ::checkpoint/pin-conflict (type-of #(checkpoint/pin! hk {:snapshot (str kb1)} pk))))
               (is (= kb0 (head hk (keyword pk))))
               (is (= ::checkpoint/pin-conflict (type-of #(checkpoint/pin! hr {:checkpoint o1} pr))))

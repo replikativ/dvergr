@@ -12,7 +12,7 @@
             [dvergr.substrate.systems :as systems]
             [geschichte.repo :as repo]
             [org.replikativ.spindel.core :as spindel]
-            [org.replikativ.spindel.yggdrasil :as ygg]
+            [dvergr.test-world :as tw]
             [yggdrasil.adapters.geschichte :as gy]))
 
 (defn- with-repository
@@ -96,14 +96,16 @@
   (with-shop
     (fn [world]
       (run world (sci world) '(spit "src/shop.clj" "(ns shop)\n(defn tax [x] (* 0.3 x))\n(defn total [x] (+ x (tax x)))"))
-      (let [fork (:world (systems/fork! world {})) ctx (sci fork) changed #(names (:rows (run fork ctx %)))]
-        (try
-          (is (= [] (changed '(code/changed))) "what the parent edited is not this one's")
-          (is (= ["tax"] (changed '(code/changed {:since "HEAD"}))))
-          (run fork ctx '(do (spit "src/shop.clj" "(ns shop)\n(defn tax [x] (* 0.3 x))\n(defn total [x] (- x (tax x)))") (git/add ".") (git/commit "in the fork")))
-          (is (= ["total"] (changed '(code/changed))) "also when it is committed")
-          (is (= [] (changed '(code/changed {:since :HEAD}))))
-          (finally (ygg/discard! (ygg/fork-of fork) {})))))))
+      (tw/with-room! {:ctx world}
+        (fn [_]
+          (let [scope (tw/fork! world {}) fork (:world scope) ctx (sci fork) changed #(names (:rows (run fork ctx %)))]
+            (try
+              (is (= [] (changed '(code/changed))) "what the parent edited is not this one's")
+              (is (= ["tax"] (changed '(code/changed {:since "HEAD"}))))
+              (run fork ctx '(do (spit "src/shop.clj" "(ns shop)\n(defn tax [x] (* 0.3 x))\n(defn total [x] (- x (tax x)))") (git/add ".") (git/commit "in the fork")))
+              (is (= ["total"] (changed '(code/changed))) "also when it is committed")
+              (is (= [] (changed '(code/changed {:since :HEAD}))))
+              (finally (tw/discard! scope)))))))))
 
 (deftest a-mounted-repository
   (with-shop
@@ -133,14 +135,16 @@
                  (reset! allowed? false)
                  (is (str/includes? (ask '(code/uses "lib/f" {:in "/other"})) "not readable here"))))))
           (testing "whose history cannot be read"
-            (let [world (:world (systems/fork! world {}))]
-              (try
-                (mounts/register! ::files (fn [_] {"/files" (mounts/repository "other")}))
-                (let [ctx (sci world) ask #(run world ctx %)]
-                  (is (= ["g"] (names (:rows (ask '(code/uses "lib/f" {:in "/files"}))))))
-                  (is (= ["lib/g"] (map :code (:rows (ask '(code/ask :callers "lib/f" {:in "/files"}))))))
-                  (is (str/includes? (ask '(code/changed {:in "/files"})) "cannot be read here")))
-                (finally (mounts/unregister! ::files) (ygg/discard! (ygg/fork-of world) {}))))))))))
+            (tw/with-room! {:ctx world}
+              (fn [_]
+                (let [scope (tw/fork! world {}) world (:world scope)]
+                  (try
+                    (mounts/register! ::files (fn [_] {"/files" (mounts/repository "other")}))
+                    (let [ctx (sci world) ask #(run world ctx %)]
+                      (is (= ["g"] (names (:rows (ask '(code/uses "lib/f" {:in "/files"}))))))
+                      (is (= ["lib/g"] (map :code (:rows (ask '(code/ask :callers "lib/f" {:in "/files"}))))))
+                      (is (str/includes? (ask '(code/changed {:in "/files"})) "cannot be read here")))
+                    (finally (mounts/unregister! ::files) (tw/discard! scope))))))))))))
 
 (deftest without-a-workspace
   (let [world (rctx/world)]

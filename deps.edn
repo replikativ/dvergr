@@ -71,7 +71,8 @@
         ;; return a status, conditions classified by :type).
         ;; 0.2.231 adds :latest to bounded work processors.
         ;; 0.2.236 lets the host wrap every slice of a task's interpreted code (spindel.sci `:around`).
-        org.replikativ/spindel     {:mvn/version "0.2.236"
+        ;; 0.3 supports immutable store versions and guarded fork review.
+        org.replikativ/spindel     {:mvn/version "0.3.240"
                                     :exclusions [org.replikativ/yggdrasil]}
         ;; probabilistic inference in forkable worlds, split out of spindel:
         ;; the sandbox's infer/ and dist/ namespaces (foerster.core, .dist).
@@ -87,7 +88,7 @@
         ;; d3bd13cc (#121): on Spindel 6d1210d3; a parked inference's cancel.
         ;; deps/sp-facade: on spindel feat/sp-facade (with-world).
         ;; foerster engine-v2 with #126 merged: on spindel's 0.2 API (5cf3670b).
-        org.replikativ/foerster    {:mvn/version "0.2.171"
+        org.replikativ/foerster    {:mvn/version "0.2.172"
                                     :exclusions [org.replikativ/spindel]}
 
         ;; muschel — bash → AST → safely runnable shell.
@@ -104,7 +105,7 @@
         ;; 0.1.49+ verifies a checkpoint child by its snapshot config, which
         ;; Datahike 0.8.2035+ connections extend with runtime keys.
         ;; 0.1.81 lists a directory with one read of the worktree, not one per entry.
-        org.replikativ/geschichte  {:mvn/version "0.1.99"}
+        org.replikativ/geschichte  {:mvn/version "0.1.108"}
 
         ;; rewrite-clj for structural editing
         rewrite-clj/rewrite-clj    {:mvn/version "1.3.59"}
@@ -114,7 +115,8 @@
         ;; transaction predicates itself, not merely through Geschichte.
         ;; 0.8.1958 maintains the reverse schema incrementally (#1196): a new
         ;; database installs dvergr's full schema in linear time.
-        org.replikativ/datahike    {:mvn/version "0.8.2074"}
+        org.replikativ/datahike    {:mvn/version "0.8.2083"
+                                    :exclusions [is.simm/partial-cps]}
         ;; 0.1.37 provides conserved resource vectors, durable receipts, and
         ;; mandatory Datahike invariants for Run resource delegation.
         ;; 0.1.38 settles a world's book by replay (ADR-172, `kontor.settlement`):
@@ -134,7 +136,7 @@
         ;; engine-v2 3664bf9 (#37): the GC coordinator awaits adapter completion,
         ;; keeps registry entries on rejection and coordinates snapshot retention
         ;; with registry admission (the storage soak's abrupt-restart probe).
-        org.replikativ/yggdrasil   {:mvn/version "0.4.65"
+        org.replikativ/yggdrasil   {:mvn/version "0.5.70"
                                     :exclusions  [org.babashka/sci]}
 
         ;; Scriptum — CoW Lucene indices for fulltext search
@@ -215,21 +217,29 @@
          :jvm-opts    ["-Xmx3200m" "-Dspindel.missing-state=throw" "-Djava.io.tmpdir=target/test-tmp"]
          :main-opts   ["-m" "kaocha.runner"]}
 
-  ;; Separate classpath until the production room path has migrated off
-  ;; org.replikativ.spindel.yggdrasil. See integration/world-versions/README.md.
+  ;; The isolated adapter matrix exercises a writer without conditional
+  ;; fast-forward and a released guarded writer. It does not qualify rooms.
   :world-versions
-  {:replace-paths ["integration/world-versions"]
-   :replace-deps {org.replikativ/spindel {:mvn/version "0.2.239"}
-                  org.replikativ/yggdrasil {:mvn/version "0.5.68"}
+  {:replace-paths ["src" "integration/world-versions"]
+   :replace-deps {org.replikativ/spindel {:mvn/version "0.3.240"}
+                  org.replikativ/yggdrasil {:mvn/version "0.5.70"}
                   org.replikativ/datahike {:mvn/version "0.8.2080" :exclusions [is.simm/partial-cps]}
                   org.replikativ/geschichte {:mvn/version "0.1.107" :exclusions [is.simm/partial-cps]}}
-   :jvm-opts ["-Xmx1g" "-Dspindel.missing-state=throw"]}
+   :jvm-opts ["-Xmx1g" "-Ddvergr.test.datahike=0.8.2080" "-Dspindel.missing-state=throw"]}
 
   :guarded-writer
-  {:override-deps {org.replikativ/datahike {:git/url "https://github.com/replikativ/datahike.git"
-                                            :git/sha "580f1c557018200366880d69b7a639c6323ee968"
+  {:override-deps {org.replikativ/datahike {:mvn/version "0.8.2083"
                                             :exclusions [is.simm/partial-cps]}}
-   :jvm-opts ["-Ddvergr.test.guarded-writer=true"]}
+   :jvm-opts ["-Ddvergr.test.datahike=0.8.2083" "-Ddvergr.test.guarded-writer=true"]}
+
+  ;; Exercise production sources and dependencies in their own JVM.
+  :world-candidate
+  {:jvm-opts ["-Dspindel.missing-state=throw"]}
+
+  :world-candidate-test
+  {:extra-paths ["test" "integration/world-candidate"]
+   :extra-deps {io.github.cognitect-labs/test-runner {:git/tag "v0.5.1" :git/sha "dfb30dd"}}
+   :main-opts ["-m" "cognitect.test-runner" "-d" "integration/world-candidate"]}
 
   :world-versions-test
   {:extra-deps {io.github.cognitect-labs/test-runner {:git/tag "v0.5.1" :git/sha "dfb30dd"}}

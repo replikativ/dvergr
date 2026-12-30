@@ -1,17 +1,11 @@
 (ns dvergr.system.forks
-  "What a `:ctx` fork owes beyond its layer settlement (port step 5c-2):
+  "Durable control obligations of a room fork.
 
-   - **Durable fork rows (F6a).** One system-db row per fork that holds
-     something durable: a store branch, a child-only store, a plan or done set
-     (`dvergr.system.db/write-fork-row!`), written through the layer's
-     `:journal` at creation and at every change of status, done set and
-     branches: parent room, the durable room its stores belong to, the
-     store locators (bases, branch names, Geschichte workspace branches,
-     child-only store configs), its
-     wallet, plan and done set. Forks do not survive a restart and
-     settlements are not resumed: `cleanup-fork-rows!` runs at boot, before
-     the orphan GC, and settles every row that did not reach a terminal
-     status.
+   - **Fork rows (F6a).** Before canonical publication, record a link to
+     the exact world decision, durable room incarnation and control ledger.
+     Boot uses the protected decision's receipt to report the result. A
+     missing room or pending decision keeps the row open. Older fork rows
+     retain their legacy branch and child-store cleanup semantics.
    - **Wallets (B1/B2).** A fork granted resources (`:grant`) gets a wallet
      of its own, keyed by its fork id and its world (`spindel/world-id`), funded
      from its parent's wallet in one ledger transfer `[fork-id :grant]` and
@@ -21,12 +15,12 @@
      its owner still settles, a nested fork) is done (design v4 §5). A fork
      without a grant owns no wallet: an inherited one is its parent's and
      cannot be spent there (`dvergr.resource`).
-   - **Grants of stores a fork creates (F8).** A data DB or book created in a
-     fork is a child-only system whose registration carries its grant: the
-     merge into a durable room commits it (`settled!`), the fork's discard
-     deletes the store (`child-only-cleanup`)."
+   - **Grants (F8).** Hosted room activation owns provisional grants. The
+     host retains staged stores through every dependent decision."
   (:require [clojure.walk :as walk]
             [dvergr.room.registry :as rreg]
+            [dvergr.rooms.world :as world]
+            [dvergr.rooms.history :as history]
             [dvergr.room.store :as store]
             [dvergr.resource :as resource]
             [dvergr.resource.lifecycle :as lifecycle]
@@ -106,29 +100,46 @@
       (and (= :merge operation) (merge-step? event same-locators?)) false
       :else true)))
 
+(defn history-receipt
+  "Positive proof only. An absent, unrelated or incomplete row grants
+   neither import authority nor permission to dispatch again."
+  [{:keys [meta plan] :as descriptor}]
+  (let [id (:fork/id descriptor)
+        row (sdb/fork-row id)]
+    (when (and (= :history-only (:kind plan))
+               (= id (:decision plan) (:fork/id row))
+               (= (:parent-id meta) (:parent-room row) (first (:room plan)))
+               (= (:room-id meta) (:room row))
+               (= :merge (:operation row)) (= :settling (:status row))
+               (= plan (:plan row)))
+      row)))
+
 (defn journal!
-  "The layer's `:journal` hook of a fork room: the fork's row from its
-   descriptor (`org.replikativ.spindel.yggdrasil/describe` + `:event`). A
-   throw fails the step the layer journals (durability first). A fork that
-   holds nothing a crash would leave behind (no store branch, no child-only
-   store, no plan, no done set) has no row: boot cleanup would find nothing
-   to settle. Most forks are such: a memory room's, and a durable room's
-   whose Run never wrote a store (its stores branch on first use). A discard writes
-   its claim, plan and cleanup steps only when they change the locators:
-   boot cleanup of a discard deletes what the row lists at any step. A merge
-   writes its claim, each store that landed and its end (`merge-step?`)."
+  "Write a daemon fork row for a canonical dispatch or a prior obligation.
+   Externally governed rooms keep their own world journal and must not
+   read or mutate the daemon's registry."
   [descriptor]
-  (when (row-needed? descriptor)
+  (when (and (not (:external? descriptor)) (row-needed? descriptor))
     (let [{:keys [room-id parent-id origin-slug]} (:meta descriptor)
           id (:fork/id descriptor)
           status (if (= :abandoned (:event descriptor)) :abandoned (:status descriptor))
           locators (plain (:locators descriptor))]
-      (sdb/write-fork-row! id
-                           (cond-> {:room room-id :parent-room parent-id :origin-slug origin-slug
-                                    :status status
-                                    :locators locators
-                                    :plan (plain (:plan descriptor)) :done (plain (:done descriptor))}
-                             (:operation descriptor) (assoc :operation (:operation descriptor))))
+      (let [plan (plain (cond-> (:plan descriptor)
+                          (and (map? (:plan descriptor)) (contains? sdb/fork-row-terminal status)) (dissoc :history)))
+            row (cond-> {:room room-id :parent-room parent-id :origin-slug origin-slug
+                         :status status :locators locators
+                         :plan plan :done (plain (:done descriptor))}
+                  (:operation descriptor) (assoc :operation (:operation descriptor)))]
+        (try (sdb/write-fork-row! id row)
+             (catch Throwable error
+               ;; A history-only dispatch is itself the commit. A lost
+               ;; acknowledgment can be recovered by reading the exact row.
+               (when-not (and (= :dispatch (:event descriptor)) (= :history-only (:kind plan))
+                              (try (history-receipt descriptor)
+                                   (catch Throwable unavailable
+                                     (throw (ex-info "Cannot prove the outcome of the history commit"
+                                                     {:type :dvergr.rooms.settlement/incomplete} unavailable)))))
+                 (throw error)))))
       (if (contains? (conj sdb/fork-row-terminal :abandoned) status)
         (swap! journaled dissoc id)
         (swap! journaled assoc id locators)))))
@@ -246,15 +257,11 @@
         ((load/resolve! 'dvergr.system.rooms/drop-fork-grant!) grant)))))
 
 (defn settled!
-  "The settlement hooks of fork `fork-id` (the layer's `:on-merge` /
-   `:on-discard` payload): on a merge into a durable room (`into-fork?`
-   false) the grants of the adopted child-only stores are committed (into a
-   fork they stay pending, carried by the adopting registration); the
-   wallet closes either way, first, so a failed grant publication cannot
-   leave it open."
+  "Return the wallet. Hosted adoption was already decided and granted
+   under the canonical fence. Only legacy unhosted payloads commit here."
   [operation fork-id payload into-fork?]
   (return! fork-id)
-  (when (and (= :merge operation) (not into-fork?))
+  (when (and (= :merge operation) (not into-fork?) (not (:hosted? payload)))
     (when-let [grants (seq (keep :grant (vals (:adopted payload))))]
       ((load/resolve! 'dvergr.system.rooms/commit-fork-grants!) grants)))
   nil)
@@ -284,15 +291,29 @@
   [slug sid]
   (when-let [w (some-> slug sdb/room-by-slug :room/id
                        ((load/resolve! 'dvergr.system.rooms/room-ctx-for)))]
-    (let [systems systems/system
-          metas systems/metas]
-      (when-let [h (systems w sid)]
-        [h (get (metas w) sid)]))))
+    (when (or (not (systems/versioned? w)) (some-> (world/host w) world/active?))
+      (when-let [h (get (systems/registered w) sid)]
+        [h (get (systems/metas w) sid)]))))
+
+(defn- world-receipt! [plan]
+  (let [[room-id] (:room plan)
+        h (some-> (rreg/lookup room-id) :ctx world/host)]
+    (when-not h
+      (throw (ex-info "The publication owner has not recovered"
+                      {:type ::pending-publication :room/id room-id})))
+    (let [receipt (world/boot-receipt! h plan)]
+      (if (= :history-only (:kind plan))
+        (do
+          (when-not (and (:history plan) (= :undispatched (:status receipt)))
+            (throw (ex-info "A history-only decision cannot dispatch stores" {:type ::pending-publication})))
+          {:status :landed :published #{}})
+        receipt))))
 
 (defn cleanup-fork-rows!
   "Boot, before `gc-orphan-fork-branches!`: settle every fork row a crash or
    a daemon stop left non-terminal. Forks do not survive a restart and no
-   settlement is resumed. Per row: `report!` is called with the parent room
+   backend dispatch is resumed. Import history only for a landed decision
+   of the same parent incarnation. Per row: `report!` is called with the parent room
    id and `{:fork/id :status :operation :landed [sid …]}` when a settlement
    was interrupted (which stores landed); the listed Datahike branches are
    deleted in the durable room's stores (`resolve-system`, `(fn [origin-slug
@@ -307,20 +328,34 @@
    (fn [cleaned {:keys [status operation done locators parent-room origin-slug] :as row}]
      (let [fork-id (:fork/id row)]
        (try
-         (when (and report! (contains? #{:settling :incomplete} status))
-           (report! parent-room {:fork/id fork-id :status status :operation operation
-                                 :landed (vec (sort-by str done))}))
-         (doseq [[sid {:keys [branch child-only meta]}] locators]
-           (cond
-             child-only (child-only-cleanup {:sid sid :meta meta})
-             branch
-             (let [[sys meta] (resolve-system origin-slug sid)]
-               (when-not (and sys (:type meta))
-                 (throw (ex-info "Cannot resolve the owner of a journaled fork branch"
-                                 {:room origin-slug :system sid :branch branch})))
-               (when (contains? datahike-types (:type meta))
-                 (delete-branch! sys branch)))))
-         (sdb/write-fork-row! fork-id {:status :cleaned})
+         (let [plan (:plan row)
+               receipt (when (#{:world-publication :history-only} (:kind plan)) (world-receipt! plan))]
+           (when (and (:history plan) (not receipt))
+             (throw (ex-info "History without a named decision" {:type ::pending-publication})))
+           (when (and (:history plan) (= :landed (:status receipt)))
+             (let [[target] (:room plan)]
+               (when-not (and (= :merge operation) (= target parent-room)
+                              (or (= :world-publication (:kind plan)) (= fork-id (:decision plan))))
+                 (throw (ex-info "History owner does not match this merge" {:type ::pending-publication})))
+               (history/replay! (rreg/lookup target) fork-id (:history plan))))
+           (when (and report! (contains? #{:settling :incomplete} status))
+             (report! parent-room (cond-> {:fork/id fork-id :status status :operation operation
+                                           :landed (vec (sort-by str (if receipt (:published receipt) done)))}
+                                    receipt (assoc :decision (:decision plan)
+                                                   :outcome (:status receipt)))))
+           ;; Never interpret world locators as legacy disposable branches.
+           (doseq [[sid {:keys [branch child-only meta]}] (when-not receipt locators)]
+             (cond
+               child-only (child-only-cleanup {:sid sid :meta meta})
+               branch
+               (let [[sys meta] (resolve-system origin-slug sid)]
+                 (when-not (and sys (:type meta))
+                   (throw (ex-info "Cannot resolve the owner of a journaled fork branch"
+                                   {:room origin-slug :system sid :branch branch})))
+                 (when (contains? datahike-types (:type meta))
+                   (delete-branch! sys branch))))))
+         (sdb/write-fork-row! fork-id (cond-> {:status :cleaned}
+                                        (get-in row [:plan :history]) (assoc :plan (dissoc (:plan row) :history))))
          (conj cleaned fork-id)
          (catch Throwable t
            (log/warn ::fork-row-cleanup-failed "A fork row's boot cleanup failed: it stays for the next boot" {:fork/id fork-id :error (ex-message t)})

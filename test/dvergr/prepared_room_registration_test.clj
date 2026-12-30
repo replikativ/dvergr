@@ -40,6 +40,9 @@
        #'systems/room-msgs-conn (constantly messages)
        #'schema/close-orphaned-tool-calls! (constantly 0)
        #'rooms/room-store (constantly room-store)
+       ;; This fixture has no native providers. File-backed admission is exercised
+       ;; separately in profile-runtime-retirement-test.
+       #'systems/world-spec (constantly nil)
        #'discourse/make-room (fn [options] (swap! makes inc) (make! options))}
       #(try
          (f {:ctx ctx :id id :slug slug :control control :messages messages

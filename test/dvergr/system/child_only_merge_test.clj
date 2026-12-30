@@ -14,7 +14,10 @@
             [dvergr.substrate.systems :as systems]
             [dvergr.system.db :as sdb]
             [dvergr.system.rooms :as rooms]
-            [org.replikativ.spindel.yggdrasil :as ygg]))
+            [dvergr.test-world :as tw]
+            [dvergr.rooms.world :as world]
+            [dvergr.rooms.settlement :as settlement]
+            [yggdrasil.adapters.datahike :as adapter]))
 
 (defn- database []
   (let [cfg {:store {:backend :memory :id (random-uuid)}
@@ -30,7 +33,7 @@
         scope (str "/memory/child-only-" system-id)
         runtime-id (str "room-kb-child-only-" system-id)
         slug (str "child-only-" room-id)
-        parent (discourse/make-room {:id (keyword slug) :ctx (rctx/world) :store (memory/make)})]
+        w (rctx/world)]
     (try
       (dh/transact (:conn registry) sdb/schema)
       (dh/transact (:conn registry)
@@ -43,16 +46,22 @@
       (dh/transact (:conn kb) [{:db/id 100 :datum/text "base"}])
       (with-redefs [sdb/get-conn (constantly (:conn registry))]
         (when protected? (sdb/attach! room-id system-id :read-write))
-        (f {:parent parent :room-id room-id :system-id system-id
-            :runtime-id runtime-id :conn (:conn kb)}))
+        (tw/with-room!
+          {:id (keyword slug) :slug slug :ctx w
+           :world-spec {:registry (:conn registry) :incarnation room-id
+                        :registrations {runtime-id (systems/mount (adapter/create (:conn kb)) :kb
+                                                                  {:system-id system-id :owned? false
+                                                                   :release! (constantly nil)})}}}
+          (fn [parent]
+            (f {:parent parent :room-id room-id :system-id system-id
+                :runtime-id runtime-id :conn (:conn kb)}))))
       (finally
-        (discourse/close-room! parent)
         (doseq [{:keys [cfg conn]} [registry kb]]
           (dh/release conn)
           (dh/delete-database cfg))))))
 
 (defn- register! [room runtime-id conn]
-  (substrate/provision! (:ctx room) {:conn conn :schema? false :system-name runtime-id :system-type :kb}))
+  (systems/attach! (:ctx room) runtime-id))
 
 (defn- revoke! [room-id system-id operation]
   (case operation
@@ -71,12 +80,12 @@
           (try
             (register! fork runtime-id conn)
             (is (not (in-parent? parent runtime-id)))
-            (is (not (contains? (ygg/diff (discourse/fork-handle fork)) runtime-id))
-                "Shared deltas omit the system a merge would introduce")
+            (is (nil? (get-in (settlement/entries (discourse/fork-handle fork)) [runtime-id :before])))
+            (is (some? (get-in (settlement/entries (discourse/fork-handle fork)) [runtime-id :after])))
             (revoke! room-id system-id operation)
             (is (false? ((rooms/system-write-check room-id false) runtime-id))
                 "The runtime identity must resolve to the revoked protected system")
-            (is (thrown-with-msg? clojure.lang.ExceptionInfo #"may not write"
+            (is (thrown-with-msg? clojure.lang.ExceptionInfo #"may not write|permission has changed"
                                   (discourse/merge-room parent fork)))
             (is (not (in-parent? parent runtime-id))
                 "Refused settlement must not introduce a protected system")
@@ -84,17 +93,22 @@
             (is (nil? (discourse/settlement fork)))
             (finally (discourse/discard fork))))))))
 
-(deftest allowed-and-unregistered-child-only-systems-still-merge
+(deftest only-authorized-child-only-systems-can-merge
   (doseq [protected? [true false]]
     (with-world
       protected?
       (fn [{:keys [parent runtime-id conn]}]
         (let [fork (discourse/fork-room parent {:isolation :ctx})]
           (try
-            (register! fork runtime-id conn)
-            (discourse/merge-room parent fork)
-            (is (in-parent? parent runtime-id) "the merge adopted it")
-            (is (= :merged (:op (discourse/settlement fork))))
+            (if protected?
+              (do
+                (register! fork runtime-id conn)
+                (discourse/merge-room parent fork)
+                (is (in-parent? parent runtime-id))
+                (is (= :merged (:op (discourse/settlement fork)))))
+              (do
+                (is (thrown? clojure.lang.ExceptionInfo (register! fork runtime-id conn)))
+                (is (not (in-parent? parent runtime-id)))))
             (finally (discourse/discard fork))))))))
 
 (deftest protected-shared-system-without-a-usable-delta-fails-closed
@@ -102,13 +116,14 @@
     (with-world
       true
       (fn [{:keys [parent room-id system-id runtime-id conn]}]
-        (register! parent runtime-id conn)
+        (world/enroll! (world/host (:ctx parent)) runtime-id)
         (let [fork (discourse/fork-room parent {:isolation :ctx})
               diff (if (nil? missing-delta) {runtime-id nil} missing-delta)]
           (try
-            (dh/transact (:conn (systems/system (:ctx fork) runtime-id)) [{:db/id 100 :datum/text "changed"}])
+            (systems/edit! (:ctx fork) runtime-id
+                           (fn [writer] (dh/transact writer [{:db/id 100 :datum/text "changed"}]) :ok))
             (sdb/detach! room-id system-id)
-            (with-redefs [ygg/diff (constantly diff)]
+            (with-redefs [settlement/entries (constantly diff)]
               (is (thrown? clojure.lang.ExceptionInfo (discourse/merge-room parent fork))))
             (is (= "base" (dh/q '[:find ?text . :where [_ :datum/text ?text]] @conn)))
             (is (= :open (discourse/fork-status fork)))
@@ -119,13 +134,14 @@
     (with-world
       true
       (fn [{:keys [parent room-id system-id runtime-id conn]}]
-        (register! parent runtime-id conn)
+        (world/enroll! (world/host (:ctx parent)) runtime-id)
         (let [fork (discourse/fork-room parent {:isolation :ctx})
               guarded (atom [])]
           (try
-            (dh/transact (:conn (systems/system (:ctx fork) runtime-id)) [{:db/id 100 :datum/text "changed"}])
+            (systems/edit! (:ctx fork) runtime-id
+                           (fn [writer] (dh/transact writer [{:db/id 100 :datum/text "changed"}]) :ok))
             (is (thrown-with-msg?
-                 clojure.lang.ExceptionInfo #"may not write"
+                 clojure.lang.ExceptionInfo #"may not write|permission has changed"
                  (discourse/merge-room
                   parent fork
                   ;; the precheck passed: the grant changes right before the

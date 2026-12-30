@@ -10,6 +10,7 @@
             [dvergr.rooms.file-tx :as file-tx]
             [dvergr.rooms.file-source :as file-source]
             [dvergr.system.rooms :as srooms]
+            [dvergr.substrate.datahike :as sdh]
             [dvergr.room.capacity :as capacity]
             [dvergr.runtime.ctx :as runtime-ctx]
             [dvergr.io.acquisition :as acquisition]
@@ -443,6 +444,7 @@
                                :system-id (srooms/runtime-system-id (:system owner))))
       {:path (str path)
        :system-id (or (:system-id ctx)
+                      (get-in ctx [:workspace :system-id])
                       (srooms/connection-system-id (get-in ctx [:workspace :world])
                                                    (get-in ctx [:workspace :conn])))})))
 
@@ -586,11 +588,16 @@
 (defn- transact!
   "Transact `tx-data` into `conn` for a tool, through the effect boundary (a
    `:db/transact`, as a sandbox `datahike.api/transact` is)."
-  [ctx conn tx-data]
-  (let [system-id (srooms/connection-system-id (tool-world ctx) conn)
-        effect (cond-> (effects/transact-effect tx-data)
-                 system-id (assoc-in [:resource :system-id] system-id))]
-    (effects/perform! (effect-boundary ctx) effect #(d/transact conn tx-data))))
+  ([ctx conn tx-data] (transact! ctx conn tx-data nil))
+  ([ctx conn tx-data validate]
+   (let [system-id (srooms/connection-system-id (tool-world ctx) conn)
+         effect (cond-> (effects/transact-effect tx-data)
+                  system-id (assoc-in [:resource :system-id] system-id))]
+     (effects/perform! (effect-boundary ctx) effect
+                       #(sdh/edit! conn (fn [writer]
+                                          (when validate (validate @writer))
+                                          (d/transact writer tx-data)
+                                          :ok))))))
 
 (defn- virtual-walk [filesystem root]
   (letfn [(walk [path]
@@ -1772,64 +1779,67 @@
              (let [db-conn (or kb-conn db-conn)]
                (if db-conn
                  (try
-                   (let [limit (or limit 10)
-                         ;; Fulltext over the KB's scriptum secondary index
-                         ;; (title + summary + contexts), ranked; falls back to
-                         ;; the old title-regex when the index is unavailable or
-                         ;; not yet built, so recall never regresses.
-                         regex-search
-                         (fn [db]
-                           (let [pattern (re-pattern (str "(?i)" query))]
-                             (->> (d/q '[:find [(pull ?e [*]) ...]
-                                         :where [?e :entity/id _]] db)
-                                  (filter #(re-find pattern (:entity/title %)))
-                                  (sort-by #(- (or (:entity/mention-count %) 0)))
-                                  (take limit))))
-                         results (case (or operation "search")
-                                   "search"
-                                   (when query
-                                     (let [db   @db-conn
-                                           ft   secondary/search-eids
-                                           ;; ranked by BM25 relevance (title/summary/contexts)
-                                           eids (try (ft db :room/kb-fulltext query {:limit limit})
-                                                     (catch Throwable _ nil))]
-                                       (if (seq eids)
-                                         (take limit (d/pull-many db '[*] eids)) ; keep relevance order
-                                         (regex-search db))))
+                   (sdh/with-db!
+                     db-conn
+                     (fn [snapshot]
+                       (let [limit (or limit 10)
+                           ;; Fulltext over the KB's scriptum secondary index
+                           ;; (title + summary + contexts), ranked; falls back to
+                           ;; the old title-regex when the index is unavailable or
+                           ;; not yet built, so recall never regresses.
+                             regex-search
+                             (fn [db]
+                               (let [pattern (re-pattern (str "(?i)" query))]
+                                 (->> (d/q '[:find [(pull ?e [*]) ...]
+                                             :where [?e :entity/id _]] db)
+                                      (filter #(re-find pattern (:entity/title %)))
+                                      (sort-by #(- (or (:entity/mention-count %) 0)))
+                                      (take limit))))
+                             results (case (or operation "search")
+                                       "search"
+                                       (when query
+                                         (let [db   snapshot
+                                               ft   secondary/search-eids
+                                             ;; ranked by BM25 relevance (title/summary/contexts)
+                                               eids (try (ft db :room/kb-fulltext query {:limit limit})
+                                                         (catch Throwable _ nil))]
+                                           (if (seq eids)
+                                             (take limit (d/pull-many db '[*] eids)) ; keep relevance order
+                                             (regex-search db))))
 
-                                   "top"
-                                   (->> (d/q '[:find [(pull ?e [*]) ...]
-                                               :where [?e :entity/id _]]
-                                             @db-conn)
-                                        (sort-by #(- (or (:entity/mention-count %) 0)))
-                                        (take limit))
+                                       "top"
+                                       (->> (d/q '[:find [(pull ?e [*]) ...]
+                                                   :where [?e :entity/id _]]
+                                                 snapshot)
+                                            (sort-by #(- (or (:entity/mention-count %) 0)))
+                                            (take limit))
 
-                                   "get"
-                                   (when title
-                                     [(d/q '[:find (pull ?e [*]) .
-                                             :in $ ?t
-                                             :where [?e :entity/title ?t]]
-                                           @db-conn title)]))]
+                                       "get"
+                                       (when title
+                                         [(d/q '[:find (pull ?e [*]) .
+                                                 :in $ ?t
+                                                 :where [?e :entity/title ?t]]
+                                               snapshot title)]))]
 
-                     (if (seq results)
-                       {:type :success
-                        :content (str "Knowledge Graph Results (" (count results) "):\n\n"
-                                      (str/join "\n\n"
-                                                (map (fn [e]
-                                                       (str "[[" (:entity/title e) "]]\n"
-                                                            "  Mentions: " (:entity/mention-count e) "\n"
-                                                            (when (:entity/summary e)
-                                                              (str "  Summary: " (:entity/summary e) "\n"))
-                                                            (when (seq (:entity/contexts e))
-                                                              (str "  Contexts: " (str/join ", " (take 3 (:entity/contexts e)))
-                                                                   (when (> (count (:entity/contexts e)) 3)
-                                                                     " ...")))))
-                                                     results)))
-                        :metadata {:count (count results)
-                                   :entities results}}
-                       {:type :success
-                        :content "No entities found matching query."
-                        :metadata {:count 0}}))
+                         (if (seq results)
+                           {:type :success
+                            :content (str "Knowledge Graph Results (" (count results) "):\n\n"
+                                          (str/join "\n\n"
+                                                    (map (fn [e]
+                                                           (str "[[" (:entity/title e) "]]\n"
+                                                                "  Mentions: " (:entity/mention-count e) "\n"
+                                                                (when (:entity/summary e)
+                                                                  (str "  Summary: " (:entity/summary e) "\n"))
+                                                                (when (seq (:entity/contexts e))
+                                                                  (str "  Contexts: " (str/join ", " (take 3 (:entity/contexts e)))
+                                                                       (when (> (count (:entity/contexts e)) 3)
+                                                                         " ...")))))
+                                                         results)))
+                            :metadata {:count (count results)
+                                       :entities (vec results)}}
+                           {:type :success
+                            :content "No entities found matching query."
+                            :metadata {:count 0}}))))
                    (catch Exception e
                      {:type :error
                       :error (str "Knowledge search failed: " (.getMessage e))}))
@@ -1895,13 +1905,20 @@
                                                                   (when relevance (str "relevance:" relevance))])))
                          full-context (str/join "\n" (remove str/blank? [intake-ctx context]))
                          session-id (when chat-ctx (:chat-id chat-ctx))
-                        ;; Check if entity exists
-                         existing (d/q '[:find [?e ?mc]
-                                         :in $ ?t
-                                         :where
-                                         [?e :entity/title ?t]
-                                         [?e :entity/mention-count ?mc]]
-                                       @db-conn title)]
+                         mentions (fn [db]
+                                    (d/q '[:find [?e ?mc]
+                                           :in $ ?t
+                                           :where
+                                           [?e :entity/title ?t]
+                                           [?e :entity/mention-count ?mc]]
+                                         db title))
+                         existing (sdh/with-db! db-conn mentions)
+                         ;; The effect authorizes a particular transaction. A retry
+                         ;; on another base cannot silently change that transaction.
+                         validate (fn [db]
+                                    (when-not (= existing (mentions db))
+                                      (throw (ex-info "Knowledge changed during this edit. Retry knowledge_add."
+                                                      {:type ::stale-knowledge}))))]
                      (if (some? existing)
                       ;; Update existing
                        (let [[eid mc] existing
@@ -1917,7 +1934,7 @@
                                        (coerce-tags tags) (assoc :entity/tags (coerce-tags tags))
                                        session-id (update :entity/from-sessions
                                                           (fnil conj []) session-id))]
-                         (transact! ctx db-conn [tx-data])
+                         (transact! ctx db-conn [tx-data] validate)
                          {:type :success
                           :content (str "Updated: [[" title "]] (mentions: " (inc mc) ")"
                                         (when etype (str " type:" (name etype))))})
@@ -1936,7 +1953,7 @@
                                       url (assoc :entity/url url)
                                       (coerce-tags tags) (assoc :entity/tags (coerce-tags tags))
                                       session-id (assoc :entity/from-sessions [session-id]))]
-                         (transact! ctx db-conn [entity])
+                         (transact! ctx db-conn [entity] validate)
                          {:type :success
                           :content (str "Stored: [[" title "]]"
                                         (when etype (str " type:" (name etype)))

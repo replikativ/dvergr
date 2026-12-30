@@ -1062,8 +1062,8 @@
                          ;; step 6 names the sandbox's world; the current one until then
                          (let [workspace (some-> (spindel/current-world)
                                                  (geschichte/optional-workspace))
-                               id (sys-rooms/connection-system-id
-                                   (:world workspace) (:conn workspace))]
+                               id (or (:system-id workspace)
+                                      (sys-rooms/connection-system-id (:world workspace) (:conn workspace)))]
                            (cond-> {:path (str "skills/" skill-name ".md")}
                              id (assoc :system-id id))))
         skill-write (fn [skill-name frontmatter body]

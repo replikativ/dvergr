@@ -11,7 +11,7 @@
      ask, fan-out, race, quorum, pipeline
 
    Fork (`:none` probes in the parent's world; `:ctx` forks settled through
-   Spindel's yggdrasil layer's record):
+   Dvergr's retained store decisions):
      fork-room, merge-room, discard (transfer/partition: port step 5c-3)
 
    Patterns (decomposing to the algebra):
@@ -28,7 +28,9 @@
   (:require [clojure.set :as set]
             [clojure.string :as str]
             [org.replikativ.spindel.core :as spindel]
-            [org.replikativ.spindel.yggdrasil :as ygg]
+            [dvergr.rooms.settlement :as settlement]
+            [dvergr.rooms.history :as history]
+            [dvergr.rooms.world :as world]
             [dvergr.runtime.bus :as bus]
             [dvergr.runtime.ctx :as rctx]
             [dvergr.sandbox.interpreters :as interpreters]
@@ -40,9 +42,7 @@
             [dvergr.runtime.room-scope :as room-scope]
             [dvergr.agent.run :as agent-run]
             [dvergr.sandbox.work :as sandbox-work]
-            [dvergr.room.evidence :as evidence]
             [dvergr.room.store :as rstore]
-            [dvergr.room.store.datahike :as store-dh]
             [dvergr.room.registry :as rreg]
             [dvergr.substrate.systems :as systems]
             [dvergr.system.db :as sdb]
@@ -109,8 +109,8 @@
   ;;                 :durable-append! hook, wired in make-room).
   ;; meta          : atom of arbitrary metadata (:telegram-chat-id,
   ;;                 :type :internal | :telegram-mirror, etc.)
-  ;; fork-handle   : nil, or the `:ctx` fork's settlement record: the layer's
-  ;;                 `Fork` (`org.replikativ.spindel.yggdrasil`), whose
+  ;; fork-handle   : nil, or the `:ctx` fork's settlement record: the retained
+  ;;                 `dvergr.rooms.settlement` scope whose
   ;;                 world is `ctx`. Durable identity is exposed through
   ;;                 `fork-descriptor`; the live settlement capability is
   ;;                 deliberately never persisted.
@@ -369,8 +369,8 @@
 
 (defn- bus-with-peer-relay
   "A fork starts with inherited history. Only new posts enter the durable
-   hooks and peer relay. A context fork writes to its own branch under the
-   root conversation ID. Only canonical rooms group writes."
+   hooks and peer relay. A context fork records messages privately until
+   merge imports them into the parent as history."
   [ctx room-id scope owner & [{:keys [store conversation-id history]}]]
   (let [peer (peer-bus/current)]
     (bus/create-bus
@@ -396,14 +396,22 @@
                       {:type ::world-already-owned :owner owner :room-id room-id})))
     (.put world-owners world room-id)))
 
-(defn- build-room! [{:keys [id slug title parent-id ctx store meta]} owner]
+(defn- build-room! [{:keys [id slug title parent-id ctx store meta world-spec]} owner]
   (let [slug  (or slug (name id))
         title (or title slug)
         b     (bus-with-peer-relay ctx id :room owner
                                    {:store store :conversation-id (or (:conversation-id meta) id)})
         room  (->Room id slug title parent-id (atom {}) b ctx 0 store
-                      (atom (or meta {})) nil (random-uuid) nil (atom owner) (atom nil))]
-    (agent-run/open-room-admission! id ctx)
+                      (atom (or meta {})) nil (or (:incarnation world-spec) (random-uuid)) nil
+                      (atom owner) (atom nil))]
+    (if world-spec
+      (let [h (if-let [held (world/host ctx)]
+                (world/retry-admission! held room world-spec)
+                (systems/admit! room world-spec))]
+        (when-not (world/active? h)
+          (throw (ex-info "World recovery must finish before room admission"
+                          {:type ::reconciliation-required :room/id id :host h}))))
+      (agent-run/open-room-admission! id ctx))
     ;; Persist metadata on creation so the store has it for re-hydration.
     (when store
       (rstore/-store-room! store id (cond-> {:id id :slug slug :title title}
@@ -424,6 +432,7 @@
      :ctx       — the room's world (required): a world from
                   `dvergr.runtime.ctx/world`, or a fork of one. Exactly one
                   Room owns it. Use a :none fork for a child sharing its world.
+     :world-spec — durable world admission and provider inventory
      :store     — optional PRoomStore for durability. When provided,
                   every Message posted on the room's bus is appended
                   to the store inside `post!`; consumers reading via
@@ -436,9 +445,12 @@
   (assert id ":id is required")
   (assert ctx ":ctx (the room's world) is required")
   (let [owner (volatile! nil)]
+    (when (and (systems/versioned? ctx) (not (:world-spec opts)))
+      (throw (ex-info "A sealed world requires its durable room identity"
+                      {:type ::world-already-owned :room-id id})))
     (claim-room-world! ctx id)
     (try
-      (when store
+      (when (and store (nil? (:world-spec opts)))
         (recovery/ensure-ledger-recovered! {:id id :store store}))
       (vreset! owner (room-scope/start! ctx))
       (build-room! opts @owner)
@@ -842,12 +854,8 @@
              (recur nx))))))))
 
 (defn conversation-id
-  "The id of the CONVERSATION this room persists into. For a normal room that's
-   its own `:id`. A fork BRANCHES a conversation rather than starting a new one,
-   so a fork persists under the ROOT of its fork chain — stored in the room's
-   meta as `:conversation-id`. Messages are thus one logical conversation that a
-   fork's datahike branch isolates, and `merge-fork!` collapses natively
-   (no out-of-band `append-log!`)."
+  "The root conversation of this room. A private fork buffers its suffix
+   until an accepted merge imports it into its parent's history."
   [room]
   (rstore/conversation-id room))
 
@@ -1398,7 +1406,8 @@
     (:scope room) (cancel-task! (:task (:scope room)))
     ;; what a closed fork is reviewed by (its workspace selection) stays
     ;; readable after the release (F11)
-    (world-owner? room) (do (systems/retain-world-state! (:ctx room))
+    (world-owner? room) (do (when-let [f (:fork-handle room)] (settlement/freeze! f))
+                            (systems/retain-world-state! (:ctx room))
                             ;; and its message log (a store-less room's history)
                             (try (bus/log (:bus room)) (catch Throwable _ nil))
                             (interpreters/release-room-world! (:ctx room))))
@@ -1546,7 +1555,7 @@
                  [(get meta :room-id id)
                   (cond-> (select-keys status [:fork/id :status :cleanup :hook-status :pending-children])
                     (or hook-error last-error) (assoc :error (ex-message (or hook-error last-error))))]))
-          (ygg/await-child-settlements! (:ctx room) (remaining)))))
+          (settlement/dispose-children! (:ctx room) :parent-ended (remaining)))))
 
 (declare close-room!)
 
@@ -1881,17 +1890,9 @@
 ;; drops it. Its settlement claim is a host record in its meta.
 ;;
 ;; `:ctx` — a host fork of the parent's world, owned by the parent's root
-;; scope, made by Spindel's yggdrasil layer (`org.replikativ.spindel.yggdrasil`):
-;; the layer records each store's base at the fork and branches a store the
-;; first time the fork resolves it. The fork room owns its world and runs a
-;; runtime owner of its own (F9: the parent's, fork-local, is retired in the
-;; fork). The layer's settlement record is the one claim (F3): merge (stop,
-;; precheck, merge, close: F5), discard, and the layer's own discard when the
-;; parent's world ends (F11).
-
-;; the layer's lifecycle work (cleanup, the parent-ended discard) runs on the
-;; host executor, off the worlds' processing threads (§2.5)
-(defonce ^:private layer-executor (do (ygg/set-executor! host-scope/settle!) true))
+;; scope. Spindel captures immutable store versions. The private workspace
+;; owns no connection to the control store. Dvergr owns settlement, review,
+;; publication and cleanup. The fork has its own runtime owner (F9).
 
 ;; F6a: the durable fork rows, wallets and store grants of `:ctx` forks are
 ;; `dvergr.system.forks`.
@@ -1921,7 +1922,7 @@
    `:incomplete`, `:merged`, `:discarded`, `:transferred`, `:partitioned`),
    or nil for a room that is not one."
   [room]
-  (some-> (fork-handle room) ygg/status :status))
+  (some-> (fork-handle room) settlement/status :status))
 
 (defn- unsettled-fork?
   "Whether `room` is a `:ctx` fork whose settlement is not terminal."
@@ -1934,7 +1935,7 @@
    it as EDN):
 
    - `:fork/id`, `:fork/settlement-id` — the record's id (a leaf's is
-     deterministic: `org.replikativ.spindel.yggdrasil/leaf-id` of its root
+     deterministic: `dvergr.rooms.settlement/leaf-id` of its root
      and its leaf key); the same uuid twice, the second the name simmis keys
      components by
    - `:fork/root-id` — a leaf's partitioned root, else nil
@@ -1945,10 +1946,10 @@
    - `:fork/owner` — the owner a transfer named, else nil
    - `:fork/room-id`, `:fork/parent-id` — the fork room and its parent room
    - `:fork/hook-status` — `:pending` `:failed` `:completed`, or nil
-   - `:fork/locators` — per system its base and, once materialized,
-     `:branch` or Geschichte's physical `:workspace-id` (F6a)"
+   - `:fork/locators` — each system's physical identity, base and version
+   - `:fork/decision` — the durable canonical publication id, if any"
   [f]
-  (let [d (ygg/describe f)
+  (let [d (settlement/describe f)
         metas (systems/metas (:world f))
         scope (or (:systems d) (keys metas))]
     {:fork/id (:fork/id d)
@@ -1961,7 +1962,8 @@
      :fork/room-id (get-in d [:meta :room-id])
      :fork/parent-id (get-in d [:meta :parent-id])
      :fork/hook-status (:hook-status d)
-     :fork/locators (:locators d)}))
+     :fork/locators (:locators d)
+     :fork/decision (get-in d [:plan :decision])}))
 
 (defn fork-descriptor
   "The pinned plain-data descriptor (`settlement-descriptor`) of a `:ctx`
@@ -1984,7 +1986,7 @@
    status."
   [fork]
   (if-let [f (fork-handle fork)]
-    (settlement-of fork (:status (ygg/status f)))
+    (settlement-of fork (:status (settlement/status f)))
     (let [c (get @(:meta fork) none-claim-key)]
       (when (= :settled (:status c)) (dissoc c :status)))))
 
@@ -1993,7 +1995,7 @@
    `:incomplete`, or completed), or nil."
   [fork]
   (if-let [f (fork-handle fork)]
-    (let [{:keys [status operation]} (ygg/status f)]
+    (let [{:keys [status operation]} (settlement/status f)]
       (case status
         (:settling :incomplete) (settlement-of fork operation)
         (:merged :discarded) (settlement-of fork status)
@@ -2033,7 +2035,7 @@
 (defn stop-forks!
   "Daemon stop (F11): every registered `:ctx` fork that is not settled has
    its settlement record abandoned to boot cleanup
-   (`dvergr.substrate.systems/abandon!`; its branches and stores stay, its
+   (`dvergr.rooms.settlement/abandon!`; its branches and stores stay, its
    durable row stays non-terminal, F6a), then its runtime closed and its
    wallet's remainder returned (B2). The records are abandoned first, the
    outermost fork of each tree only (the layer takes its forks with it):
@@ -2068,7 +2070,7 @@
                          (keep (fn [f]
                                  (when (identical? f (root-of f))
                                    [(:id f) (and (contains? #{:open :transferred :incomplete} (fork-status f))
-                                                 (systems/abandon! (fork-handle f)))])))
+                                                 (settlement/abandon! (fork-handle f)))])))
                          forks)]
      (reduce
       (fn [acc fork]
@@ -2116,7 +2118,7 @@
 
 (defn- assert-settlement-close-joined! [fork]
   (let [open (:open (get @pending-closes (:incarnation fork)))
-        cleanup (:cleanup (ygg/status (fork-handle fork)))]
+        cleanup (:cleanup (settlement/status (fork-handle fork)))]
     (when (or open (#{:pending :failed} cleanup))
       (throw (ex-info "Fork settlement close requires recovery"
                       {:type ::settlement-close-pending :fork/id (:id fork)
@@ -2341,6 +2343,18 @@
                #(if (contains? % (:incarnation fork)) (assoc-in % [(:incarnation fork) :open] nil) %)))
       open)))
 
+(defn- drain-fork-runs! [fork timeout-ms]
+  (when-not (room-closed? fork)
+    (when-not (get @(:meta fork) fork-transfer-state-key)
+      (begin-room-quiescence! fork :discard))
+    (let [admitted (set (get-in @(:meta fork) [fork-transfer-state-key :admitted-run-ids]))
+          deadline (+ (System/nanoTime) (* 1000000 (long (or timeout-ms default-close-deadline-ms))))
+          remaining #(max 0 (quot (- deadline (System/nanoTime)) 1000000))]
+      (when (seq admitted)
+        (cancel-room! fork admitted)
+        (when-not (join-room-runs! fork admitted remaining)
+          (open-obligations fork admitted false))))))
+
 (defn- before-fork-store-cleanup! [fork operation]
   ;; The adapter invokes this for explicit and parent-ended settlements,
   ;; including one whose world completed before settlement started.
@@ -2362,13 +2376,11 @@
   (when-let [{:keys [fork operation lock]} (get @pending-closes incarnation)]
     (locking lock
       (when-let [{:keys [open]} (get @pending-closes incarnation)]
-        (let [f (fork-handle fork)
-              deadline (+ (System/nanoTime) (* 1000000 (long deadline-ms)))]
-          (if (= :settling (:status (ygg/status f)))
+        (let [f (fork-handle fork)]
+          (if (= :settling (:status (settlement/status f)))
             {:settling true}
             (or (when open (close-fork-world! fork operation deadline-ms))
-                (let [remaining (max 0 (quot (- deadline (System/nanoTime)) 1000000))
-                      error (try (ygg/await-settlement! f remaining) nil
+                (let [error (try (settlement/retry! f) nil
                                  (catch Exception e (ex-message e)))
                       report (settlement-report fork)]
                   (if (:complete? report)
@@ -2406,7 +2418,7 @@
    without a layer record."
   [fork]
   (when-let [f (fork-handle fork)]
-    (let [{:keys [status cleanup hook-status close-report last-error hook-error pending-children acknowledged?]} (ygg/status f)
+    (let [{:keys [status cleanup hook-status close-report last-error hook-error pending-children acknowledged?]} (settlement/status f)
           pending (get @pending-closes (:incarnation fork))
           runtime (cond
                     (:open pending) {:open (:open pending)}
@@ -2507,12 +2519,12 @@
   nil)
 
 (defn- discard-unpublished-fork! [fork]
-  (let [{:keys [status operation cleanup hook-status] :as current} (ygg/status fork)
+  (let [{:keys [status operation cleanup hook-status] :as current} (settlement/status fork)
         result (cond
-                 (= :open status) (ygg/discard! fork {})
-                 (and (= :incomplete status) (= :discard operation)) (ygg/recover! fork)
+                 (= :open status) (settlement/settle! fork :discard {})
+                 (and (= :incomplete status) (= :discard operation)) (settlement/retry! fork)
                  (and (= :discarded status) (or (= :failed cleanup) (= :failed hook-status)))
-                 (ygg/recover! fork)
+                 (settlement/retry! fork)
                  :else current)]
     (when-not (and (= :discarded (:status result)) (= :done (:cleanup result))
                    (not (#{:failed :pending} (:hook-status result))))
@@ -2529,7 +2541,7 @@
           :let [owner (locking world-owners (.get world-owners world))
                 f (some-> owner rreg/lookup fork-handle)]
           :when f]
-    (let [{:keys [operation status]} (ygg/status f)]
+    (let [{:keys [operation status]} (settlement/status f)]
       (when (and (= :discard operation) (#{:settling :discarded :incomplete} status))
         (throw (ex-info "Ancestor discard holds world admission"
                         {:type ::ancestor-discard :room-id (:id room)
@@ -2670,31 +2682,33 @@
         (with-room-lock room
           (ensure-room-work-admitted! room :fork-room)
           (preparation/assert-quiescent! room true)
-          (let [fork (systems/fork! (:ctx room)
-                                    (cond-> {:meta {:room-id new-id :parent-id (:id room)
-                                                    :origin-slug (or (:origin-slug @(:meta room)) (:slug room))}
-                                             :journal journal-room-fork!
-                                             :before-cleanup (fn [{:keys [operation]}]
-                                                               (when @published?
-                                                                 (before-fork-store-cleanup! @child operation)))
-                                             :on-discard (fn [payload]
-                                                           (when-let [r @child] (fork-discarded! r @published? payload)))
-                                             :init-state (rctx/birth-init token birth)}
-                                      (:bases fork-opts) (assoc :bases (:bases fork-opts))))]
+          (let [fork (settlement/open! room
+                                       (cond-> {:inherit! systems/inherit!
+                                                :run-world? (uuid? (:dvergr/run-id birth))
+                                                :provider-of systems/provider
+                                                :metas systems/metas
+                                                :meta {:room-id new-id :parent-id (:id room)
+                                                       :origin-slug (or (:origin-slug @(:meta room)) (:slug room))}
+                                                :journal journal-room-fork!
+                                                :before-children (fn [deadline-ms]
+                                                                   (when @published?
+                                                                     (drain-fork-runs! @child deadline-ms)))
+                                                :before-cleanup (fn [{:keys [operation]}]
+                                                                  (when @published?
+                                                                    (before-fork-store-cleanup! @child operation)))
+                                                :on-discard (fn [payload]
+                                                              (when-let [r @child] (fork-discarded! r @published? payload)))
+                                                :init-state (rctx/birth-init token birth)}
+                                         fork-opts (merge (select-keys fork-opts [:bases :review-basis :continuation]))))]
             (vreset! forked fork)
             [fork (log room)]))
         child-world (rctx/stamp-born! (:world fork))]
     (interpreters/attach-batch! token child-world)
     (let [conv-id (conversation-id room)
           origin-slug (or (:origin-slug @(:meta room)) (:slug room))
-          ;; the fork's messages persist under the conversation of the fork
-          ;; chain's root, on the messages store branched in the child when
-          ;; the fork first uses it; its Runs are recorded in its control
-          ;; room's (`dvergr.room.evidence`)
-          run-store (evidence/store-of room)
-          fork-store (when (srooms/holds-msgs-store? child-world origin-slug)
-                       (store-dh/lazy #(store-dh/make (srooms/msgs-conn-for-slug child-world origin-slug))
-                                      (when (store-dh/datahike-store? run-store) run-store)))
+          ;; A child logs privately. Durable Run and ledger evidence stays on
+          ;; the control room. Only an approved merge imports its new messages.
+          fork-store nil
           _ (claim-room-world! child-world new-id)
           runtime-owner (room-scope/start! child-world)
           _ (vreset! owner runtime-owner)
@@ -3014,8 +3028,8 @@
    claim refusal: [settlement in-progress?], or nil."
   [fork e]
   (case (layer-type e)
-    ::ygg/settling [(or (settlement-claim fork) {:op :settling}) true]
-    ::ygg/settled [(settlement fork) false]
+    ::settlement/settling [(or (settlement-claim fork) {:op :settling}) true]
+    ::settlement/settled [(settlement fork) false]
     nil))
 
 (defn- merge-failure
@@ -3029,12 +3043,12 @@
     (already-settled-ex fork s in-progress?)
     (case (layer-type e)
       (::already-settled ::run-world-busy ::merge-recovery-required) e
-      (::ygg/not-owner ::ygg/partitioned)
+      (::settlement/not-owner ::settlement/partitioned)
       (ex-info (str "Fork " (:id fork) " was adopted: its owner settles it")
                {:type ::adopted :fork/id (:id fork) :reason (layer-type e)} e)
-      ::ygg/refused
+      ::settlement/refused
       (let [cause (ex-cause e)]
-        (if (and cause (not (contains? #{::ygg/conflicts ::ygg/guard-refused ::ygg/precheck-refused}
+        (if (and cause (not (contains? #{::settlement/conflicts ::settlement/guard-refused ::settlement/precheck-refused}
                                        (layer-type cause))))
           cause
           (ex-info (str "Merge of fork " (:id fork) " refused: " (name (:reason (ex-data e)))
@@ -3043,7 +3057,7 @@
                    {:type ::merge-refused :fork/id (:id fork) :landed? false
                     :reason (:reason (ex-data e)) :conflicts (:conflicts (ex-data e))}
                    e)))
-      ::ygg/incomplete
+      ::settlement/incomplete
       (ex-info (str "Merge of fork " (:id fork) " is incomplete: some stores landed; recover it")
                {:type ::merge-incomplete :fork/id (:id fork) :landed? true :done (:done (ex-data e))}
                e)
@@ -3089,9 +3103,9 @@
   (let [f (fork-handle fork)]
     (try
       (binding [*discard-claim* (when claim! {:fork-id (:id f) :claim! claim!})]
-        (ygg/discard! f {:close #(close-fork-world! fork :discard default-close-deadline-ms)
-                         :deadline-ms default-close-deadline-ms
-                         :on-discard #(fork-discarded! fork true % opts)}))
+        (settlement/settle! f :discard {:close #(close-fork-world! fork :discard default-close-deadline-ms)
+                                        :deadline-ms default-close-deadline-ms
+                                        :on-discard #(fork-discarded! fork true % opts)}))
       (let [report (settlement-report fork)]
         (if (:complete? report)
           (swap! pending-closes dissoc (:incarnation fork))
@@ -3104,10 +3118,11 @@
           (track-settlement-close! fork :discard (:record-room opts)))
         (if-let [[s in-progress?] (held-by fork e)]
           {:outcome :lost :settlement s :in-progress? in-progress?}
-          (if (#{::ygg/not-owner ::ygg/partitioned} (layer-type e))
+          (if (#{::settlement/not-owner ::settlement/partitioned} (layer-type e))
             (throw (ex-info (str "Fork " (:id fork) " was adopted: its owner settles it")
                             {:type ::adopted :fork/id (:id fork)} e))
-            (throw e)))))))
+            (throw (if (and (= ::settlement/refused (layer-type e)) (ex-cause e))
+                     (ex-cause e) e))))))))
 
 (defn discard
   "Discard a fork: a `:ctx` fork through its layer settlement (its forks,
@@ -3264,25 +3279,32 @@
 
 (defn- merge-ctx!
   [parent fork {:keys [force? precheck guard workspace-lock deadline-ms] :as opts}]
+  (when (:store fork)
+    (throw (ex-info "Private workspaces cannot settle a control store"
+                    {:type :dvergr.room.evidence/evidence-in-settlement})))
   (let [f (fork-handle fork)
         d (or deadline-ms default-close-deadline-ms)
         origin-slug (or (:origin-slug @(:meta fork)) (:slug parent))
         entries (volatile! nil)
         run (fn []
-              (ygg/merge!
-               f
-               {:stop #(stop-fork-runtime! fork :merge d)
-                :restart #(restart-fork-runtime! fork)
+              (settlement/settle!
+               f :merge
+               {:stop #(when-not (room-closed? fork) (stop-fork-runtime! fork :merge d))
+                :restart #(when (and (::stopped @(:meta fork))
+                                     (not (spindel/released? (:ctx fork))))
+                            (restart-fork-runtime! fork))
                 ;; on the stopped fork: the caller's (the workspace commit, a
                 ;; pinned review state), then the grants of the durable room
                 ;; the fork descends from against the fork's changes
                 :precheck (fn [_]
-                            ;; first, read-only: every branched Datahike store
-                            ;; still has its merge base (D-7m M1)
-                            (systems/assert-merge-bases! (:ctx parent) (:ctx fork))
                             (when precheck (precheck))
                             (geschichte/assert-publication-basis! f :head)
-                            (srooms/assert-merge-permitted! origin-slug f))
+                            (srooms/assert-merge-permitted! origin-slug f)
+                            (vreset! entries (fork-new-entries fork)))
+                :history (fn []
+                           (when (and (:store parent) (:host f) (not (:authorize (:host f))))
+                             (history/capture parent (:id f) @entries)))
+                :history-receipt forks/history-receipt
                 ;; F8: rechecked at the substrate frontier, before each
                 ;; store's durable merge
                 :guard (fn [sid meta]
@@ -3292,9 +3314,7 @@
                          true)
                 :force? (boolean force?)
                 :deadline-ms d
-                :close (fn []
-                         (vreset! entries (fork-new-entries fork))
-                         (close-fork-world! fork :merge d))
+                :close #(close-fork-world! fork :merge d)
                 :on-merge #(fork-merged! parent fork % @entries opts)}))]
     (try
       (let [report (settlement-report fork)]
@@ -3317,7 +3337,7 @@
       (swap! pending-closes dissoc (:incarnation fork))
       parent
       (catch clojure.lang.ExceptionInfo e
-        (when (= ::ygg/incomplete (layer-type e))
+        (when (= ::settlement/incomplete (layer-type e))
           (track-settlement-close! fork :merge))
         (let [ex (merge-failure fork e)]
           (when-not (#{::already-settled ::run-world-busy} (:type (ex-data ex)))
@@ -3336,7 +3356,7 @@
    stopped without releasing it (admission fenced, its runtime owner, host
    operations and admitted Runs cancelled and joined), the precheck runs on
    the stopped fork (first every branched Datahike store's merge base,
-   `systems/assert-merge-bases!`, also for a forced merge; then `:precheck`,
+   compare the exact reviewed entries, including on a forced merge, then `:precheck`,
    a thunk: e.g. the workspace commit and a pinned review state; then the
    grants of the durable room it descends from), each branched or child-only store merges in plan order (repo,
    book, datahike stores) after its guard (`:guard`, `(fn [sid meta])`,
@@ -3345,8 +3365,8 @@
    the fork's runtime (it stays open and live); one after a store landed
    leaves it `:incomplete` (`::merge-incomplete`). A committed merge whose
    teardown still needs work throws `::merge-recovery-required` with a
-   settlement report; retrying it resumes the same teardown. `:force?` merges past
-   conflicts (the reconciler). `:workspace-lock` is held through the whole
+   settlement report. Retrying resumes the same teardown. A changed parent
+   requires a fresh review, including when `:force?` was supplied. `:workspace-lock` is held through the whole
    settlement (the parent workspace's). A conflict refuses
    (`::merge-refused`, with `:conflicts`).
 
@@ -3365,13 +3385,33 @@
                             ", not " (:id parent) "; it merges into its own parent only")
                        {:type ::not-the-parent :fork/id (:id fork)
                         :forked-from origin :parent (:id parent)}))))
-   (if (fork-handle fork)
-     (merge-ctx! parent fork (cond-> opts (:force merge-opts) (assoc :force? true)))
+   (if-let [handle (fork-handle fork)]
+     (do
+       (when-not (and (identical? (:ctx parent) (:parent-world handle))
+                      (= (:incarnation parent) (get-in handle [:parent :incarnation])))
+         (throw (ex-info "The fork belongs to a different parent incarnation"
+                         {:type ::not-the-parent :fork/id (:id fork)})))
+       (merge-ctx! parent fork (cond-> opts (:force merge-opts) (assoc :force? true))))
      (merge-none! parent fork))))
 
 ;; ============================================================================
 ;; PR-style merge review
 ;; ============================================================================
+
+(defn reconcile-merge!
+  "Confirm an interrupted root publication on its original fork. The
+   callback must prove separate business and wallet settlement from the
+   journal record and per-store observations. Never replays publication."
+  [fork confirm!]
+  (let [handle (fork-handle fork)]
+    (when-not handle
+      (throw (ex-info "A retained room fork is required" {:type ::not-a-fork})))
+    (settlement/reconcile-merge! handle nil confirm!)
+    (let [report (settlement-report fork)]
+      (if (:complete? report)
+        (swap! pending-closes dissoc (:incarnation fork))
+        (track-settlement-close! fork :merge))
+      report)))
 
 (defn propose-merge!
   "Agent-side: signal that the fork-room's work is ready for the

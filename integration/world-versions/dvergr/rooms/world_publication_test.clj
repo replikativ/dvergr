@@ -1,9 +1,9 @@
-(ns dvergr.rooms.publication-test
+(ns dvergr.rooms.world-publication-test
   (:require [clojure.edn :as edn]
             [clojure.java.io :as io]
             [clojure.test :refer [deftest is testing]]
             [datahike.api :as d]
-            [dvergr.rooms.publication :as pub]
+            [dvergr.rooms.world-publication :as pub]
             [dvergr.rooms.world-review :as review]
             [org.replikativ.spindel.core :as sp :refer [task]]
             [org.replikativ.spindel.stores :as stores]
@@ -88,6 +88,15 @@
 
 (def ^:private writer (ns-resolve 'datahike.api 'compare-and-fast-forward!))
 
+(deftest resolved-writer-contract
+  (let [version (System/getProperty "dvergr.test.datahike")
+        guarded? (Boolean/getBoolean "dvergr.test.guarded-writer")
+        sources (enumeration-seq (.getResources (clojure.lang.RT/baseLoader) "datahike/api.cljc"))]
+    (is (some? version))
+    (is (= 1 (count sources)))
+    (is (.contains (str (first sources)) (str "/datahike-" version ".jar!")))
+    (is (= guarded? (boolean writer)))))
+
 (defn- dispatch [mode dir root review approved]
   (let [calls (atom [])
         original @writer
@@ -106,8 +115,6 @@
       #(pub/publish! dir root review approved))))
 
 (deftest partial-and-lost-replies
-  (when (Boolean/getBoolean "dvergr.test.guarded-writer")
-    (is (some? writer) "The guarded suite requires the public conditional writer"))
   (if-not writer
     (exercise (fn [dir root _ review approved]
                 (is (= :failed (:status (pub/publish! dir root review approved))))))
@@ -156,7 +163,7 @@
                              [(str (io/file (System/getProperty "java.home") "bin" "java"))
                               "-Ddvergr.test.publication-child=true" "-Xmx850m" "-XX:TieredStopAtLevel=1"
                               "-cp" (System/getProperty "java.class.path") "clojure.main"
-                              "-m" "dvergr.rooms.publication-test" (str dir) (pr-str cfg)])
+                              "-m" "dvergr.rooms.world-publication-test" (str dir) (pr-str cfg)])
                         (.redirectErrorStream true)
                         (.redirectOutput log)))]
     (try

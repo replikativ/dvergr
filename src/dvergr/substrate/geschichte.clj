@@ -17,11 +17,13 @@
             [geschichte.git.local :as git-local]
             [geschichte.repo :as repo]
             [geschichte.query :as query]
-            [geschichte.workspace :as workspace]
+            [dvergr.rooms.settlement :as settlement]
+            [muschel.builtins.git :as git]
+            [muschel.fs :as fs]
+            [muschel.fs.mount :as mount]
             [muschel.fs.geschichte :as mgeschichte]
             [dvergr.substrate.systems :as systems]
             [org.replikativ.spindel.core :as spindel]
-            [org.replikativ.spindel.yggdrasil :as ygg]
             [replikativ.logging :as log]
             [yggdrasil.adapters.geschichte :as gy]
             [yggdrasil.protocols :as p]
@@ -275,6 +277,17 @@
                     release-error error))))
         (throw error)))))
 
+(defn handle
+  "Build a native registration for the host's prepared repository lease."
+  [sid conn]
+  (gy/create conn {:system-name sid}))
+
+(defn register!
+  "Register a prepared Geschichte connection before admission. Its owner
+   retains responsibility for releasing the native lease."
+  [w sid conn]
+  (systems/register! w (handle sid conn) :repo {:id sid}))
+
 (defn delete-repository! [scope]
   (let [cfg (repository-config scope)]
     (when (d/database-exists? cfg)
@@ -319,17 +332,31 @@
                     {:type ::selected-workspace-unavailable :system/id id})))
   system)
 
+(defrecord WorkspaceRef [world sid registration]
+  p/SystemIdentity
+  (system-id [_] sid)
+  (system-type [_] :geschichte)
+  (capabilities [_] {}))
+
+(defn- system-at [w sid]
+  (if (systems/versioned? w)
+    (let [{:keys [type system-id]} (get (systems/metas w) sid)]
+      (when (and (= type :repo) (uuid? system-id))
+        (->WorkspaceRef w sid system-id)))
+    (systems/system w sid)))
+
 (defn select-workspace!
   "HOST API: select one registered Geschichte system of world `w` by its
-   exact string id. This is resolution, NOT authorization. It neither
+   exact string id. Returns the id. This is resolution, NOT authorization. It neither
    changes registry ownership nor returns a connection/capability. The
    selection is world state, so a fork inherits it. Missing selections
    never fall back to another repo. Validation is a snapshot, not a lease
    against concurrent unregistration."
   [w id]
   (assert-selection-id! id)
-  (selected-system! id (systems/system w id))
-  (spindel/assoc-in-world! w selection-path id))
+  (selected-system! id (system-at w id))
+  (spindel/assoc-in-world! w selection-path id)
+  id)
 
 (defn- legacy-workspace-id [w]
   (let [repos (sort (keep (fn [[sid meta]] (when (= :repo (:type meta)) sid))
@@ -348,8 +375,8 @@
     (if (contains? selection (peek selection-path))
       (let [id (get selection (peek selection-path))]
         (assert-selection-id! id)
-        (selected-system! id (systems/system w id)))
-      (let [system (some->> (legacy-workspace-id w) (systems/system w))]
+        (selected-system! id (system-at w id)))
+      (let [system (some->> (legacy-workspace-id w) (system-at w))]
         (when (and system (= :geschichte (p/system-type system)))
           system)))))
 
@@ -381,7 +408,7 @@
       ::physical-target physical
       :repository {:conn conn :config config :workspace-branch branch}})))
 
-(defn workspace-for-system!
+(defn- native-workspace!
   "HOST API: resolve this exact registered Geschichte SystemIdentity object in
    world `w`, independently of its selection. Its logical id and
    connection must be unique; aliases cannot select another system's policy.
@@ -421,6 +448,38 @@
                         {:type ::workspace-unavailable :system/id id})))
       (workspace-descriptor w system conn))))
 
+(defn workspace-for-system!
+  "Resolve one system in its owning world. An admitted workspace carries
+   only a logical binding and the exact registration id."
+  [w system]
+  (if (systems/versioned? w)
+    (let [system (if (instance? WorkspaceRef system)
+                   system
+                   (when-let [sid (some (fn [[sid native]] (when (identical? native system) sid))
+                                        (systems/registered w #{:repo}))]
+                     (system-at w sid)))
+          {:keys [world sid registration]} system]
+      (when-not (and (instance? WorkspaceRef system) (identical? w world)
+                     (= system (system-at w sid)))
+        (throw (ex-info "The workspace is not registered in this world"
+                        {:type ::workspace-unavailable :system/id sid})))
+      {:world w :sid sid :system-id registration :system system
+       :id [registration (spindel/world-id w)] :repository {:sid sid :registration registration}})
+    (assoc (native-workspace! w system) :sid (str (p/system-id system)))))
+
+(defn workspace-by-id!
+  "Resolve an exact registered workspace, independently of selection."
+  [w sid]
+  (workspace-for-system! w (selected-system! sid (system-at w sid))))
+
+(def ^:private ^:dynamic *canonical-workspace* nil)
+(def ^:private ^:dynamic *editing-workspace* nil)
+
+(defn- canonical-scope? [workspace]
+  (and *canonical-workspace*
+       (identical? workspace (:workspace *canonical-workspace*))
+       (identical? (Thread/currentThread) (:owner *canonical-workspace*))))
+
 (defn assert-workspace-current!
   "HOST API: revalidate a retained descriptor's exact registered system (in
    the world the descriptor names, `:world`), connection, canonical
@@ -431,10 +490,17 @@
   (when-not (and (map? workspace) (map? (:repository workspace)) (some? (:world workspace)))
     (throw (ex-info "Expected a host workspace descriptor naming its world"
                     {:type ::invalid-workspace-descriptor})))
-  (let [current (workspace-for-system! (:world workspace) (:system workspace))
+  (let [current (cond
+                  (identical? workspace *editing-workspace*) workspace
+                  (canonical-scope? workspace)
+                  (merge (workspace-descriptor (:world workspace) (:system workspace))
+                         (select-keys workspace [:sid :system-id]))
+                  :else (workspace-for-system! (:world workspace) (:system workspace)))
         conn (:conn current)]
     (when-not (and (identical? conn (:conn workspace))
                    (identical? conn (get-in workspace [:repository :conn]))
+                   (= (:sid current) (:sid workspace))
+                   (= (:system-id current) (:system-id workspace))
                    (= (:id current) (:id workspace))
                    (= (::physical-target current) (::physical-target workspace))
                    (= (dissoc (:repository current) :conn)
@@ -443,25 +509,64 @@
                       {:type ::workspace-changed})))
     workspace))
 
+(defn with-canonical!
+  "Execute a trusted host operation once on a scoped native descriptor.
+   Direct canonical mutations must own their conditional writes and receipts.
+   A fork can never enter this scope."
+  [{:keys [world sid] :as workspace} f]
+  (if (and world (systems/versioned? world) (not (canonical-scope? workspace)))
+    (do (assert-workspace-current! workspace)
+        (systems/with-canonical!
+          world sid
+          (fn [system]
+            (let [native (merge (workspace-descriptor world system)
+                                (select-keys workspace [:sid :system-id]))]
+              (binding [*canonical-workspace* {:workspace native :owner (Thread/currentThread)}]
+                (f native))))))
+    (f workspace)))
+
 (defn current-workspace
   "Virtual workspace descriptor of world `w`, or nil."
   [w]
-  (some->> (current-system w) (workspace-descriptor w)))
+  (some->> (current-system w) (workspace-for-system! w)))
 
 (defn held-workspace
-  "The current workspace if it already has a handle in this world.
-   An unopened workspace has no local edits to settle."
+  "The selected registration in this cut, including a retained review."
   [w]
-  (let [selection (selection-state w)
-        selected? (contains? selection (peek selection-path))
-        sid (if selected? (get selection (peek selection-path)) (legacy-workspace-id w))]
-    (when selected?
-      (assert-selection-id! sid)
-      (when-not (systems/has? w sid) (selected-system! sid nil)))
-    (when-let [system (when sid (get (systems/held w) sid))]
-      (when selected? (selected-system! sid system))
-      (when (= :geschichte (p/system-type system))
-        (workspace-descriptor w system)))))
+  (current-workspace w))
+
+(defn- read-side! [w sid side f]
+  (cond
+    (settlement/retained? w) (settlement/view! w sid side f)
+    (= :before side) (when (systems/parent-world? w) (systems/read-base! w sid f))
+    :else (systems/read! w sid f)))
+
+(defn read-workspace!
+  "Run a read on a dereferenceable snapshot. Realize the result inside f."
+  [{:keys [world sid conn] :as workspace} f]
+  (if (and world (systems/versioned? world) (not (canonical-scope? workspace)))
+    (do (assert-workspace-current! workspace)
+        (read-side! world sid :after #(f (delay %))))
+    (f conn)))
+
+(defn read-origin!
+  "Read the immutable registration checkpoint in a live world. This can
+   predate the current fork and exists even for a late registration."
+  [{:keys [world sid] :as workspace} f]
+  (assert-workspace-current! workspace)
+  (systems/read-origin! world sid #(f (delay %))))
+
+(defn edit-workspace!
+  "Apply a retryable repository edit. f may use only its private writer."
+  [{:keys [world sid conn] :as workspace} f]
+  (if (and world (systems/versioned? world) (not (canonical-scope? workspace)))
+    (do (assert-workspace-current! workspace)
+        (systems/edit! world sid (fn [conn]
+                                   ;; The store has admitted this exact binding.
+                                   ;; A native commit guard must not re-enter the layer.
+                                   (binding [*editing-workspace* workspace]
+                                     (f conn)))))
+    (f conn)))
 
 (defn optional-workspace
   "Compatibility boundary for legacy callers that have no workspace. Resolve
@@ -476,7 +581,7 @@
       (try
         (current-workspace w)
         (catch Throwable e
-          (when (or selected? (workspace-selected? w)) (throw e))
+          (when (or selected? (systems/versioned? w) (workspace-selected? w)) (throw e))
           nil)))))
 
 (defn workspace-available?
@@ -494,13 +599,6 @@
          true)
        (legacy-workspace-id w)))))
 
-(defn filesystem
-  "Create a Muschel MountFS rooted in a workspace descriptor. The returned
-  filesystem is fully virtual and supports nested Geschichte worktree mounts."
-  [{:keys [repository] :as workspace}]
-  (when workspace
-    (mgeschichte/make-root repository)))
-
 (defonce ^:private workspace-locks (java.util.WeakHashMap.))
 
 (defn workspace-lock
@@ -508,28 +606,113 @@
    `conn` (`execute-git`, and the add-then-commit sequences built on it), so a
    commit is made of the index its caller staged. Not the connection itself:
    Datahike may synchronize on that."
-  [conn]
-  (locking workspace-locks
-    (or (.get ^java.util.WeakHashMap workspace-locks conn)
-        (let [lock (Object.)]
-          (.put ^java.util.WeakHashMap workspace-locks conn lock)
-          lock))))
+  [target]
+  (let [key (or (:conn target) (:world target) target)
+        sid (when (and (:world target) (nil? (:conn target))) (:sid target))]
+    (locking workspace-locks
+      (let [locks (.get ^java.util.WeakHashMap workspace-locks key)]
+        (or (get locks sid)
+            (let [lock (Object.)]
+              (.put ^java.util.WeakHashMap workspace-locks key (assoc locks sid lock))
+              lock))))))
 
 (defn execute-git
-  "Execute Git-compatible argv against a virtual workspace descriptor (nil:
-   not a repository), under its `workspace-lock`."
+  "Run local Git-compatible argv in the selected world. Read-only commands
+   open a checkpoint. Mutations operate on a private attempt."
   ([workspace argv] (execute-git workspace argv {}))
   ([workspace argv {:keys [root repo-relative]}]
-   (if-let [{:keys [conn]} workspace]
-     (locking (workspace-lock conn)
-       (command/execute {:conn conn :root (or root "/") :config (atom {})
-                         :repo-relative (or repo-relative
-                                            #(let [path (str %)]
-                                               (if (contains? #{"." "/"} path)
-                                                 ""
-                                                 (str/replace path #"^/+" ""))))}
-                        argv))
+   (if workspace
+     (let [run (if (#{"status" "diff" "log" "show" "ls-files" "rev-parse" "ls-tree" "blame"} (first argv))
+                 read-workspace! edit-workspace!)]
+       (locking (workspace-lock workspace)
+         (run workspace
+              (fn [conn]
+                (command/execute {:conn conn :root (or root "/") :config (atom {})
+                                  :repo-relative (or repo-relative
+                                                     #(let [path (str %)]
+                                                        (if (contains? #{"." "/"} path)
+                                                          ""
+                                                          (str/replace path #"^/+" ""))))}
+                                 argv)))))
      {:stdout "" :stderr "fatal: not a Geschichte repository\n" :exit 128})))
+
+(defn- absolute [cwd path]
+  (when (string? path)
+    (let [p (if (str/starts-with? path "/") path (str @cwd "/" path))]
+      (when-let [parts (fs/normalize-segments (fs/split-path p))]
+        (let [absolute (fs/join-path "" parts)] (if (str/blank? absolute) "/" absolute))))))
+
+(defn- buffered-sink
+  "Capture the path at open and own the bytes until close. Each retry
+   reopens the sink at the attempt's base, including for append."
+  [edit path append? check]
+  (let [closed (atom false)]
+    (proxy [java.io.ByteArrayOutputStream] []
+      (close []
+        (when (compare-and-set! closed false true)
+          (let [data (.toByteArray ^java.io.ByteArrayOutputStream this)]
+            (when check (check path))
+            (edit
+             (fn [filesystem]
+               (let [out (or (fs/-open-sink filesystem path append?)
+                             (throw (ex-info "Cannot open file" {:path path})))]
+                 (if (map? out)
+                   (do (swap! (:acc out) str (String. ^bytes data "UTF-8"))
+                       (fs/commit-sink! out))
+                   (with-open [stream ^java.io.OutputStream out] (.write stream ^bytes data)))
+                 true)))))))))
+
+(defn versioned-filesystem
+  "An FS with a local cwd. read and edit provide a fresh, operation-scoped
+   filesystem. Neither a repository nor an open stream escapes a callback."
+  [read edit execute check]
+  (let [cwd (atom "/")]
+    (reify
+      git/MountedGit
+      (-execute-git [_ context args]
+        (if execute
+          (execute args context)
+          {:exit 128 :stdout "" :stderr "fatal: no Git repository\n"}))
+      fs/FS
+      (-resolve [_ p] (absolute cwd p))
+      (-cwd [_] @cwd)
+      (-cd! [this p]
+        (when-let [p (absolute cwd p)]
+          (when (= :dir (:type (fs/-stat this p))) (reset! cwd p))))
+      (-exists? [_ p] (when-let [p (absolute cwd p)] (read #(fs/-exists? % p))))
+      (-stat [_ p] (when-let [p (absolute cwd p)] (read #(fs/-stat % p))))
+      (-list-dir [_ p] (when-let [p (absolute cwd p)] (read #(fs/-list-dir % p))))
+      (-read-file [_ p] (when-let [p (absolute cwd p)] (read #(fs/-read-file % p))))
+      (-read-bytes [_ p] (when-let [p (absolute cwd p)] (read #(fs/-read-bytes % p))))
+      (-open-source [this p] (some-> (fs/-read-bytes this p) java.io.ByteArrayInputStream.))
+      (-open-sink [_ p append?] (when-let [p (absolute cwd p)] (buffered-sink edit p append? check)))
+      (-mkdir [_ p] (when-let [p (absolute cwd p)] (edit #(fs/-mkdir % p))))
+      (-delete [_ p] (when-let [p (absolute cwd p)] (edit #(boolean (fs/-delete % p)))))
+      (-rename [_ from to]
+        (when-let [from (absolute cwd from)]
+          (when-let [to (absolute cwd to)] (edit #(fs/-rename % from to)))))
+      (-touch [_ p] (when-let [p (absolute cwd p)] (edit #(fs/-touch % p))))
+      (-chmod [_ p mode] (when-let [p (absolute cwd p)] (edit #(fs/-chmod % p mode))))
+      (-symlink [_ target p] (when-let [p (absolute cwd p)] (edit #(fs/-symlink % target p))))
+      (-chown [_ p user group] (when-let [p (absolute cwd p)] (edit #(fs/-chown % p user group))))
+      (-sandbox-relativize [_ p] p)
+      (-physical-path [_ _] nil))))
+
+(defn filesystem
+  "Build a fresh MountFS. In an admitted world every operation follows that
+   world's current version, even through a cached mount."
+  ([workspace] (filesystem workspace nil))
+  ([{:keys [repository world] :as workspace} check]
+   (when workspace
+     (if (and world (systems/versioned? world) (not (canonical-scope? workspace)))
+       (mount/make
+        (versioned-filesystem
+         (fn [f] (read-workspace! workspace #(f (mgeschichte/make %))))
+         (fn [f] (edit-workspace! workspace #(f (mgeschichte/make %))))
+         #(execute-git workspace %1 %2)
+         check)
+        {})
+       (mgeschichte/make-root repository)))))
 
 (def review-excluded-prefixes
   "Worktree prefixes kept OUT of fork/merge review.
@@ -559,44 +742,59 @@
 (defn- checkpoint-head [db]
   (get (query/refs db) (query/current-ref db)))
 
+(defn fork-base
+  "Materialize only the review data of a registered workspace's exact cut.
+   A late registration has no inherited worktree."
+  ([w sid]
+   (read-side! w sid :before
+               (fn [db]
+                 (let [conn (delay db)
+                       head (checkpoint-head db)]
+                   {:commit head
+                    :worktree (query/worktree db)
+                    :ref (query/current-ref db)
+                    :index (repo/index-tree conn)
+                    :tree (repo/tree conn (or head :empty))
+                    :commits (into #{} (map :geschichte.commit/id) (query/commits db))}))))
+  ([w sid _] (fork-base w sid)))
+
 (defn- assert-workspace-publication-basis!
-  [w sid {:keys [base workspace-id]} tip]
-  (when-let [origin (when workspace-id (:checkpoint base))]
-    (let [child (gy/connection (systems/view w sid))
-          basis (workspace/resolve-checkpoint child origin)
-          base-tree (repo/tree child (or (checkpoint-head basis) :empty))
-          base-index (repo/index-tree (delay basis))
-          base-worktree (query/worktree basis)
-          inherited (into (set (changed-paths base-tree base-index))
-                          (changed-paths base-tree base-worktree))]
+  [{:keys [world parent-world]} sid tip]
+  (when-let [basis (fork-base world sid)]
+    (let [{:keys [tree worktree index commits]} basis
+          inherited (into (set (changed-paths tree index)) (changed-paths tree worktree))]
       (when (seq inherited)
-        (let [parent (gy/connection (systems/view (systems/parent-world w) sid))
+        (let [parent (workspace-by-id! parent-world sid)
               locked? (Thread/holdsLock (workspace-lock parent))
-              ;; Merge-down publishes the child's ref and can also move the
-              ;; parent's checked-out ref when it resets or merges.
+              {:keys [ref trees]}
+              (read-side! world sid :after
+                          (fn [db]
+                            (let [conn (delay db)
+                                  sources (if (= :head tip)
+                                            (repo/log conn {:limit Long/MAX_VALUE :exclude commits})
+                                            [tip])]
+                              {:ref (query/current-ref db)
+                               :trees (mapv #(select-keys (repo/tree conn %) inherited) sources)})))
               parent-trees (if locked?
-                             (let [db @parent
-                                   refs (query/refs db)]
-                               (mapv #(repo/tree parent %)
-                                     (distinct [(or (get refs (repo/current-ref child)) :empty)
-                                                (or (get refs (query/current-ref db)) :empty)])))
+                             (read-workspace!
+                              parent
+                              (fn [conn]
+                                (let [db @conn refs (query/refs db)]
+                                  (mapv #(select-keys (repo/tree conn %) inherited)
+                                        (distinct [(or (get refs ref) :empty)
+                                                   (or (get refs (query/current-ref db)) :empty)])))))
                              [nil])
-              sources (if (= :head tip)
-                        (repo/log child {:limit Long/MAX_VALUE
-                                         :exclude (into #{} (map :geschichte.commit/id) (query/commits basis))})
-                        [tip])
-              trees (map #(repo/tree child %) sources)
               conflicts (filterv
                          (fn [path]
-                           (let [original (get base-tree path)
-                                 inherited-work (get base-worktree path)]
+                           (let [original (get tree path)
+                                 inherited-work (get worktree path)]
                              (some (fn [parent-tree]
                                      (let [ours (get parent-tree path)]
                                        (and (not (and parent-tree
                                                       (not= original inherited-work)
                                                       (= ours inherited-work)))
-                                            (some (fn [tree]
-                                                    (let [theirs (get tree path)]
+                                            (some (fn [new-tree]
+                                                    (let [theirs (get new-tree path)]
                                                       (and (not= original theirs)
                                                            (or (nil? parent-tree)
                                                                (not= ours theirs)))))
@@ -611,90 +809,44 @@
                              :system/id sid :paths conflicts}))))))))
 
 (defn assert-publication-basis!
-  "Allow publishing paths with inherited uncommitted edits only under the
-   matching parent workspace lock, when its committed values are compatible.
-   Check all scoped workspaces or only `sid`. `:head` checks the new commit
-   history for publication and `:worktree` checks the tree before staging."
+  "Check inherited uncommitted edits against the retained bases of reviewed
+   repositories. Only an unchanged, locked parent can approve those paths."
   ([fork tip]
-   (doseq [[sid locator] (ygg/locators fork)]
-     (assert-workspace-publication-basis! (:world fork) sid locator tip)))
+   (doseq [[sid {:keys [before]}] (settlement/entries fork)
+           :when (and before (= :repo (get-in (systems/metas (:world fork)) [sid :type])))]
+     (assert-workspace-publication-basis! fork sid tip)))
   ([fork sid tip]
-   (assert-workspace-publication-basis! (:world fork) sid (get (ygg/locators fork) sid) tip)))
-
-(defn fork-base
-  "What the repository `sid`, open in world `w` as `conn`, held when `w` was forked:
-   its files with what was not committed as `:worktree`, and the id of the `:commit`.
-   Nil in a world that is no fork, or for a repository that it did not inherit."
-  [w sid conn]
-  (let [recorded (some-> (ygg/fork-of w) ygg/locators (get sid) :base)
-        checkpoint (some->> (:checkpoint recorded) (workspace/resolve-checkpoint conn))
-        commit (or (some-> (:snapshot recorded) str parse-uuid)
-                   (some-> checkpoint checkpoint-head))]
-    (when (or checkpoint commit)
-      (cond-> {:commit commit}
-        checkpoint (assoc :worktree (query/worktree checkpoint) :db checkpoint)))))
+   (when (get-in (settlement/entries fork) [sid :before])
+     (assert-workspace-publication-basis! fork sid tip))))
 
 (defn diff-since-fork
-  "Review payload for a forked virtual workspace. Includes committed and dirty
-  paths; unlike the old implementation it has no host worktree path.
-
-  `fork-ctx` is a fork's world: a `:ctx` fork room's, or any layer fork
-  dvergr made (`dvergr.substrate.systems/fork!`). The baseline is the base
-  the layer recorded for the workspace's system at the fork, so inherited
-  workspace edits stay out of the diff even after the parent moves. An explicitly
-  selected workspace must have its exact parent counterpart (its logical
-  id registered in the parent), never the parent's differently selected
-  repo; a legacy child-only workspace has an empty baseline.
-
-  Excludes `review-excluded-prefixes` — media travels with the fork, it just
-  does not show up as something to review."
-  [fork-ctx]
-  (let [fork-system (current-system fork-ctx)
-        explicit? (workspace-selected? fork-ctx)
-        parent (systems/parent-world fork-ctx)
-        id (some-> fork-system p/system-id str)
-        parent-system
-        (when fork-system
-          (if parent
-            (when (or explicit? (systems/has? parent id))
-              (when-not (systems/has? parent id)
-                (throw (ex-info "Selected workspace diff requires its parent counterpart"
-                                {:type ::selected-workspace-unavailable :system/id id})))
-              (systems/view parent id))
-            (when explicit?
-              (throw (ex-info "Selected workspace diff requires its parent world"
-                              {:type ::selected-workspace-unavailable})))))]
-    (when fork-system
-      (let [conn (gy/connection fork-system)
-            {checkpoint :db base :commit} (fork-base fork-ctx id conn)
-            base (or base
-                     (some-> parent-system gy/connection repo/head-commit :geschichte.commit/id))
-            head (some-> conn repo/head-commit :geschichte.commit/id)
-            paths (if checkpoint
-                    (into (sorted-set)
-                          (concat (changed-paths (query/worktree checkpoint) (repo/worktree conn))
-                                  (changed-paths (repo/index-tree (delay checkpoint)) (repo/index-tree conn))))
-                    (map :path (repo/changes conn (or base :empty) :worktree)))
-            files (filterv #(reviewable? {:path %}) paths)
-            commits (when (and base head (not= base head))
-                      (->> (repo/log conn {:limit 100})
-                           (take-while #(not= base (:geschichte.commit/id %)))
-                           (mapv (fn [commit]
-                                   {:sha (str (:geschichte.commit/id commit))
-                                    :subject (:geschichte.commit/message commit)}))))
-            ;; Review must include dirty worktree paths as well as commits. A
-            ;; CLI `diff --stat` against HEAD drops that distinction after a
-            ;; commit, so summarize the already-computed base→worktree changes.
-            stat (when (seq files)
-                   (str (str/join "\n" (map #(str " " % " | changed") files))
-                        "\n " (count files) " file"
-                        (when (not= 1 (count files)) "s") " changed\n"))]
-        {:branch (name (p/current-branch fork-system))
-         :parent-branch (when (satisfies? p/SystemIdentity parent-system)
-                          (some-> parent-system p/current-branch name))
-         :workspace-id (gy/workspace-id fork-system)
-         :worktree-path nil
-         :commits (or commits [])
-         :stat stat
-         :files files
-         :empty? (empty? files)}))))
+  "Committed and dirty changes against the exact inherited worktree and
+   index. The parent's later head cannot change this diff."
+  [w]
+  (when-let [{:keys [sid id] :as ws} (current-workspace w)]
+    (let [{:keys [worktree index commit ref]} (fork-base w sid)
+          parent (systems/parent-world w)]
+      (when (and (workspace-selected? w) (not (and parent (systems/has? parent sid))))
+        (throw (ex-info "Selected workspace diff requires its parent counterpart"
+                        {:type ::selected-workspace-unavailable :system/id sid})))
+      (read-workspace!
+       ws
+       (fn [conn]
+         (let [head (checkpoint-head @conn)
+               paths (into (sorted-set)
+                           (concat (changed-paths worktree (repo/worktree conn))
+                                   (changed-paths index (repo/index-tree conn))))
+               files (filterv #(reviewable? {:path %}) paths)
+               commits (when (and head (not= commit head))
+                         (->> (repo/log conn {:limit 100})
+                              (take-while #(not= commit (:geschichte.commit/id %)))
+                              (mapv (fn [c] {:sha (str (:geschichte.commit/id c))
+                                             :subject (:geschichte.commit/message c)}))))
+               stat (when (seq files)
+                      (str (str/join "\n" (map #(str " " % " | changed") files))
+                           "\n " (count files) " file"
+                           (when (not= 1 (count files)) "s") " changed\n"))]
+           {:branch (query/current-ref @conn)
+            :parent-branch ref
+            :workspace-id id :worktree-path nil :commits (or commits [])
+            :stat stat :files files :empty? (empty? files)}))))))
