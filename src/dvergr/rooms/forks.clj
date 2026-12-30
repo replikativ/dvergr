@@ -632,16 +632,21 @@
                   conflicts))))
 
 (defn- parse-resolutions
-  "Attach :resolved to each conflict by scanning the reply for `N: OURS|THEIRS`.
-   Default THEIRS (the fork's focused change) when a line is missing/unparseable."
+  "Require one unambiguous numbered choice per conflict before allowing a forced merge."
   [text conflicts]
-  (let [t (str text)]
-    (vec (map-indexed
-          (fn [i c]
-            (let [m    (re-find (re-pattern (str "(?im)^\\s*" (inc i) "\\s*[:.)\\-]\\s*(OURS|THEIRS)")) t)
-                  pick (or (some-> m second str/upper-case) "THEIRS")]
+  (let [lines (remove str/blank? (str/split-lines (if (string? text) text "")))
+        numbers (map str (range 1 (inc (count conflicts))))
+        picks (into {} (for [line lines
+                             :let [[_ n pick] (re-matches #"(?i)\s*([1-9]\d*)\s*[:.)-]\s*(OURS|THEIRS)\s*" line)]
+                             :when pick]
+                         [n (str/upper-case pick)]))]
+    (when-not (and (= (count conflicts) (count lines)) (every? #(contains? picks %) numbers))
+      (throw (ex-info "Expected exactly one numbered OURS or THEIRS choice per conflict"
+                      {:type ::invalid-resolutions})))
+    (mapv (fn [n c]
+            (let [pick (get picks n)]
               (assoc c :pick pick :resolved (if (= pick "OURS") (:ours c) (:theirs c)))))
-          conflicts))))
+          numbers conflicts)))
 
 (defn- resolution-hook
   "Apply each selected override once. Read back a lost transaction acknowledgment

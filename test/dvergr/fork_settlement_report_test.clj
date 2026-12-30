@@ -17,6 +17,7 @@
             [dvergr.sandbox :as sandbox]
             [dvergr.sandbox.interpreters :as interpreters]
             [dvergr.system.forks :as system-forks]
+            [dvergr.tools.llm-call :as llm-call]
             [org.replikativ.spindel.core :as spindel]
             [org.replikativ.spindel.yggdrasil :as ygg])
   (:import [java.util.concurrent CountDownLatch]))
@@ -104,6 +105,33 @@
         (is (:complete? (d/settlement-report fork)))
         (is (nil? (registry/lookup (:id fork)))))
       (finally (d/close-room! parent)))))
+
+(deftest reconciliation-requires-one-choice-per-conflict-before-merging
+  (let [parent (d/make-room {:id (keyword (str "settle-picks-" (random-uuid))) :ctx (rctx/world)})
+        fork (d/fork-room parent {:isolation :ctx :clone-participants? false})
+        conflicts [{:system "db" :entity 1 :attr :a :ours false :theirs true}
+                   {:system "db" :entity 2 :attr :b :ours :old :theirs nil}]
+        attempts (atom [])
+        reconcile (fn [reply]
+                    (with-redefs [forks/fork-conflicts (constantly conflicts)
+                                  llm-call/cheap-llm-call (constantly {:text reply})
+                                  d/merge-room (fn [_ _ opts] (swap! attempts conj (:force? opts)))]
+                      (forks/reconcile-merge! fork)))]
+    (try
+      (doseq [reply [nil "" "1: OURS" "1: OURS\n1: THEIRS" "1: OURS\n2: THEIRS\n2: THEIRS"
+                     "1: OURS\n3: THEIRS" "1: OURS\n2: THEIRS or OURS" "1: OURS\n2: THEIRSfoo"
+                     "1: OURS\n2: THEIRS\nunexpected"]]
+        (testing (pr-str reply)
+          (is (false? (:ok? (reconcile reply))))
+          (is (empty? @attempts))))
+      (testing "valid picks preserve conflict order, false and nil"
+        (let [{:keys [ok? resolutions]} (reconcile " 2. theirs\r\n\r\n1: OURS ")]
+          (is ok?)
+          (is (= [(assoc (first conflicts) :pick "OURS" :resolved false)
+                  (assoc (second conflicts) :pick "THEIRS" :resolved nil)]
+                 resolutions))
+          (is (= [true] @attempts))))
+      (finally (d/discard fork) (d/close-room! parent)))))
 
 (deftest a-committed-merge-retries-its-hook-without-repeating-storeless-history
   (let [parent (d/make-room {:id (keyword (str "settle-merge-" (random-uuid))) :ctx (rctx/world)})

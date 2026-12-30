@@ -215,6 +215,26 @@
          :jvm-opts    ["-Xmx3200m" "-Dspindel.missing-state=throw" "-Djava.io.tmpdir=target/test-tmp"]
          :main-opts   ["-m" "kaocha.runner"]}
 
+  ;; Separate classpath until the production room path has migrated off
+  ;; org.replikativ.spindel.yggdrasil. See integration/world-versions/README.md.
+  :world-versions
+  {:replace-paths ["integration/world-versions"]
+   :replace-deps {org.replikativ/spindel {:mvn/version "0.2.239"}
+                  org.replikativ/yggdrasil {:mvn/version "0.5.68"}
+                  org.replikativ/datahike {:mvn/version "0.8.2080" :exclusions [is.simm/partial-cps]}
+                  org.replikativ/geschichte {:mvn/version "0.1.107" :exclusions [is.simm/partial-cps]}}
+   :jvm-opts ["-Xmx1g" "-Dspindel.missing-state=throw"]}
+
+  :guarded-writer
+  {:override-deps {org.replikativ/datahike {:git/url "https://github.com/replikativ/datahike.git"
+                                            :git/sha "580f1c557018200366880d69b7a639c6323ee968"
+                                            :exclusions [is.simm/partial-cps]}}
+   :jvm-opts ["-Ddvergr.test.guarded-writer=true"]}
+
+  :world-versions-test
+  {:extra-deps {io.github.cognitect-labs/test-runner {:git/tag "v0.5.1" :git/sha "dfb30dd"}}
+   :main-opts ["-m" "cognitect.test-runner" "-d" "integration/world-versions"]}
+
   :memory-soak {:extra-paths ["dev" "test"]}
 
   :repair-bench {:extra-paths ["benchmarks/src"] :jvm-opts ["-Xmx1g"]}
