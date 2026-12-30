@@ -30,7 +30,7 @@
    workspace's fork and the Run world copies the actor's session from it."
   ([parent run-id policy] (open! parent run-id policy parent))
   ([parent run-id policy record-room] (open! parent run-id policy record-room nil))
-  ([parent run-id policy record-room {:keys [bases review-basis retain-construction! world-finish] ws :workspace}]
+  ([parent run-id policy record-room {:keys [bases review-basis continuation retain-construction! world-finish] ws :workspace}]
    (when-not (contains? settlement-policies policy)
      (throw (ex-info "Unknown Run settlement policy"
                      {:type ::invalid-settlement-policy
@@ -52,7 +52,8 @@
                                      :plan (if (:expected ws) {:copy #{(:key ws)}} :empty)
                                      :birth {:dvergr/run-id run-id}}
                               world-finish (assoc :dvergr/run-world-finish world-finish)
-                              (seq bases) (assoc :fork-opts {:bases bases :review-basis review-basis})))]
+                              (seq bases) (assoc :fork-opts {:bases bases :review-basis review-basis})
+                              continuation (assoc :fork-opts {:continuation continuation})))]
      ;; the world knows its Run: a resource authority spends from its wallet
      (resource/register-ledger-room! record-room)
      ;; A Run owns its payer; never inherit a funded ancestor world's wallet
