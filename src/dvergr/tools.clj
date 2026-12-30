@@ -588,12 +588,16 @@
 (defn- transact!
   "Transact `tx-data` into `conn` for a tool, through the effect boundary (a
    `:db/transact`, as a sandbox `datahike.api/transact` is)."
-  [ctx conn tx-data]
-  (let [system-id (srooms/connection-system-id (tool-world ctx) conn)
-        effect (cond-> (effects/transact-effect tx-data)
-                 system-id (assoc-in [:resource :system-id] system-id))]
-    (effects/perform! (effect-boundary ctx) effect
-                      #(sdh/edit! conn (fn [writer] (d/transact writer tx-data) :ok)))))
+  ([ctx conn tx-data] (transact! ctx conn tx-data nil))
+  ([ctx conn tx-data validate]
+   (let [system-id (srooms/connection-system-id (tool-world ctx) conn)
+         effect (cond-> (effects/transact-effect tx-data)
+                  system-id (assoc-in [:resource :system-id] system-id))]
+     (effects/perform! (effect-boundary ctx) effect
+                       #(sdh/edit! conn (fn [writer]
+                                          (when validate (validate @writer))
+                                          (d/transact writer tx-data)
+                                          :ok))))))
 
 (defn- virtual-walk [filesystem root]
   (letfn [(walk [path]
@@ -1901,13 +1905,20 @@
                                                                   (when relevance (str "relevance:" relevance))])))
                          full-context (str/join "\n" (remove str/blank? [intake-ctx context]))
                          session-id (when chat-ctx (:chat-id chat-ctx))
-                        ;; Check if entity exists
-                         existing (sdh/with-db! db-conn (fn [db] (d/q '[:find [?e ?mc]
-                                                                        :in $ ?t
-                                                                        :where
-                                                                        [?e :entity/title ?t]
-                                                                        [?e :entity/mention-count ?mc]]
-                                                                      db title)))]
+                         mentions (fn [db]
+                                    (d/q '[:find [?e ?mc]
+                                           :in $ ?t
+                                           :where
+                                           [?e :entity/title ?t]
+                                           [?e :entity/mention-count ?mc]]
+                                         db title))
+                         existing (sdh/with-db! db-conn mentions)
+                         ;; The effect authorizes a particular transaction. A retry
+                         ;; on another base cannot silently change that transaction.
+                         validate (fn [db]
+                                    (when-not (= existing (mentions db))
+                                      (throw (ex-info "Knowledge changed during this edit. Retry knowledge_add."
+                                                      {:type ::stale-knowledge}))))]
                      (if (some? existing)
                       ;; Update existing
                        (let [[eid mc] existing
@@ -1923,7 +1934,7 @@
                                        (coerce-tags tags) (assoc :entity/tags (coerce-tags tags))
                                        session-id (update :entity/from-sessions
                                                           (fnil conj []) session-id))]
-                         (transact! ctx db-conn [tx-data])
+                         (transact! ctx db-conn [tx-data] validate)
                          {:type :success
                           :content (str "Updated: [[" title "]] (mentions: " (inc mc) ")"
                                         (when etype (str " type:" (name etype))))})
@@ -1942,7 +1953,7 @@
                                       url (assoc :entity/url url)
                                       (coerce-tags tags) (assoc :entity/tags (coerce-tags tags))
                                       session-id (assoc :entity/from-sessions [session-id]))]
-                         (transact! ctx db-conn [entity])
+                         (transact! ctx db-conn [entity] validate)
                          {:type :success
                           :content (str "Stored: [[" title "]]"
                                         (when etype (str " type:" (name etype)))

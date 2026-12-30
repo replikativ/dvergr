@@ -769,3 +769,30 @@
             (is (nil? (get (gs/read-workspace! workspace grepo/worktree) "skills/refused-lifted.md")))
             (is (false? (get-in (sandbox/eval-code sci "(get (dvergr.skills/all) \"repo-a-lifted\")")
                                 [:value :vetted])))))))))
+
+(deftest knowledge-edit-checks-the-attempt-after-effect-admission
+  (let [{:keys [live-room a]} @world]
+    (with-approved-edit live-room
+      (fn [fork]
+        (let [conn (srooms/room-kb-conn (:ctx fork) (:room-id a) "room-a-kb")
+              add! #((:execute (get @tools/registry "knowledge_add"))
+                     {:title "Concurrent mention" :summary %}
+                     {:kb-conn conn :room-id (:room-id a) :execution-ctx (:ctx fork)})
+              edit! substrate-datahike/edit!]
+          (doseq [n [1 2]]
+            ;; Schedule a competing create, then a competing increment, between
+            ;; the tool's initial read and acquisition of its private writer.
+            (let [entered? (atom false)
+                  result (with-redefs [substrate-datahike/edit!
+                                       (fn [target f]
+                                         (when (compare-and-set! entered? false true)
+                                           (is (= :success (:type (add! "winner")))))
+                                         (edit! target f))]
+                           (add! "stale"))]
+              (is (= :error (:type result)))
+              (is (re-find #"Knowledge changed" (str (:error result))))
+              (is (= #{[n "winner"]}
+                     (substrate-datahike/with-db! conn
+                       #(dh/q '[:find ?n ?s
+                                :where [?e :entity/title "Concurrent mention"]
+                                [?e :entity/mention-count ?n] [?e :entity/summary ?s]] %)))))))))))
