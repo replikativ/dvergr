@@ -70,6 +70,18 @@ successful import or proof that the decision did not land. The wallet
 still requires its own settlement evidence. External hosts supply their
 own control journal.
 
+## Local mail
+
+The daemon's first explicit mailbox configuration grants that room access
+to the local Briefkasten database. The inventory records its physical
+store identity and canonical path. Future starts require the same grant.
+The configured account and IMAP service stay with the daemon. Forks inherit
+the local store through the ordinary version cut. A sandbox inbox handle
+always resolves in the selected world, including a handle kept across a cut.
+A sync requires a current write grant, runs under canonical exclusion, and
+refreshes the application view. A private triage edit cannot send mail
+or touch IMAP. Shutdown joins sync before closing the host account.
+
 ## Using a Memory
 
 A host acquires the native providers once. A child inherits an immutable

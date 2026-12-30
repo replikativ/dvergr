@@ -7,28 +7,24 @@
             [dvergr.discourse :as d]
             [dvergr.discourse.llm :as llm]
             [dvergr.room.registry]
-            [dvergr.room.store.memory :as memory]
-            [dvergr.runtime.ctx :as rctx]
+            [dvergr.test-world :as tw]
             [dvergr.sandbox :as sandbox]
             [dvergr.sandbox.interpreters :as interpreters]
             [org.replikativ.spindel.core :as spindel]
             [sci.core :as sci]))
 
-(defn- room [id]
-  (d/make-room {:id (keyword (str (name id) "-" (random-uuid))) :slug (name id)
-                :ctx (rctx/world) :store (memory/make)}))
-
 (defn- with-agent
   "A room with one SCI participant `:agent` and its working context."
   [id opts f]
-  (let [r (room id)]
-    (try
+  (tw/with-room!
+    (cond-> {:id (keyword (str (name id) "-" (random-uuid))) :slug (name id)}
+      (= id :fork-mail) (assoc :systems {"mail" {:type :mail}}))
+    (fn [r]
       (spindel/with-world (:ctx r)
         (d/join r (llm/llm-agent {:id :agent :spec {:provider :mock :model "mock"}
                                   :run-turn-fn (fn [_ _] :complete)})))
       (let [working (room-context/ensure-ctx! r :agent (merge {:budget-dollars 1.0} opts))]
-        (f r working (cc/sci-context-in working (:ctx r))))
-      (finally (d/close-room! r)))))
+        (f r working (cc/sci-context-in working (:ctx r)))))))
 
 (defn- ev [i w code] (let [x (sandbox/eval-code i code :execution-context w :timeout-ms 30000)]
                        (if (:success x) (:value x) [:error (get-in x [:error :message])])))
@@ -118,11 +114,11 @@
 (deftest the-mailbox-in-a-fork-is-the-forks
   (with-agent :fork-mail {}
     (fn [r _working parent-i]
-      ((requiring-resolve 'dvergr.test-support/register-datahike!) (:ctx r) "mail" :mail)
       (sandbox/setup-agent-namespaces! parent-i (:ctx r) :room-id (:id r))
+      (ev parent-i (:ctx r) "(def retained-inbox (dvergr.mail/inbox)) :ready")
       (let [fork (d/fork-room r {:isolation :ctx})
             child-i (cc/sci-context-in (room-context/lookup (:id fork) :agent) (:ctx fork))
-            q "(count (datahike.api/q '[:find ?t :where [_ :datum/text ?t]] @(dvergr.mail/inbox)))"]
+            q "(count (datahike.api/q '[:find ?t :where [_ :datum/text ?t]] @retained-inbox))"]
         (ev child-i (:ctx fork) "(datahike.api/transact (dvergr.mail/inbox) [{:datum/text \"in-fork\"}])")
         (is (= 1 (ev child-i (:ctx fork) q)) "the fork's mailbox has the write")
         (is (= 0 (ev parent-i (:ctx r) q)) "the parent's does not")
