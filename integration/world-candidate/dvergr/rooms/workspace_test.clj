@@ -174,3 +174,62 @@
              (is (thrown-with-msg? clojure.lang.ExceptionInfo #"not readable here" (read)))
              (is (= 2 @checks))))
          (finally (mounts/unregister! ::delivery)))))))
+
+(deftest review-two-helpers-against-a-human-edit
+  (fixtures/room-fixture
+   {sid {:type :repo :setup setup}}
+   (fn [{:keys [host room]}]
+     (let [coordinator (world/workspace! host room :coordinator)
+           write! (fn [conn path text]
+                    (repo/write! conn path (.getBytes ^String text "UTF-8"))
+                    :ok)
+           read-at (fn [db path]
+                     (when-let [bytes (repo/read (atom db) path)]
+                       (String. ^bytes bytes "UTF-8")))
+           files (fn [db] (mapv #(read-at db %) ["bus" "walk" "seed.txt"]))
+           close! (fn [space]
+                    (is (= :deleted (:status (stores/await-closed (stores/close! (:ctx space)) 10000)))))
+           helper (fn [id path]
+                    (let [child (world/workspace! host coordinator id)]
+                      (try
+                        (world/edit! host child sid #(write! % path path))
+                        (world/review! host coordinator child :coordinator)
+                        (finally (close! child)))))
+           one (helper :first "bus")
+           two (helper :second "walk")]
+       (is (= :landed (:status (world/land! host coordinator one (:state one)))))
+       (world/release-review! host one)
+       (is (= :conflict (:status (world/land! host coordinator two (:state two)))))
+       (let [combined (world/prepare! host coordinator two
+                                      (fn [{:keys [after target writer]}]
+                                        (is (= [nil "walk" "old"] (files after)))
+                                        (is (= ["bus" nil "old"] (files target)))
+                                        (write! writer "walk" (read-at after "walk"))))]
+         (world/release-review! host two)
+         (is (= :landed (:status (world/land! host coordinator combined (:state combined)))))
+         (world/release-review! host combined))
+       (let [review (world/review! host room coordinator :human)
+             stale (world/proposal host review [sid])]
+         (close! coordinator)
+         ;; Advance the canonical repository after both helper edits were retained.
+         (gs/select-workspace! (:ctx room) sid)
+         (gs/with-canonical! (gs/current-workspace (:ctx room))
+           #(write! (:conn %) "seed.txt" "human"))
+         (is (= [nil nil "human"] (world/read! host room sid files)))
+         (let [prepared (world/prepare! host room review
+                                        (fn [{:keys [before after target writer]}]
+                                          (is (= [nil nil "old"] (files before)))
+                                          (is (= ["bus" "walk" "old"] (files after)))
+                                          (is (= [nil nil "human"] (files target)))
+                                          (doseq [path ["bus" "walk"]]
+                                            (write! writer path (read-at after path)))))
+               proposal (world/proposal host prepared [sid])]
+           (is (= ::world/unapproved
+                  (try (world/publish! host proposal (:state stale))
+                       nil
+                       (catch clojure.lang.ExceptionInfo e (:type (ex-data e))))))
+           (is (= [nil nil "human"] (world/read! host room sid files)))
+           (world/release-review! host review)
+           (is (= :landed (:status (world/publish! host proposal (:state proposal)))))
+           (is (= ["bus" "walk" "human"] (world/read! host room sid files)))
+           (world/release-review! host prepared)))))))
