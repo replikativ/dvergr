@@ -94,6 +94,14 @@
   (let [{:keys [frozen? retention]} @(:state (root f))]
     (if (and frozen? (not retention)) {} @(changes f))))
 
+(defn changed?
+  "Whether sid has an edit or a new attachment in this workspace."
+  [w sid]
+  (let [scope (get @scopes w)
+        delta (if (and scope (:frozen? @(:state scope))) (entries scope) @(stores/changes w))
+        {:keys [before after]} (get delta sid)]
+    (and (contains? delta sid) (not= before after))))
+
 (defn versions [w]
   (if (some-> (get @scopes w) :state deref :frozen?)
     (update-vals (entries (get @scopes w)) #(get-in % [:after :version]))
@@ -130,12 +138,12 @@
         {:keys [locators]} @(:state f)]
     (merge {:fork/id id :meta meta :partition-of (get-in f [:root :id]) :leaf leaf
             :systems systems :locators (or locators
-                                          (when-not (:acknowledged? @(:state f))
-                                            (update-vals (entries f)
-                                                         (fn [{:keys [before after]}]
-                                                           {:base (:version before)
-                                                            :version (:version after)
-                                                            :identity (get-in after [:reg :identity])}))))}
+                                           (when-not (:acknowledged? @(:state f))
+                                             (update-vals (entries f)
+                                                          (fn [{:keys [before after]}]
+                                                            {:base (:version before)
+                                                             :version (:version after)
+                                                             :identity (get-in after [:reg :identity])}))))}
            (status f))))
 
 (defn- journal! [f event]
@@ -284,7 +292,7 @@
           (if (= :done (:cleanup @state))
             (swap! state assoc :hook-status :failed :hook-error t)
             (swap! state assoc :cleanup (if (#{::incomplete ::children-settling} (:type (ex-data t)))
-                                         :pending :failed))))))
+                                          :pending :failed))))))
     (status f)))
 
 (defn settle!
