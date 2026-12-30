@@ -2343,6 +2343,18 @@
                #(if (contains? % (:incarnation fork)) (assoc-in % [(:incarnation fork) :open] nil) %)))
       open)))
 
+(defn- drain-fork-runs! [fork timeout-ms]
+  (when-not (room-closed? fork)
+    (when-not (get @(:meta fork) fork-transfer-state-key)
+      (begin-room-quiescence! fork :discard))
+    (let [admitted (set (get-in @(:meta fork) [fork-transfer-state-key :admitted-run-ids]))
+          deadline (+ (System/nanoTime) (* 1000000 (long (or timeout-ms default-close-deadline-ms))))
+          remaining #(max 0 (quot (- deadline (System/nanoTime)) 1000000))]
+      (when (seq admitted)
+        (cancel-room! fork admitted)
+        (when-not (join-room-runs! fork admitted remaining)
+          (open-obligations fork admitted false))))))
+
 (defn- before-fork-store-cleanup! [fork operation]
   ;; The adapter invokes this for explicit and parent-ended settlements,
   ;; including one whose world completed before settlement started.
@@ -2678,6 +2690,9 @@
                                                 :meta {:room-id new-id :parent-id (:id room)
                                                        :origin-slug (or (:origin-slug @(:meta room)) (:slug room))}
                                                 :journal journal-room-fork!
+                                                :before-children (fn [deadline-ms]
+                                                                   (when @published?
+                                                                     (drain-fork-runs! @child deadline-ms)))
                                                 :before-cleanup (fn [{:keys [operation]}]
                                                                   (when @published?
                                                                     (before-fork-store-cleanup! @child operation)))

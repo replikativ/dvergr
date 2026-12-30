@@ -117,8 +117,7 @@
         ;; transaction predicates itself, not merely through Geschichte.
         ;; 0.8.1958 maintains the reverse schema incrementally (#1196): a new
         ;; database installs dvergr's full schema in linear time.
-        org.replikativ/datahike    {:git/url "https://github.com/replikativ/datahike.git"
-                                    :git/sha "83796de350c410b6c43c8bf2beae44aad8ea998f"
+        org.replikativ/datahike    {:mvn/version "0.8.2083"
                                     :exclusions [is.simm/partial-cps]}
         ;; 0.1.37 provides conserved resource vectors, durable receipts, and
         ;; mandatory Datahike invariants for Run resource delegation.

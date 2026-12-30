@@ -8,6 +8,21 @@ legacy settlement and an inventory of protected backend versions. Preserve
 the original room and journal. Once any candidate publication starts, recover
 forward on that copy.
 
+## Datahike 0.8.2083
+
+The host uses the released guarded writer. It does not depend on the
+proposed branch-registry changes or on a new storage format. Keep automatic
+storage GC off. A collector that snapshots the set of branch names can miss
+a branch created while it walks that set, especially when its source moves
+or is deleted and reused. Run destructive collection only with exclusive
+ownership and no branch creation, deletion, writes or active worlds.
+
+Under heavy concurrent branch creation the 0.8.2083 registry can exhaust
+its retry bound. Limit concurrent jobs per store and retain failed cleanup
+for reconciliation. A missing acknowledgement never permits repeating a
+publication. The [cold upgrade rehearsal](upgrade-rehearsal.md) covers
+restoring a clean copy and verifying the offline original.
+
 ## Authority and lifetime
 
 1. A room is identified by its durable id and incarnation. A process-local
@@ -153,6 +168,13 @@ then repeat on released artifacts. Exercise a late mount, divergent helpers,
 a concurrent human change, a process loss after the first dispatch, a revoked
 review and retirement with a pending read. Preserve the refusal suite on
 Datahike 0.8.2080 separately from the guarded writer on 0.8.2083.
+
+## Discarding a workspace
+
+Fence admission before traversing child forks. A hired Run owns the
+decision on its work fork. Cancel it and wait for its execution lease to
+end before disposing of the remaining children. If the deadline expires,
+report the pending close and keep the stores until that close can resume.
 
 ## Restoring a Run
 

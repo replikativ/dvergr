@@ -91,7 +91,7 @@
         {child :world excluded :excluded} (if-let [source (:continuation opts)]
                                             (continue-cut! source w fork!)
                                             (fork! nil))
-        f (assoc (select-keys opts [:meta :journal :before-cleanup :on-discard :metas :forget!])
+        f (assoc (select-keys opts [:meta :journal :before-children :before-cleanup :on-discard :metas :forget!])
                  :world child :excluded excluded :host h :parent-world w :parent parent :id (random-uuid)
                  :state (atom {:status :open}))]
     (try
@@ -356,6 +356,13 @@
       (world/release-review! (:host f) decision))
     (when (and all? (not (:shared-closed? @(:state r))))
       (when (= :discard operation)
+        ;; A Run is the sole owner of its work fork until it has ended.
+        ;; Fence admission and let each owner settle before the generic
+        ;; descendant traversal attempts to claim any remaining children.
+        (when-let [drain (:before-children r)]
+          (when-let [open (drain (:deadline-ms callbacks))]
+            (swap! state assoc :close-report open)
+            (refuse! ::incomplete "Hired Runs are still settling")))
         (let [pending (dispose-children! world :parent-discarded (:deadline-ms callbacks))]
           (swap! state assoc :pending-children pending)
           (when (seq pending)

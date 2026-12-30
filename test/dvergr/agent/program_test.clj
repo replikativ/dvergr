@@ -25,6 +25,7 @@
             [dvergr.resource.lifecycle :as lifecycle]
             [dvergr.room.registry :as registry]
             [dvergr.rooms.forks :as forks]
+            [dvergr.rooms.settlement :as settlement]
             [dvergr.room.store :as room-store]
             [dvergr.room.store.memory :as memory]
             [dvergr.room.store.datahike :as datahike-store]
@@ -1396,7 +1397,15 @@
       (let [handle (spindel/with-world (:ctx fork)
                      (program/hire! fork team :slow {:task "discard"}))
             id (program/run-id handle)]
-        (d/discard fork)
+        (let [dispose settlement/dispose-children!
+              active-at-disposal (atom ::not-disposed)]
+          (with-redefs [settlement/dispose-children!
+                        (fn [world reason timeout]
+                          (when (identical? world (:ctx fork))
+                            (reset! active-at-disposal (mapv :run/id (run/active-runs (:id fork)))))
+                          (dispose world reason timeout))]
+            (d/discard fork))
+          (is (= [] @active-at-disposal) "The Run settles its own work fork before traversal"))
         (is (empty? (run/active-runs (:id fork))))
         (is (= :cancelled
                (some (fn [{:keys [type run]}]
