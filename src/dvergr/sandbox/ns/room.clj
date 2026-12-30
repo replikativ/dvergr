@@ -19,6 +19,7 @@
    own helper namespaces over them, exactly like a normal Clojure project."
   (:require [datahike.api :as d]
             [dvergr.system.rooms :as srooms]
+            [dvergr.substrate.datahike :as sdh]
             [dvergr.sandbox.ns.kb :as ns-kb]
             [dvergr.sandbox.ns.datahike :as ns-datahike]
             [dvergr.runtime.ctx :as runtime-ctx]
@@ -242,7 +243,7 @@
                                title-attrs))
         each-kb        (fn [f]
                          (into [] (mapcat (fn [{:keys [conn slug]}]
-                                            (map #(assoc % :kb slug) (f @conn))))
+                                            (sdh/with-db! conn (fn [db] (mapv #(assoc % :kb slug) (f db))))))
                                (readable)))
         kb-find        (fn [title]
                          (safe #(first (each-kb (fn [db]

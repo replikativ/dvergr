@@ -261,12 +261,18 @@
 (defn- require-host! [w sid]
   (or (room/host (require-world! w "store access")) (refuse! ::missing-host sid)))
 
-(defn- realized-data [v]
+(def ^:private floats-class (class (float-array 0)))
+(def ^:private doubles-class (class (double-array 0)))
+
+(defn ^:no-doc realized-data [v]
   ;; Do this inside the lease and, for writes, before installing the result.
   (cond
     (bytes? v) (aclone ^bytes v)
+    (instance? floats-class v) (aclone ^floats v)
+    (instance? doubles-class v) (aclone ^doubles v)
+    (symbol? v) (with-meta v nil)
     (or (nil? v) (string? v) (number? v) (boolean? v) (keyword? v)
-        (symbol? v) (uuid? v) (char? v)) v
+        (uuid? v) (char? v)) v
     (inst? v) (java.util.Date. (inst-ms v))
     (and (map? v) (not (record? v)))
     (into {} (map (fn [[k x]] [(realized-data k) (realized-data x)])) v)
@@ -274,6 +280,17 @@
     (set? v) (into #{} (map realized-data) v)
     (list? v) (apply list (map realized-data v))
     :else (refuse! ::unsafe-result nil)))
+
+(defmacro query
+  "Tracked read in a spin or snapshot in a task, including inference particles.
+   Like read!, the callback must be pure and return data."
+  [sid f]
+  `(let [f# ~f] (stores/query ~sid (fn [db#] (realized-data (f# db#))))))
+
+(defmacro write
+  "Private edit from a task. Validate results before each attempt installs."
+  [sid f]
+  `(let [f# ~f] (stores/write ~sid (fn [writer#] (realized-data (f# writer#))))))
 
 (defn read!
   "Read an immutable database. Return realized data while access is held."

@@ -1048,10 +1048,13 @@
   "The conn of system `sid` in world `w` (fork-aware), or nil when `w` holds
    no such system."
   [w sid]
-  (:conn (or (systems/system w sid)
+  (if (and (systems/versioned? w)
+           (#{:kb :data} (get-in (systems/metas w) [sid :type])))
+    (sdh/room-database w sid)
+    (:conn (or (systems/system w sid)
              ;; The canonical control-plane services retain their own leases.
              ;; Application handles are never resolved on a versioned world.
-             (get (systems/registered w #{:msgs :book :mail}) sid))))
+             (get (systems/registered w #{:msgs :book :mail}) sid)))))
 
 (defn room-msgs-conn
   "Fork-aware conn to a room's OWN messages store in world `w` — where the
@@ -1432,6 +1435,8 @@
    owner's store. Returns true if a DB was removed."
   [w room-id db-name]
   (systems/require-world! w "delete-room-db!")
+  (when (systems/versioned? w)
+    (throw (ex-info "Retire a mounted database through its host" {:type ::requires-retirement})))
   (when-let [{:keys [path]} (first (filter #(and (= (name db-name) (:slug %))
                                                  (= :owner (:permission %)))
                                            (room-data-dbs room-id)))]
@@ -1697,14 +1702,16 @@
    refuse a write to this connection. nil without a world (no system of it
    can be identified)."
   [w conn]
-  (when (and w conn @trunk-write-policy-hook)
-    (some (fn [{:system/keys [id type scope]}]
+  (if (sdh/bound-database? conn)
+    (sdh/system-id conn)
+    (when (and w conn @trunk-write-policy-hook)
+      (some (fn [{:system/keys [id type scope]}]
             (when-let [sid (system-name type scope)]
               (when (identical? conn (let [system (systems/system w sid)]
                                        (if (= :repo type)
                                          (when system (geschichte/gy-connection system))
                                          (:conn system)))) id)))
-          (sdb/all-systems))))
+          (sdb/all-systems)))))
 
 (defn system-write-check
   "A predicate over Yggdrasil system ids: whether the room `room-id` may
