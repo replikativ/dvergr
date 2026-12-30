@@ -597,13 +597,13 @@
                         (is (not (contains? @(stores/changes child) "notes-test")))
                         (is (= :success (:type (tools/execute "write_file" {:path "/notes/a.md" :content "draft"}
                                                               (tool-context child)))))
-                        (let [pending #(#'forks/pending-repositories {:ctx child})
-                              edits (pending)
-                              token (#'forks/review-token {:ctx child} edits)]
+                        (let [room {:ctx child :fork-handle fork}
+                              edits (#'forks/pending-repositories room)
+                              token (forks/state-token room)]
                           (is (= ["a.md"] (mapv :path (get edits "notes-test"))))
                           (is (= :success (:type (tools/execute "write_file" {:path "/notes/a.md" :content "revised"}
                                                                 (tool-context child)))))
-                          (is (not= token (#'forks/review-token {:ctx child} (pending)))
+                          (is (not= token (forks/state-token room))
                               "another edit to the same path changes the reviewed state"))
                         (is (nil? (read-as {})))
                         (is (nil? (read-as {"/notes" :read})))
