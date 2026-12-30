@@ -321,6 +321,8 @@
       ;; context registration checks remain active throughout native cleanup.
       (release!))))
 
+(declare reclaim-discarded!)
+
 (defn release-room-stores!
   "HOST shutdown after ingress and writers have stopped. Tracked profile
    owners use their exact acquisition journal; failures preserve their entry
@@ -340,7 +342,8 @@
         (doseq [[_ system] (try (systems/registered ctx) (catch Throwable _ {}))
                 :let [conn (:conn system)] :when conn]
           (try (d/release conn true) (catch Throwable _ nil)))
-        (replace-entry! id entry nil))))
+        (replace-entry! id entry nil)))
+    (reclaim-discarded! id))
   (clear-room-ctxs!))
 
 (defn clear-room-ctxs!
@@ -658,12 +661,58 @@
     ;; readiness. Keep their native I/O outside the publication callback.
     (doseq [system optional] (register-system-into! room-ctx system))))
 
+(defn- reclaim-discarded!
+  "Run only after unload or before cold hydration. Retain a discarded
+   provisional store while any other branch, checkpoint or publication
+   could still reach it. A durable removal intent covers either lost reply."
+  [room-id]
+  (let [directory (io/file (paths/dir "world-journals" (str room-id)))]
+    (when (and (home-lock/held?) (.isDirectory directory) (not (room-ctx-for room-id)))
+      (sdb/with-publication-fence!
+       (fn []
+         (let [state (journal/room-state directory)]
+           (when (and (= :unloaded (:phase state)) (empty? (:pending state))
+                      (= room-id (second (:room state))))
+             (doseq [{:keys [system permission staged? discarded?]}
+                     (sdb/mounts-for-room @(sdb/get-conn) room-id)
+                     :when (and staged? discarded? (= permission :owner) (= :data (:system/type system)))
+                     :let [id (:system/id system)
+                           path (:system/scope system)
+                           sid (data-system-name path)
+                           prior (journal/room-state directory)
+                           row (or (get-in prior [:reclaim sid]) (get-in prior [:catalog sid]))
+                           physical (second (:identity row))
+                           intent? (contains? (:reclaim prior) sid)]
+                     :when (and (= id (:system-id row)) (= path (scope-path (str id)))
+                                (= (.getAbsolutePath (io/file path)) (.getCanonicalPath (io/file path)))
+                                (= [:datahike physical :db] (:identity row))
+                                (not (contains? (:members prior) sid)))]
+               (let [exists? (store-ids/store-exists? path)
+                     held? (and exists? (= physical (store-id path)))
+                     unused? (and held?
+                                  (let [conn (connect-data-store path)]
+                                    (try (= #{:db} (set (ygg-protocols/branches (dh-adapter/create conn))))
+                                         (finally (d/release conn)))))]
+                 (when (or unused? (and intent? (not exists?)))
+                   (when-not intent?
+                     (journal/save-room! directory prior
+                                         (-> prior (update :catalog dissoc sid)
+                                             (assoc-in [:reclaim sid] row))))
+                   (when unused? (sdh/delete-database! (data-cfg path)))
+                   (when (store-ids/store-exists? path)
+                     (throw (ex-info "Provisional database removal remains pending"
+                                     {:type ::pending-removal :system/id id})))
+                   (sdb/forget-discarded! room-id id)
+                   (let [current (journal/room-state directory)]
+                     (journal/save-room! directory current (update current :reclaim dissoc sid)))))))))))))
+
 (defn hydrate-room!
   "Hydrate the native systems of one persistent Room on the host. Its world
    can be prepared before an archived Room is admitted to the registry."
   [{:room/keys [id slug] :as room-intent} {:keys [repository-profiles]}]
   (assert-host! "Room hydration runs on a host thread")
   (when (needs-hydration? id)
+    (reclaim-discarded! id)
     (let [room-ctx (fork-room-ctx)]
       (try
         (when (and (or (contains? room-intent :room/provisioning-state)
@@ -1184,9 +1233,9 @@
        ((:with-fence! h)
         (fn []
           (or (room-db-conn w room-id nm)
-              (let [path (scope-path (str (random-uuid)))
+              (let [id (random-uuid)
+                    path (scope-path (str id))
                     sid (data-system-name path)
-                    id (random-uuid)
                     grant {:type :data :system-id id :name nm :room-id room-id
                            :scope path :owner-id owner-id}
                     cfg (assoc (data-cfg path) :schema-flexibility flexibility)]
@@ -1783,7 +1832,16 @@
                                 :let [sid (system-name (:system/type system) (:system/scope system))]
                                 :when (not (contains? (:catalog prior) sid))]
                             sid))
+     :check-additions! #(sdb/check-data-names! room-id %)
      :activate-grants! #(sdb/activate-grants! room-id %)
+     :discard-staged!
+     (fn [locators]
+       (let [mounts (systems/registrations ctx)]
+         (sdb/mark-discarded! room-id
+                              (for [[sid {:keys [base identity]}] locators
+                                    :when (and (nil? base)
+                                               (= identity (get-in @(:state (world/host ctx)) [:catalog sid :identity])))]
+                                (get-in mounts [sid :system-id])))))
      :permits? (fn [permission action]
                  (if (= :read action)
                    (or (contains? #{:owner :read-write :read} permission)
