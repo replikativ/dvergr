@@ -13,6 +13,7 @@
             [clojure.test :refer [deftest is testing use-fixtures]]
             [datahike.api :as dh]
             [dvergr.agent.checkpoint :as checkpoint]
+            [dvergr.agent.checkpoint-support :as support]
             [dvergr.agent.program :as program]
             [dvergr.agent.roster :as roster]
             [dvergr.agent.run :as run]
@@ -95,21 +96,19 @@
 
 (defn- work-world [opts] (get-in opts [:tool-ctx :execution-ctx]))
 
-(defn- kb-conn [r w] (:conn (systems/system w (:kb r))))
-
 (defn- write-kb! [r w k v]
-  (let [conn (kb-conn r w)]
-    (dh/transact conn kb-schema)
-    (dh/transact conn [{:ck/key k :ck/value v}])))
+  (let [write! (fn [conn]
+                 (dh/transact conn kb-schema)
+                 (dh/transact conn [{:ck/key k :ck/value v}]))]
+    (if (identical? w (:ctx (:room r)))
+      (systems/with-canonical! w (:kb r) #(write! (:conn %)))
+      (support/edit! w (:kb r) write!))))
 
-(defn- kb-value
-  "`k`'s value in world `w`'s KB, or nil."
-  [r w k]
-  (let [db @(kb-conn r w)]
-    (when (some #(= :ck/key (:db/ident %)) (dh/q '[:find [(pull ?e [:db/ident]) ...] :where [?e :db/ident]] db))
-      (dh/q '[:find ?v . :in $ ?k :where [?e :ck/key ?k] [?e :ck/value ?v]] db k))))
-
-(defn- workspace [r w] (gs/gy-connection (systems/system w (:repo r))))
+(defn- kb-value [r w k]
+  (systems/read! w (:kb r)
+                 (fn [db]
+                   (when (some #(= :ck/key (:db/ident %)) (dh/q '[:find [(pull ?e [:db/ident]) ...] :where [?e :db/ident]] db))
+                     (dh/q '[:find ?v . :in $ ?k :where [?e :ck/key ?k] [?e :ck/value ?v]] db k)))))
 
 (defn- in-world [{:keys [room]} f] (spindel/with-world (:ctx room) (f)))
 
@@ -166,25 +165,26 @@
 
 (defn- step-0-writes! [r w]
   (write-kb! r w "k" 0)
-  (let [conn (workspace r w)]
-    (repo/write! conn "committed.txt" (bytes/utf8 "committed\n"))
-    (repo/stage-all! conn)
-    (repo/commit! conn {:message "step 0" :author "resume-test"})
-    (repo/write! conn "committed.txt" (bytes/utf8 "staged edit"))
-    (repo/stage-all! conn)
-    (repo/write! conn "committed.txt" (bytes/utf8 "unstaged edit"))
-    (repo/write! conn "uncommitted.txt" (bytes/utf8 "uncommitted\n"))))
+  (support/edit! w (:repo r) (fn [conn]
+                               (repo/write! conn "committed.txt" (bytes/utf8 "committed\n"))
+                               (repo/stage-all! conn)
+                               (repo/commit! conn {:message "step 0" :author "resume-test"})
+                               (repo/write! conn "committed.txt" (bytes/utf8 "staged edit"))
+                               (repo/stage-all! conn)
+                               (repo/write! conn "committed.txt" (bytes/utf8 "unstaged edit"))
+                               (repo/write! conn "uncommitted.txt" (bytes/utf8 "uncommitted\n")))))
 
 (defn- observed
   "What a resumed Run's world shows at its first step."
   [r w]
-  (let [conn (workspace r w)]
-    {:kb (kb-value r w "k")
-     :file-versions (mapv #(bytes/decode-utf8 (repo/read-entry conn (get (repo/tree conn %) "committed.txt")))
-                          [:head :index :worktree])
-     :untracked-bytes (some-> (repo/read conn "uncommitted.txt") bytes/decode-utf8)
-     :files (set (keys (gquery/worktree @conn)))
-     :uncommitted (set (map :path (repo/status-entries conn)))}))
+  (let [k (kb-value r w "k")]
+    (systems/read! w (:repo r) (fn [db] (let [conn (delay db)]
+                                          {:kb k
+                                           :file-versions (mapv #(bytes/decode-utf8 (repo/read-entry conn (get (repo/tree conn %) "committed.txt")))
+                                                                [:head :index :worktree])
+                                           :untracked-bytes (some-> (repo/read conn "uncommitted.txt") bytes/decode-utf8)
+                                           :files (set (keys (gquery/worktree @conn)))
+                                           :uncommitted (set (map :path (repo/status-entries conn)))})))))
 
 (deftest the-resumed-world-starts-at-the-step-0-writes
   (let [r (room! "resume-bases")
@@ -201,7 +201,7 @@
     (testing "the parent is unchanged"
       (is (nil? (kb-value r (:ctx (:room r)) "k")))
       (is (not-any? #{"committed.txt" "uncommitted.txt"}
-                    (keys (gquery/worktree @(workspace r (:ctx (:room r))))))))))
+                    (systems/read! (:ctx (:room r)) (:repo r) #(set (keys (gquery/worktree %)))))))))
 
 (deftest pins-keep-the-bases-through-gc-and-without-them-the-preflight-refuses
   (let [r (room! "resume-gc")
@@ -236,51 +236,58 @@
 
 (deftest a-system-unregistered-since-the-checkpoint-is-refused
   (let [r (room! "resume-systems")
-        cfg {:store {:backend :file :path (str *base* "/extra-" (random-uuid)) :id (random-uuid)}
-             :keep-history? true :schema-flexibility :write}
-        _ (dh/create-database cfg)
-        conn (dh/connect cfg)
-        sid "resume-extra-system"
-        rw (:ctx (:room r))
-        _ (systems/register! rw (dh-adapter/create conn {:system-name sid}) :data {:id sid})]
-    (try
-      (let [t (stopped-run! r :discard (fn [_]))
-            _ (is (contains? (:checkpoint/bases (checkpoint/run-record (run/run (:room r) t))) sid))
-            _ (systems/unregister! rw sid)
-            before (run/run (:room r) t)
-            n (count (run/runs (:room r)))]
-        (let [calls (atom {})
-              counting (fn [k f] (fn [& args] (swap! calls update k (fnil inc 0)) (apply f args)))]
-          (with-redefs [world/open! (counting :world world/open!)
-                        run/start! (counting :claim run/start!)
-                        resource/allocate-run! (counting :allocation resource/allocate-run!)]
-            (is (= ::checkpoint/checkpoint-systems-changed (error-type #(resume! r t (fn [& _] :complete))))))
-          (is (empty? @calls) "no world, no claim, no allocation"))
-        (is (= before (run/run (:room r) t)))
-        (is (= n (count (run/runs (:room r))))))
-      (finally
-        (systems/unregister! rw sid)
-        (dh/release conn)
-        (dh/delete-database cfg)))))
+        sid (:repo r)
+        t (stopped-run! r :discard (fn [_]))
+        before (run/run (:room r) t)
+        n (count (run/runs (:room r)))
+        calls (atom {})
+        counting (fn [k f] (fn [& args] (swap! calls update k (fnil inc 0)) (apply f args)))
+        has? systems/has?]
+    (is (contains? (:checkpoint/bases (checkpoint/run-record before)) sid))
+    (with-redefs [systems/has? (fn [w id] (and (not= id sid) (has? w id)))
+                  world/open! (counting :world world/open!)
+                  run/start! (counting :claim run/start!)
+                  resource/allocate-run! (counting :allocation resource/allocate-run!)]
+      (is (= ::checkpoint/checkpoint-systems-changed (error-type #(resume! r t (fn [& _] :complete))))))
+    (is (empty? @calls) "no world, no claim, no allocation")
+    (is (= before (run/run (:room r) t)))
+    (is (= n (count (run/runs (:room r)))))))
 
-(deftest a-base-lost-after-the-preflight-fails-the-successor-which-holds-the-checkpoint
+(deftest a-base-lost-after-the-preflight-refuses-admission-before-claim
   (let [r (room! "resume-lost-base")
         t (stopped-run! r :discard #(write-kb! r % "k" 0))
         preflight! checkpoint/preflight!
-        [s result] (with-redefs [checkpoint/preflight!
-                                 (fn [& args]
-                                   (apply preflight! args)
-                                   ;; between the preflight and the first use: a
-                                   ;; hand deletion and a collection
-                                   (unpin! r t (:kb r))
-                                   (with-zero-grace #(rooms/gc-stores!)))]
-                     (resume! r t (fn [_ _ c opts]
-                                    (kb-value r (work-world opts) "k")
-                                    (say c "done") :complete)))]
-    (is (= :failed (:run/status result)) "the successor fails at its first use of the base")
-    (is (= s (:run/resumed-by (run/run (:room r) t))))
-    (is (= t (:checkpoint/run (checkpoint/run-record (run/run (:room r) s))))
-        "the successor holds the checkpoint")))
+        prior (run/run (:room r) t)
+        result (with-redefs [checkpoint/preflight!
+                             (fn [& args]
+                               (apply preflight! args)
+                               (unpin! r t (:kb r))
+                               (with-zero-grace #(rooms/gc-stores!)))]
+                 (try (resume! r t (fn [& _] :complete))
+                      (catch Exception e e)))]
+    (is (instance? Exception result))
+    (is (re-find #"does not have this version" (ex-message result)))
+    (is (= prior (run/run (:room r) t)))
+    (is (= t (:checkpoint/run (checkpoint/run-record prior))))))
+
+(deftest a-resumed-world-preserves-its-parent-comparison-and-the-whole-prefix
+  (doseq [moved? [false true]]
+    (let [r (room! (if moved? "resume-parent-moved" "resume-parent-current"))
+          pw (:ctx (:room r))]
+      (write-kb! r pw "gone" 7)
+      (let [t (stopped-run! r :automatic
+                            (fn [w]
+                              (support/edit! w (:kb r) #(dh/transact % [[:db/retractEntity [:ck/key "gone"]]]))
+                              (write-kb! r w "before" 1)))
+            _ (when moved? (write-kb! r pw "human" 3))
+            [_ result] (resume! r t (fn [_ _ c opts]
+                                      (write-kb! r (work-world opts) "after" 2)
+                                      (say c "done") :complete))]
+        (is (= :completed (:run/status result)))
+        (is (= (if moved? :review :merged) (:run/settlement-status result))
+            (pr-str (select-keys result [:run/settlement-reason :run/error])))
+        (is (= (if moved? [7 nil nil 3] [nil 1 2 nil])
+               (mapv #(kb-value r pw %) ["gone" "before" "after" "human"])))))))
 
 (deftest every-ctx-merge-refuses-a-moved-merge-base
   (let [r (room! "resume-every-merge")

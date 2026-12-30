@@ -36,7 +36,7 @@
               :let [p (provider-of w sid)
                     identity (provider/-identity p)
                     version (if checkpoint (:commit checkpoint)
-                                (or (parse-uuid snapshot) snapshot))]]
+                                (when (string? snapshot) (or (parse-uuid snapshot) snapshot)))]]
           (do
             (when-not (and version (or (nil? checkpoint)
                                        (and (= :datahike (:kind checkpoint))
@@ -52,6 +52,7 @@
         h (world/host w)
         _ (check-parent! w)
         cut (cond-> {}
+              (:review-basis opts) (assoc :review-basis (:review-basis opts))
               init-state (assoc :init-state init-state)
               (seq bases) (assoc :begin (origins w bases provider-of)))
         {child :world excluded :excluded} (if (and h (:run-world? opts))

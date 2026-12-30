@@ -97,11 +97,18 @@
    includes its physical database commit, index and worktree."
   [w durable]
   (host/refuse-in-body! "checkpoint/exact-bases" {})
-  (let [parent (systems/parent-world w)]
+  (let [parent (systems/parent-world w)
+        versions (stores/versions w)
+        ;; Freeze writes *and* unchanged inputs in one Spindel cut. A newly
+        ;; attached sid lacks an inherited basis, so refuse the gap rather
+        ;; than silently omitting a dependency the Run may have read.
+        entries (when (and parent (seq versions))
+                  (let [written (set (keys @(stores/changes w)))]
+                    @(stores/changes w (remove written (keys versions)))))]
     (reduce-kv
      (fn [acc sid version]
-       (if (and parent (not (systems/has? parent sid)))
-         acc
+       (if (and parent (nil? (get-in entries [sid :before])))
+         (assoc-in acc [:inexact sid] :late-registration)
          (let [h (durable sid)
                type (when h (yp/system-type h))
                base (case type
@@ -121,8 +128,12 @@
            (if base
              (assoc-in acc [:bases sid] base)
              (assoc-in acc [:inexact sid] (if type :no-base :unsupported-system))))))
-     {:bases {}}
-     (stores/versions w))))
+     (cond-> {:bases {}}
+       entries (assoc :review-basis
+                      (update-vals entries (fn [{:keys [before]}]
+                                             {:identity (get-in before [:reg :identity])
+                                              :version (:version before)}))))
+     (if entries (update-vals entries #(get-in % [:after :version])) versions))))
 
 ;; ---------------------------------------------------------------------------
 ;; Checkpoint pins
@@ -277,7 +288,13 @@
 (defn- embedded-stores [room]
   (let [world (:ctx room)
         metadata (systems/metas world)]
-    (into {} (filter (fn [[sid _]] (true? (::durable? (get metadata sid)))))
+    ;; A borrowed provider can be inherited from the agent's workspace
+    ;; without being a member of the control room. The owning host must
+    ;; explicitly authorize checkpoint pins and supply the matching lease.
+    (into (into {} (for [[sid {:keys [native meta]}] (systems/registrations world)
+                         :when (and native (true? (::durable? meta)))]
+                     [sid native]))
+          (filter (fn [[sid _]] (true? (::durable? (get metadata sid)))))
           (systems/registered world))))
 
 (defn- durable-room
@@ -475,15 +492,18 @@
 
 (defn preflight!
   "Check, read-only and before a resume writes anything, that `record`'s
-   bases can still be used (§3.2 step 4b): neither the layer's fork nor
-   `world/open!` loads a base, so an unavailable one would otherwise fail
-   the successor only at its first use, after the claim. Each base's system
+   bases can still be used. Spindel also protects and verifies the entire
+   original cut and restored step before admission. Each base's system
    must still be held by `world-parent`, the successor's world parent
    (`::checkpoint-systems-changed`), and the base must load on the durable
    Room's registered handle of it, where its pin lives
    (`::checkpoint-unavailable`). Returns nil."
   [control-room world-parent record]
   (host/refuse-in-body! "checkpoint/preflight!" {})
+  (when (and (seq (:checkpoint/bases record)) (nil? (:checkpoint/review-basis record))
+             (systems/versioned? (:ctx world-parent)))
+    (throw (ex-info "A legacy checkpoint lacks the original review basis"
+                    {:type ::missing-review-basis :checkpoint/id (:checkpoint/id record)})))
   (let [durable (delay (durable-room control-room))]
     (doseq [[sid base] (sort-by key (:checkpoint/bases record))]
       (when-not (systems/has? (:ctx world-parent) sid)
@@ -535,13 +555,14 @@
                                    (when-not (capture/too-large? e) (throw e))))]
             (let [durable (delay (durable-room control-room))
                   durable-handle (fn [sid] (durable-handle @durable sid))
-                  {:keys [bases inexact]} (exact-bases work-world durable-handle)]
+                  {:keys [bases inexact review-basis]} (exact-bases work-world durable-handle)]
               (if (seq inexact)
                 {:status :skipped :reason :inexact :systems inexact}
                 (let [record (make-record {:run run-id :control-room (:id control-room) :step step
                                            :agent agent :task task :limits limits :outputs-nudged? outputs-nudged?
                                            :delegation-policy delegation-policy :authority authority
-                                           :conversation (capture/manifest prepared) :bases bases})
+                                           :conversation (capture/manifest prepared) :bases bases
+                                           :review-basis review-basis})
                       room-id (evidence/conversation-id control-room)
                       current (run-record (store/-load-run room-store room-id run-id))]
                   (when (seq bases) (pin-bases! @durable record))

@@ -2613,6 +2613,7 @@
                     (world/open! world-parent id settlement control-room
                                  (cond-> {:world-finish world-finish
                                           :workspace (::workspace host-options)
+                                          :review-basis (:review-basis host-options)
                                           :bases (or (:bases host-options)
                                                      (some-> (:checkpoints host-options)
                                                              (update-vals #(hash-map :checkpoint %)))
@@ -3027,7 +3028,8 @@
       (cond-> {:resume {:from tail-id :checkpoint (:checkpoint/id record)
                         :step (:checkpoint/step record) :messages messages
                         :outputs-nudged? (:checkpoint/outputs-nudged? record)}
-               :bases (:checkpoint/bases record)}
+               :bases (:checkpoint/bases record)
+               :review-basis (:checkpoint/review-basis record)}
         (:checkpoint/delegation-policy record)
         (assoc :delegation-policy (:checkpoint/delegation-policy record))
         speaker-source (assoc :speaker-source speaker-source)
