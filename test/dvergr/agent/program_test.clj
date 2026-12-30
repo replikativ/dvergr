@@ -613,6 +613,7 @@
         (is (not= ::timeout result))
         (is (= :failed (:run/status result)))
         (is (= :world-setup-failed (:run/reason durable)))
+        (is (= (:run/reason durable) (:run/reason result)))
         (is (= :discarded (:run/settlement-status durable)))
         (is (= {} (resource/balance room)))
         (is (empty? (run/active-runs (:id room)))))
@@ -2359,6 +2360,29 @@
         (is (= ["clojure_eval"] (mapv :name (first @advertised))))
         (is (empty? (second @advertised))
             "omitting AgentDef tools advertises none rather than the global registry"))
+      (finally
+        (d/close-room! room)))))
+
+(deftest llm-initialization-failure-reaches-the-hirer-without-the-private-cause
+  (let [room (test-room :program-llm-init-failure)
+        team (roster/make-agent
+              (roster/make-roster)
+              {:id :worker
+               :model-policy {:provider :test :model "stub"}
+               :program {:kind :llm :max-model-steps 1}})
+        entered (atom false)]
+    (try
+      (with-redefs [providers/ensure-initialized! (constantly nil)
+                    turn/new-working-ctx (fn [_] (throw (ex-info "private setup detail" {})))
+                    chat-agent/run-agent-turn! (fn [& _] (reset! entered true))]
+        (spindel/with-world (:ctx room)
+          (let [handle (program/hire! room team :worker {:task "initialize"})
+                result (deref handle wait-ms ::timeout)
+                durable (program/observe room handle)]
+            (is (= :failed (:run/status result) (:run/status durable)))
+            (is (= :runtime-initialization-failed (:run/reason result) (:run/reason durable)))
+            (is (not (str/includes? (pr-str [result durable]) "private setup detail")))
+            (is (false? @entered)))))
       (finally
         (d/close-room! room)))))
 

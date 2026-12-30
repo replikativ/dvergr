@@ -87,6 +87,7 @@ failure). The reasons an `:agent-turn` Run ends with (`dvergr.discourse.llm`,
 | `:waiting` | `:speaker-paused` | The listener or its verified SCI speaker paused at an exchange boundary. Intermediate text is withheld even when a late charge changes the reason to `:budget-exhausted`. |
 | `:failed` | `:error` | An exchange returned `:error` or an invalid result, or the turn or its handler threw. |
 | `:failed` | `:context-limit` | The estimated request could not fit the model window. |
+| `:failed` | `:runtime-initialization-failed` | Preparing the LLM Run's context, tools or model inputs failed before the turn began. The hirer receives the same reason as the Run row. The underlying exception stays with the host. |
 | `:failed` | `:repeated-tool-call` | The turn repeated identical tool calls and results without progress. No placeholder is posted as an answer. |
 | `:failed` | `:cleanup-error` | The listener session could not close. A pending answer is withheld. |
 | `:failed` | `:reply-emission-failed` | Posting the reply failed. |

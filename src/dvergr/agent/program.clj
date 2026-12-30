@@ -2201,6 +2201,7 @@
   (loop [error error]
     (if error
       (case (:type (ex-data error))
+        ::runtime-initialization-failed :runtime-initialization-failed
         ::world-setup-failed :world-setup-failed
         ::world-setup-cancelled :world-setup-cancelled
         ::resource-allocation-failed :resource-allocation-failed
@@ -2450,7 +2451,10 @@
                 :else [{:run/id id :run/status :cancelled} {:reason stopped-reason}])
               _ (reset! execution (execution-acknowledgement @phase @returned @deadline-at @deadline-timer
                                                              (:provider-entered? rc) cleanup-error))
-              result (cond-> result metrics (assoc :run/metrics metrics))
+              result (cond-> result
+                       (and (= :failed (:run/status result)) (:reason execution-opts))
+                       (assoc :run/reason (:reason execution-opts))
+                       metrics (assoc :run/metrics metrics))
               {:keys [result finish-opts]} (settlement-result run-world result)
               ;; settled: a Run whose world stays open keeps its workspace,
               ;; any other end releases it
