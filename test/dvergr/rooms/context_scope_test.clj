@@ -25,7 +25,7 @@
         (try
           (binding [*daemon* d] (f))
           (finally
-            (try (daemon/stop! d) (catch Exception _))
+            (is (= :stopped (daemon/stop! d)))
             (sdb/reset-conn!)
             (paths/set-home! prev-home)))))))
 

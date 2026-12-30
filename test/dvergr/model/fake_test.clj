@@ -17,6 +17,7 @@
             [dvergr.principal :as principal]
             [dvergr.substrate.home-lock :as home-lock]
             [dvergr.substrate.paths :as paths]
+            [dvergr.system.db :as sdb]
             [dvergr.system.home :as home]))
 
 (def bundle-dir "examples/workflows/fake-memo")
@@ -69,8 +70,18 @@
   (let [case-of (cases b home)]
     (runner/with-home home
       (fn [daemon]
-        (into (sorted-map) (map (juxt #(case-of (get-in % [:environment :content-id])) identity))
-              (op daemon :attempt/export {:room "fake-memo" :limit 100}))))))
+        ;; The benchmark runs in its own fixture room and reports to fake-memo.
+        (let [fixtures (sdb/archived-room-slugs)
+              fixture-id (:room/id (sdb/room-by-slug (first fixtures)))
+              repos (sdb/systems-for-room-of-type fixture-id :repo)
+              workspace-id (get-in repos [0 :system :system/id])
+              lines (op daemon :attempt/export {:room "fake-memo" :limit 100})]
+          (is (= 1 (count fixtures) (count repos)))
+          (is (uuid? workspace-id))
+          (doseq [line lines effect (:effects line) :when (= "fs/write" (:effect effect))]
+            (is (= workspace-id (get-in effect [:resource :system-id]))))
+          (into (sorted-map) (map (juxt #(case-of (get-in % [:environment :content-id])) identity))
+                lines))))))
 
 (defn- stable-attempt
   "An Attempt without what differs between two runs of the same bundle, case
@@ -84,10 +95,13 @@
       (update-in [:evidence :trace :runs] (partial mapv #(dissoc % :run/id :run/parent)))))
 
 (defn- stable-line
-  "An export line without its volatile fields: the Attempt id and each
-   effect's duration."
+  "Compare the same logical workspace across two independent homes.
+   export-lines checks the physical id in each home before normalization."
   [line]
-  (-> line (dissoc :attempt) (update :effects (partial mapv #(dissoc % :ms)))))
+  (let [stable (fn [effect]
+                 (cond-> (dissoc effect :ms)
+                   (= "fs/write" (:effect effect)) (assoc-in [:resource :system-id] :workspace)))]
+    (-> line (dissoc :attempt) (update :effects (partial mapv stable)))))
 
 (deftest a-bundle-runs-end-to-end-on-fake-models
   (let [b (room-wf/read-dir bundle-dir)

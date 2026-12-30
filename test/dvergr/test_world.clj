@@ -76,14 +76,21 @@
     result))
 
 (defn approve-addition!
-  "Approve one new file against a moving parent in a single-repository
-   fixture. A stopped helper already owns its retained checkpoint."
+  "Approve one new file against a moving parent. A stopped helper already
+   owns its retained checkpoint. A live fork supplies guards for every
+   unchanged store, including inputs used to authorize the publication."
   [parent fork path]
   (let [h (world/host (:ctx parent))
         scope (discourse/fork-handle fork)
+        _ (t/is (identical? (:ctx parent) (:parent-world scope)))
         retained (:retention @(:state scope))
-        {:keys [changes holder]} @(or retained (stores/retain! (stores/changes (:ctx fork))))
-        review (world/frozen! h parent (:id scope) :reviewer changes holder (set (keys @changes)) #{})
+        w (:ctx fork)
+        live-cut (fn []
+                   (let [changed @(stores/changes w)]
+                     (stores/retain! (stores/changes w (remove (set (keys changed)) (keys (stores/versions w)))))))
+        {:keys [changes holder]} @(or retained (live-cut))
+        membership (set (for [[sid {:keys [before]}] @changes :when before] sid))
+        review (world/frozen! h parent (:id scope) :reviewer changes holder membership (:excluded scope))
         resolve! (fn [{:keys [before target after writer]}]
                    (when (or (repo/read (delay before) path) (repo/read (delay target) path))
                      (throw (ex-info "Destination is no longer absent" {})))
@@ -95,7 +102,10 @@
             prepared-holder (:holder @(:retention prepared))]
         (try
           (t/is (thrown? clojure.lang.ExceptionInfo (world/land! h parent prepared (:state review))))
-          (t/is (= :landed (:status (world/land! h parent prepared (:state prepared)))))
+          (if (identical? (:ctx parent) (get-in h [:room :ctx]))
+            (let [proposal (world/proposal h prepared (vec (get-in prepared [:state :writes])))]
+              (t/is (= :landed (:status (world/publish! h proposal (:state proposal))))))
+            (t/is (= :landed (:status (world/land! h parent prepared (:state prepared))))))
           (finally
             (world/release-review! h prepared)
             (t/is (= :deleted (:status (stores/await-closed prepared-holder 1000)))))))
