@@ -541,38 +541,39 @@ sandbox paths (`muschel.fs.mount`). An agent sees one filesystem: the file tools
 `spit`, `babashka.fs`), its shell and the media fns (`doc/extract-text`, `vision/*`)
 all resolve the world's Geschichte workspace at `/` with the same mounts over it.
 
-A mount is a path where something durable appears, and what it names decides what a
-write there means:
+A room system is mounted by logical id. The world holds its immutable version.
+A fork inherits that version at its cut, including for systems the agent
+has never opened. Reading a mounted system uses the asking world's current
+checkpoint. A successful private edit advances only that world's entry.
+Discard leaves the parent unchanged. Settlement checks the approved versions
+before installing any edits.
 
-| A mount names | Built from | A fork's write | Trunk policy |
-|---|---|---|---|
-| a room system (its Yggdrasil id): a drive-format tree, Datahike file nodes and content-addressed blobs | the asking world's handle of the system, taken on the first operation under the mount | lands on the fork's branch; a merge carries it over, a discard drops it | applies to writes: the effect names the system (`:system-id`) |
-| a repository (`mounts/repository` of its Yggdrasil id): a Geschichte repository the world holds, other than its workspace | the asking world's handle of the repository, taken on the first operation under the mount | lands in the fork's branch, uncommitted; a merge carries it over only when the system's merge policy commits it first, a discard drops it | applies to writes, as for a room system |
-| a shared filesystem (`mounts/shared`) | a host object outside the world, the same in every world | reaches the host filesystem at once; a discard does not undo it | none: the filesystem enforces its own access |
+| Declaration | What the agent sees | Write authority |
+|---|---|---|
+| A system id | A drive with Datahike file nodes and content-addressed blobs | The room checks the grant and trunk policy for that system |
+| `(mounts/repository id)` | A Geschichte repository with its worktree, index and refs | The same system checks apply. A host requiring Git commits must commit the selected paths before approval |
+| `(mounts/shared fs)` | The same host filesystem in every world | The filesystem enforces its own access. A write reaches the host immediately and survives discard |
 
-The room's drive and a host's attached Memories are room systems; mount them as such,
-so an Attempt that is discarded leaves them as they were. A shared mount is for what
-is read-only or does not belong to a world, and is declared as one. A fork branches a
-mounted system only when its agent touches the mount.
+Mount room drives and attached Memories by system id or repository declaration.
+Reserve shared mounts for read-only data or resources with independent lifetimes.
 
-A merge carries commits only, and settlement commits the world's own workspace, not a
-mounted repository. A host that mounts one therefore registers the system with a merge
-policy that commits what a fork wrote before merging it down (`systems/register!`
-`:policy` `:merge`), and says so by naming it with `mounts/repository`. A plain system
-id naming a repository mounts nothing and logs a warning.
+A host registers a provider with `dvergr.sandbox.mounts/register!`. It receives
+`{:world :room-id}` and returns a map from absolute path to mount declaration.
+The world keeps the first nonempty answer as plain data and forks inherit it.
+A shared filesystem stays in a host registry until provider removal. Returning
+the same filesystem object across Runs reuses its token within that provider.
 
-A host registers a mount provider with `dvergr.sandbox.mounts/register!`: a function
-of `{:world :room-id}` answering a map of absolute path to mount (a system id,
-`(mounts/repository id)` or `(mounts/shared fs)`), or nil when it has nothing yet. A non-empty answer is kept in
-the world as plain data (a shared filesystem in a host registry, the world holding a
-token), so a room's mounts resolve once per world; a fork inherits the answer and
-resolves each system in its own world. A provider registered with `{:per :chat}` is
-asked with `:chat-ctx` too, only where a chat is known (the file tools and the shell;
-the SCI session has no chat and sees only per-room mounts), and on every composition,
-so what one chat may see is never kept for another. A provider that answered nil,
-failed or answered malformed (with a warning) is asked again at the next composition.
-A system the world does not hold, or a repository not declared as one, is left out with
-a warning.
+Providers registered with `{:per :chat}` receive `:chat-ctx` on every composition
+where a chat is known. File tools and the shell can use these mounts. SCI
+has no chat and sees only per-room mounts.
+
+By default a provider failure, malformed answer or unavailable system produces
+a warning and omits that mount. Use `{:required? true}` for a provider whose
+absence could direct a write to the underlying workspace. A thrown exception,
+malformed answer, or declared mount that cannot be installed then aborts
+filesystem composition. Returning nil or an empty map explicitly requests no
+mounts and allows a retry on the next composition. To reserve an entire path
+even when there are no children, declare a read-only parent mount there.
 
 A host can select one repository as the initial directory with
 `(mounts/repository id {:working-directory? true})`. File tools, SCI and
@@ -582,8 +583,8 @@ Without a selection the workspace root remains the default. Conflicting
 selections fail during composition. Selecting a directory grants no rights.
 
 A provider registered with `:admit` decides every operation under its system and
-repository mounts. Before each read (content, metadata, listings) and each write, the
-function is called with `{:world :room-id :mount :system :action :path}`, where
+repository mounts. The check runs before each operation and again before the
+caller receives read results. The function is called with `{:world :room-id :mount :system :action :path}`, where
 `:action` is `:read` or `:write` and `:path` is the path under the mount; the operation
 proceeds only when it answers truthy, and it may throw its own refusal. A host uses it
 where what an agent may see can change while its world lives (a grant withdrawn during
