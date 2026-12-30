@@ -13,11 +13,8 @@
 
    - a **room system**: the Yggdrasil id of a system the world holds, a
      drive-format tree (`dvergr.drive.core`: a Datahike fs.node tree and
-     content-addressed blobs). The filesystem uses the asking world's handle
-     of the system, taken on the first operation under the mount (so a fork
-     branches the system only when its agent touches the mount): a fork's
-     write lands on the fork's branch, a merge carries it over, a discard
-     drops it. A write under it names the system (`:system-id`), so the
+     content-addressed blobs). Reads open an immutable checkpoint in the
+     asking world. Writes install a new entry there. A write under it names the system (`:system-id`), so the
      room's trunk policy applies as to any of its stores. The room drive at
      `/drive` is mounted this way.
    - a **repository** (`repository`): the Yggdrasil id of a Geschichte
@@ -61,7 +58,6 @@
    all pass it. A shared filesystem enforces its own access; `admit` is not
    asked for it."
   (:require [datahike.api :as d]
-            [dvergr.drive.fs :as dfs]
             [dvergr.substrate.geschichte :as geschichte]
             [dvergr.substrate.systems :as systems]
             [geschichte.repo :as repo]
@@ -134,27 +130,28 @@
 ;; ---------------------------------------------------------------------------
 ;; A system's filesystem, resolved on first use
 
-(defn- drive-filesystem
-  "The drive-format filesystem of system `sid` in world `w`: the world's
-   handle (in a fork the first call branches the system)."
-  [w sid]
-  (let [handle (systems/system w sid)
-        conn (when (and handle (not= :geschichte (yp/system-type handle))) (:conn handle))]
-    (when-not (and conn (contains? (d/schema @conn) :fs.node/id))
-      (throw (ex-info (str "System " sid " is not a drive-format tree")
-                      {:type ::system-not-mountable :system sid})))
-    (dfs/make conn)))
+(defn- drive-filesystem [w sid check]
+  ;; The drive backend owns a separate registry dependency. A workspace
+  ;; without a drive does not need to bootstrap that subsystem.
+  (let [make (requiring-resolve 'dvergr.drive.fs/make)
+        drive (fn [conn]
+                (when-not (and conn (contains? (d/schema @conn) :fs.node/id))
+                  (throw (ex-info (str "System " sid " is not a drive-format tree")
+                                  {:type ::system-not-mountable :system sid})))
+                (make conn))]
+    (if (systems/versioned? w)
+      (geschichte/versioned-filesystem
+       (fn [f] (systems/read! w sid #(f (drive (delay %)))))
+       (fn [f] (systems/edit! w sid #(f (drive %))))
+       nil check)
+      (let [handle (systems/system w sid)]
+        (drive (when (and handle (not= :geschichte (yp/system-type handle))) (:conn handle)))))))
 
-(defn- repository-workspace
-  "The workspace of the Geschichte repository `sid` in world `w`: the
-   world's handle (in a fork the first call branches the repository)."
-  [w sid]
-  (let [handle (systems/system w sid)]
-    (when-not (and handle (= :geschichte (yp/system-type handle)))
-      (throw (ex-info (str "System " sid " is not a repository")
-                      {:type ::system-not-mountable :system sid})))
-    (spindel/with-world w
-      (geschichte/workspace-for-system! w handle))))
+(defn- repository-workspace [w sid]
+  (when-not (= :repo (get-in (systems/metas w) [sid :type]))
+    (throw (ex-info (str "System " sid " is not a repository")
+                    {:type ::system-not-mountable :system sid})))
+  (geschichte/workspace-by-id! w sid))
 
 (defn- admit!
   "Ask the provider's `admit`, when the mount has one, whether `action` on
@@ -216,11 +213,13 @@
       (log/warn ::system-not-mountable {:system sid :type type :path mount-point
                                         :declared (if repository? :repository :system)})
       :else
-      (let [workspace (when repository? (delay (repository-workspace w sid)))]
+      (let [workspace (when repository? (delay (repository-workspace w sid)))
+            context {:world w :room-id room-id :mount mount-point :system sid}
+            check #(admit! {:context context :admit admit} :write %)]
         (with-meta
           (->SystemFS sid
-                      (delay (if workspace (geschichte/filesystem @workspace) (drive-filesystem w sid)))
-                      {:world w :room-id room-id :mount mount-point :system sid}
+                      (delay (if workspace (geschichte/filesystem @workspace check) (drive-filesystem w sid check)))
+                      context
                       admit (when git-read? workspace))
           {:repository? (boolean repository?)})))))
 
@@ -392,24 +391,25 @@
                  (instance? SystemFS mount) (:repository? (meta mount)))
         ;; Keep the hirer's admission callback and world. Only the bytes
         ;; come from the child's held repository. MountFS rebases the path.
-        (when-let [system (get (systems/held child) (:system mount))]
-          (let [source (delay (spindel/with-world child
-                                (geschichte/filesystem (geschichte/workspace-for-system! child system))))
+        (when (systems/has? child (:system mount))
+          (let [source (delay (geschichte/filesystem (repository-workspace child (:system mount))))
                 reviewed (assoc mount :resolved source :git-workspace nil)]
             (mfs/read-file (fs.mount/make base {point reviewed}) path))))
       (when (mfs/exists? base path) (mfs/read-file base path)))))
 
 (defn repository-at
   "The mounted repository that `path` of `filesystem` is in, once `admit` allows to
-   read it: `{:mount :system :world :filesystem}`, with its `:conn` where the mount
-   allows `:git-read?`. Nil if there is none."
+   read it: `{:mount :system :world :filesystem}`, with its `:workspace` where the mount
+   allows `:git-read?`. An admitted world exposes no connection."
   [filesystem path]
   (when (instance? muschel.fs.mount.MountFS filesystem)
     (when-let [[mount-point child] (fs.mount/owning-mount filesystem path)]
       (when (and (instance? SystemFS child) (:repository? (meta child)))
         (admit! child :read "/")
-        (cond-> {:mount mount-point :system (:system child) :world (:world (:context child)) :filesystem child}
-          (:git-workspace child) (assoc :conn (:conn @(:git-workspace child))))))))
+        (let [workspace (some-> (:git-workspace child) deref)]
+          (cond-> {:mount mount-point :system (:system child) :world (:world (:context child)) :filesystem child}
+            workspace (assoc :workspace workspace)
+            (:conn workspace) (assoc :conn (:conn workspace))))))))
 
 (defn repositories
   "The mount points of the repositories in `filesystem`. Whether they may be read is
@@ -422,7 +422,7 @@
 
 (defn owning-mount
   "`{:mount mount-point}` for the mount owning `path` in `filesystem`, with
-   `:system`, the Yggdrasil id of the room system it writes, for a system
+   `:system`, the logical id of the room system it writes, for a system
    mount; nil when the path is the workspace's own (or a nested worktree)."
   [filesystem path]
   (when (instance? muschel.fs.mount.MountFS filesystem)
