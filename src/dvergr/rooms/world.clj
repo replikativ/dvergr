@@ -3,7 +3,8 @@
    journal remain outside its speculative worlds. All entry points are host
    operations. The host must exclude other processes and fence every mutation
    of grants and canonical guard inputs through the supplied with-fence!."
-  (:require [clojure.set :as set]
+  (:require [clojure.java.io :as io]
+            [clojure.set :as set]
             [datahike.api :as d]
             [datahike.core :as dc]
             [dvergr.agent.run :as run]
@@ -35,8 +36,11 @@
 (defn- refuse! [type message]
   (throw (ex-info message {:type type})))
 
-(defn active? [{:keys [state room]}]
-  (and state (= :active (:phase @state)) (empty? (:pending @state))
+(defn- current? [{:keys [room] :as h}]
+  (identical? h (host (:ctx room))))
+
+(defn active? [{:keys [state room ready?] :as h}]
+  (and state (current? h) @ready? (= :active (:phase @state)) (empty? (:pending @state))
        (= :open (run/admission room))))
 
 (defn- require-active! [h]
@@ -51,7 +55,22 @@
 
 (defn- save! [{:keys [directory state]} f & args]
   (locking state
-    (reset! state (journal/save-room! directory @state (apply f @state args)))))
+    (let [next-state (apply f @state args)]
+      (try
+        (reset! state (journal/save-room! directory @state next-state))
+        (catch Throwable error
+          ;; Rename may have succeeded. Only accept the exact attempted
+          ;; transition. A different writer or missing evidence closes access.
+          (try
+            (let [actual (journal/room-state directory)]
+              (cond
+                (= @state actual) nil
+                (= (dissoc actual :revision) (dissoc next-state :revision)) (reset! state actual)
+                :else (swap! state assoc :phase :uncertain)))
+            (catch Throwable observation
+              (swap! state assoc :phase :uncertain)
+              (.addSuppressed error observation)))
+          (throw error))))))
 
 (defn- registry-grant-at! [{:keys [registrations room permits?]} db sid action]
   (let [incarnation (:incarnation room)
@@ -109,12 +128,15 @@
    engine forks inherit the same gate. Do not do IO on the engine thread."
   ([{:keys [world-id] :as event}]
    (boolean (some (fn [[w _]] (when (= world-id (sp/world-id w)) (access? w event))) @hosts)))
-  ([root {:keys [world-id sid operation registration]}]
+  ([root {:keys [world-id sid operation registration operation-context]}]
    (boolean
     (when-let [{:keys [state access] :as h} (host root)]
       (let [allowed @access]
         (and allowed (= :active (:phase @state))
-             (or (empty? (:pending @state)) (#{:publish :adopt} operation))
+             (or (and @(:ready? h) (empty? (:pending @state)))
+                 (and (= world-id (sp/world-id root))
+                      (seq (:pending @state))
+                      (#{:publish :adopt} (or operation-context operation))))
              (case operation
                :membership (every? #(contains? % :read) (vals allowed))
                (and (not (and (or (= :publish operation)
@@ -205,16 +227,87 @@
                (refresh-access! h db)
                sid)))))))
 
-(defn- recover-decisions! [{:keys [directory room state quiescent? recovered] :as h} records]
+(defn- protect! [{:keys [directory room recovered quiescent?] :as h} {:keys [approval]}]
+  (let [id (:id approval)
+        entries (get-in approval [:plan :entries])
+        old (get @recovered id)
+        remember! (fn [result]
+                    ;; Retain every acquired holder, including a lost journal
+                    ;; acknowledgement, until settlement has been confirmed.
+                    (let [all (cond-> (:holders old #{})
+                                (:holder result) (conj (:holder result)))]
+                      (swap! recovered assoc id (assoc result :holders all))))]
+    (when-not (and (= :recovered (:status old))
+                   (= (set (keys entries)) (set (keys (:observations old))))
+                   (not-any? #{:unknown} (vals (:observations old))))
+      (let [result (try
+                     (journal/recover! directory room id quiescent? (providers h (additions entries)))
+                     (catch Throwable error
+                       (when-let [result (:recovery (ex-data error))]
+                         (remember! (assoc result :status :uncertain)))
+                       (throw error)))]
+        (remember! result)
+        (when-not (and (= :recovered (:status result))
+                       (= (set (keys entries)) (set (keys (:observations result)))))
+          (refuse! ::unsettled "Prior publication could not be protected"))))
+    (get @recovered id)))
+
+(defn- recover-decisions! [{:keys [state] :as h} records]
   (doseq [{:keys [approval] :as row} records
           :let [id (:id approval)]
           :when (not (contains? (:settled @state) id))]
-    (let [new (additions (get-in approval [:plan :entries]))
-          result (journal/recover! directory room id quiescent? (providers h new))]
-      (swap! recovered assoc id result)
-      (when-not (= :recovered (:status result))
-        (refuse! ::unsettled "Prior publication could not be protected"))
-      (save! h assoc-in [:pending id] {:status (:status row) :observations (:observations result)}))))
+    (let [result (protect! h row)]
+      (save! h update-in [:pending id] merge
+             {:status (:status row) :observations (:observations result)}))))
+
+(defn- open-if-ready! [{:keys [room state ready?] :as h}]
+  (when (and (current? h) @ready? (= :active (:phase @state)) (empty? (:pending @state)))
+    (run/open-room-admission! (:id room) (:ctx room))))
+
+(defn- recover-startup! [{:keys [registry directory room ready?] :as h}]
+  (when-not (current? h) (refuse! ::wrong-room "Stale room host"))
+  (when-not @ready?
+    (try
+      (refresh-access! h @registry)
+      (recover-decisions! h (journal/records directory))
+      (recovery/ensure-ledger-recovered! room)
+      (run/reconcile-orphaned-runs! room)
+      (reset! ready? true)
+      (catch Throwable error
+        (throw (ex-info "Startup recovery requires retry on the fenced host"
+                        {:type ::unsettled :host h} error)))))
+  (open-if-ready! h)
+  h)
+
+(defn resume!
+  "Retry startup on the same fenced host. Pending decisions require reconcile!
+   before Run or application admission can reopen."
+  [{:keys [with-fence!] :as h}]
+  (with-fence! #(recover-startup! h)))
+
+(defn retry-admission!
+  "Re-enter hydration after the constructor failed on ledger recovery or a
+   pending decision. Reuse the exact original leases and physical room."
+  [{old :room :as h} {:keys [ctx id incarnation store]} {:keys [registry directory registrations]}]
+  (when-not (and (identical? (:ctx old) ctx) (= (:id old) id)
+                 (= (:incarnation old) incarnation)
+                 (identical? (:conn (:store old)) (:conn store))
+                 (identical? (:registry h) registry)
+                 (= (.getCanonicalFile (io/file (:directory h))) (.getCanonicalFile (io/file directory)))
+                 (= (update-vals registrations :system-id)
+                    (update-vals @(:registrations h) :system-id)))
+    (refuse! ::wrong-room "The recovering room's providers or control identity changed"))
+  (resume! h))
+
+(defn- reserve-root! [{:keys [room directory] :as h}]
+  (locking hosts
+    (let [path (.getCanonicalPath (io/file directory))]
+      (when (some (fn [[_ old]]
+                    (or (= path (.getCanonicalPath (io/file (:directory old))))
+                        (= (:incarnation room) (get-in old [:room :incarnation]))))
+                  @hosts)
+        (refuse! ::wrong-room "An existing host owns this room or journal"))
+      (bind! h (:ctx room)))))
 
 (defn- compatible-inventory? [prior inventory records]
   (let [previous (:catalog prior)
@@ -252,7 +345,7 @@
             state (atom prior)
             h (assoc opts :room room :state state :registrations (atom registrations)
                      :running (atom 0) :scopes (atom #{}) :reviews (atom {}) :recovered (atom {})
-                     :access (atom nil) :listener (random-uuid)
+                     :ready? (atom false) :access (atom nil) :listener (random-uuid)
                      :closing (atom nil) :wallets (atom #{}))]
         (when (or (host ctx) (seq (run/active-runs id))
                   (and (nil? prior) (seq records))
@@ -267,24 +360,22 @@
           (refuse! ::unsettled "Old operations are not proven quiescent"))
         (when (or (nil? prior) (#{:active :unloaded :unloading} (:phase prior)))
           (doseq [sid members] (grant! h sid :read)))
-        (run/close-room-admission! room)
+        (reserve-root! h)
+        (try
+          (run/close-room-admission! room)
         ;; A host may drop an unused borrowed proposal lease on cold start.
         ;; Omission never resolves the revoked provider or dispatches cleanup.
-        (when (and prior (not= inventory (:catalog prior)))
-          (save! h assoc :catalog inventory))
-        (if prior
-          (when (#{:unloaded :unloading} (:phase prior))
-            (save! h assoc :phase :active :lease (random-uuid) :completed #{}))
-          (save! h (constantly initial)))
-        (dc/listen-commits! registry (:listener h) #(refresh-access! h (:db-after %)))
-        (refresh-access! h @registry)
-        (bind! h ctx)
-        (recover-decisions! h records)
-        (recovery/ensure-ledger-recovered! room)
-        (run/reconcile-orphaned-runs! room)
-        (when (and (= :active (:phase @state)) (empty? (:pending @state)))
-          (run/open-room-admission! id ctx))
-        h))))
+          (when (and prior (not= inventory (:catalog prior)))
+            (save! h assoc :catalog inventory))
+          (if prior
+            (when (#{:unloaded :unloading} (:phase prior))
+              (save! h assoc :phase :active :lease (random-uuid) :completed #{} :drained? false))
+            (save! h (constantly initial)))
+          (dc/listen-commits! registry (:listener h) #(refresh-access! h (:db-after %)))
+          (catch Throwable error
+            (unbind! ctx)
+            (throw error)))
+        (recover-startup! h)))))
 
 (defn- ensure-room! [h {:keys [ctx]}]
   (when-not (identical? h (host ctx))
@@ -323,6 +414,11 @@
   {:actor actor :grants
    (into {} (for [[sid {:keys [before after]}] entries]
               [sid (grant! h sid (if (= before after) :read :write))]))})
+
+(defn check-authority!
+  "Check a selected delta under the same live authority as final dispatch."
+  [h entries]
+  (admitted! h #(do (authority h :preflight entries) true)))
 
 (defn- own-review! [h actor parent state retention]
   (let [id (random-uuid)
@@ -408,6 +504,8 @@
 (defn retire! [{:keys [room state with-fence!] :as h}]
   (with-fence!
     (fn []
+      (when (seq (:pending @state))
+        (refuse! ::unsettled "Resolve pending publication before retirement"))
       (when (= :active (:phase @state))
         (save! h assoc :phase :retiring)
         (run/close-room-admission! room))
@@ -432,10 +530,18 @@
         (sp/await-complete ctx 10000 nil)
         (sp/complete? ctx)))))
 
+(defn- detach! [h terminal]
+  (when (current? h)
+    (dc/unlisten-commits! (:registry h) (:listener h))
+    (swap! hosts (fn [m] (into {} (remove (fn [[_ x]] (identical? x h))) m))))
+  {:status terminal})
+
 (defn- stop! [{:keys [room state running reviews recovered registrations wallets with-fence!] :as h}
               phase terminal]
   (with-fence!
     (fn []
+      (when (and (= phase :unloading) (seq (:pending @state)))
+        (refuse! ::unsettled "Resolve pending publication before unloading"))
       (when (and (= phase :unloading) (= :active (:phase @state)))
         (save! h assoc :phase :unloading)
         (run/close-room-admission! room))
@@ -443,23 +549,23 @@
               :when (#{:sealed :absent} (:state (lifecycle/await-closed! room id 0)))]
         (swap! wallets disj id))
       (cond
-        (= terminal (:phase @state)) {:status terminal}
+        (= terminal (:phase @state)) (detach! h terminal)
         (not= phase (:phase @state)) (refuse! ::active "Incompatible room lifecycle transition")
         (or (pos? @running) (seq @reviews) (seq @recovered) (seq (:pending @state))
             (seq @wallets) (seq @(:scopes h)) (seq (run/active-runs (:id room)))) {:status :pending}
         (not (stop-anchor! h)) {:status :pending}
-        (and (= phase :retiring)
+        (and (= phase :retiring) (not (:drained? @state))
              (some (fn [[_ {:keys [provider owned?]}]] (and owned? (seq (stores/leftovers provider))))
                    @registrations)) {:status :pending}
         :else
         (do
+          (when-not (:drained? @state)
+            (save! h assoc :drained? true))
           (doseq [[sid {:keys [release! owned? delete!]}] @registrations]
             (once! h sid :release release!)
             (when (and owned? (= phase :retiring)) (once! h sid :delete delete!)))
           (save! h assoc :phase terminal)
-          (dc/unlisten-commits! (:registry h) (:listener h))
-          (swap! hosts (fn [m] (into {} (remove (fn [[_ x]] (identical? x h))) m)))
-          {:status terminal})))))
+          (detach! h terminal))))))
 
 (defn drain!
   "Retry explicit retirement and purge. Effect callbacks must recognize
@@ -528,64 +634,87 @@
   [{:keys [room directory state with-fence!] :as h} {:keys [review] :as p} approved]
   (admitted!
    h #(with-fence!
-       (fn []
-         (locking state
-           (require-active! h)
-           (let [{:keys [id]} approved
-                 {:keys [bindings retention]} review]
-             (when-not (= approved (:state p))
-               (refuse! ::unapproved "The publication approval changed"))
-             (authorize! h room review (:state review))
-             (check-publication! h review)
-             (when (contains? (:settled @state) id)
-               (refuse! ::duplicate "A settled decision cannot be dispatched again"))
-             (save! h assoc-in [:pending id] {:status :intent})
-             (let [result (journal/publish! directory room p approved)]
-               (case (:status result)
-                 :landed
-                 (if (seq bindings)
-                   (do
-                     (save! h update :activation conj id)
-                     (let [activation (activate! h id (review/retained retention) bindings)]
-                       (if (= :landed (:status activation)) result
-                           (assoc result :status :incomplete :activation activation))))
-                   (do (save! h settled id nil) result))
-                 :conflict
-                 (do (save! h settled id nil) result)
-                 (do
-                   (save! h assoc-in [:pending id] (select-keys result [:status :published :remaining :unknown]))
-                   result)))))))))
+        (fn []
+          (locking state
+            (require-active! h)
+            (let [{:keys [id]} approved
+                  {:keys [bindings retention]} review]
+              (when-not (= approved (:state p))
+                (refuse! ::unapproved "The publication approval changed"))
+              (authorize! h room review (:state review))
+              (check-publication! h review)
+              (when (contains? (:settled @state) id)
+                (refuse! ::duplicate "A settled decision cannot be dispatched again"))
+              (save! h assoc-in [:pending id] {:status :intent :approval approved})
+              (let [result (journal/publish! directory room p approved)]
+                (case (:status result)
+                  :landed
+                  (if (seq bindings)
+                    (do
+                      (save! h update :activation conj id)
+                      (let [activation (activate! h id (review/retained retention) bindings)]
+                        (if (= :landed (:status activation)) result
+                            (assoc result :status :incomplete :activation activation))))
+                    (do (save! h settled id nil) result))
+                  :conflict
+                  (do (save! h settled id nil) result)
+                  (do
+                    (save! h assoc-in [:pending id] (select-keys result [:status :published :remaining :unknown]))
+                    result)))))))))
+
+(defn- pending-row [{:keys [directory state quiescent?]} id]
+  (let [pending (get-in @state [:pending id])
+        recorded (first (filter #(= id (get-in % [:approval :id])) (journal/records directory)))]
+    (when-not pending (refuse! ::unknown "Unknown pending decision"))
+    (cond
+      recorded recorded
+      ;; The dispatch record is durable before any backend can be called.
+      ;; An intent by itself can only have stopped before that boundary.
+      (and (= :intent (:status pending)) (= id (get-in pending [:approval :id]))
+           (not (contains? (:activation @state) id)) (true? (quiescent? pending)))
+      (assoc pending :status :undispatched)
+      :else (refuse! ::unsettled "Publication evidence is unavailable"))))
+
+(defn- release-recovered! [recovered id]
+  (doseq [holder (:holders (get @recovered id))]
+    (stores/close! holder)
+    (stores/retry! holder)
+    (when-not (= :deleted (:status (stores/await-closed holder 10000)))
+      (refuse! ::unsettled "Recovered holder cleanup remains pending")))
+  (swap! recovered dissoc id))
 
 (defn reconcile!
   "Observe a physically quiescent decision without re-dispatching it.
    The callback must confirm separate business and wallet settlement using
-   the evidence supplied. A dispatch with no durable activation never adopts."
-  [{:keys [state recovered with-fence! directory room] :as h} id settled?]
+   the evidence supplied. It must be idempotent by approval id. A dispatch
+   with no durable activation never adopts."
+  [{:keys [state recovered with-fence! ready?] :as h} id settled?]
   (with-fence!
     (fn []
       (locking state
+        (when-not (and (current? h) @ready?)
+          (refuse! ::unsettled "Resume startup on the current host first"))
         (when-not (contains? (:settled @state) id)
-          (let [row (first (filter #(= id (get-in % [:approval :id])) (journal/records directory)))]
-            (when-not (and row (get-in @state [:pending id]))
-              (refuse! ::unknown "Unknown pending decision"))
-            (when-not (get @recovered id) (recover-decisions! h [row]))
-            (let [{:keys [observations changes]} (get @recovered id)
-                  entries (get-in row [:approval :plan :entries])
-                  new (additions entries)
-                  auth (get-in row [:approval :authority])]
-              (when (or (some #{:unknown} (vals observations))
-                        (not (true? (settled? row observations))))
-                (refuse! ::unsettled "Business or physical settlement is still pending"))
-              (if (contains? (:activation @state) id)
-                (do
-                  (when-not (= auth (authority h (:actor auth) entries))
-                    (refuse! ::revoked "Grant changed before recovered activation"))
-                  (when-not (= :landed (:status (activate! h id changes (providers h new))))
-                    (refuse! ::unsettled "Activation requires another observation")))
-                (save! h settled id nil)))))
-        (when-let [k (:holder (get @recovered id))]
-          (when (= :deleted (:status (stores/await-closed (stores/close! k) 10000)))
-            (swap! recovered dissoc id)))
-        (when (and (= :active (:phase @state)) (empty? (:pending @state)))
-          (run/open-room-admission! (:id room) (:ctx room)))
+          (let [row (pending-row h id)
+                entries (get-in row [:approval :plan :entries])
+                {:keys [observations changes]}
+                (if (= :undispatched (:status row))
+                  {:observations (zipmap (keys entries) (repeat :undispatched))}
+                  (protect! h row))
+                auth (get-in row [:approval :authority])]
+            (when (some #{:unknown} (vals observations))
+              (refuse! ::unsettled "Physical settlement is still pending"))
+            (when-not (get-in @state [:pending id :confirmed?])
+              (when-not (true? (settled? row observations))
+                (refuse! ::unsettled "Business settlement is still pending"))
+              (save! h assoc-in [:pending id :confirmed?] true))
+            (if (contains? (:activation @state) id)
+              (do
+                (when-not (= auth (authority h (:actor auth) entries))
+                  (refuse! ::revoked "Grant changed before recovered activation"))
+                (when-not (= :landed (:status (activate! h id changes (providers h (additions entries)))))
+                  (refuse! ::unsettled "Activation requires another observation")))
+              (save! h settled id nil))))
+        (release-recovered! recovered id)
+        (open-if-ready! h)
         {:status :settled :id id}))))
