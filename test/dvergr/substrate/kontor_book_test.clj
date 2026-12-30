@@ -50,13 +50,13 @@
         (seed! conn)
         (sell! conn 100 #inst "2026-03-01")
         (tw/with-room!
-         {:ctx w}
-         (fn [room]
-           (let [h (world/host w)
-                 child (world/workspace! h room :book)]
-             (try (f conn h room child)
-                  (finally
-                    (is (= :deleted (:status (stores/await-closed (stores/close! (:ctx child)) 10000)))))))))
+          {:ctx w}
+          (fn [room]
+            (let [h (world/host w)
+                  child (world/workspace! h room :book)]
+              (try (f conn h room child)
+                   (finally
+                     (is (= :deleted (:status (stores/await-closed (stores/close! (:ctx child)) 10000)))))))))
         (finally (d/release conn))))))
 
 (defn- review! [conn h room child opts]

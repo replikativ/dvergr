@@ -46,14 +46,14 @@
       (with-redefs [sdb/get-conn (constantly (:conn registry))]
         (doseq [system systems] (sdb/attach! room-id (:system/id system) :read-write))
         (tw/with-room!
-         {:ctx w :id (keyword slug) :slug slug
-          :world-spec {:registry (:conn registry) :incarnation room-id
-                       :registrations (into {} (for [sys systems]
-                                                 [(:sid sys) {:system-id (:system/id sys) :owned? false
-                                                              :release! (constantly nil)}]))}}
-         (fn [parent]
-           (f {:parent parent :room-id room-id :slug slug :systems systems
-               :left (:conn left) :right (:conn right)}))))
+          {:ctx w :id (keyword slug) :slug slug
+           :world-spec {:registry (:conn registry) :incarnation room-id
+                        :registrations (into {} (for [sys systems]
+                                                  [(:sid sys) {:system-id (:system/id sys) :owned? false
+                                                               :release! (constantly nil)}]))}}
+          (fn [parent]
+            (f {:parent parent :room-id room-id :slug slug :systems systems
+                :left (:conn left) :right (:conn right)}))))
       (finally
         (doseq [{:keys [cfg conn]} [registry left right]]
           (dh/release conn)
@@ -77,7 +77,7 @@
   [fork systems]
   (let [transfer (forks/adopt! fork :test-adopter {:prepare! (constantly :adoption-receipt)})]
     (forks/partition-adoption! transfer (zipmap [:left :right] (map (comp hash-set :sid) systems))
-                              {:independent? (fn [_ _] true)})))
+                               {:independent? (fn [_ _] true)})))
 
 (defn leaf [tree sid]
   (first (filter #(contains? (get-in % [:fork/descriptor :fork/systems]) sid) (:fork/partitions tree))))

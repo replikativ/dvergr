@@ -241,28 +241,28 @@
                         {:db/ident :kb/note  :db/valueType :db.type/string :db/cardinality :db.cardinality/one}])]
     (try
       (ephemeral/with-room!
-       :demo-5 {"worker-kb" [(ygg-dh/create worker-conn {:system-name "worker-kb"}) :kb]}
-       (fn [room]
-      (d/join room (human/human-participant {:id :alice :on-receive (fn [_])}))
+        :demo-5 {"worker-kb" [(ygg-dh/create worker-conn {:system-name "worker-kb"}) :kb]}
+        (fn [room]
+          (d/join room (human/human-participant {:id :alice :on-receive (fn [_])}))
       ;; The private world starts with the parent's immutable versions.
-      (let [fork (d/fork-room room {:isolation :ctx})]
+          (let [fork (d/fork-room room {:isolation :ctx})]
         ;; The worker joins the fork only, so it runs in the fork's world.
-        (d/join fork (make-indexer))
+            (d/join fork (make-indexer))
         ;; The worker transacts a note — into the fork's branched KB.
-        (ask! fork :indexer "index this note")
-        (let [proposal (d/propose-merge! fork :from :indexer
-                                         :note "note indexed in fork")
+            (ask! fork :indexer "index this note")
+            (let [proposal (d/propose-merge! fork :from :indexer
+                                             :note "note indexed in fork")
               ;; Before accept: parent's datahike is UNCHANGED.
-              before (kb-notes room)
-              _ (println "(alice sees proposal:" (:note proposal) ")")
-              _ (println "(parent KB has" before "notes before accept — expect 0)")
+                  before (kb-notes room)
+                  _ (println "(alice sees proposal:" (:note proposal) ")")
+                  _ (println "(parent KB has" before "notes before accept — expect 0)")
               ;; Accept → merge the fork's branched substrate into the parent.
-              _ (d/merge-room room fork)
-              after (kb-notes room)]
-          (println "(parent KB has" after "notes after accept — expect 1)")
-          {:proposal-note (:note proposal)
-           :parent-notes-before before
-           :parent-notes-after after}))))
+                  _ (d/merge-room room fork)
+                  after (kb-notes room)]
+              (println "(parent KB has" after "notes after accept — expect 1)")
+              {:proposal-note (:note proposal)
+               :parent-notes-before before
+               :parent-notes-after after}))))
       (catch Throwable e
         (when (= ::ephemeral/pending (:type (ex-data e))) (vreset! pending? true))
         (throw e))

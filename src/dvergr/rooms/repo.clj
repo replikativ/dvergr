@@ -73,31 +73,31 @@
    `{:source :commit :files n}`."
   [room source & {:keys [branch]}]
   (gs/with-canonical!
-   (workspace! room)
-   (fn [{:keys [conn]}]
-     (let [current-head #(head-of (git-at conn ["rev-parse" "HEAD"] false))
-           command! (fn [args] (checked args (git-at conn args (= "pull" (first args)))))]
-       (when (current-head)
-         (throw (ex-info "The room's workspace already has history; import into a new room"
-                         {:type ::not-empty :room (:id room)})))
-       (if-let [path (local-source source)]
-         (glocal/import! conn path (cond-> {:clone? true} branch (assoc :branch branch)))
-         (do
-           (when branch
-             (throw (ex-info "A remote import takes the remote's default branch"
-                             {:type ::remote-branch-unsupported :branch branch})))
-           (when-not (re-find #"^(https?://|ssh://|[\w.-]+@[\w.-]+:)" (str source))
-             (throw (ex-info (str "Not a local Git checkout or a remote URL: " source)
-                             {:type ::unknown-source :source source})))
-           (command! ["remote" "add" "origin" (str source)])
-           (command! ["pull" "origin"])))
-       (let [commit (or (current-head)
-                        (throw (ex-info "The source has no commit to import"
-                                        {:type ::empty-source :source source})))]
-         (command! ["tag" import-tag])
-         {:source (str source)
-          :commit commit
-          :files (count (str/split-lines (:stdout (command! ["ls-files"]))))})))))
+    (workspace! room)
+    (fn [{:keys [conn]}]
+      (let [current-head #(head-of (git-at conn ["rev-parse" "HEAD"] false))
+            command! (fn [args] (checked args (git-at conn args (= "pull" (first args)))))]
+        (when (current-head)
+          (throw (ex-info "The room's workspace already has history; import into a new room"
+                          {:type ::not-empty :room (:id room)})))
+        (if-let [path (local-source source)]
+          (glocal/import! conn path (cond-> {:clone? true} branch (assoc :branch branch)))
+          (do
+            (when branch
+              (throw (ex-info "A remote import takes the remote's default branch"
+                              {:type ::remote-branch-unsupported :branch branch})))
+            (when-not (re-find #"^(https?://|ssh://|[\w.-]+@[\w.-]+:)" (str source))
+              (throw (ex-info (str "Not a local Git checkout or a remote URL: " source)
+                              {:type ::unknown-source :source source})))
+            (command! ["remote" "add" "origin" (str source)])
+            (command! ["pull" "origin"])))
+        (let [commit (or (current-head)
+                         (throw (ex-info "The source has no commit to import"
+                                         {:type ::empty-source :source source})))]
+          (command! ["tag" import-tag])
+          {:source (str source)
+           :commit commit
+           :files (count (str/split-lines (:stdout (command! ["ls-files"]))))})))))
 
 (defn- check-source! [source]
   (when-not (or (local-source source)

@@ -108,11 +108,11 @@
                    (fn []
                      (try
                        (let [answer (world/edit! host child :base
-                                      (fn [conn]
-                                        (deliver ready true)
-                                        (when (true? (deref continue 10000 nil))
-                                          (d/transact conn [{:n 1}]))
-                                        :edited))]
+                                                 (fn [conn]
+                                                   (deliver ready true)
+                                                   (when (true? (deref continue 10000 nil))
+                                                     (d/transact conn [{:n 1}]))
+                                                   :edited))]
                          (deliver result [answer (Thread/interrupted)]))
                        (catch Throwable t (deliver result (class t))))))]
        (is (= true (deref ready 10000 ::timeout)))

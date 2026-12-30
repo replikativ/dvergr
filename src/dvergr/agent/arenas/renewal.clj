@@ -395,21 +395,21 @@
                           {:id charge-id :resources {review-unit 1}
                            :actor (:actor ctx)})]
              (sdh/edit! conn
-               (fn [writer]
-                 (when-not (and (exact-arena? @writer) (= account-row (load-account @writer))
-                                (= (set signal-rows) (set (signals @writer))))
-                   (reject! "Renewal evidence changed" {:run/id run-id}))
-                 (d/transact writer
-              [{:renewal.plan/id plan-id
-                :renewal.plan/account [:renewal.account/id account-id]
-                :renewal.plan/run-id run-id
-                :renewal.plan/risk (:risk expected)
-                :renewal.plan/action (:action expected)
-                :renewal.plan/evidence
-                (mapv (fn [id] [:renewal.signal/id id])
-                      (sort-by str expected-evidence))
-                :renewal.plan/status :proposed}])
-                 :recorded))
+                        (fn [writer]
+                          (when-not (and (exact-arena? @writer) (= account-row (load-account @writer))
+                                         (= (set signal-rows) (set (signals @writer))))
+                            (reject! "Renewal evidence changed" {:run/id run-id}))
+                          (d/transact writer
+                                      [{:renewal.plan/id plan-id
+                                        :renewal.plan/account [:renewal.account/id account-id]
+                                        :renewal.plan/run-id run-id
+                                        :renewal.plan/risk (:risk expected)
+                                        :renewal.plan/action (:action expected)
+                                        :renewal.plan/evidence
+                                        (mapv (fn [id] [:renewal.signal/id id])
+                                              (sort-by str expected-evidence))
+                                        :renewal.plan/status :proposed}])
+                          :recorded))
              (let [value {:plan/id plan-id
                           :charge/id charge-id
                           :receipt/id (:id receipt)}]
@@ -579,9 +579,9 @@
             [proposed plan-count]
             (when sid
               (settlement/view! (:ctx world-room) sid :after
-                (fn [db]
-                  [(plan db plan-id)
-                   (d/q '[:find (count ?plan) . :where [?plan :renewal.plan/id]] db)])))]
+                                (fn [db]
+                                  [(plan db plan-id)
+                                   (d/q '[:find (count ?plan) . :where [?plan :renewal.plan/id]] db)])))]
         {:setup setup-evidence
          :result (:run/value result)
          :plan proposed

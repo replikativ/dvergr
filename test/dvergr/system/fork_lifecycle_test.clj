@@ -39,32 +39,32 @@
    microdollars in its root wallet and a KB store `room-kb-ledger`."
   ([minted] (ledger-room minted true))
   ([minted hosted?]
-  (let [id (keyword (str "ledger-" (random-uuid)))
-        cfg {:store {:backend :memory :id (random-uuid)} :keep-history? true :schema-flexibility :write}
-        chat-id (random-uuid)]
-    (dh/create-database cfg)
-    (let [conn (dh/connect cfg)]
-      (chat-schema/ensure-full-schema! conn)
-      (dh/transact conn [(merge (chat-schema/create-chat-entity {:id chat-id :title "ledger"})
-                                {:room/slug (room-store/room-id->slug id) :room/type :internal})])
-      (resource/install-connection! conn id chat-id)
-      (let [w (rctx/world)
-            kb (test-support/register-datahike! w "room-kb-ledger")
-            slug (name id)
-            spec (when hosted?
-                   (let [rid (sdb/create-room! {:slug slug :name slug})
-                         sid (sdb/register-system! {:type :kb :name slug :scope (str "/" slug "/ledger")})]
-                     (sdb/attach! rid sid :owner)
-                     {:incarnation rid :registry (sdb/get-conn)
-                      :directory (.toFile (java.nio.file.Files/createTempDirectory
-                                           "ledger-room-" (make-array java.nio.file.attribute.FileAttribute 0)))
-                      :quiescent? (constantly true) :with-fence! sdb/with-publication-fence!
-                      :registrations {"room-kb-ledger" {:system-id sid :owned? false
-                                                        :release! (constantly nil)}}}))
-            room (d/make-room (cond-> {:id id :ctx w :store (datahike-store/make conn)}
-                                spec (assoc :world-spec spec)))]
-        (test-support/mint! room {:id (random-uuid) :resources {usd (bigdec minted)}})
-        {:room room :conn conn :kb kb :spec spec})))))
+   (let [id (keyword (str "ledger-" (random-uuid)))
+         cfg {:store {:backend :memory :id (random-uuid)} :keep-history? true :schema-flexibility :write}
+         chat-id (random-uuid)]
+     (dh/create-database cfg)
+     (let [conn (dh/connect cfg)]
+       (chat-schema/ensure-full-schema! conn)
+       (dh/transact conn [(merge (chat-schema/create-chat-entity {:id chat-id :title "ledger"})
+                                 {:room/slug (room-store/room-id->slug id) :room/type :internal})])
+       (resource/install-connection! conn id chat-id)
+       (let [w (rctx/world)
+             kb (test-support/register-datahike! w "room-kb-ledger")
+             slug (name id)
+             spec (when hosted?
+                    (let [rid (sdb/create-room! {:slug slug :name slug})
+                          sid (sdb/register-system! {:type :kb :name slug :scope (str "/" slug "/ledger")})]
+                      (sdb/attach! rid sid :owner)
+                      {:incarnation rid :registry (sdb/get-conn)
+                       :directory (.toFile (java.nio.file.Files/createTempDirectory
+                                            "ledger-room-" (make-array java.nio.file.attribute.FileAttribute 0)))
+                       :quiescent? (constantly true) :with-fence! sdb/with-publication-fence!
+                       :registrations {"room-kb-ledger" {:system-id sid :owned? false
+                                                         :release! (constantly nil)}}}))
+             room (d/make-room (cond-> {:id id :ctx w :store (datahike-store/make conn)}
+                                 spec (assoc :world-spec spec)))]
+         (test-support/mint! room {:id (random-uuid) :resources {usd (bigdec minted)}})
+         {:room room :conn conn :kb kb :spec spec})))))
 
 (defn- release-ledger! [{:keys [room conn kb spec]}]
   (when spec

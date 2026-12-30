@@ -193,7 +193,7 @@
                 (is (= {renewal/review-unit 1M} (:resources charge)))
                 (is (= 1
                        (sdh/with-db! work-conn #(dh/q '[:find (count ?plan) .
-                                                              :where [?plan :renewal.plan/id]] %))))
+                                                        :where [?plan :renewal.plan/id]] %))))
                 (is (= {} (resource/run-balance room run-id)))))
             (renewal/provision-review-capacity!
              room {:id (random-uuid) :amount 1})

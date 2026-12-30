@@ -732,7 +732,7 @@
                                   (= "fork" (:entity/summary (kb-entity after id))))
                      (throw (ex-info "Unexpected overlapping change" {:system changed})))
                    (dh/transact writer [(dh/pull after [:entity/id :entity/title :entity/type :entity/summary]
-                                                [:entity/id id])]))
+                                                 [:entity/id id])]))
         prepared (reviews/prepare! parent source (reviews/state-token source) resolve!)]
     (try
       (when-not (= "fork" (systems/read! (:ctx prepared) sid #(:entity/summary (kb-entity % id))))

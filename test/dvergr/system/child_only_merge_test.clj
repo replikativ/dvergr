@@ -47,14 +47,14 @@
       (with-redefs [sdb/get-conn (constantly (:conn registry))]
         (when protected? (sdb/attach! room-id system-id :read-write))
         (tw/with-room!
-         {:id (keyword slug) :slug slug :ctx w
-          :world-spec {:registry (:conn registry) :incarnation room-id
-                       :registrations {runtime-id (systems/mount (adapter/create (:conn kb)) :kb
+          {:id (keyword slug) :slug slug :ctx w
+           :world-spec {:registry (:conn registry) :incarnation room-id
+                        :registrations {runtime-id (systems/mount (adapter/create (:conn kb)) :kb
                                                                   {:system-id system-id :owned? false
                                                                    :release! (constantly nil)})}}}
-         (fn [parent]
-           (f {:parent parent :room-id room-id :system-id system-id
-               :runtime-id runtime-id :conn (:conn kb)}))))
+          (fn [parent]
+            (f {:parent parent :room-id room-id :system-id system-id
+                :runtime-id runtime-id :conn (:conn kb)}))))
       (finally
         (doseq [{:keys [cfg conn]} [registry kb]]
           (dh/release conn)

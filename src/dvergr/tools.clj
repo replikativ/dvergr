@@ -1776,66 +1776,66 @@
                (if db-conn
                  (try
                    (sdh/with-db!
-                    db-conn
-                    (fn [snapshot]
-                     (let [limit (or limit 10)
+                     db-conn
+                     (fn [snapshot]
+                       (let [limit (or limit 10)
                            ;; Fulltext over the KB's scriptum secondary index
                            ;; (title + summary + contexts), ranked; falls back to
                            ;; the old title-regex when the index is unavailable or
                            ;; not yet built, so recall never regresses.
-                           regex-search
-                           (fn [db]
-                             (let [pattern (re-pattern (str "(?i)" query))]
-                               (->> (d/q '[:find [(pull ?e [*]) ...]
-                                           :where [?e :entity/id _]] db)
-                                    (filter #(re-find pattern (:entity/title %)))
-                                    (sort-by #(- (or (:entity/mention-count %) 0)))
-                                    (take limit))))
-                           results (case (or operation "search")
-                                     "search"
-                                     (when query
-                                       (let [db   snapshot
-                                             ft   secondary/search-eids
+                             regex-search
+                             (fn [db]
+                               (let [pattern (re-pattern (str "(?i)" query))]
+                                 (->> (d/q '[:find [(pull ?e [*]) ...]
+                                             :where [?e :entity/id _]] db)
+                                      (filter #(re-find pattern (:entity/title %)))
+                                      (sort-by #(- (or (:entity/mention-count %) 0)))
+                                      (take limit))))
+                             results (case (or operation "search")
+                                       "search"
+                                       (when query
+                                         (let [db   snapshot
+                                               ft   secondary/search-eids
                                              ;; ranked by BM25 relevance (title/summary/contexts)
-                                             eids (try (ft db :room/kb-fulltext query {:limit limit})
-                                                       (catch Throwable _ nil))]
-                                         (if (seq eids)
-                                           (take limit (d/pull-many db '[*] eids)) ; keep relevance order
-                                           (regex-search db))))
+                                               eids (try (ft db :room/kb-fulltext query {:limit limit})
+                                                         (catch Throwable _ nil))]
+                                           (if (seq eids)
+                                             (take limit (d/pull-many db '[*] eids)) ; keep relevance order
+                                             (regex-search db))))
 
-                                     "top"
-                                     (->> (d/q '[:find [(pull ?e [*]) ...]
-                                                 :where [?e :entity/id _]]
-                                               snapshot)
-                                          (sort-by #(- (or (:entity/mention-count %) 0)))
-                                          (take limit))
+                                       "top"
+                                       (->> (d/q '[:find [(pull ?e [*]) ...]
+                                                   :where [?e :entity/id _]]
+                                                 snapshot)
+                                            (sort-by #(- (or (:entity/mention-count %) 0)))
+                                            (take limit))
 
-                                     "get"
-                                     (when title
-                                       [(d/q '[:find (pull ?e [*]) .
-                                               :in $ ?t
-                                               :where [?e :entity/title ?t]]
-                                             snapshot title)]))]
+                                       "get"
+                                       (when title
+                                         [(d/q '[:find (pull ?e [*]) .
+                                                 :in $ ?t
+                                                 :where [?e :entity/title ?t]]
+                                               snapshot title)]))]
 
-                       (if (seq results)
-                         {:type :success
-                          :content (str "Knowledge Graph Results (" (count results) "):\n\n"
-                                        (str/join "\n\n"
-                                                  (map (fn [e]
-                                                         (str "[[" (:entity/title e) "]]\n"
-                                                              "  Mentions: " (:entity/mention-count e) "\n"
-                                                              (when (:entity/summary e)
-                                                                (str "  Summary: " (:entity/summary e) "\n"))
-                                                              (when (seq (:entity/contexts e))
-                                                                (str "  Contexts: " (str/join ", " (take 3 (:entity/contexts e)))
-                                                                     (when (> (count (:entity/contexts e)) 3)
-                                                                       " ...")))))
-                                                       results)))
-                          :metadata {:count (count results)
-                                     :entities (vec results)}}
-                         {:type :success
-                          :content "No entities found matching query."
-                          :metadata {:count 0}}))))
+                         (if (seq results)
+                           {:type :success
+                            :content (str "Knowledge Graph Results (" (count results) "):\n\n"
+                                          (str/join "\n\n"
+                                                    (map (fn [e]
+                                                           (str "[[" (:entity/title e) "]]\n"
+                                                                "  Mentions: " (:entity/mention-count e) "\n"
+                                                                (when (:entity/summary e)
+                                                                  (str "  Summary: " (:entity/summary e) "\n"))
+                                                                (when (seq (:entity/contexts e))
+                                                                  (str "  Contexts: " (str/join ", " (take 3 (:entity/contexts e)))
+                                                                       (when (> (count (:entity/contexts e)) 3)
+                                                                         " ...")))))
+                                                         results)))
+                            :metadata {:count (count results)
+                                       :entities (vec results)}}
+                           {:type :success
+                            :content "No entities found matching query."
+                            :metadata {:count 0}}))))
                    (catch Exception e
                      {:type :error
                       :error (str "Knowledge search failed: " (.getMessage e))}))
@@ -1903,11 +1903,11 @@
                          session-id (when chat-ctx (:chat-id chat-ctx))
                         ;; Check if entity exists
                          existing (sdh/with-db! db-conn (fn [db] (d/q '[:find [?e ?mc]
-                                         :in $ ?t
-                                         :where
-                                         [?e :entity/title ?t]
-                                         [?e :entity/mention-count ?mc]]
-                                       db title)))]
+                                                                        :in $ ?t
+                                                                        :where
+                                                                        [?e :entity/title ?t]
+                                                                        [?e :entity/mention-count ?mc]]
+                                                                      db title)))]
                      (if (some? existing)
                       ;; Update existing
                        (let [[eid mc] existing

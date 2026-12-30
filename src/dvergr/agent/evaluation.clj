@@ -130,7 +130,7 @@
                                      :metas systems/metas
                                      :forget! systems/forget-world-state!
                                      :bases (update-vals checkpoints #(hash-map :checkpoint %))
-                                  :meta {:purpose purpose :room-id (:id room) :cleanup/token token}})
+                                     :meta {:purpose purpose :room-id (:id room) :cleanup/token token}})
                   (catch Throwable error (throw (failure nil error))))
         outcome (try
                   {:ok (spindel/with-world (:world fork)

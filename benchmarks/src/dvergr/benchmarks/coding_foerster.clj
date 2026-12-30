@@ -207,10 +207,10 @@
     (swap! worlds conj fork)
     {:summary summary :fork fork
      :checkpoint {"workspace" (settlement/view! (:ctx fork) "workspace" :after
-                                             (fn [db]
-                                               {:version 1 :kind :datahike :commit (db/commit-id db)
-                                                :source {:store (get-in db [:config :store :id])
-                                                         :repository (:geschichte.repo/id (query/repository db))}}))}}))
+                                                (fn [db]
+                                                  {:version 1 :kind :datahike :commit (db/commit-id db)
+                                                   :source {:store (get-in db [:config :store :id])
+                                                            :repository (:geschichte.repo/id (query/repository db))}}))}}))
 
 (defn- prefix! [room {:keys [captures] :as lifetime}]
   (let [summary (attempt-summary
@@ -380,12 +380,12 @@
            (repo/commit! conn {:message "Seed quote-order fixture" :author "coding benchmark"})
            (try
              (ephemeral/with-room!
-              (keyword (str "coding-" (random-uuid)))
-              {"workspace" [(gy/create conn {:system-name "workspace"}) :repo]}
-              (fn [room]
-                (spindel/with-world (:ctx room)
-                  (workspace/select-workspace! (:ctx room) "workspace")
-                  (experiment! room conn proposer method))))
+               (keyword (str "coding-" (random-uuid)))
+               {"workspace" [(gy/create conn {:system-name "workspace"}) :repo]}
+               (fn [room]
+                 (spindel/with-world (:ctx room)
+                   (workspace/select-workspace! (:ctx room) "workspace")
+                   (experiment! room conn proposer method))))
              (catch Throwable e
                (when (= ::ephemeral/pending (:type (ex-data e)))
                  (vreset! store-in-use? true))
