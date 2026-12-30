@@ -884,18 +884,16 @@
      ;; => \"[main abc1234] Add feature\""
   [sci-ctx & {:keys [effects workspace workspace-resolver]}]
   (let [effects (workspace-boundary effects (or workspace-resolver (when workspace (constantly workspace))))
+        resolve-ws (or workspace-resolver (constantly workspace))
+        checked! (fn [ws args]
+                   (let [result (geschichte/execute-git ws (vec args))]
+                     (if (zero? (:exit result))
+                       (:stdout result)
+                       (throw (ex-info (str/trim (:stderr result)) result)))))
         run!      (if (or workspace workspace-resolver)
                     (fn [& args]
-                      ;; a git subprocess (and its hooks): a host operation (Q-6c-6)
                       (host/refuse-in-body! "git" {})
-                      (let [workspace (if workspace-resolver
-                                        (workspace-resolver)
-                                        workspace)
-                            result (geschichte/execute-git
-                                    workspace (vec args))]
-                        (if (zero? (:exit result))
-                          (:stdout result)
-                          (throw (ex-info (str/trim (:stderr result)) result)))))
+                      (checked! (resolve-ws) args))
                     ;; No room workspace: agents get no host git. Host git
                     ;; executes repository-configured commands (hooks,
                     ;; filters, diff drivers, transports, gc hooks) from a
@@ -936,16 +934,22 @@
                           ;; sides of a rename are seen, and rerun without it.
                           ;; Names are split on NUL only and passed back as
                           ;; literal pathspecs. (Partial; see #271.)
-                          #(let [names (->> (apply run! (concat ["diff"]
-                                                                (filter #{"--cached" "--staged"} opts)
-                                                                ["--no-renames" "--name-only" "-z" "--"] paths))
-                                            (re-seq #"[^\u0000]+"))
-                                 safe (remove sensitive-name? names)]
-                             (cond
-                               (= (count safe) (count names)) (apply run! argv)
-                               (empty? safe) ""
-                               :else (apply run! (concat ["diff"] opts ["--no-renames" "--"]
-                                                         (map (fn [n] (str ":(literal)" n)) safe))))))))
+                          (fn []
+                            (host/refuse-in-body! "git" {})
+                            (geschichte/read-workspace!
+                             (resolve-ws)
+                             (fn [conn]
+                               (let [run! (fn [& args] (checked! {:conn conn} args))
+                                     names (->> (apply run! (concat ["diff"]
+                                                                    (filter #{"--cached" "--staged"} opts)
+                                                                    ["--no-renames" "--name-only" "-z" "--"] paths))
+                                                (re-seq #"[^\u0000]+"))
+                                     safe (remove sensitive-name? names)]
+                                 (cond
+                                   (= (count safe) (count names)) (apply run! argv)
+                                   (empty? safe) ""
+                                   :else (apply run! (concat ["diff"] opts ["--no-renames" "--"]
+                                                             (map (fn [n] (str ":(literal)" n)) safe)))))))))))
 
         add-fn    (fn [& paths]
                     (let [_ (when (empty? paths)
@@ -961,33 +965,40 @@
                           ;; root-anchored (`/-A` is the file `-A`). Names come
                           ;; from the structured status entries, so a file name
                           ;; with a line break is one name. (Partial; see #271.)
-                          #(let [_ (doseq [p paths :when (str/starts-with? p "-")]
-                                     (git-arg-refused! (str "git/add path may not start with -: " p) {:path p}))
-                                 {:keys [conn]} (if workspace-resolver (workspace-resolver) workspace)
-                                 rules (ignore/rules conn)
-                                 ignored? ignore/ignored?
-                                 names (->> (repo/status-entries conn)
-                                            (remove (fn [{:keys [path worktree index]}]
-                                                      (and (= :untracked worktree) (nil? index)
-                                                           (ignored? rules path))))
-                                            (map :path))
-                                 rel (fn [p] (-> (java.nio.file.Paths/get "/" (into-array String [(str p)]))
-                                                 .normalize str (str/replace #"^/+|/+$" "")))
-                                 anchored (mapv (fn [p] (let [r (rel p)] (if (= "" r) "." (str "/" r)))) paths)
-                                 selected? (fn [n] (some (fn [p] (let [p (rel p)]
-                                                                   (or (= "" p) (= n p)
-                                                                       (str/starts-with? n (str p "/")))))
-                                                         paths))
-                                 sensitive (filter sensitive-name? names)]
-                             (cond
-                               (empty? sensitive) (apply run! "add" "--" anchored)
-                               (some (fn [p] (re-find #"[*?\[]" p)) paths)
-                               (git-arg-refused! "git/add glob not allowed while a sensitive file has changes"
-                                                 {:paths paths})
-                               :else (let [safe (remove sensitive-name? (filter selected? names))]
-                                       (when (seq safe)
-                                         (apply run! "add" "--" (map (fn [n] (str "/" n)) safe)))))
-                             :ok))))
+                          (fn []
+                            (host/refuse-in-body! "git" {})
+                            (doseq [p paths :when (str/starts-with? p "-")]
+                              (git-arg-refused! (str "git/add path may not start with -: " p) {:path p}))
+                            ;; The sensitive-name check and staging use the same
+                            ;; version on each attempt, even on a retry.
+                            (geschichte/edit-workspace!
+                             (resolve-ws)
+                             (fn [conn]
+                               (let [run! (fn [& args] (checked! {:conn conn} args))
+                                     rules (ignore/rules conn)
+                                     ignored? ignore/ignored?
+                                     names (->> (repo/status-entries conn)
+                                                (remove (fn [{:keys [path worktree index]}]
+                                                          (and (= :untracked worktree) (nil? index)
+                                                               (ignored? rules path))))
+                                                (map :path))
+                                     rel (fn [p] (-> (java.nio.file.Paths/get "/" (into-array String [(str p)]))
+                                                     .normalize str (str/replace #"^/+|/+$" "")))
+                                     anchored (mapv (fn [p] (let [r (rel p)] (if (= "" r) "." (str "/" r)))) paths)
+                                     selected? (fn [n] (some (fn [p] (let [p (rel p)]
+                                                                       (or (= "" p) (= n p)
+                                                                           (str/starts-with? n (str p "/")))))
+                                                             paths))
+                                     sensitive (filter sensitive-name? names)]
+                                 (cond
+                                   (empty? sensitive) (apply run! "add" "--" anchored)
+                                   (some (fn [p] (re-find #"[*?\[]" p)) paths)
+                                   (git-arg-refused! "git/add glob not allowed while a sensitive file has changes"
+                                                     {:paths paths})
+                                   :else (let [safe (remove sensitive-name? (filter selected? names))]
+                                           (when (seq safe)
+                                             (apply run! "add" "--" (map (fn [n] (str "/" n)) safe)))))
+                                 :ok)))))))
 
         commit-fn (fn [message & [opts]]
                     (fx effects :git/commit {:message message}

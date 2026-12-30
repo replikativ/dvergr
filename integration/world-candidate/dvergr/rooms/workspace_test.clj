@@ -111,7 +111,6 @@
               (is (= "old-once" (fs/read-file filesystem "/memory/seed.txt"))))))
          (finally (mounts/unregister! ::test)))))))
 
-
 (deftest guarded-room-batches
   (fixtures/room-fixture
    {sid {:type :repo :setup setup}}
@@ -152,3 +151,26 @@
           (is (= 1 (catalog/seed! room {"/extra.txt" "canonical"})))
           (is (= "speculative" (:text (files/read-file child "/extra.txt" {}))))
           (is (= "canonical" (:text (files/read-file room "/extra.txt" {}))))))))))
+
+(deftest revocation-before-delivery-withholds-realized-reads
+  (fixtures/room-fixture
+   {sid {:type :repo :setup setup}}
+   (fn [{:keys [room]}]
+     (let [checks (atom nil)
+           w (:ctx room)]
+       (mounts/register! ::delivery (fn [_] {"/memory" (mounts/repository sid {:git-read? true})})
+                         {:admit (fn [_] (or (nil? @checks) (= 1 (swap! checks inc))))})
+       (try
+         (let [filesystem (mounts/filesystem w (gs/current-workspace w) {})
+               mount (:filesystem (mounts/repository-at filesystem "/memory"))]
+           ;; The grant is live at use. Its withdrawal at delivery must
+           ;; withhold both the value and any buffered stream.
+           (doseq [read [#(fs/-read-file mount "/seed.txt")
+                         #(fs/-read-bytes mount "/seed.txt")
+                         #(fs/-open-source mount "/seed.txt")
+                         #(fs/-stat mount "/seed.txt")
+                         #(fs/-list-dir mount "/")]]
+             (reset! checks 0)
+             (is (thrown-with-msg? clojure.lang.ExceptionInfo #"not readable here" (read)))
+             (is (= 2 @checks))))
+         (finally (mounts/unregister! ::delivery)))))))
