@@ -5,10 +5,8 @@
    identically.
 
    Two kinds of fork (see `dvergr.discourse/fork-room`):
-   - `:isolation :ctx` — a layer fork of the room's world
-     (`org.replikativ.spindel.yggdrasil`) whose Datahike and Geschichte
-     stores branch when the fork first uses them; merging collapses those
-     branches into the parent. Review (`review`, `state-token`,
+   - `:isolation :ctx` — a room with its own Spindel store scope. A task
+     edits a private version. Approval compares exact retained entries. Review (`review`, `state-token`,
      `fork-diff`, `fork-conflicts`, `uncommitted`) reads host data, so it
      also works on a fork whose runtime was closed (F11).
    - `:isolation :none` — shares the parent world; \"merge\" is just a
@@ -23,10 +21,9 @@
             [clojure.string :as str]
             [hasch.core :as hasch]
             [dvergr.substrate.systems :as systems]
-            [org.replikativ.spindel.yggdrasil :as ygg]
+            [dvergr.rooms.settlement :as settlement]
+            [clojure.set :as set]
             [datahike.api :as datahike-api]
-            [dvergr.rooms.messages :as messages]
-            [dvergr.tools.llm-call :as llm-call]
             [yggdrasil.protocols :as yp]))
 
 (declare fork-diff)
@@ -242,7 +239,30 @@
    host data, so also of a closed or adopted fork."
   [fork]
   (when-let [f (or (:fork/handle fork) (d/fork-handle fork))]
-    (ygg/diff f)))
+    (let [w (:world f)
+          meta (systems/metas w)]
+      (into {}
+            (for [[sid {:keys [before after]}] (settlement/entries f)
+                  :when (not= before after)]
+              [sid (if (= :repo (get-in meta [sid :type]))
+                     (let [tree #(repo/worktree (delay %))
+                           from (or (settlement/view! w sid :before tree) {})
+                           to (settlement/view! w sid :after tree)]
+                       {:files (vec (for [path (sort (set/union (set (keys from)) (set (keys to))))
+                                          :when (not= (get from path) (get to path))]
+                                      {:path path :before (get from path) :after (get to path)}))})
+                     (if (nil? before)
+                       {:registration (:reg after)}
+                       (let [facts #(set (datahike-api/q
+                                          '[:find ?e ?a ?v
+                                            :where [?e ?a ?v]
+                                            [(not= :db/txInstant ?a)]] %))
+                             from (settlement/view! w sid :before facts)
+                             to (settlement/view! w sid :after facts)
+                             added (set/difference to from)
+                             removed (set/difference from to)]
+                         {:summary {:added-datoms (count added) :removed-datoms (count removed)
+                                    :entities-touched (count (set (map first (concat added removed))))}})))])))))
 
 (defn fork-conflicts
   "Per-system conflicts of a `:ctx` fork vs its parent, each tagged `:system`.
@@ -250,7 +270,10 @@
    is a fork room or an adoption node (a leaf: its systems only, P3)."
   [fork]
   (when-let [f (or (:fork/handle fork) (d/fork-handle fork))]
-    (ygg/conflicts f)))
+    (let [versions (settlement/versions (:parent-world f))]
+      (vec (for [[sid {:keys [before]}] (settlement/entries f)
+                 :when (not= (:version before) (get versions sid))]
+             {:system sid :kind :moved :base (:version before) :target (get versions sid)})))))
 
 (defn- delta-trivial?
   "Did the FORK contribute nothing meaningful in this system? Duck-typed over
@@ -268,7 +291,8 @@
     (contains? delta :intents) (empty? (:intents delta))    ; a book settling by replay
     (:error delta)             false                       ; DiffError
     (contains? delta :files)   (empty? (:files delta))     ; GitDiff
-    (contains? delta :summary) (zero? (long (or (:added-datoms (:summary delta)) 0)))
+    (contains? delta :summary) (and (zero? (long (or (:added-datoms (:summary delta)) 0)))
+                                    (zero? (long (or (:removed-datoms (:summary delta)) 0))))
     :else                      false))
 
 (defn classify
@@ -309,7 +333,7 @@
   [room message]
   (when-let [changes (workspace-changes room)]
     (let [workspace (git/current-workspace (:ctx room))]
-      (locking (git/workspace-lock (:conn workspace))
+      (locking (git/workspace-lock workspace)
         (stage-and-commit! room workspace message)))
     changes))
 
@@ -345,11 +369,11 @@
      (when-not (identical? (:world workspace) (:ctx room))
        (throw (ex-info "The workspace descriptor is not one of this room's world"
                        {:type :dvergr.substrate.geschichte/workspace-unavailable :room (:id room)})))
-     (let [{:keys [conn]} (git/assert-workspace-current! workspace)
+     (let [_ (git/assert-workspace-current! workspace)
            rel #(str/replace (str %) #"^/+" "")
            expected (update-keys expected rel)
            paths (vec (sort (keys expected)))]
-       (locking (git/workspace-lock conn)
+       (let [commit! (fn [workspace conn]
          (git/assert-workspace-current! workspace)
          (let [staged (:staged (repo/status conn))]
            (when (seq (remove (set paths) staged))
@@ -432,7 +456,17 @@
                                     (some-> (repo/commit! conn options) :geschichte.commit/id str)))]
                (if receipt?
                  (cond-> {:commit commit :tree index} published (assoc :publication published))
-                 commit)))))))))
+                 commit)))))]
+         (locking (git/workspace-lock workspace)
+           (cond
+             (:conn workspace) (commit! workspace (:conn workspace))
+             (systems/parent-world (:ctx room))
+             (do
+               (when publication
+                 (throw (ex-info "Canonical publication requires the root workspace"
+                                 {:type ::publication-target-changed})))
+               (git/edit-workspace! workspace #(commit! workspace %)))
+             :else (git/with-canonical! workspace #(commit! % (:conn %))))))))))
 
 (defn commit-paths!
   "Commit exactly `expected` paths in the room's workspace (its world's
@@ -475,25 +509,24 @@
   "Changed paths of the selected workspace, with their status and worktree
    and index entries (content id and mode). Sorted by path, nil when clean."
   [room]
-  (some-> (git/held-workspace (:ctx room)) :conn pending-files))
+  (when-let [workspace (git/held-workspace (:ctx room))]
+    (git/read-workspace! workspace pending-files)))
 
-(defn- pending-repositories
-  "Other held repositories can commit on merge. A commit ID alone misses
-   these edits. Inspect only local handles, never branch a store to review it."
-  [fork]
-  (let [world (:ctx fork)
-        selected (:system (git/held-workspace world))]
+(defn- pending-repositories [fork]
+  (let [w (:ctx fork)
+        selected (:sid (git/held-workspace w))]
     (into (sorted-map)
-          (for [[sid system] (systems/held world)
-                :when (and (not (identical? system selected)) (= :geschichte (yp/system-type system)))
-                :let [files (pending-files (:conn (git/workspace-for-system! world system)))]
+          (for [[sid {:keys [type]}] (systems/metas w)
+                :when (and (= :repo type) (not= sid selected))
+                :let [workspace (git/workspace-by-id! w sid)
+                      files (git/read-workspace! workspace pending-files)]
                 :when (seq files)]
             [sid files]))))
 
 (defn- review-token [fork pending]
   (let [dirty (uncommitted fork)
         snapshots (into (sorted-map) (map (fn [[sid id]] [(str sid) (str id)]))
-                        (ygg/snapshot-ids (:ctx fork)))
+                        (settlement/versions (:ctx fork)))
         base (cond-> snapshots dirty (assoc "workspace/uncommitted" dirty))]
     (str (hasch/uuid (if (seq pending) [base pending] base)))))
 
@@ -528,15 +561,15 @@
                       {:type ::fork-changed :expected expect-state :actual now})))))
 
 (defn- merge-opts [parent fork expect-state]
-  {:workspace-lock (some-> (git/held-workspace (:ctx parent)) :conn git/workspace-lock)
+  {:workspace-lock (some-> (git/held-workspace (:ctx parent)) git/workspace-lock)
    :precheck (fn []
                (checkpoint-run-world! parent)
                (refuse-dirty-parent! parent)
-               (if-let [{:keys [conn system] :as workspace} (git/held-workspace (:ctx fork))]
-                 (locking (git/workspace-lock conn)
+               (if-let [{:keys [system] :as workspace} (git/held-workspace (:ctx fork))]
+                 (locking (git/workspace-lock workspace)
                    (when expect-state (assert-state! fork expect-state))
                    (git/assert-publication-basis! (d/fork-handle fork) (yp/system-id system) :worktree)
-                   (when (seq (changed-paths workspace))
+                   (when (and (not (settlement/retained? (:ctx fork))) (seq (changed-paths workspace)))
                      ;; Existing fork commits may publish inherited edits even when
                      ;; the tip worktree has restored them.
                      (git/assert-publication-basis! (d/fork-handle fork) :head)
@@ -606,119 +639,15 @@
     (catch Throwable t (merge-error t))))
 
 ;; ---------------------------------------------------------------------------
-;; Agent conflict reconciler — when two branches changed the SAME field
-;; differently (a genuine 3-way conflict the identity-keyed merge can't union),
-;; a one-shot agent picks the winning value per field; we force past the merge
-;; guard, then override the chosen fields in the parent.
-;; ---------------------------------------------------------------------------
-
-(def ^:private reconcile-instruction
-  (str "You are reconciling a merge between two branches of an agent workspace "
-       "that changed the SAME fields to DIFFERENT values. For EACH numbered "
-       "conflict choose which value the merged result keeps: OURS (the parent's "
-       "value) or THEIRS (the fork's value). Prefer the more correct / complete / "
-       "recent value; when truly equivalent prefer THEIRS (the fork did the "
-       "focused work). Reply one line per conflict, exactly: `N: OURS` or `N: THEIRS`."))
-
-(defn- reconcile-prompt [conflicts]
-  (str "Resolve these " (count conflicts) " field conflict(s):\n\n"
-       (str/join "\n\n"
-                 (map-indexed
-                  (fn [i c]
-                    (str (inc i) ". [" (:system c) "] " (pr-str (:entity c)) "  " (:attr c)
-                         "\n   base:   " (pr-str (:base c))
-                         "\n   OURS:   " (pr-str (:ours c))
-                         "\n   THEIRS: " (pr-str (:theirs c))))
-                  conflicts))))
-
-(defn- parse-resolutions
-  "Require one unambiguous numbered choice per conflict before allowing a forced merge."
-  [text conflicts]
-  (let [lines (remove str/blank? (str/split-lines (if (string? text) text "")))
-        numbers (map str (range 1 (inc (count conflicts))))
-        picks (into {} (for [line lines
-                             :let [[_ n pick] (re-matches #"(?i)\s*([1-9]\d*)\s*[:.)-]\s*(OURS|THEIRS)\s*" line)]
-                             :when pick]
-                         [n (str/upper-case pick)]))]
-    (when-not (and (= (count conflicts) (count lines)) (every? #(contains? picks %) numbers))
-      (throw (ex-info "Expected exactly one numbered OURS or THEIRS choice per conflict"
-                      {:type ::invalid-resolutions})))
-    (mapv (fn [n c]
-            (let [pick (get picks n)]
-              (assoc c :pick pick :resolved (if (= pick "OURS") (:ours c) (:theirs c)))))
-          numbers conflicts)))
-
-(defn- resolution-hook
-  "Apply each selected override once. Read back a lost transaction acknowledgment
-   before retrying and refuse to overwrite a later parent edit."
-  [parent resolutions]
-  (let [remaining (atom (seq (remove #(= (:resolved %) (:theirs %)) resolutions)))]
-    (fn []
-      (loop []
-        (when-let [{:keys [system entity attr resolved theirs]} (first @remaining)]
-          (let [location {:system system :entity entity :attribute attr}
-                conn (or (:conn (systems/system (:ctx parent) system))
-                         (throw (ex-info "Merge resolution store is unavailable"
-                                         (assoc location :type ::resolution-store-unavailable))))
-                values #(mapv :v (datahike-api/datoms @conn :eavt entity attr))
-                target (if (nil? resolved) [] [resolved])
-                basis (if (nil? theirs) [] [theirs])
-                current (values)]
-            (when-not (= target current)
-              (when-not (= basis current)
-                (throw (ex-info "Parent field changed before its merge resolution"
-                                (assoc location :type ::resolution-conflict))))
-              (datahike-api/transact conn
-                                     [(if (nil? resolved)
-                                        [:db/retract entity attr theirs]
-                                        [:db.fn/cas entity attr theirs resolved])])
-              (when-not (= target (values))
-                (throw (ex-info "Merge resolution was not acknowledged"
-                                (assoc location :type ::resolution-unacknowledged)))))
-            (swap! remaining next)
-            (recur)))))))
-
 (defn reconcile-merge!
-  "Merge a fork, reconciling genuine 3-way field conflicts with a one-shot agent.
-   No conflicts → a clean identity-keyed union (`merge!`). Conflicts → the agent
-   picks OURS/THEIRS per field; we force past the conflict guard, then override
-   the chosen fields in the parent. Returns
-   {:ok? true :reconciled N :resolutions [...] :rationale …} or {:ok? false :error}.
-   `:expect-state` pins it as in `merge!`."
+  "A stale proposal needs preparation and another decision. An agent may
+   propose resolutions privately through world/prepare!. Never overwrite a
+   field on an already published canonical connection."
   [fork & {:keys [expect-state]}]
-  (let [conflicts (if (merge-recovery? fork) [] (vec (fork-conflicts fork)))
-        ;; a book settling by replay conflicts on CLAIMS (a bank line, an
-        ;; invoice both sides booked): no field to pick a side of, and forcing
-        ;; would book it twice. A decision about which intents to drop.
-        claims (filterv #(= :parent (:with %)) conflicts)]
-    (cond
-      (seq claims)
-      {:ok? false
-       :error (str "The fork's book claims what the room claimed meanwhile ("
-                   (count claims) " conflict(s)); decide which of the fork's entries to drop — "
-                   "they cannot be reconciled field by field")
-       :book-conflicts claims}
-
-      (empty? conflicts)
-      (merge! fork :expect-state expect-state)
-
-      :else
-      (if-let [parent (rreg/lookup (:parent-id fork))]
-        (try
-          (when expect-state (assert-state! fork expect-state))
-          (let [call        llm-call/cheap-llm-call
-                resp        (call reconcile-instruction (reconcile-prompt conflicts) {})
-                resolutions (parse-resolutions (:text resp) conflicts)
-                resolve! (resolution-hook parent resolutions)]
-            (merge-review! parent fork (assoc (merge-opts parent fork expect-state) :force? true)
-                           (fn []
-                             (resolve!)
-                             (try (messages/refresh! parent)
-                                  (catch Throwable _ nil))))
-            {:ok? true :reconciled (count resolutions) :resolutions resolutions
-             :parent-slug (:slug parent) :rationale (:text resp)})
-          (catch Throwable t (merge-error t)))
-        {:ok? false :error "fork has no live parent in the registry"}))))
+  (if-let [conflicts (and (not (merge-recovery? fork)) (seq (fork-conflicts fork)))]
+    {:ok? false :type ::preparation-required :conflicts (vec conflicts)
+     :error "Parent advanced. Prepare and approve a new combined review."}
+    (merge! fork :expect-state expect-state)))
 
 (defn discard!
   "Discard a fork, writing the Run's final reason only after teardown joins.
@@ -800,24 +729,24 @@
   "The id leaf `leaf-key` of a partition of fork `fork-id` gets: the same for
    every call, so the owner can name its components before partitioning."
   [fork-id leaf-key]
-  (ygg/leaf-id fork-id leaf-key))
+  (settlement/leaf-id fork-id leaf-key))
 
 (def ^:private layer->dvergr
-  {::ygg/not-owner ::not-owner
-   ::ygg/settled ::settled
-   ::ygg/settling ::settling
-   ::ygg/fork-not-open ::fork-not-open
-   ::ygg/open-children ::open-children
-   ::ygg/children-settling ::settling
-   ::ygg/runtime-live ::runtime-live
-   ::ygg/parent-ended ::parent-ended
-   ::ygg/parent-not-open ::parent-ended
-   ::ygg/partitioned ::partitioned
-   ::ygg/invalid-partition ::invalid-partition
-   ::ygg/overlapping-partition ::invalid-partition
-   ::ygg/incomplete-partition ::invalid-partition
-   ::ygg/invalid-owner ::invalid-owner
-   ::ygg/incomplete ::merge-incomplete})
+  {::settlement/not-owner ::not-owner
+   ::settlement/settled ::settled
+   ::settlement/settling ::settling
+   ::settlement/fork-not-open ::fork-not-open
+   ::settlement/open-children ::open-children
+   ::settlement/children-settling ::settling
+   ::settlement/runtime-live ::runtime-live
+   ::settlement/parent-ended ::parent-ended
+   ::settlement/parent-not-open ::parent-ended
+   ::settlement/partitioned ::partitioned
+   ::settlement/invalid-partition ::invalid-partition
+   ::settlement/overlapping-partition ::invalid-partition
+   ::settlement/incomplete-partition ::invalid-partition
+   ::settlement/invalid-owner ::invalid-owner
+   ::settlement/incomplete ::merge-incomplete})
 
 (defn- adoption-error
   "A dvergr exception for the layer's `e` (P4: callers never match the
@@ -825,13 +754,13 @@
   [e extra]
   (let [{t :type :as data} (ex-data e)]
     (cond
-      (= ::ygg/refused t)
+      (= ::settlement/refused t)
       (let [cause (ex-cause e)]
         (ex-info (str "The settlement was refused: " (or (some-> cause ex-message) (name (:reason data))))
                  (merge {:type ::merge-refused :landed? false :reason (:reason data)} extra) e))
       (contains? layer->dvergr t)
       (ex-info (ex-message e)
-               (merge {:type (layer->dvergr t) :landed? (= ::ygg/incomplete t)} (dissoc data :type) extra) e)
+               (merge {:type (layer->dvergr t) :landed? (= ::settlement/incomplete t)} (dissoc data :type) extra) e)
       (and t (= (namespace ::d/x) (namespace t))) (if (seq extra) (ex-info (ex-message e) (merge data extra) e) e)
       (and t (= (namespace ::x) (namespace t))) (if (seq extra) (ex-info (ex-message e) (merge data extra) e) e)
       :else (ex-info (str "Adoption failed: " (ex-message e))
@@ -888,7 +817,7 @@
         (let [receipt (prepare! (assoc (d/settlement-descriptor h) :fork/owner new-owner))]
           (vreset! prepared {:prepared? true :receipt receipt})
           (translating @prepared
-                       (ygg/transfer! h new-owner (cond-> {} on-settled (assoc :on-settled on-settled))))
+                       (settlement/transfer! h new-owner on-settled))
           (let [parent (rreg/lookup (:parent-id fork))
                 run-id (some-> fork :meta deref :run-id)
                 projection-error (when (and parent run-id)
@@ -913,12 +842,12 @@
    the standing hook for the leaves. Returns the tree: the adoption node
    with `:fork/partitions` (leaf nodes, by leaf key)."
   ([adoption leaves] (partition-adoption! adoption leaves {}))
-  ([adoption leaves {:keys [on-settled]}]
+  ([adoption leaves {:keys [on-settled independent?]}]
    (let [h (:fork/handle adoption)
          owner (:fork/owner (d/settlement-descriptor h))
-         made (try (ygg/partition! h leaves (cond-> {:owner owner} on-settled (assoc :on-settled on-settled)))
+         made (try (settlement/partition! h leaves (cond-> {:owner owner :independent? independent?} on-settled (assoc :on-settled on-settled)))
                    (catch clojure.lang.ExceptionInfo e
-                     (throw (if (= ::ygg/partitioned (:type (ex-data e)))
+                     (throw (if (= ::settlement/partitioned (:type (ex-data e)))
                               (ex-info "The adoption is partitioned already, into other leaves"
                                        {:type ::invalid-partition :leaves leaves} e)
                               (adoption-error e {})))))]
@@ -933,7 +862,7 @@
   (rreg/lookup (:fork/room-id node)))
 
 (defn- settled-node [node h operation]
-  (let [{:keys [hook-status status]} (ygg/status h)]
+  (let [{:keys [hook-status status]} (settlement/status h)]
     (assoc node
            :fork/descriptor (d/settlement-descriptor h)
            :fork/settlement {:status (cond (= :incomplete status) :incomplete
@@ -978,7 +907,7 @@
        #(translating {}
                      (case operation
                        :merge
-                       (ygg/merge! h {:owner owner
+                       (settlement/settle! h :merge {:owner owner
                                       :precheck (fn [_]
                                                   (when prepare! (prepare! descriptor))
                                                   (git/assert-publication-basis! h :head))
@@ -990,7 +919,7 @@
                                       :on-merge (fn [p] (hook :merge p))})
                        :discard
                        (do (when prepare! (prepare! descriptor))
-                           (ygg/discard! h {:owner owner :on-discard (fn [p] (hook :discard p))})))))
+                           (settlement/settle! h :discard {:owner owner :on-discard (fn [p] (hook :discard p))})))))
      (settled-node node h operation))))
 
 (defn retry-settlement-commit!
@@ -999,16 +928,16 @@
   [node]
   (let [h (:fork/handle node)
         owner (:fork/owner (d/settlement-descriptor h))
-        {:keys [status hook-status]} (ygg/status h)]
+        {:keys [status hook-status]} (settlement/status h)]
     (when-not (and (#{:merged :discarded} status) (#{:failed :completed} hook-status))
       (throw (ex-info "Fork has no landed settlement commit to recover"
                       {:type ::not-commit-recoverable :status status})))
     (when (= :failed hook-status)
-      (translating {} (ygg/recover! h {:owner owner})))
+      (translating {} (settlement/retry! h)))
     (settled-node node h (get-in node [:fork/settlement :operation]))))
 
 (defn- terminal? [h]
-  (contains? #{:merged :discarded} (:status (ygg/status h))))
+  (contains? #{:merged :discarded} (:status (settlement/status h))))
 
 (defn release-adoption!
   "Release a whole adoption once every record of it settled: a settled

@@ -3,7 +3,7 @@
    These are runtime resources, never copied into a child Room's metadata."
   (:require [dvergr.room.registry :as registry]
             [org.replikativ.spindel.core :as spindel]
-            [org.replikativ.spindel.yggdrasil :as ygg]))
+            [dvergr.rooms.settlement :as settlement]))
 
 (def leases-key ::leases)
 (def ^:private max-room-preparations 64)
@@ -12,7 +12,7 @@
   (and (registry/admitted-incarnation? room)
        (not-any? (fn [ancestor]
                    (when-let [fork (:fork-handle ancestor)]
-                     (let [{:keys [operation status]} (ygg/status fork)]
+                     (let [{:keys [operation status]} (settlement/status fork)]
                        (and (= :discard operation) (#{:settling :discarded :incomplete} status)))))
                  (take-while some? (iterate #(some-> % :parent-id registry/lookup) room)))))
 

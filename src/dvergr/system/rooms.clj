@@ -1,25 +1,8 @@
 (ns dvergr.system.rooms
-  "Rooms as projects — provisioning + resolvers over the `dvergr.system.db`
-   registry.
-
-   A room's own KB (datahike) and repo (a Geschichte workspace) are registered as **yggdrasil
-   systems** in the room's world (`dvergr.substrate.systems`, over spindel's
-   yggdrasil layer), so they fork + merge with the room (as its messages store does)
-   and resolve **fork-aware**. The registry (`dvergr.system.db`) records *which*
-   systems a room owns/attaches and with what permission; this namespace turns
-   that into the concrete, world-resolved stores the sandbox/tools use:
-
-   - `room-kb-conn`     — a room's OWN writable KB conn (for `knowledge_add`).
-   - `room-kb-conns`    — all KBs a room may read (own + attached).
-   - `room-load-roots`  — ordered repo roots for the SCI load-fn.
-   - `room-mount-spec`  — muschel composite-fs mount data.
-   - `room-database-by-name` — any attached database by name, with whether the
-                          sandbox may write it (`grant-permits?`; the host's
-                          vocabulary through `set-grant-permits!`).
-
-   Resolvers take the world as their first argument (a room's `:ctx`, or
-   `spindel/current-world` in `offload` work) and refuse nil (P6). No manual conn
-   caching — yggdrasil owns resolution."
+  "Durable registry and provisioning for rooms. The canonical host owns
+   native leases. Applications access each KB, data store and repository
+   through the versions in the selected world. The control ledger stays
+   on the host and cannot be merged back from a workspace."
   (:require [datahike.api :as d]
             [clojure.java.io :as io]
             [dvergr.agent.checkpoint :as checkpoint]
@@ -47,7 +30,8 @@
             [dvergr.substrate.systems :as systems]
             [dvergr.system.forks :as forks]
             [org.replikativ.spindel.core :as spindel]
-            [org.replikativ.spindel.yggdrasil :as ygg]
+            [dvergr.rooms.settlement :as settlement]
+            [dvergr.substrate.home-lock :as home-lock]
             [replikativ.logging :as log]
             [yggdrasil.gc :as ygg-gc]
             [yggdrasil.protocols :as ygg-protocols]
@@ -214,6 +198,7 @@
             (when (get @room-hydration-errors id)
               (throw (ex-info "Room preparation still requires reconciliation"
                               {:type ::pending-room-preparation :room/id id})))
+            (systems/unload! (:ctx entry))
             (preparation/retire-published! (:ctx entry) (:owner entry) current!)
             (current!)
             ;; Record a native acknowledgement before eviction; a lost eviction
@@ -264,6 +249,7 @@
                 (when-not (identical? entry (get @room-ctxs id))
                   (throw (ex-info "Room context owner changed" {:type ::room-runtime-held :room/id id})))
                 (try
+                  (systems/unload! ctx)
                   (doseq [[sid system] (systems/registered ctx)]
                     (systems/unregister! ctx sid)
                     ;; The same connection can have leases in several rooms.
@@ -321,6 +307,7 @@
                      (throw (ex-info "Room native shutdown has no quiescent exact owner"
                                      {:type ::room-runtime-held :room/id id}))))
         release! (fn []
+                   (systems/unload! ctx)
                    (preparation/retire-published! ctx (:owner entry) current!)
                    (current!)
                    (replace-entry! id entry nil))]
@@ -347,6 +334,7 @@
     (if owner
       (release-published-entry! id entry)
       (do
+        (systems/unload! ctx)
         (doseq [[_ system] (try (systems/registered ctx) (catch Throwable _ {}))
                 :let [conn (:conn system)] :when conn]
           (try (d/release conn true) (catch Throwable _ nil)))
@@ -463,18 +451,15 @@
 (defn data-system-name "Yggdrasil system id for an agent-created data DB path." [path]
   (str "room-data-" (.getName (io/file path))))
 
-(defn room-system
-  "The handle `room`'s world uses for system `sid` (fork-aware: in a fork
-   the first call branches it), or nil when the world holds no such system.
-   `sid` is one of the `*-system-name`s."
-  [room sid]
-  (systems/system (systems/require-world! (:ctx room) "room-system") sid))
-
 (defn room-view
-  "A read-only view of system `sid` in `room`'s world that never branches,
-   or nil when the world holds no such system."
-  [room sid]
-  (systems/view (systems/require-world! (:ctx room) "room-view") sid))
+  "Read realized data from an authorized immutable version."
+  [room sid f]
+  (systems/read! (:ctx room) sid f))
+
+(defn edit-room-store!
+  "Use a private writer during a retryable workspace edit."
+  [room sid f]
+  (systems/edit! (:ctx room) sid f))
 
 (defn msgs-chat-id
   "Deterministic `:chat/id` for a room's own messages store, so the room↔chat
@@ -1062,7 +1047,10 @@
   "The conn of system `sid` in world `w` (fork-aware), or nil when `w` holds
    no such system."
   [w sid]
-  (:conn (systems/system w sid)))
+  (:conn (or (systems/system w sid)
+             ;; The canonical control-plane services retain their own leases.
+             ;; Application handles are never resolved on a versioned world.
+             (get (systems/registered w #{:msgs :book :mail}) sid))))
 
 (defn room-msgs-conn
   "Fork-aware conn to a room's OWN messages store in world `w` — where the
@@ -1162,7 +1150,7 @@
    metadata, committed when the fork merges (port step 5c), so a discarded
    fork never leaves a grant that `hydrate-rooms!` would resurrect."
   [w room-id grant]
-  (when-not (ygg/fork? w)
+  (when-not (systems/parent-world? w)
     (sdb/attach! room-id (sdb/register-system! grant) :owner)))
 
 (defn create-room-db!
@@ -1184,7 +1172,7 @@
                                             :system-name (data-system-name path) :system-type :data
                                             :meta {:grant (assoc grant :room-id room-id)}}
                                      ;; F8: discarding the fork deletes it
-                                     (ygg/fork? w) (assoc :policy {:cleanup forks/child-only-cleanup})))]
+                                     (systems/parent-world? w) (assoc :policy {:cleanup forks/child-only-cleanup})))]
         (grant-system! w room-id grant)
         conn)))
 
@@ -1204,7 +1192,7 @@
        (+ n
           (reduce
            (fn [m {:keys [path]}]
-             (if-let [system (systems/system w (repo-system-name path))]
+             (if-let [system (when-not (systems/versioned? w) (systems/system w (repo-system-name path)))]
                (let [conn (geschichte/gy-connection system)]
                  (reduce (fn [removed branch]
                            (try
@@ -1632,6 +1620,54 @@
    (when runtime-id
      (unambiguous-system (registry-system-index db) runtime-id))))
 
+(defn world-spec
+  "Resolve canonical membership from a single registry snapshot. The native
+   preparation owner lends its connections to this host. Only that owner
+   releases them after unload. No application provider owns the physical
+   database, including when the room has an owner grant."
+  [ctx slug]
+  (let [registry (sdb/get-conn)
+        db @registry
+        room-id (d/q '[:find ?id . :in $ ?slug :where [?r :room/slug ?slug] [?r :room/id ?id]]
+                     db slug)
+        index (registry-system-index db)
+        attachments (sdb/systems-for-room db room-id)
+        expected (into #{} (keep (fn [{{:system/keys [type scope]} :system}]
+                                   (when (systems/application-types type) (system-name type scope))))
+                       attachments)
+        handles (systems/registered ctx systems/application-types)
+        home (home-lock/hold!)
+        current? #(and (home-lock/held?) (= home (.getCanonicalPath (io/file (paths/home)))))
+        leases (atom (set (keys handles)))]
+    (when-not (and (uuid? room-id) (= expected (set (keys handles))))
+      (throw (ex-info "Room inventory does not match its durable grants"
+                      {:type ::invalid-inventory :room/id room-id})))
+    {:registry registry :incarnation room-id
+     :directory (io/file (paths/dir "world-journals" (str room-id)))
+     :quiescent? (fn [_] (and (current?) (nil? (room-registry/lookup (room-store/slug->room-id slug)))))
+     :with-fence! (fn [f]
+                    (sdb/with-publication-fence!
+                     (fn []
+                       (when-not (current?)
+                         (throw (ex-info "Lost exclusive home ownership" {:type ::home-unavailable})))
+                       (f))))
+     :registrations
+     (into {}
+           (for [[sid handle] handles
+                 :let [{:system/keys [id type scope]} (unambiguous-system index sid)
+                       actual (get-in @(:conn handle) [:config :store])
+                       path (if (= :repo type) (io/file scope "datahike") (io/file scope))]]
+             (do
+               (when-not (and (uuid? id) (= type (get-in (systems/metas ctx) [sid :type]))
+                              (= :file (:backend actual))
+                              (= (.getCanonicalPath path) (.getCanonicalPath (io/file (:path actual))))
+                              (= (:id actual) (store-id (.getCanonicalPath path))))
+                 (throw (ex-info "Room provider does not match its registry system"
+                                 {:type ::wrong-provider :system/id id :sid sid})))
+               [sid {:system-id id :owned? false
+                     :release! (fn [_] (swap! leases disj sid))}])))
+     :leases leases}))
+
 (defn room-db-system-id
   "The Yggdrasil id of room `room-id`'s data DB named `db-name` (granted to
    the room), without resolving it in any world, or nil."
@@ -1698,56 +1734,40 @@
          (and (or (nil? system) (contains? writable id))
               (or (not trunk-policy?) (nil? (trunk-write-refusal w room-id (or id sid))))))))))
 
-(defn- delta-changed?
-  "Whether a fork's delta of one system (the layer's `diff`, from the base
-   recorded at the fork) changes it: datoms added or retracted, files
-   changed, intents to settle. A delta that is an error, or of a shape not
-   known here, counts as a change."
-  [delta]
-  (cond
-    (nil? delta) false
-    (:error delta) true
-    (contains? delta :intents) (boolean (seq (:intents delta)))
-    (contains? delta :files) (boolean (seq (:files delta)))
-    (contains? delta :summary) (let [{:keys [added-datoms removed-datoms]} (:summary delta)]
-                                 (or (pos? (long (or added-datoms 0)))
-                                     (pos? (long (or removed-datoms 0)))))
-    :else true))
-
 (defn- merge-room-id [slug]
   (some-> slug sdb/room-by-slug :room/id))
 
-(defn- merge-changes
-  "What merging `fork` (a layer `Fork`) would write, by system: a branched
-   system to its delta (nil when the diff omits it: fail closed), a
-   child-only one to `::introduced` (its adoption introduces it: shared
-   deltas omit that). When the diff cannot be read, every inherited system
-   maps to nil."
-  [fork]
-  (let [locators (ygg/locators fork)
-        diff (try (ygg/diff fork) (catch Throwable _ ::unreadable))
-        introduced (into {} (keep (fn [[sid {:keys [child-only]}]] (when child-only [sid ::introduced])))
-                         locators)]
-    (if (= ::unreadable diff)
-      (into introduced (keep (fn [[sid {:keys [child-only]}]] (when-not child-only [sid nil]))) locators)
-      (into introduced
-            (map (fn [sid] [sid (get diff sid)]))
-            (into (set (keys diff))
-                  (keep (fn [[sid {:keys [branch workspace-id]}]]
-                          (when (or branch workspace-id) sid)))
-                  locators)))))
+(defn- evidence-values [db]
+  ;; Schema-free stores may contain undeclared attributes. For schema-on-
+  ;; write stores inspect only the relevant slices of the attribute index.
+  (let [evidence? evidence-attributes/attribute?
+        attrs (filter evidence? (keys (d/schema db)))
+        datoms (if (= :read (get-in db [:config :schema-flexibility]))
+                 (filter #(evidence? (:a %)) (d/datoms db :eavt))
+                 (mapcat #(d/datoms db :aevt %) attrs))]
+    (into #{} (map (juxt :e :a :v :tx)) datoms)))
 
-(defn- refused-systems
-  "The systems of `changes` the room `room-id` may not write and that the
-   merge changes: an introduced one, a missing delta (fail closed) or a
-   delta that changes something."
-  [room-id changes]
+(defn- merge-changes
+  "Inspect only the exact changed sides selected for settlement, including
+   newly attached stores. Unchanged read guards require no write grant."
+  [fork]
+  (into {}
+        (for [[sid {:keys [before after]}] (settlement/entries fork)
+              :when (not= before after)]
+          (let [read-side (fn [side]
+                            (or (settlement/view! (:world fork) sid side evidence-values)
+                                (throw (ex-info "Missing version in retained decision"
+                                                {:type ::unreadable-decision :sid sid}))))
+                previous (if before (read-side :before) #{})
+                current (read-side :after)]
+            (when-not (= previous current)
+              (throw (ex-info "A workspace cannot modify control evidence"
+                              {:type :dvergr.room.evidence/evidence-in-settlement :sid sid})))
+            [sid (if before :changed ::introduced)]))))
+
+(defn- refused-systems [room-id changes]
   (let [may-write? (system-write-check room-id false)]
-    (filterv (fn [sid]
-               (and (not (may-write? sid))
-                    (let [delta (get changes sid)]
-                      (or (= ::introduced delta) (nil? delta) (delta-changed? delta)))))
-             (sort (keys changes)))))
+    (filterv #(or (nil? room-id) (not (may-write? %))) (sort-by str (keys changes)))))
 
 (defn- merge-not-permitted [room-id systems]
   (ex-info (str "The fork changed databases this room may not write (its grant does "
@@ -1756,21 +1776,10 @@
            {:type ::merge-not-permitted :room/id room-id :systems systems}))
 
 (defn assert-merge-permitted!
-  "Throws when merging the `:ctx` fork `fork` (the layer's `Fork`) into the
-   room `slug` names would change a system the room may not write
-   (`system-write-check`): a fork may have written a KB while the room's
-   grant permitted it, and the grant was downgraded or detached since. Only
-   a system the fork changed counts (`delta-changed?` on its delta from the
-   recorded base, retractions included); an unbranched system did not
-   change. Introducing a child-only protected system also needs a current
-   write grant. A delta that cannot be read fails closed. The room is named
-   by its `slug`: the durable room's, for a fork of a fork. First, a delta
-   that carries evidence attributes is refused whatever the grants
-   (`dvergr.room.evidence.attributes/assert-no-evidence!`, A4)."
+  "Check exact retained versions and current write permission before settlement."
   [slug fork]
   (let [room-id (merge-room-id slug)
         changes (merge-changes fork)]
-    (evidence-attributes/assert-no-evidence! changes)
     (when-let [refused (seq (refused-systems room-id changes))]
       (throw (merge-not-permitted room-id (vec refused))))))
 
@@ -1797,14 +1806,14 @@
    prevent a no-op merge. Discard and persistence-only retries need no
    write grant. A fresh preflight, not a transaction with a grant writer."
   [slug fork]
-  (when-not (ygg/fork-handle? fork)
+  (when-not (and (:world fork) (uuid? (:id fork)) (:state fork))
     (throw (ex-info "Merge permission check requires a layer Fork"
                     {:type ::invalid-fork-handle})))
   (let [room-id (:room/id (sdb/room-by-slug slug))]
     (when-not room-id
       (throw (ex-info "Cannot resolve the adopted world's origin room"
                       {:type ::merge-not-permitted :room/slug slug})))
-    (let [descriptor (ygg/describe fork)
+    (let [descriptor (settlement/describe fork)
           _ (when-not (:partition-of descriptor)
               (throw (ex-info "Merge permission check requires a fixed partition leaf"
                               {:type ::merge-scope-not-fixed})))
@@ -1813,7 +1822,6 @@
                          (throw (ex-info "Cannot inspect the selected world's merge delta"
                                          {:type ::merge-not-permitted :room/id room-id} error))))
           changes (select-keys changes (:systems descriptor))]
-      (evidence-attributes/assert-no-evidence! changes)
       (when-let [refused (seq (refused-systems room-id changes))]
         (throw (ex-info "The selected world changed systems its origin room may no longer write"
                         {:type ::merge-not-permitted :room/id room-id :systems (vec refused)}))))))
@@ -1864,15 +1872,10 @@
   (systems/require-world! w "room-load-roots")
   (->> (room-repos room-id)
        (keep (fn [{:keys [path]}]
-               (when-let [system (systems/system w (repo-system-name path))]
-                 (let [conn (geschichte/gy-connection system)]
-                   {:id (geschichte/gy-workspace-id system)
-                    :world w
-                    :root "/"
-                    :fs (geschichte/filesystem
-                         {:system system :conn conn
-                          :id (geschichte/gy-workspace-id system)
-                          :repository {:conn conn :config (:config @conn)}})}))))
+               (let [sid (repo-system-name path)]
+                 (when (systems/has? w sid)
+                   (let [ws (geschichte/workspace-by-id! w sid)]
+                     {:id (:id ws) :world w :root "/" :fs (geschichte/filesystem ws)})))))
        vec))
 
 (defn roots-for-slug
@@ -1899,14 +1902,11 @@
   (systems/require-world! w "room-mount-spec")
   (->> (room-repos room-id)
        (keep (fn [{:keys [slug path permission]}]
-               (when-let [system (systems/system w (repo-system-name path))]
-                 [(str "/" slug)
-                  (geschichte/filesystem
-                   (let [conn (geschichte/gy-connection system)]
-                     {:system system :conn conn
-                      :id (geschichte/gy-workspace-id system)
-                      :repository {:conn conn :config (:config @conn)}}))
-                  (= permission :read)])))
+               (let [sid (repo-system-name path)]
+                 (when (systems/has? w sid)
+                   [(str "/" slug)
+                    (geschichte/filesystem (geschichte/workspace-by-id! w sid))
+                    (= permission :read)]))))
        vec))
 
 (defn- delete-tree! [path]

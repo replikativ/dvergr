@@ -36,9 +36,9 @@
             [dvergr.system.db :as sdb]
             [dvergr.system.forks :as forks]
             [geschichte.workspace :as gworkspace]
-            [org.replikativ.spindel.yggdrasil :as ygg]
+            [org.replikativ.spindel.stores :as stores]
+            [geschichte.query :as gquery]
             [replikativ.logging :as log]
-            [yggdrasil.adapters.git :as git-adapter]
             [yggdrasil.protocols :as yp]
             [dvergr.room.registry :as rreg]
             [dvergr.substrate.load :as load]))
@@ -87,74 +87,45 @@
          (not-any? #(contains? #{\+ \- \U} (first %))
                    (remove str/blank? (str/split-lines (:out subs)))))))
 
-(defn- git-worktree
-  "The worktree of Git system handle `h` (its current branch's)."
-  [h]
-  (#'git-adapter/current-wt (:repo-path h) (:worktrees-dir h) (:current-branch h)))
-
-(defn- commit-graph?
-  "Whether the Datahike store of handle `h` keeps its commit graph (a commit
-   loads by id: what a pin and a historical overlay need). Default true."
-  [h]
-  (not (false? (get-in @(:conn h) [:config :commit-graph?]))))
-
 (defn geschichte-origin
   "The exact repository database origin of Geschichte handle `h`."
   [h]
   (systems/geschichte-origin h))
 
-(defn- branched-base
-  "`{:base b}` of system handle `h`, which the Run world branched, or
-   `{:inexact reason}`."
-  [h]
-  (case (yp/system-type h)
-    :datahike (if (commit-graph? h)
-                {:base {:snapshot (str (yp/snapshot-id h))}}
-                {:inexact :commit-graph-disabled})
-    ;; never the logical commit `snapshot-id` names: it leaves out the
-    ;; worktree and the index
-    :geschichte (let [origin (try (geschichte-origin h) (catch Throwable _ nil))]
-                  (if (yp/checkpoint-origin? origin)
-                    {:base {:checkpoint origin}}
-                    {:inexact :no-origin}))
-    :git (let [head (yp/snapshot-id h)]
-           (if (and (string? head) (seq head) (git-clean? (git-worktree h)))
-             {:base {:snapshot head}}
-             {:inexact :git-unclean}))
-    {:inexact :unsupported-system}))
-
 (defn exact-bases
-  "The bases of Run work world `w` at a turn gap, as host work:
-   `{:bases {sid base}}`, plus `:inexact {sid reason}` when a system has no
-   exact base now (that gap is then not checkpointed). A system the Run world
-   branched (`systems/held`) is read from its handle; one it did not branch
-   keeps the base the layer recorded at the fork (`ygg/snapshot-ids`). A
-   system registered in the Run world itself has no base (its parent does
-   not hold it) and is left out. `durable` (sid → the durable Room's handle,
-   or nil) checks a Datahike system's commit graph where the Run world holds
-   no handle."
+  "Checkpoint the exact versions visible to the Run. A repository origin
+   includes its physical database commit, index and worktree."
   [w durable]
   (host/refuse-in-body! "checkpoint/exact-bases" {})
-  (let [parent (systems/parent-world w)
-        held (systems/held w)]
+  (let [parent (systems/parent-world w)]
     (reduce-kv
-     (fn [acc sid token]
-       (cond
-         (and parent (not (systems/has? parent sid))) acc
-         (contains? held sid)
-         (let [{:keys [base inexact]} (branched-base (get held sid))]
-           (if base (assoc-in acc [:bases sid] base) (assoc-in acc [:inexact sid] inexact)))
-         (nil? token) (assoc-in acc [:inexact sid] :no-base)
-         :else
-         (let [h (durable sid)]
-           (if (and h (= :datahike (yp/system-type h)) (not (commit-graph? h)))
-             (assoc-in acc [:inexact sid] :commit-graph-disabled)
-             (assoc-in acc [:bases sid] (if (map? token) {:checkpoint token} {:snapshot (str token)}))))))
+     (fn [acc sid version]
+       (if (and parent (not (systems/has? parent sid)))
+         acc
+         (let [h (durable sid)
+               type (when h (yp/system-type h))
+               base (case type
+                      :geschichte
+                      (systems/read! w sid
+                                     (fn [db]
+                                       (when (and (= version (dh/commit-id db))
+                                                  (not (false? (get-in db [:config :commit-graph?]))))
+                                         {:checkpoint {:version 1 :kind :datahike :commit version
+                                                       :source {:store (get-in db [:config :store :id])
+                                                                :repository (:geschichte.repo/id (gquery/repository db))}}})))
+                      :datahike (when (and (uuid? version)
+                                           (not (false? (get-in @(:conn h) [:config :commit-graph?]))))
+                                  {:snapshot (str version)})
+                      :git (when (and (string? version) (seq version)) {:snapshot version})
+                      nil)]
+           (if base
+             (assoc-in acc [:bases sid] base)
+             (assoc-in acc [:inexact sid] (if type :no-base :unsupported-system))))))
      {:bases {}}
-     (ygg/snapshot-ids w))))
+     (stores/versions w))))
 
 ;; ---------------------------------------------------------------------------
-;; Pins (§4.3)
+;; Checkpoint pins
 
 (def pin-prefix
   "The name prefix of every pin branch (`dvergr.system.rooms`'s boot cleanup
@@ -307,7 +278,7 @@
   (let [world (:ctx room)
         metadata (systems/metas world)]
     (into {} (filter (fn [[sid _]] (true? (::durable? (get metadata sid)))))
-          (systems/held world))))
+          (systems/registered world))))
 
 (defn- durable-room
   "The embedded root handles or daemon identity that owns the checkpoint."
