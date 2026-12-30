@@ -7,6 +7,7 @@
    Control databases stay with the host."
   (:require [datahike.api :as dh]
             [dvergr.rooms.world :as room]
+            [dvergr.rooms.world-publication :as journal]
             [geschichte.query :as gquery]
             [org.replikativ.spindel.core :as spindel]
             [org.replikativ.spindel.stores :as stores]
@@ -240,8 +241,9 @@
                     registrations apps)]
         (.put sealed ctx true)
         (stores/set-access-check! ctx #(room/access? ctx %))
-        (doseq [[sid _] apps]
-          (let [binding (get inventory sid)]
+        (doseq [sid (into (set (map key apps))
+                          (:members (journal/room-state (:directory opts))))]
+          (let [binding (or (get inventory sid) (refuse! ::missing-registration sid))]
             (stores/register! ctx sid (:provider binding))
             (swap! state assoc-in [sid :registration] binding)))
         (room/admit! root (assoc opts :registrations inventory))))))
@@ -295,6 +297,7 @@
     (room/with-grant!
      h sid :write
      (fn []
+       (room/assert-canonical-write! h sid)
        (let [handle (get (registered w application-types) sid)]
          (when-not (and handle (contains? (stores/versions w) sid))
            (refuse! ::missing-registration sid))
@@ -311,3 +314,31 @@
                    (or (nil? (:leases h)) (empty? @(:leases h))))
       (refuse! ::pending-unload nil))
     (.put sealed w :unloaded)))
+
+
+(defn versions [w]
+  (stores/versions (require-world! w "versions")))
+
+(defn stage!
+  "Hold a new provider for the host without attaching it to any world."
+  [w sid system type spec]
+  (when-not (application-types type) (refuse! ::invalid-mount sid))
+  (let [h (require-host! w sid)
+        meta (assoc (:meta spec) :type type :merge-rank (merge-rank type))
+        mount (assoc spec :provider (ygg/world-store system) :meta meta)]
+    (room/stage! h sid mount)))
+
+(defn attach!
+  "Install an already authorized provider in one private workspace."
+  [w sid]
+  (room/attach! (require-host! w sid) {:ctx w} sid))
+
+(defn read-origin!
+  "Read the immutable checkpoint where a registration was first attached."
+  [w sid f]
+  (room/with-grant!
+   (require-host! w sid) sid :read
+   (fn []
+     (let [edited (stores/changes w)
+           snapshot (if (contains? @edited sid) edited (stores/changes w [sid]))]
+       (stores/view-change snapshot sid :origin #(realized-data (f %)))))))
