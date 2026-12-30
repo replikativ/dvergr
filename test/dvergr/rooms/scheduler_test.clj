@@ -8,6 +8,8 @@
             [dvergr.scheduler.schema :as sched-schema]
             [dvergr.scheduler.occurrence :as occurrence]
             [dvergr.resource :as resource]
+            [dvergr.agent.run :as run]
+            [dvergr.test-world :as tw]
             [kontor.governance :as governance]
             [dvergr.scheduler.cron :as cron]
             [dvergr.rooms.scheduler :as rsched]
@@ -413,3 +415,37 @@
       (finally
         (d/close-room! room)
         (dh/delete-database cfg)))))
+
+(deftest hosted-code-is-one-durable-run-and-only-its-result-can-retry
+  (let [at (java.util.Date. 4102444800000)
+        closed (atom nil)]
+    (tw/with-room!
+      {}
+      (fn [room]
+        (let [conn (get-in room [:store :conn])
+              calls (atom 0)
+              unit resource/schedule-admissions]
+          (reset! closed room)
+          (dh/transact conn sched-schema/schema)
+          (resource/install-unit! room {:symbol unit :precision 0})
+          (resource/mint! room {:id (random-uuid) :resources {unit 1M}})
+          (add-schedule! conn {:schedule/agent-id :agent :schedule/code "42"
+                               :schedule/kind :once :schedule/next-fire at})
+          (let [[s] (rsched/fire-due! room at)
+                start #(spindel/value (spindel/with-world (:ctx room) (#'rsched/code-task! room s at))
+                                      10000 ::timeout)]
+            (with-redefs [rsched/code-outcome (fn [& _] (swap! calls inc) "done")
+                          rsched/publish! (fn [& _] (throw (ex-info "delivery interrupted" {})))]
+              (is (not= ::timeout (start)))
+              (is (not= ::timeout (start))))
+            (let [[receipt] (occurrence/outstanding @conn :ready)]
+              (is (= 1 @calls))
+              (is (= :completed (:run/status (run/run room (:schedule.fire/claim receipt)))))
+              (is (empty? (run/active-runs (:id room))))
+              (is (zero? (get (resource/balance room) unit 0M)))
+              (is (empty? (rsched/fire-due! room at)))
+              (is (empty? (occurrence/outstanding @conn :ready)))
+              (is (= 1 (count (occurrence/outstanding @conn :published))))
+              (is (contains? (contents room) "done")))))))
+    (with-redefs [rsched/room-conn (fn [_] (throw (AssertionError. "read after unload")))]
+      (is (nil? (rsched/fire-due! @closed at))))))

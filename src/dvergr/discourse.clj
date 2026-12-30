@@ -3276,8 +3276,10 @@
         run (fn []
               (settlement/settle!
                f :merge
-               {:stop #(stop-fork-runtime! fork :merge d)
-                :restart #(restart-fork-runtime! fork)
+               {:stop #(when-not (room-closed? fork) (stop-fork-runtime! fork :merge d))
+                :restart #(when (and (::stopped @(:meta fork))
+                                     (not (spindel/released? (:ctx fork))))
+                            (restart-fork-runtime! fork))
                 ;; on the stopped fork: the caller's (the workspace commit, a
                 ;; pinned review state), then the grants of the durable room
                 ;; the fork descends from against the fork's changes
@@ -3347,8 +3349,8 @@
    the fork's runtime (it stays open and live); one after a store landed
    leaves it `:incomplete` (`::merge-incomplete`). A committed merge whose
    teardown still needs work throws `::merge-recovery-required` with a
-   settlement report; retrying it resumes the same teardown. `:force?` merges past
-   conflicts (the reconciler). `:workspace-lock` is held through the whole
+   settlement report. Retrying resumes the same teardown. A changed parent
+   requires a fresh review, including when `:force?` was supplied. `:workspace-lock` is held through the whole
    settlement (the parent workspace's). A conflict refuses
    (`::merge-refused`, with `:conflicts`).
 
@@ -3367,8 +3369,13 @@
                             ", not " (:id parent) "; it merges into its own parent only")
                        {:type ::not-the-parent :fork/id (:id fork)
                         :forked-from origin :parent (:id parent)}))))
-   (if (fork-handle fork)
-     (merge-ctx! parent fork (cond-> opts (:force merge-opts) (assoc :force? true)))
+   (if-let [handle (fork-handle fork)]
+     (do
+       (when-not (and (identical? (:ctx parent) (:parent-world handle))
+                      (= (:incarnation parent) (get-in handle [:parent :incarnation])))
+         (throw (ex-info "The fork belongs to a different parent incarnation"
+                         {:type ::not-the-parent :fork/id (:id fork)})))
+       (merge-ctx! parent fork (cond-> opts (:force merge-opts) (assoc :force? true))))
      (merge-none! parent fork))))
 
 ;; ============================================================================

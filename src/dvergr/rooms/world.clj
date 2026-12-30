@@ -153,6 +153,15 @@
   (locking state (require-active! h) (swap! running inc))
   (try (f) (finally (swap! running dec))))
 
+(defn with-room!
+  "Keep the canonical room alive through one admitted control operation.
+   The caller supplies the room selected by the scheduler or service."
+  [h {:keys [ctx incarnation id]} f]
+  (when-not (and (identical? ctx (get-in h [:room :ctx]))
+                 (= [id incarnation] ((juxt :id :incarnation) (:room h))))
+    (refuse! ::wrong-room "Only the current canonical room owns this control operation"))
+  (admitted! h f))
+
 (defn with-grant!
   "Fence admission and delivery, including delivery of already computed values.
    Writes hold the host fence through physical completion. Read callbacks must
