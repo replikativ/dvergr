@@ -209,10 +209,13 @@
   [parent child]
   (let [entries (stores/versions child)
         h (room/host parent)]
-    (when-not h (refuse! ::missing-host nil))
-    (.put sealed child true)
+    ;; An ephemeral room can still fork pure engine state.
+    (when (and (nil? h)
+               (or (seq entries) (seq @(record-of parent)) (versioned? parent)))
+      (refuse! ::missing-host nil))
+    (when h (.put sealed child true))
     (.put fork-parents child (java.lang.ref.WeakReference. parent))
-    (room/bind! h child)
+    (when h (room/bind! h child))
     (reset! (record-of child)
             (into {} (for [sid (keys entries)]
                        [sid {:registration (registration parent sid)
