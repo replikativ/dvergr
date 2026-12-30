@@ -507,7 +507,7 @@
               held-record (atom nil)
               ;; another merge holds the fork's layer record (:settling)
               outcome (with-redefs [forks/merge! (fn [fork & _]
-                                                   (let [rec (:record (d/fork-handle fork))]
+                                                   (let [rec (:state (d/fork-handle fork))]
                                                      (reset! held-record rec)
                                                      (swap! rec assoc :status :settling :operation :merge))
                                                    {:ok? false :error "busy"})]
