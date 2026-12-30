@@ -14,6 +14,7 @@
             [datahike.api :as dh]
             [datahike.versioning :as dv]
             [dvergr.agent.checkpoint :as checkpoint]
+            [dvergr.agent.checkpoint-support :as support]
             [dvergr.agent.conversation-capture :as capture]
             [dvergr.agent.run :as run]
             [dvergr.agent.world :as world]
@@ -90,18 +91,18 @@
   [room {:keys [kb repo]} tag]
   (let [rw (spindel/with-world (:ctx room) (world/open! room (random-uuid) :review))
         ww (:ctx (:work rw))
-        hk (systems/system ww kb)
-        conn (gs/gy-connection (systems/system ww repo))]
-    (dh/transact (:conn hk) kb-schema)
-    (dh/transact (:conn hk) [{:ck/key tag :ck/value 1}])
-    (repo/write! conn (str tag "-committed.txt") (bytes/utf8 "committed\n"))
-    (repo/stage-all! conn)
-    (repo/commit! conn {:message tag :author "checkpoint-boot-test"})
-    (repo/write! conn (str tag "-staged.txt") (bytes/utf8 "staged\n"))
-    (repo/stage-all! conn)
-    (repo/write! conn (str tag "-untracked.txt") (bytes/utf8 "untracked\n"))
-    {:rw rw :kb-base {:snapshot (str (dh/commit-id @(:conn hk)))}
-     :repo-base {:checkpoint (checkpoint/geschichte-origin (systems/system ww repo))}}))
+        id (support/edit! ww kb (fn [conn]
+                                  (dh/transact conn kb-schema)
+                                  (dh/transact conn [{:ck/key tag :ck/value 1}])))]
+    (support/edit! ww repo (fn [conn]
+                             (repo/write! conn (str tag "-committed.txt") (bytes/utf8 "committed\n"))
+                             (repo/stage-all! conn)
+                             (repo/commit! conn {:message tag :author "checkpoint-boot-test"})
+                             (repo/write! conn (str tag "-staged.txt") (bytes/utf8 "staged\n"))
+                             (repo/stage-all! conn)
+                             (repo/write! conn (str tag "-untracked.txt") (bytes/utf8 "untracked\n"))))
+    {:rw rw :kb-base {:snapshot (str id)}
+     :repo-base {:checkpoint (support/origin ww repo)}}))
 
 (defn- held-checkpoint!
   "A failed Run of `room` holding a checkpoint with `bases` (that ended at
@@ -152,19 +153,15 @@
                         fork-room (:work (:rw pinned))
                         fork (discourse/fork-handle fork-room)
                         fork-id (:id fork)
-                        fork-conn (gs/gy-connection (systems/system (:ctx fork-room) (:repo sids)))
-                        branch (get-in @fork-conn [:config :branch])
-                        locator (get-in (sdb/fork-row fork-id) [:locators (:repo sids)])
+                        locator (get-in (discourse/fork-descriptor fork-room) [:fork/locators (:repo sids)])
                         ;; a failed Run holds the checkpoint naming the pinned
                         ;; bases: the boot sweep keeps its pins
                         pin (held-checkpoint! room {(:kb sids) (:kb-base pinned) (:repo sids) (:repo-base pinned)})]
                     (reset! pin-of pin)
                     (is (= :main (yp/current-branch hr)))
-                    (is (contains? (set (gworkspace/list trunk)) branch))
-                    (is (= [(get-in @trunk [:config :store :id]) branch] (:workspace-id locator)))
+                    (is (= (get-in pinned [:repo-base :checkpoint :commit]) (:version locator)))
+                    (is (= (get-in @trunk [:config :store :id]) (second (:identity locator))))
                     (is (not (contains? locator :branch)))
-                    (is (= locator (get-in (discourse/fork-descriptor fork-room)
-                                           [:fork/locators (:repo sids)])))
                     (testing "a missing workspace diff still fails the merge grant check"
                       (with-redefs [rooms/system-write-check (fn [_ _] #(not= (:repo sids) %))]
                         (is (thrown-with-msg? clojure.lang.ExceptionInfo #"may not write"
@@ -173,14 +170,14 @@
                     (is (= :created (checkpoint/pin! hr (:repo-base pinned) pin)))
                     ;; a pin no checkpoint names: the boot sweep deletes it
                     (is (= :created (checkpoint/pin! hk (:kb-base pinned) orphan)))
-                    ;; a branch boot cleanup must remove: an ordinary workspace branch
+                    ;; An unrelated workspace is outside the provider holder namespace.
                     (gworkspace/fork! trunk "ckpt-boot-other")
                     (sdb/write-fork-row! legacy-id {:status :open :origin-slug slug
                                                     :locators {(:repo sids) {:base (:base locator) :branch :main}}})
                     (world/settle! (:rw control) :failed)
-                    (is (= :open (:status (sdb/fork-row fork-id))))
+                    (is (nil? (sdb/fork-row fork-id)) "a private edit has no canonical dispatch")
                     (assoc sids :pinned (dissoc pinned :rw) :control (dissoc control :rw)
-                           :fork-id fork-id :branch branch :trunk trunk-state))
+                           :fork-id fork-id :trunk trunk-state))
                   (finally
                     ;; Retain the crash-time row and physical workspace while
                     ;; closing this daemon's handles for the next boot.
@@ -196,13 +193,11 @@
                   hr (first (forks/room-system slug (:repo state)))
                   cr (gs/gy-connection hr)
                   listed (set (gworkspace/list cr))]
-              (testing "boot's orphan cleanup keeps the pin and removes the other branches"
-                (is (= :cleaned (:status (sdb/fork-row (:fork-id state)))))
+              (testing "boot preserves the checkpoint and unrelated workspace"
+                (is (nil? (sdb/fork-row (:fork-id state))))
                 (is (= :cleaned (:status (sdb/fork-row legacy-id))))
-                (is (not (contains? listed (:branch state))))
                 (is (contains? listed (gworkspace/branch-key pin)) (pr-str listed))
-                (is (not (contains? listed (gworkspace/branch-key "ckpt-boot-other"))))
-                (is (every? checkpoint/pin-branch? listed) (pr-str listed))
+                (is (contains? listed (gworkspace/branch-key "ckpt-boot-other")))
                 (is (contains? (set (yp/branches hk)) (keyword pin))))
               (testing "boot leaves the canonical workspace and its logical refs intact"
                 (is (= gworkspace/canonical-branch (get-in @cr [:config :branch])))
