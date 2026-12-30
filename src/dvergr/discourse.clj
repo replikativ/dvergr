@@ -2687,7 +2687,7 @@
                                                 :on-discard (fn [payload]
                                                               (when-let [r @child] (fork-discarded! r @published? payload)))
                                                 :init-state (rctx/birth-init token birth)}
-                                         (:bases fork-opts) (merge (select-keys fork-opts [:bases :review-basis]))))]
+                                         fork-opts (merge (select-keys fork-opts [:bases :review-basis :continuation]))))]
             (vreset! forked fork)
             [fork (log room)]))
         child-world (rctx/stamp-born! (:world fork))]

@@ -15,18 +15,16 @@
             [dvergr.catalog.report :as report]
             [dvergr.catalog.workspace :as catalog-workspace]
             [dvergr.chat.agent :as chat-agent]
-            [dvergr.discourse :as d]
             [dvergr.model.chat :as model-chat]
             [dvergr.model.providers :as providers]
             [dvergr.model.registry :as registry]
-            [dvergr.room.store.memory :as memory]
             [dvergr.sandbox]
             [dvergr.sandbox.extensions :as extensions]
             [dvergr.substrate.git]
             [dvergr.substrate.paths :as paths]
             [dvergr.tools]
             [org.replikativ.spindel.core :as spindel]
-            [dvergr.runtime.ctx :as rctx]))
+            [dvergr.test-world :as tw]))
 
 (def ^:private evaluator
   (evaluation/make-evaluator
@@ -101,8 +99,7 @@
                                           opts)))))
 
 (defn- with-room [id f]
-  (let [room (d/make-room {:id id :ctx (rctx/world) :store (ts/ledger-store id)})
-        alias-before (get @registry/aliases model-alias)]
+  (let [alias-before (get @registry/aliases model-alias)]
     (try
       (registry/register-alias! model-alias "inputs-test-model-a")
       ;; a candidate that is granted money names a model a granted Run can
@@ -110,21 +107,18 @@
       (with-redefs-fn {#'registry/registry (atom @registry/registry)}
         (fn []
           (registry/register-model! {:id "inputs-test-model-a" :provider :test :pricing {:input 1.0 :output 2.0}})
-          (f room)))
+          (tw/with-room! {:id id :systems {"room-repo" {:type :repo}}} f)))
       (finally
         (if alias-before
           (registry/register-alias! model-alias alias-before)
-          (swap! registry/aliases dissoc model-alias))
-        (d/close-room! room)))))
+          (swap! registry/aliases dissoc model-alias))))))
 
 (deftest a-run-with-a-workspace-guide-matches-its-predicted-inputs
   (with-room :workspace-guide-inputs
     (fn [world-parent]
-      (catalog-workspace/ensure-workspace! world-parent)
       (catalog-workspace/seed! world-parent {"/AGENTS.md" "Use the experiment's own workspace guide."})
       (with-room :workspace-guide-results
         (fn [results-room]
-          (catalog-workspace/ensure-workspace! results-room)
           (catalog-workspace/seed! results-room {"/AGENTS.md" "This workspace stores the results."})
           (let [{:keys [team]} (fixture)
                 definition (experiment/make-experiment

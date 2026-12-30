@@ -60,7 +60,6 @@
             [dvergr.runtime.host :as host]
             [dvergr.runtime.host-scope :as host-scope]
             [dvergr.substrate.geschichte :as gs]
-            [dvergr.substrate.systems :as systems]
             [dvergr.system.rooms :as system-rooms]
             [dvergr.tools :as tools]
             [hasch.core :as hasch]
@@ -933,19 +932,15 @@
         ;; Model messages, tool results, authorization receipts, and costs are
         ;; control-plane evidence. Keep that trace in the parent even when the
         ;; work plane is later discarded.
-        ;; A durable control room's work database is the fork's own store.
-        ;; Storeless control rooms provide a scratch database for their work,
-        ;; created when the Run first uses it (installing the chat schema
-        ;; costs more than most Runs).
-        ;; Resolved on first use, holding no Room or world: a session keeps
-        ;; what its Run's sandbox holds. With a system id the sandbox
-        ;; resolves `*room*` by room id in the world then selected (a fork
-        ;; branches its parent's database only then).
+        ;; The control room can have a durable ledger while the Run has
+        ;; no message store. Give storeless work its own lazy scratch DB.
+        ;; Its delay holds neither the Room nor its world. With a system
+        ;; id the sandbox resolves `*room*` in the selected world.
         work-db (let [st (:store work-room)]
                   (cond
                     system-id nil
                     (store-dh/datahike-store? st) (delay (:conn st))
-                    (not (get-in control-room [:store :conn])) (run-traces/scratch-connection work-room)))
+                    :else (run-traces/scratch-connection work-room)))
         trace-db (run-traces/ensure-connection! control-room)
         ws (::workspace rc)
         chat-ctx (turn/new-working-ctx
@@ -2498,20 +2493,6 @@
     (when-let [fork (some-> (:run/world @(.-ended handle)) rreg/lookup)]
       (when (= :open (d/fork-status fork)) fork))))
 
-(defn- continued-bases
-  "Where a follow-up of Run `handle` starts: the stores that Run changed, as it
-   left them, when its work still waits to be merged or discarded. Its files are
-   committed first. Everything else, and all of it once the work was merged or
-   discarded, is the hirer's."
-  [handle]
-  (when-let [fork (some-> handle open-fork)]
-    (forks/commit-workspace! fork (str "Work of fork " (name (:id fork))))
-    (let [{:keys [bases inexact]} (checkpoint/exact-bases (:ctx fork) (constantly nil))
-          changed (keys (systems/held (:ctx fork)))]
-      (when-let [lost (seq (select-keys inexact changed))]
-        (throw (ex-info "The work of the Run to continue cannot be copied" {:type ::not-continuable :systems (into {} lost)})))
-      (not-empty (select-keys bases changed)))))
-
 (defn read-file
   "The text in a Run's open review fork. A scoped SCI caller supplies the
    live hirer's room and its direct child's durable Run row for mounts."
@@ -2616,8 +2597,11 @@
                                           :review-basis (:review-basis host-options)
                                           :bases (or (:bases host-options)
                                                      (some-> (:checkpoints host-options)
-                                                             (update-vals #(hash-map :checkpoint %)))
-                                                     (continued-bases continue))}
+                                                             (update-vals #(hash-map :checkpoint %))))
+                                          ;; A retained review contributes its entire cut,
+                                          ;; including dependencies on unchanged stores.
+                                          :continuation (when-not (or (:bases host-options) (:checkpoints host-options))
+                                                          (some-> continue open-fork d/fork-handle))}
                                    parent-run
                                    (assoc :retain-construction!
                                           (fn [cleanup!]
