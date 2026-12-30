@@ -135,15 +135,16 @@
 
 (defn describe [f]
   (let [{:keys [id meta systems leaf]} f
-        {:keys [locators]} @(:state f)]
+        {:keys [locators plan done]} @(:state f)]
     (merge {:fork/id id :meta meta :partition-of (get-in f [:root :id]) :leaf leaf
-            :systems systems :locators (or locators
-                                           (when-not (:acknowledged? @(:state f))
-                                             (update-vals (entries f)
-                                                          (fn [{:keys [before after]}]
-                                                            {:base (:version before)
-                                                             :version (:version after)
-                                                             :identity (get-in after [:reg :identity])}))))}
+            :systems systems :plan plan :done done :external? (boolean (:authorize (:host f)))
+            :locators (or locators
+                          (when-not (:acknowledged? @(:state f))
+                            (update-vals (entries f)
+                                         (fn [{:keys [before after]}]
+                                           {:base (:version before)
+                                            :version (:version after)
+                                            :identity (get-in after [:reg :identity])}))))}
            (status f))))
 
 (defn- journal! [f event]
@@ -225,7 +226,9 @@
               decision (world/frozen! h parent (:id f) (:room-id meta) delta
                                       (:holder @(:retention @(:state (root f))))
                                       (:membership @(:state (root f))))
-              _ (swap! state assoc :decision decision)
+              adopted (into {} (for [[sid {:keys [before after]}] @delta :when (and (nil? before) after)]
+                                 [sid (get-in @(:registrations h) [sid :meta])]))
+              _ (swap! state assoc :decision decision :adopted adopted)
               result (if (identical? parent-world (:ctx (:room h)))
                        (let [order (vec (sort-by str
                                                  (filter (fn [sid]
@@ -233,10 +236,14 @@
                                                              (or before (not= (:version after) (get-in after [:reg :origin])))))
                                                          writes)))
                              p (world/proposal h decision order)]
+                         (swap! state assoc :plan {:kind :world-publication
+                                                   :room (:room @(:state h))
+                                                   :decision (get-in p [:state :id])})
+                         (journal! f :dispatch)
                          (world/publish! h p (:state p)))
                        (world/land! h parent decision (:state decision)))]
           (case (:status result)
-            :landed (swap! state assoc :landed? true)
+            :landed (swap! state assoc :landed? true :done writes)
             :conflict (refuse! ::conflicts "The reviewed parent moved")
             (refuse! ::incomplete "Publication requires reconciliation")))))))
 
@@ -271,7 +278,8 @@
   (locking state
     (let [{:keys [operation callbacks on-settled]} @state
           hook (if (= operation :merge) (:on-merge callbacks) (or (:on-discard callbacks) (:on-discard f)))
-          payload {:fork/id id :status (:status @state) :operation operation :reason (:reason callbacks)}]
+          payload {:fork/id id :status (:status @state) :operation operation :reason (:reason callbacks)
+                   :hosted? (boolean (:host f)) :adopted (:adopted @state)}]
       (try
         (let [all? (cleanup! f)]
           (when-not (= :completed (:hook-status @state))
@@ -318,7 +326,8 @@
         (let [h (world/host world)
               id (get-in @state [:decision :state :id])
               unknown? (or (:landed? @state) (= ::incomplete (:type (ex-data t)))
-                           (and h (get-in @(:state h) [:pending id])))]
+                           (and h (or (get-in @(:state h) [:pending id])
+                                      (= :landed (:status (world/receipt h id))))))]
           (if unknown?
             (do (swap! state assoc :status :incomplete :callbacks opts)
                 (throw (ex-info "A prior dispatch requires reconciliation" {:type ::incomplete} t)))
@@ -329,6 +338,33 @@
               (reset! state prior)
               (when restart (restart))
               (throw (ex-info "Settlement was refused" {:type ::refused :reason :precheck} t)))))))))
+
+(defn reconcile-merge!
+  "Confirm a previously interrupted merge under its original owner. The
+   confirmation must establish separate business and wallet settlement.
+   Never dispatch again. Partial outcomes remain owned until the host
+   resolves their business consequences."
+  [{:keys [state host] :as f} owner confirm!]
+  (locking state
+    (when-not (= owner (:owner @state)) (refuse! ::not-owner "Another owner holds this decision"))
+    (when-not (= :merge (:operation @state)) (refuse! ::incomplete "No merge to recover"))
+    (when (= :incomplete (:status @state))
+      (let [id (get-in @state [:decision :state :id])
+            {:keys [receipt]} (world/reconcile!
+                               host id
+                               (fn [row observations]
+                                 (let [{:keys [reads writes]} (:approval row)
+                                       late? (seq (get-in @state [:decision :bindings]))]
+                                   (and (or (not late?) (contains? (:activation @(:state host)) id))
+                                        (every? #(= :included (get observations %)) writes)
+                                        (every? #(= :unchanged (get observations %)) reads)
+                                        (true? (confirm! row observations))))))]
+        (when-not (= :landed (:status receipt))
+          (refuse! ::incomplete "No complete landing receipt"))
+        (swap! state assoc :status :merged :cleanup :pending :hook-status :pending
+               :locators (:locators (describe f)) :done (:published receipt))))
+    (when-not (= :merged (:status @state)) (refuse! ::incomplete "No interrupted decision"))
+    (if (:acknowledged? @state) (status f) (finish! f))))
 
 (defn retry!
   "Retry only a decided outcome's cleanup and acknowledgment."

@@ -236,6 +236,13 @@
                (refresh-access! h db)
                sid)))))))
 
+(defn- quiescent-publication? [{:keys [quiescent? physical]} row]
+  ;; A terminal response was received from this exact engine session.
+  ;; A durable :dispatching row alone is never sufficient evidence.
+  (or (and (= stores/session (get-in row [:approval :plan :session]))
+           (contains? @physical (get-in row [:approval :id])))
+      (true? (quiescent? row))))
+
 (defn- protect! [{:keys [directory room recovered quiescent?] :as h} {:keys [approval]}]
   (let [id (:id approval)
         entries (get-in approval [:plan :entries])
@@ -250,7 +257,7 @@
                    (= (set (keys entries)) (set (keys (:observations old))))
                    (not-any? #{:unknown} (vals (:observations old))))
       (let [result (try
-                     (journal/recover! directory room id quiescent? (providers h (additions entries)))
+                     (journal/recover! directory room id #(quiescent-publication? h %) (providers h (additions entries)))
                      (catch Throwable error
                        (when-let [result (:recovery (ex-data error))]
                          (remember! (assoc result :status :uncertain)))
@@ -267,7 +274,7 @@
           :when (not (contains? (:settled @state) id))]
     (let [result (protect! h row)]
       (save! h update-in [:pending id] merge
-             {:status (:status row) :observations (:observations result)}))))
+             {:status (:status row) :approval approval :observations (:observations result)}))))
 
 (defn- open-if-ready! [{:keys [room state ready?] :as h}]
   (when (and (current? h) @ready? (= :active (:phase @state)) (empty? (:pending @state)))
@@ -353,7 +360,7 @@
                      :phase :active :lease (random-uuid) :pending {} :settled #{} :activation #{} :completed #{}}
             state (atom prior)
             h (assoc opts :room room :state state :registrations (atom registrations)
-                     :running (atom 0) :scopes (atom #{}) :reviews (atom {}) :recovered (atom {})
+                     :running (atom 0) :scopes (atom #{}) :reviews (atom {}) :recovered (atom {}) :physical (atom #{})
                      :ready? (atom false) :access (atom nil) :listener (random-uuid)
                      :closing (atom nil) :wallets (atom #{}))]
         (when (or (host ctx) (seq (run/active-runs id))
@@ -623,11 +630,41 @@
                     (check-publication! h r)
                     (journal/proposal (:id state) room r order)))))
 
-(defn- settled [state id new]
-  (-> state
-      (update :members into new)
-      (update :pending dissoc id)
-      (update :settled conj id)))
+(defn- settled
+  ([state id new] (settled state id new :landed))
+  ([state id new outcome]
+   (let [{:keys [approval observations]} (get-in state [:pending id])
+         published (case outcome
+                     :landed (:writes approval)
+                     :conflict #{}
+                     (into #{} (filter #(= :included (get observations %)))
+                           (get-in approval [:plan :order])))]
+     (-> state
+         (update :members into new)
+         (update :pending dissoc id)
+         (update :settled conj id)
+         (assoc-in [:receipts id] {:status outcome :published published})))))
+
+(defn receipt
+  "Read a settled decision in the exact host that owned it."
+  [h id]
+  (get-in @(:state h) [:receipts id]))
+
+(defn boot-receipt!
+  "Before legacy fork cleanup, prove the room and decision match. No
+   backend dispatch was possible if neither an intent nor a dispatch
+   record exists. Check only after recovering an exclusive cold host."
+  [{:keys [state directory with-fence!] :as h} {:keys [room decision]}]
+  (with-fence!
+    (fn []
+      (when-not (and (active? h) (= room (:room @state)) (uuid? decision)
+                     (not (contains? @(:reviews h) decision)))
+        (refuse! ::unsettled "The recovering room has not settled this publication"))
+      (or (receipt h decision)
+          (when-not (or (contains? (:settled @state) decision)
+                        (some #(= decision (get-in % [:approval :id])) (journal/records directory)))
+            {:status :undispatched :published #{}})
+          (refuse! ::unsettled "The publication receipt is unavailable")))))
 
 (defn- activate! [{:keys [room state] :as h} id changes bindings]
   (when-not (contains? (:activation @state) id)
@@ -654,22 +691,28 @@
               (check-publication! h review)
               (when (contains? (:settled @state) id)
                 (refuse! ::duplicate "A settled decision cannot be dispatched again"))
-              (save! h assoc-in [:pending id] {:status :intent :approval approved})
-              (let [result (journal/publish! directory room p approved)]
-                (case (:status result)
-                  :landed
-                  (if (seq bindings)
+              (try
+                (save! h assoc-in [:pending id] {:status :intent :approval approved})
+                (let [result (journal/publish! directory room
+                                               (assoc p :completed! (fn [] (swap! (:physical h) conj id))) approved)]
+                  (case (:status result)
+                    :landed
+                    (if (seq bindings)
+                      (do
+                        (save! h update :activation conj id)
+                        (let [activation (activate! h id (review/retained retention) bindings)]
+                          (if (= :landed (:status activation)) result
+                              (assoc result :status :incomplete :activation activation))))
+                      (do (save! h settled id nil) result))
+                    :conflict
+                    (do (save! h settled id nil :conflict) result)
                     (do
-                      (save! h update :activation conj id)
-                      (let [activation (activate! h id (review/retained retention) bindings)]
-                        (if (= :landed (:status activation)) result
-                            (assoc result :status :incomplete :activation activation))))
-                    (do (save! h settled id nil) result))
-                  :conflict
-                  (do (save! h settled id nil) result)
-                  (do
-                    (save! h assoc-in [:pending id] (select-keys result [:status :published :remaining :unknown]))
-                    result)))))))))
+                      (save! h update-in [:pending id] merge (select-keys result [:status :published :remaining :unknown]))
+                      result)))
+                (finally
+                  (if (contains? (:pending @state) id)
+                    (run/close-room-admission! room)
+                    (swap! (:physical h) disj id))))))))))
 
 (defn- pending-row [{:keys [directory state quiescent?]} id]
   (let [pending (get-in @state [:pending id])
@@ -716,14 +759,18 @@
             (when-not (get-in @state [:pending id :confirmed?])
               (when-not (true? (settled? row observations))
                 (refuse! ::unsettled "Business settlement is still pending"))
-              (save! h assoc-in [:pending id :confirmed?] true))
+              (save! h update-in [:pending id] merge {:confirmed? true :observations observations}))
             (if (contains? (:activation @state) id)
               (do
                 (when-not (= auth (authority h (:actor auth) entries))
                   (refuse! ::revoked "Grant changed before recovered activation"))
                 (when-not (= :landed (:status (activate! h id changes (providers h (additions entries)))))
                   (refuse! ::unsettled "Activation requires another observation")))
-              (save! h settled id nil))))
+              (let [landed? (and (empty? (additions entries))
+                                 (every? #(= :included (get observations %)) (get-in row [:approval :writes]))
+                                 (every? #(= :unchanged (get observations %)) (get-in row [:approval :reads])))]
+                (save! h settled id nil (if landed? :landed :reconciled))))))
         (release-recovered! recovered id)
+        (swap! (:physical h) disj id)
         (open-if-ready! h)
-        {:status :settled :id id}))))
+        {:status :settled :id id :receipt (receipt h id)}))))
