@@ -1,0 +1,97 @@
+(ns dvergr.rooms.durable-mount-test
+  (:require [clojure.test :refer [deftest is]]
+            [datahike.api :as d]
+            [dvergr.room.store :as store]
+            [dvergr.room.store.datahike :as control]
+            [dvergr.rooms.world :as world]
+            [dvergr.rooms.world-test :as wt]
+            [yggdrasil.adapters.datahike :as dh]
+            [dvergr.substrate.geschichte :as gs]
+            [dvergr.substrate.home-lock :as home]
+            [dvergr.substrate.paths :as paths]
+            [dvergr.substrate.systems :as systems]
+            [dvergr.system.db :as db]
+            [dvergr.system.rooms :as rooms]
+            [org.replikativ.spindel.stores :as stores])
+  (:import [java.nio.file Files]
+           [java.nio.file.attribute FileAttribute]))
+
+(defn- open! [w slug]
+  (let [spec (rooms/world-spec w slug)
+        room {:ctx w :meta (atom {}) :id (store/slug->room-id slug)
+              :store (control/make (rooms/msgs-conn-for-slug w slug))
+              :incarnation (:incarnation spec)}]
+    (systems/admit! room spec)
+    room))
+
+(defn- stop! []
+  (rooms/release-room-stores!)
+  (db/reset-conn!)
+  (home/release!))
+
+(deftest reopen-a-durable-room
+  (let [dir (.toFile (Files/createTempDirectory "dvergr-room-" (make-array FileAttribute 0)))
+        old (paths/home-override)
+        slug "transport"]
+    (paths/set-home! (.getPath dir))
+    (try
+      (let [{:keys [room-id room-ctx kb-path repo-path]}
+            (with-redefs-fn {#'gs/import-seed! (fn [& _] (throw (ex-info "offline" {})))}
+              #(rooms/provision-room! {:slug slug :name "Transport" :type :internal}))
+            root (open! room-ctx slug)
+            repo (rooms/repo-system-name repo-path)
+            kb (rooms/kb-system-name kb-path)
+            registered (stores/versions room-ctx)
+            h (world/host room-ctx)
+            child (world/workspace! h root :helper)
+            w (systems/inherit! room-ctx (:ctx child))]
+        (is (= room-id (:incarnation root)))
+        (is (= #{repo kb} (set (keys registered))))
+        (is (not (contains? (systems/metas w) :msgs)))
+        (is (= (registered kb) (systems/read! w kb d/commit-id)))
+        (is (nil? (systems/system w kb)))
+        (is (= :deleted (:status (stores/await-closed (stores/close! w) 10000))))
+        (systems/forget-world-state! w)
+        (stop!)
+        (rooms/hydrate-room! (db/room-by-slug slug) {})
+        (let [again (open! (rooms/room-ctx-for room-id) slug)]
+          (is (= room-id (:incarnation again)))
+          (is (= registered (stores/versions (:ctx again))))))
+      (finally
+        (try (stop!)
+             (finally (paths/set-home! old)))
+        (run! #(.delete %) (reverse (file-seq dir)))))))
+
+(deftest a-late-proposal-only-mount-stays-private
+  (wt/room-fixture
+   {}
+   (fn [{:keys [host room registry]}]
+     (let [sid "memory" id (random-uuid)
+           cfg {:store {:backend :memory :id id} :schema-flexibility :read}
+           _ (d/create-database cfg)
+           conn (d/connect cfg)
+           release! (fn [_] (d/release conn true))
+           actor (world/workspace! host room :agent)
+           run (world/workspace! host actor :run)
+           spec {:system-id id :owned? false :release! release! :proposal-only? true}]
+       (d/transact registry [{:system/id id :system/type :kb :system/name sid}])
+       (d/transact registry [{:grant/id (random-uuid) :grant/room [:room/id (:incarnation room)]
+                              :grant/system [:system/id id] :grant/permission :read-write}])
+       (is (= sid (systems/stage! (:ctx room) sid (dh/create conn) :kb spec)))
+       (is (not (systems/has? (:ctx actor) sid)))
+       (is (not (systems/has? (:ctx room) sid)))
+       (systems/attach! (:ctx run) sid)
+       (let [original (d/commit-id @conn)]
+         (systems/edit! (:ctx run) sid #(do (d/transact % [{:edit "local"}]) :ok))
+         (let [review (world/review! host actor run :agent)]
+           (is (= :landed (:status (world/land! host actor review (:state review)))))
+           (world/release-review! host review))
+         (is (= original (systems/read-origin! (:ctx actor) sid d/commit-id)))
+         (is (not= original (systems/read! (:ctx actor) sid d/commit-id)))
+         (let [review (world/review! host room actor :agent)]
+           (is (= ::world/proposal-only
+                  (try (world/proposal host review [sid]) nil
+                       (catch clojure.lang.ExceptionInfo e (:type (ex-data e))))))
+           (world/release-review! host review))
+         (is (= original (d/commit-id @conn)))
+         (is (not (systems/has? (:ctx room) sid))))))))

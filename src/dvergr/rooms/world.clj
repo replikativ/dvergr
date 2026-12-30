@@ -53,7 +53,7 @@
   (locking state
     (reset! state (journal/save-room! directory @state (apply f @state args)))))
 
-(defn- grant-at! [{:keys [registrations room permits?]} db sid action]
+(defn- registry-grant-at! [{:keys [registrations room permits?]} db sid action]
   (let [incarnation (:incarnation room)
         {:keys [system-id owned?]} (get @registrations sid)
         row (d/pull db [:room/slug :room/archived-at] [:room/id incarnation])
@@ -78,6 +78,16 @@
                       [?g :grant/id ?grant] [?g :grant/permission _ ?tx]]
                     db incarnation system-id)}))
 
+(defn- grant-at! [{:keys [authorize registrations room] :as h} db sid action]
+  (let [id (:system-id (get @registrations sid))]
+    (when-not (uuid? id) (refuse! ::revoked "Unknown provider"))
+    (if authorize
+      (let [proof (authorize db room sid id action)]
+        (when-not (and (map? proof) (some? (:revision proof)))
+          (refuse! ::revoked "The host did not authorize this operation"))
+        {:room (:incarnation room) :system id :action action :proof proof})
+      (registry-grant-at! h db sid action))))
+
 (defn- grant! [h sid action]
   (grant-at! h @(:registry h) sid action))
 
@@ -99,7 +109,7 @@
    engine forks inherit the same gate. Do not do IO on the engine thread."
   ([{:keys [world-id] :as event}]
    (boolean (some (fn [[w _]] (when (= world-id (sp/world-id w)) (access? w event))) @hosts)))
-  ([root {:keys [sid operation registration]}]
+  ([root {:keys [world-id sid operation registration]}]
    (boolean
     (when-let [{:keys [state access] :as h} (host root)]
       (let [allowed @access]
@@ -107,7 +117,10 @@
              (or (empty? (:pending @state)) (#{:publish :adopt} operation))
              (case operation
                :membership (every? #(contains? % :read) (vals allowed))
-               (and (= (:identity registration) (get-in @state [:catalog sid :identity]))
+               (and (not (and (or (= :publish operation)
+                                  (and (= :adopt operation) (= world-id (sp/world-id root))))
+                              (get-in @state [:catalog sid :proposal-only?])))
+                    (= (:identity registration) (get-in @state [:catalog sid :identity]))
                     (contains? (get allowed sid)
                                (case operation
                                  (:read :restore) :read
@@ -146,12 +159,51 @@
   (set (for [[sid {:keys [before]}] entries :when (nil? before)] sid)))
 
 (defn- catalog [mounts]
-  (update-vals mounts
-               (fn [{:keys [system-id owned? provider release! delete!]}]
-                 (when-not (and (uuid? system-id) (boolean? owned?) provider
-                                (fn? release!) (or (not owned?) (fn? delete!)))
-                   (refuse! ::invalid-mount "A mount needs identity, ownership and cleanup"))
-                 {:system-id system-id :owned? owned? :identity (provider/-identity provider)})))
+  (let [entries
+        (update-vals
+         mounts
+         (fn [{:keys [system-id owned? provider release! delete! proposal-only?]}]
+           (when-not (and (uuid? system-id) (boolean? owned?) provider
+                          (fn? release!) (or (not owned?) (fn? delete!)))
+             (refuse! ::invalid-mount "A mount needs identity, ownership and cleanup"))
+           (cond-> {:system-id system-id :owned? owned? :identity (provider/-identity provider)}
+             proposal-only? (assoc :proposal-only? true))))]
+    (doseq [k [:system-id :identity]]
+      (when-not (= (count entries) (count (set (map k (vals entries)))))
+        (refuse! ::invalid-mount "Two mounts cannot represent the same store")))
+    entries))
+
+(defn assert-canonical-write! [h sid]
+  (when (:proposal-only? (get @(:registrations h) sid))
+    (refuse! ::proposal-only "This Memory requires a separate proposal decision")))
+
+(defn- check-publication! [h review]
+  (doseq [[sid {:keys [before after]}] (get-in review [:state :entries])
+          :when (not= before after)]
+    (assert-canonical-write! h sid)))
+
+(defn stage!
+  "Record a new provider lease without changing any world's membership.
+   Reopening the host requires the same physical identity, registry identity
+   and policy. The caller must retain the lease on an uncertain outcome."
+  [{:keys [with-fence! state registrations registry] :as h} sid mount]
+  (admitted!
+   h (fn []
+       (with-fence!
+         (fn []
+           (locking state
+             (require-active! h)
+             (when (contains? @registrations sid)
+               (refuse! ::invalid-mount "A provider is already registered under this name"))
+             (let [next-mounts (assoc @registrations sid mount)
+                   inventory (catalog next-mounts)
+                   next-h (assoc h :registrations (atom next-mounts))
+                   db @registry]
+               (grant-at! next-h db sid :read)
+               (save! h assoc :catalog inventory)
+               (reset! registrations next-mounts)
+               (refresh-access! h db)
+               sid)))))))
 
 (defn- recover-decisions! [{:keys [directory room state quiescent? recovered] :as h} records]
   (doseq [{:keys [approval] :as row} records
@@ -207,7 +259,6 @@
         (dc/listen-commits! registry (:listener h) #(refresh-access! h (:db-after %)))
         (refresh-access! h @registry)
         (bind! h ctx)
-        (swap! (:meta room) assoc :world-host h)
         (recover-decisions! h records)
         (recovery/ensure-ledger-recovered! room)
         (run/reconcile-orphaned-runs! room)
@@ -388,7 +439,6 @@
           (save! h assoc :phase terminal)
           (dc/unlisten-commits! (:registry h) (:listener h))
           (swap! hosts (fn [m] (into {} (remove (fn [[_ x]] (identical? x h))) m)))
-          (swap! (:meta room) dissoc :world-host)
           {:status terminal})))))
 
 (defn drain!
@@ -435,6 +485,7 @@
   (admitted! h #(with-fence!
                   (fn []
                     (authorize! h room r state)
+                    (check-publication! h r)
                     (journal/proposal (:id state) room r order)))))
 
 (defn- settled [state id new]
@@ -465,6 +516,7 @@
              (when-not (= approved (:state p))
                (refuse! ::unapproved "The publication approval changed"))
              (authorize! h room review (:state review))
+             (check-publication! h review)
              (when (contains? (:settled @state) id)
                (refuse! ::duplicate "A settled decision cannot be dispatched again"))
              (save! h assoc-in [:pending id] {:status :intent})
