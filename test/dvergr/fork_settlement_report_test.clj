@@ -6,7 +6,7 @@
    (`d/resume-settlement-closes!`, the parent's close) and is never reported
    as a finished settlement."
   (:require [clojure.test :refer [deftest is testing]]
-            [datahike.api :as dh]
+            [dvergr.test-world :as tw]
             [dvergr.agent.world :as world]
             [dvergr.catalog.workspace :as workspace]
             [dvergr.discourse :as d]
@@ -17,9 +17,9 @@
             [dvergr.sandbox :as sandbox]
             [dvergr.sandbox.interpreters :as interpreters]
             [dvergr.system.forks :as system-forks]
-            [dvergr.tools.llm-call :as llm-call]
+            [org.replikativ.spindel.stores :as stores]
             [org.replikativ.spindel.core :as spindel]
-            [org.replikativ.spindel.yggdrasil :as ygg])
+            [dvergr.rooms.settlement :as settlement])
   (:import [java.util.concurrent CountDownLatch]))
 
 (defn- uninterruptible-host-operation!
@@ -61,7 +61,7 @@
           (is (true? (spindel/await-complete (:ctx fork) 5000 false)))
           (let [report (d/settlement-report fork)]
             (is (true? (:complete? report)) (pr-str report))
-            (is (= :done (:cleanup (ygg/status (d/fork-handle fork))))))))
+            (is (= :done (:cleanup (settlement/status (d/fork-handle fork))))))))
       (finally
         (.countDown gate)
         (d/close-room! parent)))))
@@ -106,31 +106,21 @@
         (is (nil? (registry/lookup (:id fork)))))
       (finally (d/close-room! parent)))))
 
-(deftest reconciliation-requires-one-choice-per-conflict-before-merging
+(deftest reconciliation-preserves-the-exact-conflicts-until-a-fresh-decision
   (let [parent (d/make-room {:id (keyword (str "settle-picks-" (random-uuid))) :ctx (rctx/world)})
         fork (d/fork-room parent {:isolation :ctx :clone-participants? false})
         conflicts [{:system "db" :entity 1 :attr :a :ours false :theirs true}
                    {:system "db" :entity 2 :attr :b :ours :old :theirs nil}]
-        attempts (atom [])
-        reconcile (fn [reply]
-                    (with-redefs [forks/fork-conflicts (constantly conflicts)
-                                  llm-call/cheap-llm-call (constantly {:text reply})
-                                  d/merge-room (fn [_ _ opts] (swap! attempts conj (:force? opts)))]
-                      (forks/reconcile-merge! fork)))]
+        attempts (atom [])]
     (try
-      (doseq [reply [nil "" "1: OURS" "1: OURS\n1: THEIRS" "1: OURS\n2: THEIRS\n2: THEIRS"
-                     "1: OURS\n3: THEIRS" "1: OURS\n2: THEIRS or OURS" "1: OURS\n2: THEIRSfoo"
-                     "1: OURS\n2: THEIRS\nunexpected"]]
-        (testing (pr-str reply)
-          (is (false? (:ok? (reconcile reply))))
-          (is (empty? @attempts))))
-      (testing "valid picks preserve conflict order, false and nil"
-        (let [{:keys [ok? resolutions]} (reconcile " 2. theirs\r\n\r\n1: OURS ")]
-          (is ok?)
-          (is (= [(assoc (first conflicts) :pick "OURS" :resolved false)
-                  (assoc (second conflicts) :pick "THEIRS" :resolved nil)]
-                 resolutions))
-          (is (= [true] @attempts))))
+      (with-redefs [forks/fork-conflicts (constantly conflicts)
+                    d/merge-room (fn [_ _ opts] (swap! attempts conj opts))]
+        (let [result (forks/reconcile-merge! fork)]
+          (is (false? (:ok? result)))
+          (is (= ::forks/preparation-required (:type result)))
+          (is (= conflicts (:conflicts result)))
+          (is (empty? @attempts))
+          (is (= :open (d/fork-status fork)))))
       (finally (d/discard fork) (d/close-room! parent)))))
 
 (deftest a-committed-merge-retries-its-hook-without-repeating-storeless-history
@@ -219,67 +209,70 @@
         (d/close-room! parent)))))
 
 (deftest outer-discard-keeps-its-workspace-during-descendant-host-access
-  (let [parent (d/make-room {:id (keyword (str "settle-cascade-workspace-" (random-uuid))) :ctx (rctx/world)})
-        outer (d/fork-room parent {:isolation :ctx :clone-participants? false})
-        _ (workspace/ensure-workspace! outer)
-        _ (workspace/seed! outer {"/owned.txt" "outer overlay"})
-        child (d/fork-room outer {:isolation :ctx :clone-participants? false})
-        entered (promise)
-        release (promise)
-        operation (future
-                    (preparation/with-host-operation!
-                      child (fn [_]
-                              (deliver entered true)
-                              (deref release 5000 false)
-                              (workspace/read-tree outer "/"))))]
-    (try
-      (is (true? (deref entered 5000 false)))
-      (let [result (with-redefs [d/default-close-deadline-ms 50]
-                     (try (d/discard-outcome outer)
-                          (catch clojure.lang.ExceptionInfo e (ex-data e))))]
-        (is (= ::d/descendant-host-access (:type result)) (pr-str result))
-        (is (= (:id child) (:room-id result)))
-        (is (= :open (d/fork-status outer)))
-        (is (= :open (d/fork-status child)))
-        (is (not (spindel/complete? (:ctx outer)))))
-      (deliver release true)
-      (is (= {"/owned.txt" "outer overlay"} (deref operation 5000 ::timeout)))
-      (is (true? (get-in (d/discard-outcome outer) [:settlement :complete?])))
-      (is (:complete? (d/settlement-report child)))
-      (finally
-        (deliver release true)
-        (d/discard outer)
-        (d/close-room! parent)))))
+  (tw/with-room!
+    {:systems {"room-repo-cascade" {:type :repo :files {"owned.txt" "initial"}}}}
+    (fn [parent]
+      (let [outer (d/fork-room parent {:isolation :ctx :clone-participants? false})
+            _ (workspace/ensure-workspace! outer)
+            _ (workspace/seed! outer {"/owned.txt" "outer overlay"})
+            child (d/fork-room outer {:isolation :ctx :clone-participants? false})
+            entered (promise)
+            release (promise)
+            operation (future
+                        (preparation/with-host-operation!
+                          child (fn [_]
+                                  (deliver entered true)
+                                  (deref release 5000 false)
+                                  (workspace/read-tree outer "/"))))]
+        (try
+          (is (true? (deref entered 5000 false)))
+          (let [result (with-redefs [d/default-close-deadline-ms 50]
+                         (try (d/discard-outcome outer)
+                              (catch clojure.lang.ExceptionInfo e (ex-data e))))]
+            (is (= ::d/descendant-host-access (:type result)) (pr-str result))
+            (is (= (:id child) (:room-id result)))
+            (is (= :open (d/fork-status outer)))
+            (is (= :open (d/fork-status child)))
+            (is (not (spindel/complete? (:ctx outer)))))
+          (deliver release true)
+          (is (= {"/owned.txt" "outer overlay"} (deref operation 5000 ::timeout)))
+          (is (true? (get-in (d/discard-outcome outer) [:settlement :complete?])))
+          (is (:complete? (d/settlement-report child)))
+          (finally
+            (deliver release true)
+            (d/discard outer)))))))
 
 (deftest a-grandchild-retry-retains-its-parents-workspace
-  (let [room (d/make-room {:id (keyword (str "nested-settlement-" (random-uuid))) :ctx (rctx/world)})
-        fork #(d/fork-room % {:isolation :ctx :clone-participants? false})
-        outer (fork room)
-        middle (fork outer)
-        db (:config @(workspace/open-memory-workspace! middle))
-        tree {"/witness.txt" "needed by inner cleanup"}
-        _ (workspace/seed! middle tree)
-        inner (fork middle)
-        _ (interpreters/register! (sandbox/create-interpreter) (:ctx inner))
-        fail? (atom true)
-        read-on-retry (atom nil)
-        release! interpreters/release-world-entries!]
-    (try
-      (with-redefs [interpreters/release-world-entries!
-                    (fn [world]
-                      (when (identical? world (:ctx inner))
-                        (when @fail? (throw (ex-info "inner cleanup unavailable" {})))
-                        (reset! read-on-retry (workspace/read-tree middle "/")))
-                      (release! world))]
-        (is (false? (get-in (d/discard-outcome outer) [:settlement :complete?])))
-        (is (false? (:complete? (d/settlement-report inner))))
-        (is (= :pending (:cleanup (d/settlement-report middle))))
-        (is (dh/database-exists? db))
-        (reset! fail? false)
-        (is (= {} (d/resume-settlement-closes! room 5000)))
-        (is (= tree @read-on-retry))
-        (is (every? (comp :complete? d/settlement-report) [inner middle outer]))
-        (is (not (dh/database-exists? db))))
-      (finally
-        (reset! fail? false)
-        (d/close-room! room)))))
+  (tw/with-room!
+    {:systems {"room-repo-nested" {:type :repo :files {"witness.txt" "initial"}}}}
+    (fn [room]
+      (let [fork #(d/fork-room % {:isolation :ctx :clone-participants? false})
+            outer (fork room)
+            middle (fork outer)
+            holder (stores/holder (:ctx middle))
+            tree {"/witness.txt" "needed by inner cleanup"}
+            _ (workspace/seed! middle tree)
+            inner (fork middle)
+            _ (interpreters/register! (sandbox/create-interpreter) (:ctx inner))
+            fail? (atom true)
+            read-on-retry (atom nil)
+            release! interpreters/release-world-entries!]
+        (try
+          (with-redefs [interpreters/release-world-entries!
+                        (fn [world]
+                          (when (identical? world (:ctx inner))
+                            (when @fail? (throw (ex-info "inner cleanup unavailable" {})))
+                            (reset! read-on-retry (workspace/read-tree middle "/")))
+                          (release! world))]
+            (is (false? (get-in (d/discard-outcome outer) [:settlement :complete?])))
+            (is (false? (:complete? (d/settlement-report inner))))
+            (is (= :pending (:cleanup (d/settlement-report middle))))
+            (is (not (spindel/complete? (:ctx middle))))
+            (reset! fail? false)
+            (is (= {} (d/resume-settlement-closes! room 5000)))
+            (is (= tree @read-on-retry))
+            (is (every? (comp :complete? d/settlement-report) [inner middle outer]))
+            (is (= :deleted (:status (stores/await-closed holder 5000)))))
+          (finally
+            (reset! fail? false)
+            (d/discard outer)))))))

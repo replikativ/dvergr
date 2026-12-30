@@ -108,8 +108,8 @@
   ;;                 :durable-append! hook, wired in make-room).
   ;; meta          : atom of arbitrary metadata (:telegram-chat-id,
   ;;                 :type :internal | :telegram-mirror, etc.)
-  ;; fork-handle   : nil, or the `:ctx` fork's settlement record: the layer's
-  ;;                 `Fork` (`org.replikativ.spindel.yggdrasil`), whose
+  ;; fork-handle   : nil, or the `:ctx` fork's settlement record: the retained
+  ;;                 `dvergr.rooms.settlement` scope whose
   ;;                 world is `ctx`. Durable identity is exposed through
   ;;                 `fork-descriptor`; the live settlement capability is
   ;;                 deliberately never persisted.
@@ -404,7 +404,9 @@
                       (atom (or meta {})) nil (or (:incarnation world-spec) (random-uuid)) nil
                       (atom owner) (atom nil))]
     (if world-spec
-      (let [h (systems/admit! room world-spec)]
+      (let [h (if-let [held (world/host ctx)]
+                (world/retry-admission! held room world-spec)
+                (systems/admit! room world-spec))]
         (when-not (world/active? h)
           (throw (ex-info "World recovery must finish before room admission"
                           {:type ::reconciliation-required :room/id id :host h}))))
@@ -442,6 +444,9 @@
   (assert id ":id is required")
   (assert ctx ":ctx (the room's world) is required")
   (let [owner (volatile! nil)]
+    (when (and (systems/versioned? ctx) (not (:world-spec opts)))
+      (throw (ex-info "A sealed world requires its durable room identity"
+                      {:type ::world-already-owned :room-id id})))
     (claim-room-world! ctx id)
     (try
       (when (and store (nil? (:world-spec opts)))
@@ -2672,19 +2677,19 @@
           (ensure-room-work-admitted! room :fork-room)
           (preparation/assert-quiescent! room true)
           (let [fork (settlement/open! room
-                                            (cond-> {:inherit! systems/inherit!
-                                                     :provider-of systems/provider
-                                                     :metas systems/metas
-                                                     :meta {:room-id new-id :parent-id (:id room)
-                                                    :origin-slug (or (:origin-slug @(:meta room)) (:slug room))}
-                                             :journal journal-room-fork!
-                                             :before-cleanup (fn [{:keys [operation]}]
-                                                               (when @published?
-                                                                 (before-fork-store-cleanup! @child operation)))
-                                             :on-discard (fn [payload]
-                                                           (when-let [r @child] (fork-discarded! r @published? payload)))
-                                             :init-state (rctx/birth-init token birth)}
-                                      (:bases fork-opts) (assoc :bases (:bases fork-opts))))]
+                                       (cond-> {:inherit! systems/inherit!
+                                                :provider-of systems/provider
+                                                :metas systems/metas
+                                                :meta {:room-id new-id :parent-id (:id room)
+                                                       :origin-slug (or (:origin-slug @(:meta room)) (:slug room))}
+                                                :journal journal-room-fork!
+                                                :before-cleanup (fn [{:keys [operation]}]
+                                                                  (when @published?
+                                                                    (before-fork-store-cleanup! @child operation)))
+                                                :on-discard (fn [payload]
+                                                              (when-let [r @child] (fork-discarded! r @published? payload)))
+                                                :init-state (rctx/birth-init token birth)}
+                                         (:bases fork-opts) (assoc :bases (:bases fork-opts))))]
             (vreset! forked fork)
             [fork (log room)]))
         child-world (rctx/stamp-born! (:world fork))]
@@ -3089,8 +3094,8 @@
     (try
       (binding [*discard-claim* (when claim! {:fork-id (:id f) :claim! claim!})]
         (settlement/settle! f :discard {:close #(close-fork-world! fork :discard default-close-deadline-ms)
-                         :deadline-ms default-close-deadline-ms
-                         :on-discard #(fork-discarded! fork true % opts)}))
+                                        :deadline-ms default-close-deadline-ms
+                                        :on-discard #(fork-discarded! fork true % opts)}))
       (let [report (settlement-report fork)]
         (if (:complete? report)
           (swap! pending-closes dissoc (:incarnation fork))
@@ -3106,7 +3111,8 @@
           (if (#{::settlement/not-owner ::settlement/partitioned} (layer-type e))
             (throw (ex-info (str "Fork " (:id fork) " was adopted: its owner settles it")
                             {:type ::adopted :fork/id (:id fork)} e))
-            (throw e)))))))
+            (throw (if (and (= ::settlement/refused (layer-type e)) (ex-cause e))
+                     (ex-cause e) e))))))))
 
 (defn discard
   "Discard a fork: a `:ctx` fork through its layer settlement (its forks,

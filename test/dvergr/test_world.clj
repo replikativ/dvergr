@@ -1,0 +1,52 @@
+(ns dvergr.test-world
+  "Admitted rooms for tests of private workspaces. Test authorization is
+   limited to explicitly registered provider identities in this fixture."
+  (:require [clojure.test :as t]
+            [datahike.api :as d]
+            [dvergr.discourse :as discourse]
+            [dvergr.rooms.world :as world]
+            [dvergr.runtime.ctx :as ctx]
+            [dvergr.substrate.systems :as systems]
+            [dvergr.test-support :as support]
+            [kontor.governance :as governance])
+  (:import [java.nio.file Files]
+           [java.nio.file.attribute FileAttribute]))
+
+(defn- register! [w sid {:keys [type system files] :or {type :kb}}]
+  (cond
+    system (do (systems/register! w system type {:id sid}) nil)
+    (= :repo type) (support/register-repository! w sid (or files {"identity.txt" sid}))
+    :else (support/register-datahike! w sid type)))
+
+(defn with-room!
+  "Run f in an admitted room with a fresh ledger and temporary journal.
+   :systems maps sid to {:type :kb} or {:type :repo :files {path text}}.
+   Supply :system to retain setup and cleanup ownership of a prepared adapter.
+   Existing registrations on an explicitly supplied :ctx remain caller-owned."
+  [{:keys [id systems] :as opts} f]
+  (let [w (or (:ctx opts) (ctx/world))
+        id (or id (keyword (str "experiment-" (random-uuid))))
+        store (support/ledger-store id)
+        evidence (:conn store)
+        dir (.toFile (Files/createTempDirectory "test-room-" (make-array FileAttribute 0)))
+        owned (atom [])]
+    (try
+      (doseq [[sid spec] systems]
+        (when-let [conn (register! w sid spec)] (swap! owned conj conn)))
+      (let [inventory (into {} (for [sid (keys (systems/registered w systems/application-types))]
+                                 [sid {:system-id (random-uuid) :owned? false :release! (constantly nil)}]))
+            spec {:incarnation (random-uuid)
+                  :directory dir :registry evidence :registrations inventory
+                  :with-fence! (fn [f] (locking inventory (f))) :quiescent? (constantly true)
+                  :authorize (fn [_ _ sid system-id _]
+                               (when (= system-id (get-in inventory [sid :system-id]))
+                                 {:revision system-id}))}
+            room (discourse/make-room (assoc (dissoc opts :systems) :id id :ctx w :store store :world-spec spec))]
+        (try (f room)
+             (finally
+               (t/is (nil? (discourse/close-room! room)) "The test room closed"))))
+      (finally
+        (when (world/host w) (systems/unload! w))
+        (governance/ungovern! evidence)
+        (run! #(d/release % true) (conj @owned evidence))
+        (run! #(.delete %) (reverse (file-seq dir)))))))

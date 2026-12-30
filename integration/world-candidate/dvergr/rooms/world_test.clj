@@ -151,8 +151,8 @@
          (is (= :landed (:status (world/land! host workspace one (:state one)))))
          (is (= :conflict (:status (world/land! host workspace two (:state two)))))
          (let [prepared (world/prepare! host workspace two
-                                       (fn [{:keys [writer after]}]
-                                         (d/transact writer (mapv #(hash-map :n %) (read-n after)))))]
+                                        (fn [{:keys [writer after]}]
+                                          (d/transact writer (mapv #(hash-map :n %) (read-n after)))))]
            (world/release-review! host one)
            (world/release-review! host two)
            (is (= ::world/unapproved (refusal #(world/land! host workspace prepared (:state two)))))
@@ -291,3 +291,81 @@
          (is (:acknowledged? (settlement/settle! (:changes parts) :merge claim)))
          (is (not (settlement/retained? w)))
          (is (= #{:base} (set (keys (stores/versions (:ctx room)))))))))))
+
+(defn- fresh-root [room dbs]
+  (let [root (assoc room :ctx (sp/world) :meta (atom {}))]
+    (systems/register! (:ctx root) (dh/create (:base dbs)) :kb {:id :base})
+    root))
+
+(deftest a-rejected-root-releases-its-holder-and-cannot-reopen-admission
+  (fixture
+   (fn [{:keys [host room dbs opts]}]
+     (let [other (fresh-root room dbs)
+           open #(systems/admit! other (update-in opts [:registrations :base] dissoc :provider))]
+       (is (= ::world/wrong-room (refusal open)))
+       (systems/unload! (:ctx other))
+       (is (sp/complete? (:ctx other)))
+       (is (world/active? host))
+       (world/unload! host)
+       (is (= ::world/wrong-room (refusal #(world/resume! host))))
+       (is (= ::world/unsettled (refusal #(world/reconcile! host (random-uuid) (constantly true)))))))))
+
+(deftest startup-retries-ledger-recovery-without-admitting-another-root
+  (fixture
+   (fn [{:keys [host room dbs opts]}]
+     (world/unload! host)
+     (let [root (fresh-root room dbs)
+           spec (update-in opts [:registrations :base] dissoc :provider)
+           status (with-redefs [run/reconcile-orphaned-runs! (fn [_] (throw (ex-info "interrupted" {})))]
+                    (refusal #(systems/admit! root spec)))
+           pending (world/host (:ctx root))]
+       (is (= ::world/unsettled status))
+       (is (not (world/active? pending)))
+       (is (= :closed (run/admission root)))
+       (is (= ::world/wrong-room (refusal #(world/retry-admission! pending
+                                                                   (assoc root :incarnation (random-uuid)) spec))))
+       (is (identical? pending (world/retry-admission! pending root spec)))
+       (is (world/active? pending))
+       (is (= :unloaded (:status (world/unload! pending))))))))
+
+(deftest only-a-durable-activation-can-install-a-late-mount-during-recovery
+  (doseq [stage [:before-journal :before-activation :lost-ack :installed]]
+    (fixture
+     (fn [{:keys [host room dir]}]
+       (let [workspace (world/workspace! host room :late)
+             _ (world/attach! host workspace :attached)
+             r (world/review! host room workspace :human)
+             p (world/proposal host r [])
+             id (get-in p [:state :id])
+             save! journal/save-room!
+             publish! journal/publish!
+             stop! #(throw (ex-info "Simulated interruption" {:type ::interrupted}))
+             interrupted
+             (with-redefs [journal/publish! (if (= stage :before-journal) (fn [& _] (stop!)) publish!)
+                           journal/save-room!
+                           (fn [dir prior next]
+                             (let [activation? (and (contains? (:activation next) id)
+                                                    (not (contains? (:activation prior) id)))]
+                               (when (or (and activation? (= stage :before-activation))
+                                         (and (contains? (:settled next) id) (= stage :installed)))
+                                 (stop!))
+                               (let [written (save! dir prior next)]
+                                 (when (and activation? (= stage :lost-ack)) (stop!))
+                                 written)))]
+               (refusal #(world/publish! host p (:state p))))
+             approvals (atom [])
+             confirm! (fn [record observations] (swap! approvals conj [(:status record) observations]) true)
+             durable? (boolean (#{:lost-ack :installed} stage))]
+         (is (= ::interrupted interrupted) (name stage))
+         (is (not (world/active? host)))
+         (is (= ::world/unsettled (refusal #(world/release-review! host r))))
+         (is (= durable? (contains? (:activation (journal/room-state dir)) id)))
+         (with-redefs [stores/publish! (fn [& _] (throw (AssertionError. "redispatch")))]
+           (dotimes [_ 2] (is (= :settled (:status (world/reconcile! host id confirm!))))))
+         (is (= 1 (count @approvals)))
+         (is (= (if (= :before-journal stage) :undispatched :included)
+                (get-in @approvals [0 1 :attached])))
+         (is (= durable? (contains? (stores/versions (:ctx room)) :attached)))
+         (is (= durable? (contains? (:members (journal/room-state dir)) :attached)))
+         (is (world/active? host))
+         (world/release-review! host r))))))

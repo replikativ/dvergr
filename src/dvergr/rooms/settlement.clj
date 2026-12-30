@@ -55,7 +55,7 @@
                                 init-state (assoc :init-state init-state)
                                 (seq bases) (assoc :begin (origins w bases provider-of))))
         f (assoc (select-keys opts [:meta :journal :before-cleanup :on-discard :metas :forget!])
-                 :world child :parent-world w :parent parent :id (random-uuid)
+                 :world child :host h :parent-world w :parent parent :id (random-uuid)
                  :state (atom {:status :open}))]
     (try
       (when h
@@ -90,10 +90,20 @@
       (stores/select-changes delta scope)
       delta)))
 
-(defn entries [f] @(changes f))
+(defn entries [f]
+  (let [{:keys [frozen? retention]} @(:state (root f))]
+    (if (and frozen? (not retention)) {} @(changes f))))
+
+(defn changed?
+  "Whether sid has an edit or a new attachment in this workspace."
+  [w sid]
+  (let [scope (get @scopes w)
+        delta (if (and scope (:frozen? @(:state scope))) (entries scope) @(stores/changes w))
+        {:keys [before after]} (get delta sid)]
+    (and (contains? delta sid) (not= before after))))
 
 (defn versions [w]
-  (if (retained? w)
+  (if (some-> (get @scopes w) :state deref :frozen?)
     (update-vals (entries (get @scopes w)) #(get-in % [:after :version]))
     (stores/versions w)))
 
@@ -128,12 +138,12 @@
         {:keys [locators]} @(:state f)]
     (merge {:fork/id id :meta meta :partition-of (get-in f [:root :id]) :leaf leaf
             :systems systems :locators (or locators
-                                          (when-not (:acknowledged? @(:state f))
-                                            (update-vals (entries f)
-                                                         (fn [{:keys [before after]}]
-                                                           {:base (:version before)
-                                                            :version (:version after)
-                                                            :identity (get-in after [:reg :identity])}))))}
+                                           (when-not (:acknowledged? @(:state f))
+                                             (update-vals (entries f)
+                                                          (fn [{:keys [before after]}]
+                                                            {:base (:version before)
+                                                             :version (:version after)
+                                                             :identity (get-in after [:reg :identity])}))))}
            (status f))))
 
 (defn- journal! [f event]
@@ -230,14 +240,21 @@
             :conflict (refuse! ::conflicts "The reviewed parent moved")
             (refuse! ::incomplete "Publication requires reconciliation")))))))
 
+(declare dispose-children!)
+
 (defn- cleanup! [{:keys [state world] :as f}]
   (let [{:keys [callbacks operation]} @state
         r (root f)
         all? (or (nil? (:root f))
                  (every? #(#{:merged :discarded} (:status (status %))) (vals (:leaves @(:state r)))))]
     (when-let [decision (:decision @state)]
-      (world/release-review! (world/host world) decision))
+      (world/release-review! (:host f) decision))
     (when (and all? (not= :done (:cleanup @state)))
+      (when (= :discard operation)
+        (let [pending (dispose-children! world :parent-discarded (:deadline-ms callbacks))]
+          (swap! state assoc :pending-children pending)
+          (when (seq pending)
+            (refuse! ::children-settling "Descendant cleanup remains pending"))))
       (when-let [close (:close callbacks)]
         (when-let [report (close)]
           (swap! state assoc :close-report report)
@@ -267,17 +284,16 @@
           (swap! state assoc :acknowledged? true)
           (when all?
             (swap! scopes dissoc world)
-            (when-let [h (world/host world)] (world/end-scope! h (:id (root f))))
+            (when-let [h (:host f)] (world/end-scope! h (:id (root f))))
             (world/unbind! world)
             (when-let [forget! (:forget! f)] (forget! world))))
         (catch Throwable t
           (swap! state assoc :last-error t)
           (if (= :done (:cleanup @state))
             (swap! state assoc :hook-status :failed :hook-error t)
-            (swap! state assoc :cleanup :failed)))))
+            (swap! state assoc :cleanup (if (#{::incomplete ::children-settling} (:type (ex-data t)))
+                                          :pending :failed))))))
     (status f)))
-
-(declare dispose-children!)
 
 (defn settle!
   "Claim once, stop work, run the business checks, decide, then clean up.
@@ -289,13 +305,10 @@
       (when stop
         (when-let [open (stop)]
           (throw (ex-info "Fork failed to stop" {:type ::precheck-refused :open open}))))
-      (if (= operation :merge)
-        (do
-          (when precheck (precheck f))
-          (freeze! f)
-          (publish-changes! f opts))
-        (when (seq (dispose-children! world :parent-discarded (:deadline-ms opts)))
-          (refuse! ::children-settling "Descendant cleanup remains pending")))
+      (when (= operation :merge)
+        (when precheck (precheck f))
+        (freeze! f)
+        (publish-changes! f opts))
       (let [locators (:locators (describe f))]
         (swap! state assoc :locators locators))
       (swap! state assoc :status (if (= operation :merge) :merged :discarded)

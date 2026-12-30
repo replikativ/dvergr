@@ -276,15 +276,7 @@
              {:system sid :kind :moved :base (:version before) :target (get versions sid)})))))
 
 (defn- delta-trivial?
-  "Did the FORK contribute nothing meaningful in this system? Duck-typed over
-   the yggdrasil diff records (GitDiff :files, DatahikeDiff :summary, DiffError).
-
-   For datahike we key on `:added-datoms` (the fork's OWN additions), not
-   `:entities-touched` — because diffing parent→fork in a live system also
-   reports the parent's concurrent advance as `removed`, which is a
-   merge-from-parent (staleness) concern, not the fork's work. The precise fix
-   is to diff against the merge-base (common-ancestor) so only fork-local
-   changes show; `:added-datoms` is the safe first cut until then."
+  "Compare with the immutable fork base. Retractions count as edits."
   [delta]
   (cond
     (nil? delta)               true
@@ -319,31 +311,33 @@
     (some-> (git/held-workspace (:ctx room)) changed-paths)
     (catch Throwable _ nil)))
 
-(defn- stage-and-commit! [room workspace message]
-  (doseq [argv [["add" "."] ["commit" "-m" message]]]
-    (let [{:keys [exit stderr]} (git/execute-git workspace argv)]
-      (when-not (zero? exit)
-        (throw (ex-info (str "git " (first argv) " failed in " (:id room) ": " stderr)
-                        {:type ::workspace-commit-failed :room (:id room) :argv argv}))))))
-
-(defn commit-workspace!
-  "Commit every change in `room`'s workspace with `message`. A merge adopts
-   commits only: uncommitted files in a fork are lost on merge, and a dirty
-   parent refuses one. Returns the changed paths, or nil when clean."
-  [room message]
-  (when-let [changes (workspace-changes room)]
-    (let [workspace (git/current-workspace (:ctx room))]
-      (locking (git/workspace-lock workspace)
-        (stage-and-commit! room workspace message)))
-    changes))
-
-(defn- configured-author
+(defn configured-author
   "The author a Git commit in this repository gets: its user.name and
    user.email, as geschichte's `git commit` reads them."
   [conn]
   (let [cfg (repo/configuration conn)
         n (get cfg "user.name") e (get cfg "user.email")]
     (cond (and n e) (str n " <" e ">") n n :else "unknown")))
+
+(defn- stage-and-commit! [room workspace message]
+  (let [commit! (fn [conn]
+                  (repo/stage-all! conn)
+                  (when (seq (:staged (repo/status conn)))
+                    (str (:geschichte.commit/id
+                          (repo/commit! conn {:message message :author (configured-author conn)})))))]
+    (if (systems/parent-world (:ctx room))
+      (git/edit-workspace! workspace commit!)
+      (git/with-canonical! workspace #(commit! (:conn %))))))
+
+(defn commit-workspace!
+  "Stage and commit the selected workspace together. Return its changed
+   paths, or nil when clean."
+  [room message]
+  (when-let [changes (workspace-changes room)]
+    (let [workspace (git/current-workspace (:ctx room))]
+      (locking (git/workspace-lock workspace)
+        (stage-and-commit! room workspace message)))
+    changes))
 
 (defn commit-paths-in-workspace!
   "HOST API: commit exactly the paths of `expected` (`{path content-id}`, nil
@@ -374,89 +368,89 @@
            expected (update-keys expected rel)
            paths (vec (sort (keys expected)))]
        (let [commit! (fn [workspace conn]
-         (git/assert-workspace-current! workspace)
-         (let [staged (:staged (repo/status conn))]
-           (when (seq (remove (set paths) staged))
-             (throw (ex-info (str "The workspace of " (name (:id room)) " has staged changes ("
-                                  (str/join ", " (take 5 staged)) "); commit them first")
-                             {:type ::staged-changes :room (:id room) :staged staged}))))
-         (when (seq paths)
-           (if required-subtree
-             (do (when-not (and (:noop? (:plan subtree-basis)) stage-witness)
-                   (throw (ex-info "Missing original clean subtree stage basis" {:type ::concurrent-change})))
-                 (publication/stage-subtree! conn subtree-basis required-subtree
-                                             (mapv #(str "/" %) paths) stage-witness))
-             (repo/stage! conn paths))
-           (let [index (repo/index-tree conn)
-                 staged (:staged (repo/status conn))
+                       (git/assert-workspace-current! workspace)
+                       (let [staged (:staged (repo/status conn))]
+                         (when (seq (remove (set paths) staged))
+                           (throw (ex-info (str "The workspace of " (name (:id room)) " has staged changes ("
+                                                (str/join ", " (take 5 staged)) "); commit them first")
+                                           {:type ::staged-changes :room (:id room) :staged staged}))))
+                       (when (seq paths)
+                         (if required-subtree
+                           (do (when-not (and (:noop? (:plan subtree-basis)) stage-witness)
+                                 (throw (ex-info "Missing original clean subtree stage basis" {:type ::concurrent-change})))
+                               (publication/stage-subtree! conn subtree-basis required-subtree
+                                                           (mapv #(str "/" %) paths) stage-witness))
+                           (repo/stage! conn paths))
+                         (let [index (repo/index-tree conn)
+                               staged (:staged (repo/status conn))
                 ;; the content, and a regular file: a link to the same text has the same id
-                 link? #(= 0120000 (bit-and (long (or (:mode (get index %)) 0)) 0170000))
-                 differs (concat (filter #(or (not= (get expected %) (some-> (get index %) :content str))
-                                              (link? %)
-                                              (and (contains? expected-modes (str "/" %))
-                                                   (not= (get expected-modes (str "/" %))
-                                                         (:mode (get index %)))))
-                                         paths)
-                                 (remove (set paths) staged))]
-             (when (seq differs)
-               (throw (ex-info (str "Changed while it was written: " (str/join ", " differs))
-                               {:type ::concurrent-change :room (:id room) :paths (vec differs)})))
-             (let [options {:message message :author (configured-author conn)}
-                   published
-                   (when publication
-                     (let [{:keys [identity authorize! before-dispatch! validate-basis!]} publication
-                           plan (cond-> (if (contains? publication :validate-basis!)
-                                          (publication/prepare conn options (mapv #(str "/" %) paths) validate-basis!)
-                                          (publication/prepare conn options (mapv #(str "/" %) paths)))
-                                  required-subtree (assoc :required-subtree required-subtree))
-                           _ (when-not (= index (:index plan))
-                               (throw (ex-info "Staged files changed during publication preparation"
-                                               {:type ::concurrent-change :room (:id room)})))
-                           candidate (publication/receipt
-                                      plan
-                                      (select-keys identity [:publication/id :publication/intent
-                                                             :publication/actor :publication/proposal
-                                                             :publication/manifest :publication/attempt])
-                                      (into {} (map (fn [p] [(str "/" p) (get index p)])) paths))]
-                       (when-not (= identity (select-keys candidate (keys identity)))
-                         (throw (ex-info "Publication target changed before dispatch"
-                                         {:type ::publication-target-changed})))
+                               link? #(= 0120000 (bit-and (long (or (:mode (get index %)) 0)) 0170000))
+                               differs (concat (filter #(or (not= (get expected %) (some-> (get index %) :content str))
+                                                            (link? %)
+                                                            (and (contains? expected-modes (str "/" %))
+                                                                 (not= (get expected-modes (str "/" %))
+                                                                       (:mode (get index %)))))
+                                                       paths)
+                                               (remove (set paths) staged))]
+                           (when (seq differs)
+                             (throw (ex-info (str "Changed while it was written: " (str/join ", " differs))
+                                             {:type ::concurrent-change :room (:id room) :paths (vec differs)})))
+                           (let [options {:message message :author (configured-author conn)}
+                                 published
+                                 (when publication
+                                   (let [{:keys [identity authorize! before-dispatch! validate-basis!]} publication
+                                         plan (cond-> (if (contains? publication :validate-basis!)
+                                                        (publication/prepare conn options (mapv #(str "/" %) paths) validate-basis!)
+                                                        (publication/prepare conn options (mapv #(str "/" %) paths)))
+                                                required-subtree (assoc :required-subtree required-subtree))
+                                         _ (when-not (= index (:index plan))
+                                             (throw (ex-info "Staged files changed during publication preparation"
+                                                             {:type ::concurrent-change :room (:id room)})))
+                                         candidate (publication/receipt
+                                                    plan
+                                                    (select-keys identity [:publication/id :publication/intent
+                                                                           :publication/actor :publication/proposal
+                                                                           :publication/manifest :publication/attempt])
+                                                    (into {} (map (fn [p] [(str "/" p) (get index p)])) paths))]
+                                     (when-not (= identity (select-keys candidate (keys identity)))
+                                       (throw (ex-info "Publication target changed before dispatch"
+                                                       {:type ::publication-target-changed})))
                        ;; Host policy is current at the final boundary. Journal
                        ;; applying durably BEFORE the native operation can start.
-                       (publication/authorize! publication)
-                       (when-let [reason (srooms/room-effect-write-refusal
-                                          (:ctx room) room {:effect :room/write
-                                                            :resource {:system-id (srooms/connection-system-id (:ctx room) conn)}})]
-                         (throw (ex-info "Room policy changed before publication"
-                                         {:type ::publication-policy-changed :reason reason})))
-                       (git/assert-workspace-current! workspace)
-                       (before-dispatch! candidate)
-                       (publication/publish! conn plan candidate)))
-                   conditional
-                   (when (and required-subtree (nil? publication))
-                     (let [plan (assoc (repo/prepare-commit conn options)
-                                       :required-subtree required-subtree
-                                       :subtree/removed (vec removed-paths))]
-                       (when-not (every? #(and (contains? expected (rel %))
-                                               (nil? (get expected (rel %)))) removed-paths)
-                         (throw (ex-info "Invalid conditional cleanup paths" {:type ::concurrent-change})))
-                       (when-not (= index (:index plan))
-                         (throw (ex-info "Index changed before conditional publication" {:type ::concurrent-change})))
-                       (when-let [reason (srooms/room-effect-write-refusal
-                                          (:ctx room) room {:effect :room/write
-                                                            :resource {:system-id (srooms/connection-system-id (:ctx room) conn)}})]
-                         (throw (ex-info "Room policy changed before conditional publication"
-                                         {:type ::publication-policy-changed :reason reason})))
-                       (git/assert-workspace-current! workspace)
-                       (publication/commit-prepared! conn plan)))
-                   commit (cond publication (some-> (:publication/commit published) str)
-                                required-subtree (:commit conditional)
-                                (seq staged)
-                                (do (git/assert-workspace-current! workspace)
-                                    (some-> (repo/commit! conn options) :geschichte.commit/id str)))]
-               (if receipt?
-                 (cond-> {:commit commit :tree index} published (assoc :publication published))
-                 commit)))))]
+                                     (publication/authorize! publication)
+                                     (when-let [reason (srooms/room-effect-write-refusal
+                                                        (:ctx room) room {:effect :room/write
+                                                                          :resource {:system-id (srooms/connection-system-id (:ctx room) conn)}})]
+                                       (throw (ex-info "Room policy changed before publication"
+                                                       {:type ::publication-policy-changed :reason reason})))
+                                     (git/assert-workspace-current! workspace)
+                                     (before-dispatch! candidate)
+                                     (publication/publish! conn plan candidate)))
+                                 conditional
+                                 (when (and required-subtree (nil? publication))
+                                   (let [plan (assoc (repo/prepare-commit conn options)
+                                                     :required-subtree required-subtree
+                                                     :subtree/removed (vec removed-paths))]
+                                     (when-not (every? #(and (contains? expected (rel %))
+                                                             (nil? (get expected (rel %)))) removed-paths)
+                                       (throw (ex-info "Invalid conditional cleanup paths" {:type ::concurrent-change})))
+                                     (when-not (= index (:index plan))
+                                       (throw (ex-info "Index changed before conditional publication" {:type ::concurrent-change})))
+                                     (when-let [reason (srooms/room-effect-write-refusal
+                                                        (:ctx room) room {:effect :room/write
+                                                                          :resource {:system-id (srooms/connection-system-id (:ctx room) conn)}})]
+                                       (throw (ex-info "Room policy changed before conditional publication"
+                                                       {:type ::publication-policy-changed :reason reason})))
+                                     (git/assert-workspace-current! workspace)
+                                     (publication/commit-prepared! conn plan)))
+                                 commit (cond publication (some-> (:publication/commit published) str)
+                                              required-subtree (:commit conditional)
+                                              (seq staged)
+                                              (do (git/assert-workspace-current! workspace)
+                                                  (some-> (repo/commit! conn options) :geschichte.commit/id str)))]
+                             (if receipt?
+                               (cond-> {:commit commit :tree index} published (assoc :publication published))
+                               commit)))))]
          (locking (git/workspace-lock workspace)
            (cond
              (:conn workspace) (commit! workspace (:conn workspace))
@@ -908,15 +902,15 @@
                      (case operation
                        :merge
                        (settlement/settle! h :merge {:owner owner
-                                      :precheck (fn [_]
-                                                  (when prepare! (prepare! descriptor))
-                                                  (git/assert-publication-basis! h :head))
-                                      :guard (fn [sid _]
-                                               (when origin-slug
-                                                 (srooms/assert-system-merge-permitted! origin-slug h sid))
-                                               (git/assert-publication-basis! h sid :head)
-                                               true)
-                                      :on-merge (fn [p] (hook :merge p))})
+                                                     :precheck (fn [_]
+                                                                 (when prepare! (prepare! descriptor))
+                                                                 (git/assert-publication-basis! h :head))
+                                                     :guard (fn [sid _]
+                                                              (when origin-slug
+                                                                (srooms/assert-system-merge-permitted! origin-slug h sid))
+                                                              (git/assert-publication-basis! h sid :head)
+                                                              true)
+                                                     :on-merge (fn [p] (hook :merge p))})
                        :discard
                        (do (when prepare! (prepare! descriptor))
                            (settlement/settle! h :discard {:owner owner :on-discard (fn [p] (hook :discard p))})))))
