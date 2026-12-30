@@ -37,6 +37,7 @@
             [dvergr.agent.process :as dproc]
             [dvergr.intake.packages :as packages]
             [dvergr.sandbox.mounts :as mounts]
+            [dvergr.substrate.geschichte :as gs]
             [geschichte.ignore :as ignore]
             [muschel.fs :as mfs]
             [muschel.host :as host]
@@ -200,23 +201,53 @@
 ;; ---------------------------------------------------------------------------
 ;; Files of a project
 
+(defn- read-project! [{:keys [workspace check-read!]} f]
+  (when check-read! (check-read!))
+  (let [answer (gs/read-workspace! workspace f)]
+    (when check-read! (check-read!))
+    answer))
+
 (defn tree
   "The files of a project, `{path {:id :executable?}}`. Equal ids are equal bytes."
-  [{:keys [fs conn]}]
-  (if conn (mounts/repository-tree conn) (mounts/walked-tree fs)))
+  [{:keys [fs conn mounted? workspace] :as project}]
+  (cond
+    (and mounted? workspace) (read-project! project mounts/repository-tree)
+    conn (mounts/repository-tree conn)
+    :else (mounts/walked-tree fs)))
 
 (defn- project-at
   "The project that the shell's directory `dir` is in, and that directory in it."
-  [fs conn dir]
+  [fs source dir]
   (let [dir (if (str/blank? dir) "/" dir)]
-    (if-let [{:keys [mount system filesystem] repository :conn} (mounts/repository-at fs dir)]
-      {:at mount :dir dir :fs filesystem :conn repository :rules-of repository :system system}
-      {:at mount-at :dir (str mount-at (when-not (= "/" dir) dir)) :fs fs :rules-of conn})))
+    (if-let [{:keys [mount system filesystem workspace check-read!]} (mounts/repository-at fs dir)]
+      {:at mount :dir dir :fs filesystem :workspace workspace :mounted? true
+       :check-read! check-read! :system system}
+      ;; The root tree includes shared mounts. Read ignore rules only from
+      ;; its own workspace, without entering other projects.
+      (assoc {:at mount-at :dir (str mount-at (when-not (= "/" dir) dir)) :fs fs}
+             (if (and (map? source) (:repository source)) :workspace :rules-of) source))))
+
+(defn- project-rules [project]
+  ;; A compiled Pattern is not portable data. Keep the rules of one exact
+  ;; snapshot, compile their patterns only after grant-checked delivery.
+  (let [rules (read-project!
+               project
+               (fn [conn]
+                 (mapv (fn [rule]
+                         (if-let [^java.util.regex.Pattern p (:regex rule)]
+                           (assoc rule :regex [(.pattern p) (.flags p)]) rule))
+                       (ignore/rules conn))))]
+    (mapv (fn [rule]
+            (if-let [[pattern flags] (:regex rule)]
+              (assoc rule :regex (java.util.regex.Pattern/compile pattern flags)) rule))
+          rules)))
 
 (defn- kept-out
   "A predicate of untracked paths that a build made and that stay in the mirror."
-  [{:keys [rules-of]}]
-  (let [rules (if rules-of (ignore/rules rules-of) [])]
+  [{:keys [rules-of workspace] :as project}]
+  (let [rules (cond workspace (project-rules project)
+                    rules-of (ignore/rules rules-of)
+                    :else [])]
     (fn [p]
       (or (some build-directories (str/split p #"/"))
           (ignore/ignored? rules (subs p 1))))))
@@ -478,8 +509,8 @@
 
 (defn host
   "A host for the builtin host's fallback: every spawn is a program in the jail,
-   see the namespace. `fs` is the shell's filesystem, `conn` the repository of the
-   room's own worktree or nil, `directory` is for the mirrors, and `current` an atom
+   see the namespace. `fs` is the shell's filesystem, `conn` the workspace descriptor,
+   standalone connection or nil, `directory` is for the mirrors, and `current` an atom
    with the `settings` that hold now. Everything else is `wrapped`'s."
   [wrapped fs conn ^File directory current]
   (reify host/Host
