@@ -8,7 +8,7 @@
             [dvergr.agent.roster :as roster]
             [dvergr.benchmarks.rss :as rss]
             [dvergr.chat.agent :as chat-agent]
-            [dvergr.discourse :as d]
+            [dvergr.test-world :as tw]
             [dvergr.model.chat :as model-chat]
             [dvergr.model.providers :as providers]
             [dvergr.room.registry :as registry]
@@ -16,7 +16,6 @@
             [dvergr.room.store.memory :as memory]
             [dvergr.substrate.geschichte :as g]
             [muschel.fs :as fs]
-            [dvergr.catalog.workspace :as workspace]
             [dvergr.runtime.ctx :as ctx]
             [org.replikativ.spindel.core :as spindel]))
 
@@ -59,10 +58,10 @@
 (deftest rss-repair-through-real-sci-tools-and-disposal
   (doseq [variant [:unchanged :repaired :failed :scaffold-changed]]
     ;; a store with a ledger: the coder runs on a grant
-    (let [room (d/make-room {:id :rss-coding-run :ctx (ctx/world) :store (ts/ledger-store :rss-coding-run)})
-          repo (workspace/open-memory-workspace! room)
-          repo-cfg (:config @repo)
-          source (if (= :unchanged variant) rss/original-source repaired-source)
+    (tw/with-room!
+     {:id :rss-coding-run :systems {"room-repo-attempt" {:type :repo :files {(subs rss/dependency-path 1) "parent sentinel"}}}}
+     (fn [room]
+       (let [source (if (= :unchanged variant) rss/original-source repaired-source)
           team (roster/make-agent (roster/make-roster)
                                   {:id :coder :tools #{:clojure_eval}
                                    :model-policy {:provider :test :model "stub"}
@@ -77,13 +76,7 @@
                     (when (= :scaffold-changed variant)
                       (str "(spit " (pr-str rss/dependency-path) " \"restored upstream dependency\") "))
                     "result)")]
-      (try
         (spindel/with-world (:ctx room)
-          ;; Parent has a different dependency; setup must replace only the fork.
-          (fs/write-string! (g/filesystem (g/current-workspace (:ctx room))) rss/dependency-path "parent sentinel" false)
-          (let [ws (g/current-workspace (:ctx room))]
-            (doseq [argv [["add" "."] ["commit" "-m" "Parent fixture"]]]
-              (is (zero? (:exit (g/execute-git ws argv))))))
           (with-redefs [providers/ensure-initialized! (constantly nil)
                         chat-agent/messages->api-format (fn [messages _ _] messages)
                         model-chat/chat
@@ -123,12 +116,7 @@
                 (is (= (pr-str {:code code})
                        (db/q '[:find ?input . :where [?call :tool-call/tool-use-id "repair"]
                                [?call :tool-call/input ?input]] @(traces/connection room))))
-                (is (= 2 @calls))))))
-        (finally
-          (try (d/close-room! room)
-               (finally
-                 (try (db/release repo)
-                      (finally (db/delete-database repo-cfg))))))))))
+                (is (= 2 @calls)))))))))))
 
 (deftest scaffold-capture-fails-closed
   (let [verify (:verify (rss/evaluator))]

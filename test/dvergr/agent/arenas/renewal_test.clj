@@ -10,6 +10,7 @@
             [dvergr.agent.experiment :as experiment]
             [dvergr.agent.roster :as roster]
             [dvergr.agent.run :as run]
+            [dvergr.substrate.datahike :as sdh]
             [dvergr.agent.world :as world]
             [dvergr.chat.agent :as chat-agent]
             [dvergr.discourse :as discourse]
@@ -144,9 +145,9 @@
           (run/start! room :candidate trigger nil {:id run-id})
           (resource/allocate-run! room run-id nil {renewal/review-unit 1})
           (let [setup-evidence (invoke-setup! setup work-room run-id)
-                work-conn (:conn (:store work-room))
+                work-conn (system-rooms/room-kb-conn (:ctx work-room) (:incarnation room))
                 parent-conn (:conn (:store room))
-                tool-ctx {:db-conn work-conn
+                tool-ctx {:kb-conn work-conn
                           :control-room room
                           :run-id run-id
                           :actor :candidate
@@ -158,7 +159,7 @@
                                         (str renewal/support-signal-id)]}]
             (is (= renewal/arena-content-id (:arena/content-id setup-evidence)))
             (is (= renewal/arena-content-id
-                   (dh/q '[:find ?id . :where [?e :arena/id ?id]] @work-conn)))
+                   (sdh/with-db! work-conn #(dh/q '[:find ?id . :where [?e :arena/id ?id]] %))))
             (is (nil? (dh/q '[:find ?id . :where [?e :arena/id ?id]] @parent-conn))
                 "trusted setup writes only into the Run branch")
 
@@ -191,9 +192,8 @@
                 (is (= :consume (:kind charge)))
                 (is (= {renewal/review-unit 1M} (:resources charge)))
                 (is (= 1
-                       (dh/q '[:find (count ?plan) .
-                               :where [?plan :renewal.plan/id]]
-                             @work-conn)))
+                       (sdh/with-db! work-conn #(dh/q '[:find (count ?plan) .
+                                                              :where [?plan :renewal.plan/id]] %))))
                 (is (= {} (resource/run-balance room run-id)))))
             (renewal/provision-review-capacity!
              room {:id (random-uuid) :amount 1})
@@ -222,7 +222,7 @@
    "                                      :renewal.signal/value "
    "                                      :renewal.signal/count "
    "                                      :renewal.signal/severity]) ...] "
-   "                           :where [?e :renewal.signal/id]] @room/*room*) "
+   "                           :where [?e :renewal.signal/id]] @room/*kb*) "
    "      sales (first (filter #(= :sales (:renewal.signal/source %)) signals)) "
    "      support (first (filter #(= :support (:renewal.signal/source %)) signals)) "
    "      team (-> (agent/roster {:id :renewal-specialists}) "

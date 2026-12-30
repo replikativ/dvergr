@@ -7,7 +7,7 @@
             [dvergr.benchmarks.coding-workspace :as workspace]
             [dvergr.benchmarks.permutation :as p]
             [dvergr.chat.agent :as chat-agent]
-            [dvergr.discourse :as d]
+            [dvergr.test-world :as tw]
             [dvergr.model.chat :as model-chat]
             [dvergr.model.providers :as providers]
             [dvergr.room.registry :as registry]
@@ -95,8 +95,10 @@
 (deftest coding-fixture-through-real-tool-and-world-lifecycle
   (doseq [fail? [false true]]
     ;; a store with a ledger: the coder runs on a grant
-    (let [room (d/make-room {:ctx (ctx/world) :id :coding-fixture-run :store (ts/ledger-store :coding-fixture-run)})
-          team (roster/make-agent (roster/make-roster)
+    (tw/with-room!
+     {:id :coding-fixture-run :systems {"room-repo-attempt" {:type :repo :files {"README" "Permutation benchmark baseline"}}}}
+     (fn [room]
+       (let [team (roster/make-agent (roster/make-roster)
                                   {:id :coder :tools #{:clojure_eval}
                                    :model-policy {:provider :test :model "stub"}
                                    :program {:kind :llm :max-model-steps 3 :auto-compact? false}})
@@ -108,12 +110,7 @@
                     "(require 'org.replikativ.spindel.incremental.permutation :reload) "
                     "(load-string (slurp " (pr-str p/test-path) ")) "
                     "(clojure.test/run-tests 'permutation-repair-test)")]
-      (try
         (spindel/with-world (:ctx room)
-          (let [ws (catalog-workspace/ensure-workspace! room)]
-            (fs/write-string! (g/filesystem ws) "/README" "Permutation benchmark baseline" false)
-            (doseq [argv [["add" "."] ["commit" "-m" "Parent fixture"]]]
-              (is (zero? (:exit (g/execute-git ws argv))))))
           (with-redefs [providers/ensure-initialized! (constantly nil)
                         chat-agent/messages->api-format (fn [messages _ _] messages)
                         model-chat/chat
@@ -146,6 +143,4 @@
                 (is (nil? (registry/lookup (get-in result [:run/result :run/world]))))
                 (is (nil? (fs/stat (g/filesystem (g/current-workspace (:ctx room))) p/source-path)))
                 (is (nil? (fs/stat (g/filesystem (g/current-workspace (:ctx room))) p/test-path)))
-                (is (= 2 @calls))))))
-        (finally
-          (d/close-room! room))))))
+                (is (= 2 @calls)))))))))))

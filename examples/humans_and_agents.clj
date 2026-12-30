@@ -42,7 +42,7 @@
             [dvergr.discourse.human :as human]
             [dvergr.discourse.background :as bg]
             [dvergr.runtime.ctx :as rctx]
-            [dvergr.runtime.host :as host]
+            [dvergr.rooms.ephemeral :as ephemeral]
             [dvergr.substrate.systems :as systems]
             [org.replikativ.spindel.combinators :as comb]
             [org.replikativ.spindel.core :as spindel]
@@ -202,11 +202,7 @@
       (finally (d/close-room! room)))))
 
 (defn make-indexer
-  "A worker that, when asked, transacts the message into the `worker-kb`
-   store of the world it runs in, then replies. Joined to a `:ctx` fork, that
-   world is the fork's: the store resolves to the fork's branch (the first
-   resolution branches it). The store write is host work, so it runs off the
-   world (`host/blocking`); the world is named explicitly."
+  "A task writes only to its own world. The callback can be retried."
   []
   (d/participant
    {:id :indexer
@@ -215,24 +211,19 @@
       (spindel/task
        ;; only what is addressed to it (a proposal is a broadcast)
        (when (= :indexer (:to msg))
-         (let [w (spindel/current-world)]
-           (host/blocking
-            (dh/transact (:conn (systems/system w "worker-kb"))
-                         [{:kb/topic "X" :kb/note (:content msg)}]))
-           {:to (:from msg) :content "Indexed."}))))
+         (systems/write "worker-kb"
+                        (fn [writer]
+                          (dh/transact writer [{:kb/topic "X" :kb/note (:content msg)}])
+                          :indexed))
+         {:to (:from msg) :content "Indexed."})))
     :factory (fn [_] (make-indexer))}))
 
 (defn- kb-notes [room]
-  (count (dh/q '[:find ?n :where [_ :kb/note ?n]]
-               @(:conn (systems/system (:ctx room) "worker-kb")))))
+  (systems/read! (:ctx room) "worker-kb"
+                 #(count (dh/q '[:find ?n :where [_ :kb/note ?n]] %))))
 
 (defn demo-5-substrate-fork
-  "Substrate-isolated propose/accept: the worker transacts into a
-   yggdrasil-managed datahike registered in the room's world. Until accept,
-   the parent's datahike is unchanged — even though the worker's task
-   already ran the transaction. Demonstrates ToM/coding-agent isolation: the
-   worker's side effects ARE real, they just happen in a branched copy of the
-   substrate."
+  "A private task adds a note. The parent sees it only after accepting."
   []
   (println "\n=== Demo 5: substrate-isolated propose → accept (yggdrasil) ===")
   (let [;; A yggdrasil-managed datahike. In a real coding-agent run this
@@ -242,20 +233,18 @@
                        :keep-history? true :commit-graph? true
                        :schema-flexibility :write}
         _ (dh/create-database worker-db-cfg)
+        pending? (volatile! false)
         worker-conn (dh/connect worker-db-cfg)
         ;; Tiny schema so the worker's transact has somewhere to land.
         _ (dh/transact worker-conn
                        [{:db/ident :kb/topic :db/valueType :db.type/string :db/cardinality :db.cardinality/one}
-                        {:db/ident :kb/note  :db/valueType :db.type/string :db/cardinality :db.cardinality/one}])
-        room (new-room :demo-5)]
+                        {:db/ident :kb/note  :db/valueType :db.type/string :db/cardinality :db.cardinality/one}])]
     (try
-      ;; Register the worker's KB in the room's world (an explicit receiver,
-      ;; never an ambient one). A `:ctx` fork of the world branches it on its
-      ;; first resolution in the fork.
-      (systems/register! (:ctx room) (ygg-dh/create worker-conn {:system-name "worker-kb"}) :kb)
+      (ephemeral/with-room!
+       :demo-5 {"worker-kb" [(ygg-dh/create worker-conn {:system-name "worker-kb"}) :kb]}
+       (fn [room]
       (d/join room (human/human-participant {:id :alice :on-receive (fn [_])}))
-      ;; A substrate-isolated fork: a world of its own, forked from the
-      ;; room's, settled through its yggdrasil record.
+      ;; The private world starts with the parent's immutable versions.
       (let [fork (d/fork-room room {:isolation :ctx})]
         ;; The worker joins the fork only, so it runs in the fork's world.
         (d/join fork (make-indexer))
@@ -273,10 +262,14 @@
           (println "(parent KB has" after "notes after accept — expect 1)")
           {:proposal-note (:note proposal)
            :parent-notes-before before
-           :parent-notes-after after}))
+           :parent-notes-after after}))))
+      (catch Throwable e
+        (when (= ::ephemeral/pending (:type (ex-data e))) (vreset! pending? true))
+        (throw e))
       (finally
-        (d/close-room! room)
-        (dh/release worker-conn)))))
+        (when-not @pending?
+          (dh/release worker-conn)
+          (dh/delete-database worker-db-cfg))))))
 
 (defn run
   "Run all demos sequentially. Invoke from `clojure -X` or REPL.
