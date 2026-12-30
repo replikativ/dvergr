@@ -218,7 +218,7 @@
   ;; Separate classpath until the production room path has migrated off
   ;; org.replikativ.spindel.yggdrasil. See integration/world-versions/README.md.
   :world-versions
-  {:replace-paths ["integration/world-versions"]
+  {:replace-paths ["src" "integration/world-versions"]
    :replace-deps {org.replikativ/spindel {:mvn/version "0.2.239"}
                   org.replikativ/yggdrasil {:mvn/version "0.5.68"}
                   org.replikativ/datahike {:mvn/version "0.8.2080" :exclusions [is.simm/partial-cps]}
@@ -237,6 +237,11 @@
                    org.replikativ/yggdrasil {:mvn/version "0.5.68"}
                    org.replikativ/foerster {:mvn/version "0.2.172"}}
    :jvm-opts ["-Dspindel.missing-state=throw"]}
+
+  :world-candidate-test
+  {:extra-paths ["integration/world-candidate"]
+   :extra-deps {io.github.cognitect-labs/test-runner {:git/tag "v0.5.1" :git/sha "dfb30dd"}}
+   :main-opts ["-m" "cognitect.test-runner" "-d" "integration/world-candidate"]}
 
   :world-versions-test
   {:extra-deps {io.github.cognitect-labs/test-runner {:git/tag "v0.5.1" :git/sha "dfb30dd"}}

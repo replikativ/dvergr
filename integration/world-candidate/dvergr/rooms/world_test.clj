@@ -1,0 +1,171 @@
+(ns dvergr.rooms.world-test
+  (:require [clojure.test :refer [deftest is]]
+            [datahike.api :as d]
+            [dvergr.agent.run :as run]
+            [dvergr.chat.schema :as chat]
+            [dvergr.resource :as budget]
+            [dvergr.room.store.datahike :as control]
+            [dvergr.rooms.world :as world]
+            [dvergr.rooms.world-publication :as journal]
+            [dvergr.scheduler.occurrence :as occurrence]
+            [dvergr.scheduler.schema :as schedule]
+            [dvergr.system.db :as sdb]
+            [kontor.governance :as governance]
+            [org.replikativ.spindel.core :as sp]
+            [org.replikativ.spindel.stores :as stores]
+            [org.replikativ.spindel.stores.yggdrasil :as y]
+            [yggdrasil.adapters.datahike :as dh])
+  (:import [java.nio.file Files]
+           [java.nio.file.attribute FileAttribute]
+           [java.util Date]))
+
+(defn- conn [flex]
+  (let [cfg {:store {:backend :memory :id (random-uuid)} :schema-flexibility flex
+             :keep-history? true :commit-graph? true}]
+    (d/create-database cfg)
+    (d/connect cfg)))
+
+(defn- refusal [f]
+  (try (f) nil (catch clojure.lang.ExceptionInfo e (:type (ex-data e)))))
+
+(defn- fixture [f]
+  (let [dir (.toFile (Files/createTempDirectory "world-room-" (make-array FileAttribute 0)))
+        registry (conn :write)
+        evidence (conn :write)
+        dbs {:base (conn :read) :attached (conn :read)}
+        id (random-uuid)
+        chat-id (random-uuid)
+        actions (atom [])
+        mounts (into {} (for [[sid db] dbs]
+                          [sid {:system-id (random-uuid) :owned? (= sid :base)
+                                :provider (y/world-store (dh/create db))
+                                :release! #(swap! actions conj [:release sid %])
+                                :delete! #(swap! actions conj [:delete sid %])}]))
+        room {:id :transport :incarnation id :ctx (sp/world) :meta (atom {})}
+        opts {:registry registry :registrations mounts :directory dir
+              :with-fence! (fn [f] (locking registry (f)))
+              :quiescent? (constantly true)}
+        grant (random-uuid)]
+    (try
+      (d/transact registry sdb/schema)
+      (d/transact registry [{:room/id id :room/slug "transport"}])
+      (doseq [[sid {:keys [system-id owned?]}] mounts]
+        (d/transact registry [{:system/id system-id :system/name (name sid) :system/type :kb}])
+        (d/transact registry [{:grant/id (if owned? grant (random-uuid))
+                               :grant/room [:room/id id] :grant/system [:system/id system-id]
+                               :grant/permission (if owned? :owner :read-write)}]))
+      (chat/ensure-full-schema! evidence)
+      (d/transact evidence [(merge (chat/create-chat-entity {:id chat-id :title "World"})
+                                   {:room/slug "transport" :room/type :internal})])
+      (budget/install-connection! evidence (:id room) chat-id)
+      (d/transact evidence schedule/schema)
+      (stores/register! (:ctx room) :base (get-in mounts [:base :provider]))
+      (let [root (assoc room :store (control/make evidence))
+            host (world/admit! root opts)]
+        (f {:host host :room root :control evidence :dbs dbs :grant grant :registry registry
+            :actions actions :opts opts :dir dir}))
+      (finally
+        (when-let [h (world/host (:ctx room))]
+          (world/retire! h)
+          (world/drain! h))
+        (governance/ungovern! evidence)
+        (run! #(d/release % true) (concat (vals dbs) [registry evidence]))
+        (run! #(.delete %) (reverse (file-seq dir)))))))
+
+(deftest retirement-fences-inflight-reads
+  (fixture
+   (fn [{:keys [host actions room dir]}]
+     (let [ready (promise)
+           continue (promise)
+           child (world/workspace! host room :worker)
+           _ (world/edit! host child :base #(do (d/transact % [{:n 1}]) :ok))
+           review (world/review! host room child :worker)
+           cached (world/read! host room :base (constantly :cached))
+           reader (future (refusal #(world/read! host room :base
+                                                 (fn [_] (deliver ready true) (deref continue 10000 nil)))))]
+       (is (= :cached cached))
+       (is (= true (deref ready 10000 ::timeout)))
+       (world/retire! host)
+       (is (= :retiring (:phase (journal/room-state dir))))
+       (is (= ::world/revoked (refusal #(world/with-grant! host :base :read (constantly cached)))))
+       (is (= :pending (:status (world/drain! host))))
+       (deliver continue true)
+       (is (= ::world/revoked (deref reader 10000 ::timeout)))
+       (is (= :pending (:status (world/drain! host))))
+       (is (empty? @actions))
+       (world/release-review! host review)
+       (is (= :retired (:status (world/drain! host))))
+       (is (= :retired (:status (world/drain! host))))
+       (is (= {[:release :base] 1 [:release :attached] 1 [:delete :base] 1}
+              (frequencies (map #(subvec % 0 2) @actions))))))))
+
+(deftest schedule-claims-and-wallets-survive-retries
+  (fixture
+   (fn [{:keys [host room control]}]
+     (let [id (random-uuid)
+           unit budget/schedule-admissions
+           fire {:schedule/id id :schedule/agent-id :agent :schedule/kind :once
+                 :schedule/code "model" :schedule/active? true :schedule/next-fire (Date. 0)}
+           charges (atom [])]
+       (budget/install-unit! room {:symbol unit :name "Admission" :precision 0})
+       (budget/mint! room {:id (random-uuid) :resources {unit 10M}})
+       (d/transact control [fire])
+       (let [row (d/pull @control '[*] [:schedule/id id])
+             work (fn [{:keys [run-id]}]
+                    (let [charge {:id (random-uuid) :resources {unit 2M}}]
+                      (dotimes [_ 2]
+                        (swap! charges conj (:status (budget/consume! room run-id charge))))
+                      "ok"))
+             execute #(world/fire! host control row (Date.) {unit 5M} work)
+             receipt (execute)]
+         (is (= :ready (:schedule.fire/state receipt)))
+         (is (nil? (execute)))
+         (is (= [:committed :duplicate] @charges))
+         (is (= {unit 7M} (budget/balance room)))
+         (is (empty? (run/active-runs (:id room))))
+         (is (= 1 (count (occurrence/outstanding @control :ready)))))))))
+
+(deftest late-attachment-and-two-helpers
+  (fixture
+   (fn [{:keys [host room dbs dir]}]
+     (let [workspace (world/workspace! host room :coordinator)
+           a (world/workspace! host workspace :a)
+           b (world/workspace! host workspace :b)
+           edit (fn [w n] (world/edit! host w :base #(do (d/transact % [{:n n}]) :ok)))
+           read-n (fn [db] (set (d/q '[:find [?x ...] :where [?e :n ?x]] db)))]
+       (edit a 1)
+       (edit b 2)
+       (let [one (world/review! host workspace a :coordinator)
+             two (world/review! host workspace b :coordinator)]
+         (is (= :landed (:status (world/land! host workspace one (:state one)))))
+         (is (= :conflict (:status (world/land! host workspace two (:state two)))))
+         (let [prepared (world/prepare! host workspace two
+                                       (fn [{:keys [writer after]}]
+                                         (d/transact writer (mapv #(hash-map :n %) (read-n after)))))]
+           (world/release-review! host one)
+           (world/release-review! host two)
+           (is (= ::world/unapproved (refusal #(world/land! host workspace prepared (:state two)))))
+           (is (= :landed (:status (world/land! host workspace prepared (:state prepared)))))
+           (world/release-review! host prepared)))
+       (world/attach! host workspace :attached)
+       (let [r (world/review! host room workspace :human)
+             proposal (world/proposal host r [:base])]
+         (is (= #{1 2} (world/read! host workspace :base read-n)))
+         (is (= ::world/unapproved (refusal #(world/publish! host proposal (dissoc (:state proposal) :authority)))))
+         (is (= :landed (:status (world/publish! host proposal (:state proposal)))))
+         (is (= #{1 2} (read-n @(:base dbs))))
+         (is (= #{:base :attached} (:members (journal/room-state dir))))
+         (is (= #{:base :attached} (set (keys (stores/versions (:ctx room))))))
+         (world/release-review! host r))))))
+
+(deftest grant-change-refuses-dispatch
+  (fixture
+   (fn [{:keys [host room grant registry dir]}]
+     (let [work (world/workspace! host room :helper)]
+       (world/edit! host work :base #(do (d/transact % [{:n 8}]) :ok))
+       (let [r (world/review! host room work :agent)
+             proposal (world/proposal host r [:base])]
+         (d/transact registry [{:grant/id grant :grant/permission :read}])
+         (is (= ::world/revoked (refusal #(world/publish! host proposal (:state proposal)))))
+         (is (empty? (journal/records dir)))
+         (world/release-review! host r))))))
