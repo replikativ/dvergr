@@ -1,27 +1,22 @@
 (ns dvergr.agent.world-test
   (:require [clojure.test :refer [deftest is]]
-            [datahike.api :as db]
             [dvergr.agent.world :as world]
-            [dvergr.catalog.workspace :as catalog]
+            [dvergr.test-world :as tw]
             [dvergr.discourse :as d]
-            [dvergr.room.store.memory :as memory]
             [dvergr.rooms.forks :as forks]
             [dvergr.substrate.geschichte :as workspace]
             [dvergr.system.rooms :as srooms]
             [geschichte.content :as content]
             [geschichte.repo :as repo]
             [muschel.fs :as fs]
-            [dvergr.runtime.ctx :as rctx]
             [org.replikativ.spindel.core :as spindel]))
 
 (defn- with-parent [f]
-  (let [parent (d/make-room {:id (keyword (str "workspace-settle-" (random-uuid))) :ctx (rctx/world) :store (memory/make)})
-        connection (spindel/with-world (:ctx parent)
-                     (:conn (catalog/ensure-workspace! parent)))]
-    (try
-      (catalog/seed! parent {"/old.txt" "remove" "/keep.txt" "unchanged"})
-      (f parent)
-      (finally (d/close-room! parent) (db/release connection)))))
+  (tw/with-room! {:systems {"room-repo" {:type :repo :files {"old.txt" "remove" "keep.txt" "unchanged"}}}}
+    (fn [root]
+      (let [parent (d/fork-room root {:isolation :ctx :clone-participants? false})]
+        (try (f parent)
+             (finally (d/discard parent)))))))
 
 (defn- pending-files! [room]
   (spindel/with-world (:ctx room)
@@ -34,7 +29,7 @@
 
 (defn- tree [room]
   (spindel/with-world (:ctx room)
-    (repo/worktree (:conn (workspace/current-workspace (:ctx room))))))
+    (workspace/read-workspace! (workspace/current-workspace (:ctx room)) repo/worktree)))
 
 (deftest automatic-settlement-commits-binary-mode-and-deletion-after-quiescence
   (with-parent
@@ -50,8 +45,8 @@
             (is (= 0x81ED (get-in after ["out/run.bin" :mode])))
             (spindel/with-world (:ctx parent)
               (is (= [0 -1 -128 10 42]
-                     (vec (content/read-by-id (:conn (workspace/current-workspace (:ctx parent)))
-                                              (get-in after ["out/run.bin" :content])))))))
+                     (workspace/read-workspace! (workspace/current-workspace (:ctx parent))
+                                                #(vec (content/read-by-id % (get-in after ["out/run.bin" :content]))))))))
           (finally (when-not (d/settlement (:work w)) (d/discard (:work w)))))))))
 
 (deftest dirty-parent-retains-fork-before-committing-any-of-its-work
@@ -118,14 +113,12 @@
   ;; A Run world is its Run's to end; one its Run left open (it ended; a
   ;; refused merge reopens a world for review) closes with its parent like
   ;; any `:ctx` fork.
-  (let [parent (d/make-room {:id (keyword (str "run-world-close-" (random-uuid)))
-                             :ctx (rctx/world) :store (memory/make)})
-        w (world/open! parent (random-uuid) :review)]
-    (try
-      (is (not (d/room-closed? (:work w))))
-      (is (nil? (d/close-room! parent)))
-      (is (d/room-closed? (:work w)))
-      (finally (d/close-room! parent)))))
+  (tw/with-room! {}
+    (fn [parent]
+      (let [w (world/open! parent (random-uuid) :review)]
+        (is (not (d/room-closed? (:work w))))
+        (is (nil? (d/close-room! parent)))
+        (is (d/room-closed? (:work w)))))))
 
 (defn- write! [room path text]
   (spindel/with-world (:ctx room)
@@ -135,7 +128,7 @@
   (spindel/with-world (:ctx room)
     (slurp (fs/-open-source (workspace/filesystem (workspace/current-workspace (:ctx room))) path))))
 
-(deftest hired-work-lands-beside-what-its-hirer-is-writing
+(deftest hired-work-requires-fresh-approval-after-its-hirer-keeps-writing
   (with-parent
     (fn [parent]
       (let [lead (world/open! parent (random-uuid) :automatic)]
@@ -145,7 +138,15 @@
             ;; both go on, the hirer in a file it had not committed
             (write! (:work lead) "/lead.txt" "one\ntwo\n")
             (write! (:work helper) "/helper.txt" "done")
-            (is (= {:status :merged} (world/settle! helper :completed))))
+            (let [{:keys [status error]} (world/settle! helper :completed)]
+              (is (= :review status))
+              (is (= ::d/merge-refused (:type (ex-data error))))
+              (is (false? (:landed? (ex-data error))))
+              (is (not (contains? (tree (:work lead)) "helper.txt")))
+              (is (contains? (tree (:work helper)) "helper.txt")))
+            (try
+              (tw/approve-addition! (:work lead) (:work helper) "helper.txt")
+              (finally (d/discard (:work helper)))))
           (is (= "one\ntwo\n" (text (:work lead) "/lead.txt")))
           (is (= "done" (text (:work lead) "/helper.txt")))
           (is (= {:status :merged} (world/settle! lead :completed)))

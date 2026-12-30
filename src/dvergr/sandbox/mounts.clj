@@ -96,7 +96,7 @@
                      {:type ::invalid-provider :id id})))
    (locking shared-registry
      (swap! providers assoc id {:f f :per per :admit admit :required? required?
-                                 :shared-tokens (java.util.IdentityHashMap.)}))
+                                :shared-tokens (java.util.IdentityHashMap.)}))
    id))
 
 (defn unregister!
