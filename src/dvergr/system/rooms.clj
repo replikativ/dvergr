@@ -32,6 +32,7 @@
             [org.replikativ.spindel.core :as spindel]
             [dvergr.rooms.settlement :as settlement]
             [dvergr.rooms.world :as world]
+            [dvergr.rooms.world-publication :as journal]
             [dvergr.substrate.home-lock :as home-lock]
             [replikativ.logging :as log]
             [yggdrasil.gc :as ygg-gc]
@@ -671,7 +672,7 @@
                              (= :ready (:room/provisioning-state room-intent)))))
           (throw (ex-info "Room creation intent is not ready for ordinary hydration"
                           {:type ::unready-room-intent :room/id id})))
-        (let [attachments (sdb/systems-for-room id)
+        (let [attachments (sdb/mounts-for-room @(sdb/get-conn) id)
               systems (mapv :system attachments)
               owned-system-ids (into #{} (comp (filter #(= :owner (:permission %)))
                                                (map #(get-in % [:system :system/id]))) attachments)]
@@ -1129,7 +1130,16 @@
 (defn room-data-dbs
   "The room's OWN created data DBs, each `{:slug :path :permission}` (`:slug` is the
    logical name the agent created it with)."
-  [room-id] (resolve-type room-id :data))
+  ([room-id] (resolve-type room-id :data))
+  ([w room-id]
+   (if (systems/versioned? w)
+     (let [visible (systems/metas w)]
+       (into [] (for [{:keys [system permission]} (sdb/mounts-for-room @(sdb/get-conn) room-id)
+                      :let [{:system/keys [name scope type id]} system]
+                      :when (and (= :data type)
+                                 (= id (get-in visible [(data-system-name scope) :system-id])))]
+                  {:slug name :path scope :permission permission :system-id id})))
+     (room-data-dbs room-id))))
 
 (defn room-db-conn
   "Fork-aware conn, in world `w`, to the room's data DB named `db-name` (a
@@ -1137,7 +1147,7 @@
    for agent-created DBs.)"
   [w room-id db-name]
   (systems/require-world! w "room-db-conn")
-  (some->> (room-data-dbs room-id)
+  (some->> (room-data-dbs w room-id)
            (filter #(= (name db-name) (:slug %)))
            first :path data-system-name (conn-of w)))
 
@@ -1157,6 +1167,49 @@
   (when-not (systems/parent-world? w)
     (sdb/attach! room-id (sdb/register-system! grant) :owner)))
 
+(defn- stage-room-db!
+  "Allocate one provisional data store. Only the creating workspace can
+   resolve the name. Admission to the root goes through reviewed publication."
+  [w room-id nm schema flexibility owner-id]
+  (let [h (world/host w)
+        root (:room h)]
+    (when-not (and h (not (:authorize h)) (= room-id (:incarnation root))
+                   (not (identical? w (:ctx root)))
+                   (identical? (:registry h) (sdb/get-conn))
+                   (not (spindel/in-run?)))
+      (throw (ex-info "Create a database in a managed private workspace" {:type ::requires-workspace})))
+    (world/with-room!
+     h root
+     (fn []
+       ((:with-fence! h)
+        (fn []
+          (or (room-db-conn w room-id nm)
+              (let [path (scope-path (str (random-uuid)))
+                    sid (data-system-name path)
+                    id (random-uuid)
+                    grant {:type :data :system-id id :name nm :room-id room-id
+                           :scope path :owner-id owner-id}
+                    cfg (assoc (data-cfg path) :schema-flexibility flexibility)]
+                (when (some #(= nm (:slug %)) (room-data-dbs room-id))
+                  (throw (ex-info "Database already exists outside this cut" {:type ::name-conflict})))
+                (let [conn (sdh/connect! cfg)
+                      release! (fn [_] (d/release conn))]
+                  (try
+                    (when (seq schema) (d/transact conn (vec schema)))
+                    (sdb/stage-data! room-id grant)
+                    (systems/stage! (:ctx root) sid (dh-adapter/create conn {:system-name sid}) :data
+                                    {:system-id id :owned? false :release! release! :meta {:grant grant}})
+                    (systems/attach! w sid)
+                    (sdh/room-database w sid)
+                    (catch Throwable error
+                      ;; Never tear down a provider already accepted by the
+                      ;; host. Durable staging survives an uncertain reply.
+                      (when-not (contains? @(:registrations h) sid)
+                        (release! nil)
+                        (when-not (sdb/system-by-id id)
+                          (sdh/delete-database! cfg)))
+                      (throw error))))))))))))
+
 (defn create-room-db!
   "Create a room-OWNED datahike DB `db-name`, register it into world `w` (the
    room's: it forks/merges/discards with the room) + record its system-db
@@ -1169,6 +1222,8 @@
    db (no conflict detection — divergent forks duplicate rather than merge)."
   [w room-id db-name & {:keys [schema schema-flexibility owner-id] :or {schema-flexibility :write}}]
   (or (room-db-conn w room-id db-name)
+      (when (systems/versioned? w)
+        (stage-room-db! w room-id (name db-name) schema schema-flexibility owner-id))
       (let [path (scope-path (str (random-uuid)))
             cfg  (assoc (data-cfg path) :schema-flexibility schema-flexibility)
             grant {:type :data :name (name db-name) :scope path :owner-id owner-id}
@@ -1460,7 +1515,7 @@
    code may transact it (`sandbox-writable?`). This is the
    `dvergr.room/databases` discovery surface, for sandbox code in world `w`."
   [w room-id]
-  (vec (for [[type dbs] [[:kb (room-kbs room-id)] [:msgs (room-msgs room-id)] [:data (room-data-dbs room-id)]]
+  (vec (for [[type dbs] [[:kb (room-kbs room-id)] [:msgs (room-msgs room-id)] [:data (room-data-dbs w room-id)]]
              {:keys [slug permission system-id]} dbs]
          {:name slug :type type :permission permission
           :writable? (sandbox-writable? w room-id type permission system-id)})))
@@ -1482,7 +1537,7 @@
                          :writable? (sandbox-writable? w room-id type permission system-id)
                          :write-refusal (trunk-write-refusal w room-id system-id)})))
                   dbs))
-          [[:data (room-data-dbs room-id) data-system-name]
+          [[:data (room-data-dbs w room-id) data-system-name]
            [:kb (room-kbs room-id) kb-system-name]
            [:msgs (room-msgs room-id) msgs-system-name]])))
 
@@ -1515,6 +1570,72 @@
       (throw (ex-info "A current readable grant to an existing KB is required"
                       {:type ::invalid-kb-attachment :room/id room-id :system/id system-id})))
     (dissoc system :db/id)))
+
+(defn- enroll-granted! [ctx room-id system-id sid type cfg current! verify!]
+  (let [h (world/host ctx)]
+    (when-not (and h (= room-id (get-in h [:room :incarnation]))
+                   (identical? ctx (get-in h [:room :ctx])) (not (:authorize h)))
+      (throw (ex-info "No canonical host for grant" {:type ::invalid-attachment})))
+    ((:with-fence! h)
+     (fn []
+       (current!)
+       (let [existing (systems/registration ctx sid)
+             mounted? (systems/has? ctx sid)]
+         (if existing
+           (do
+             (when-not (= system-id (:system-id existing))
+               (throw (ex-info "Runtime name has another owner" {:type ::conflicting-kb-adapter})))
+             (verify! (or (:native existing) (get (systems/registered ctx) sid))))
+           (do
+             (when-not (d/database-exists? cfg)
+               (throw (ex-info "Missing granted store" {:type ::missing-kb :system/id system-id})))
+             (let [conn (if (= type :data) (connect-data-store (get-in cfg [:store :path])) (sdh/connect cfg))]
+               (try
+                 (let [system (verify! (dh-adapter/create conn {:system-name sid}))]
+                   (current!)
+                   (systems/stage! ctx sid system type
+                                   {:system-id system-id :owned? false :native system
+                                    :release! (fn [_] (d/release conn))}))
+                 (catch Throwable error
+                   (when-not (systems/registration ctx sid) (d/release conn))
+                   (throw error))))))
+         (world/enroll! h sid)
+         {:room/id room-id :system/id system-id
+          :status (if mounted? :already-attached :attached)})))))
+
+(defn ensure-granted-data!
+  "Host activation of an existing, committed data store on a live room.
+   Staged grants are invisible here and require reviewed publication."
+  [room-id system-id]
+  (assert-host! "Live data attachment requires a host thread")
+  (locking profiled-creation-lock
+    (let [ctx (room-ctx-for room-id)
+          lookup (fn []
+                   (let [db @(sdb/get-conn)
+                         matches (filter #(= system-id (get-in % [:system :system/id]))
+                                         (sdb/systems-for-room db room-id))
+                         system (:system (first matches))]
+                     (when-not (and (uuid? room-id) (uuid? system-id)
+                                    (= 1 (count matches)) (= :data (:system/type system))
+                                    (string? (:system/scope system))
+                                    (.isAbsolute (io/file (:system/scope system)))
+                                    (= system-id (:system/id (registry-system-for db (data-system-name (:system/scope system))))))
+                       (throw (ex-info "Missing or ambiguous committed data grant" {:type ::invalid-attachment})))
+                     system))
+          expected (lookup)
+          scope (:system/scope expected)
+          sid (data-system-name scope)
+          cfg (data-cfg scope)
+          current! #(when-not (and (identical? ctx (room-ctx-for room-id)) (= expected (lookup)))
+                      (throw (ex-info "Data attachment basis changed" {:type ::attachment-changed})))
+          verify! (fn [system]
+                    (when-not (and (= sid (ygg-protocols/system-id system))
+                                   (= :datahike (ygg-protocols/system-type system))
+                                   (= (select-keys (:store cfg) [:backend :path :id])
+                                      (select-keys (get-in @(:conn system) [:config :store]) [:backend :path :id])))
+                      (throw (ex-info "Data store identity changed" {:type ::invalid-attachment})))
+                    system)]
+      (enroll-granted! ctx room-id system-id sid :data cfg current! verify!))))
 
 (defn ensure-granted-kb!
   "HOST ONLY: activate ONE existing granted KB in its canonical Room context.
@@ -1568,7 +1689,9 @@
                     (systems/registered ctx))
           (throw (ex-info "KB physical store is already registered under another runtime key"
                           {:type ::conflicting-kb-adapter :system/id system-id})))
-        (if-let [existing (systems/system ctx id)]
+        (if (systems/versioned? ctx)
+          (enroll-granted! ctx room-id system-id id :kb cfg current! verify!)
+          (if-let [existing (systems/system ctx id)]
           (do (verify! existing) (current!)
               {:room/id room-id :system/id system-id :status :already-attached})
           (do
@@ -1586,7 +1709,7 @@
                   (let [[before _] (swap-vals! room-hydration-errors assoc room-id error)
                         previous (get before room-id)]
                     (when (and previous (not (identical? previous error))) (.addSuppressed error previous))))
-                (throw error)))))))))
+                (throw error))))))))))
 
 (defn- system-name
   "The Yggdrasil system id a registry system of `type` at `scope` registers
@@ -1637,7 +1760,11 @@
         room-id (d/q '[:find ?id . :in $ ?slug :where [?r :room/slug ?slug] [?r :room/id ?id]]
                      db slug)
         index (registry-system-index db)
-        attachments (sdb/systems-for-room db room-id)
+        directory (io/file (paths/dir "world-journals" (str room-id)))
+        prior (journal/room-state directory)
+        attachments (sdb/mounts-for-room db room-id)
+        staged (into #{} (for [{:keys [system staged?]} attachments :when staged?]
+                           (data-system-name (:system/scope system))))
         expected (into #{} (keep (fn [{{:system/keys [type scope]} :system}]
                                    (when (systems/application-types type) (system-name type scope))))
                        attachments)
@@ -1649,7 +1776,16 @@
       (throw (ex-info "Room inventory does not match its durable grants"
                       {:type ::invalid-inventory :room/id room-id})))
     {:registry registry :incarnation room-id
-     :directory (io/file (paths/dir "world-journals" (str room-id)))
+     :staged (into staged (for [{:keys [system]} (when prior attachments)
+                                :when (#{:kb :data} (:system/type system))
+                                :let [sid (system-name (:system/type system) (:system/scope system))]
+                                :when (not (contains? (:catalog prior) sid))]
+                            sid))
+     :activate-grants! #(sdb/activate-grants! room-id %)
+     :permits? (fn [permission action]
+                 (if (= :read action) (contains? #{:owner :read-write :read} permission)
+                     (grant-permits? permission action)))
+     :directory directory
      :quiescent? (fn [_] (and (current?) (nil? (room-registry/lookup (room-store/slug->room-id slug)))))
      :with-fence! (fn [f]
                     (sdb/with-publication-fence!
@@ -1735,7 +1871,10 @@
                         (keep (fn [{:keys [system permission]}]
                                 (when (grant-permits? permission :write)
                                   (:system/id system))))
-                        (when room-id (sdb/systems-for-room db room-id)))]
+                        (when room-id
+                          (if trunk-policy?
+                            (sdb/systems-for-room db room-id)
+                            (sdb/mounts-for-room db room-id))))]
      (fn [sid]
        (let [system (unambiguous-system index sid)
              id (:system/id system)]

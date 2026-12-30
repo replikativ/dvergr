@@ -242,8 +242,11 @@
         (.put sealed ctx true)
         (try
           (stores/set-access-check! ctx #(room/access? ctx %))
-          (doseq [sid (into (set (map key apps))
-                            (:members (journal/room-state (:directory opts))))]
+          ;; A grant may have been promoted just before the process stopped.
+          ;; Journal membership decides the cut until activation is reconciled.
+          (doseq [sid (if-let [prior (journal/room-state (:directory opts))]
+                        (:members prior)
+                        (remove (:staged opts #{}) (map key apps)))]
             (let [binding (or (get inventory sid) (refuse! ::missing-registration sid))]
               (stores/register! ctx sid (:provider binding))
               (swap! state assoc-in [sid :registration] binding)))
