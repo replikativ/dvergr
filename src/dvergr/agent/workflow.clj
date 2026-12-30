@@ -320,11 +320,9 @@
   (let [world (get-in result [:run/result :run/world])
         run-id (:run/id result)]
     (if-not (:review opts)
-      (when-let [w (and world (rreg/lookup world))]
-        (forks/commit-workspace! w (str "Attempt " run-id))
-        (when (= :review (get-in result [:run/result :run/settlement-status]))
-          (when-let [hook (:on-settlement opts)]
-            (hook {:room room :world world :run-id run-id :result (:run/result result)}))))
+      (when (and world (rreg/lookup world) (= :review (get-in result [:run/result :run/settlement-status])))
+        (when-let [hook (:on-settlement opts)]
+          (hook {:room room :world world :run-id run-id :result (:run/result result)})))
       (or ((review-fn "decision") room run-id)
           (let [auth (authority room (if (keyword? world) (subs (str world) 1) (str world)) opts run-id)
                 requested (effective-policy opts auth)
@@ -335,8 +333,6 @@
               (if ((review-fn "claim!") room run-id world policy)
                 (try
                   (when-let [error (:error bounded)] (throw error))
-                  (when-let [w (rreg/lookup world)]
-                    (forks/commit-workspace! w (str "Attempt " run-id)))
                   (let [reviewer (or (:reviewer opts)
                                      (when (:review/reviewer policy)
                                        ;; paid from the workflow's job, which holds the
@@ -478,7 +474,8 @@
                 (spindel/await
                  (experiment/run-batches
                   (mapv (fn [id] (fn [] (evaluation/evaluate room team id env evaluator
-                                                             (cond-> (select-keys opts [:parent-run :hold?])
+                                                             (cond-> (assoc (select-keys opts [:parent-run :hold?])
+                                                                            :commit-for-review? true)
                                                                (grants id)
                                                                (assoc :grant {resource/microdollars (grants id)})))))
                         order)

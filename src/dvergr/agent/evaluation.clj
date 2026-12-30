@@ -1075,7 +1075,7 @@
         {:keys [grant judge-grant]} opts]
     (when-let [unknown (seq (remove #{:from :parent-run :world-setup
                                       :protocol :metrics :world-parent
-                                      :hold? :experiment-capabilities :delegation-policy
+                                      :hold? :commit-for-review? :experiment-capabilities :delegation-policy
                                       :grant :judge-grant}
                                     (keys opts)))]
       (throw (ex-info "Evaluation contains unknown options"
@@ -1294,6 +1294,8 @@
                                                  hire-opts prepare-world! hosted-protocol
                                                  (cond-> (assoc (select-keys opts [:experiment-capabilities :delegation-policy])
                                                                 :deadline-nanos deadline-nanos)
+                                                   (and (= :review settlement) (:commit-for-review? opts))
+                                                   (assoc :commit-for-review? true)
                                                    allocation (assoc :allocation allocation)
                                                    (seq (:checkpoints world-setup))
                                                    (assoc :checkpoints (:checkpoints world-setup))))]
