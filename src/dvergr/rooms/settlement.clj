@@ -472,6 +472,17 @@
   [f operation opts]
   (completion/call! #(settle-once! f operation opts)))
 
+(defn- confirm-history! [{:keys [host parent state] :as f} confirm!]
+  (when-let [observe (get-in @state [:callbacks :history-receipt])]
+    (world/with-room!
+      host parent
+      #((:with-fence! host)
+        (fn []
+          (when-let [row (observe (describe f))]
+            (when (and (= (:room @(:state host)) (get-in row [:plan :room]))
+                       (true? (confirm! row {})))
+              {:receipt {:status :landed :published #{}}})))))))
+
 (defn reconcile-merge!
   "Confirm a previously interrupted merge under its original owner. The
    confirmation must establish separate business and wallet settlement.
@@ -483,15 +494,17 @@
     (when-not (= :merge (:operation @state)) (refuse! ::incomplete "No merge to recover"))
     (when (= :incomplete (:status @state))
       (let [id (get-in @state [:decision :state :id])
-            {:keys [receipt]} (world/reconcile!
-                               host id
-                               (fn [row observations]
-                                 (let [{:keys [reads writes]} (:approval row)
-                                       late? (seq (get-in @state [:decision :bindings]))]
-                                   (and (or (not late?) (contains? (:activation @(:state host)) id))
-                                        (every? #(= :included (get observations %)) writes)
-                                        (every? #(= :unchanged (get observations %)) reads)
-                                        (true? (confirm! row observations))))))]
+            {:keys [receipt]} (if (= :history-only (get-in @state [:plan :kind]))
+                                (confirm-history! f confirm!)
+                                (world/reconcile!
+                                 host id
+                                 (fn [row observations]
+                                   (let [{:keys [reads writes]} (:approval row)
+                                         late? (seq (get-in @state [:decision :bindings]))]
+                                     (and (or (not late?) (contains? (:activation @(:state host)) id))
+                                          (every? #(= :included (get observations %)) writes)
+                                          (every? #(= :unchanged (get observations %)) reads)
+                                          (true? (confirm! row observations)))))))]
         (when-not (= :landed (:status receipt))
           (refuse! ::incomplete "No complete landing receipt"))
         (swap! state assoc :status :merged :cleanup :pending :hook-status :pending

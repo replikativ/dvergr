@@ -3289,6 +3289,7 @@
                 :history (fn []
                            (when (and (:store parent) (:host f) (not (:authorize (:host f))))
                              (history/capture parent (:id f) @entries)))
+                :history-receipt forks/history-receipt
                 ;; F8: rechecked at the substrate frontier, before each
                 ;; store's durable merge
                 :guard (fn [sid meta]

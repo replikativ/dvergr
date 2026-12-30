@@ -58,8 +58,10 @@ suffix at the stopped cut. Validate typed envelopes and require a lossless
 portable data round trip before dispatch. Write the suffix into the same
 fork row as the canonical decision. Preserve any preexisting wallet. A
 message-only merge checks its read guards under exclusion and commits by
-writing that row. An interrupted waiter still owns any submitted store
-request through its reply and records its outcome before returning.
+writing that row. When both the acknowledgment and immediate readback
+fail, live reconciliation requires that exact row and a separate business
+and wallet confirmation. Absence or a different row cannot approve import.
+An interrupted waiter still owns any submitted store request through its reply and records its outcome before returning.
 
 Boot verifies the room incarnation and checks the exact publication
 receipt. Only a landed decision imports the suffix. A partial or

@@ -100,6 +100,20 @@
       (and (= :merge operation) (merge-step? event same-locators?)) false
       :else true)))
 
+(defn history-receipt
+  "Positive proof only. An absent, unrelated or incomplete row grants
+   neither import authority nor permission to dispatch again."
+  [{:keys [meta plan] :as descriptor}]
+  (let [id (:fork/id descriptor)
+        row (sdb/fork-row id)]
+    (when (and (= :history-only (:kind plan))
+               (= id (:decision plan) (:fork/id row))
+               (= (:parent-id meta) (:parent-room row) (first (:room plan)))
+               (= (:room-id meta) (:room row))
+               (= :merge (:operation row)) (= :settling (:status row))
+               (= plan (:plan row)))
+      row)))
+
 (defn journal!
   "Write a daemon fork row for a canonical dispatch or a prior obligation.
    Externally governed rooms keep their own world journal and must not
@@ -121,7 +135,7 @@
                ;; A history-only dispatch is itself the commit. A lost
                ;; acknowledgment can be recovered by reading the exact row.
                (when-not (and (= :dispatch (:event descriptor)) (= :history-only (:kind plan))
-                              (try (= plan (:plan (sdb/fork-row id)))
+                              (try (history-receipt descriptor)
                                    (catch Throwable unavailable
                                      (throw (ex-info "Cannot prove the outcome of the history commit"
                                                      {:type :dvergr.rooms.settlement/incomplete} unavailable)))))
