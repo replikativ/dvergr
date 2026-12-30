@@ -9,11 +9,8 @@
             [dvergr.agent.evaluation :as evaluation]
             [dvergr.agent.prompt :as prompt]
             [dvergr.agent.roster :as roster]
-            [dvergr.discourse :as discourse]
             [dvergr.intake.bash :as bash]
             [dvergr.principal :as principal]
-            [dvergr.room.registry :as registry]
-            [dvergr.room.store.memory :as memory]
             [dvergr.sandbox :as sandbox]
             [dvergr.sandbox.deps :as deps]
             [dvergr.sandbox.workspace :as sandbox-workspace]
@@ -21,14 +18,14 @@
             [dvergr.tools :as tools]
             [geschichte.query :as query]
             [geschichte.repo :as repo]
-            [geschichte.workspace :as gworkspace]
             [muschel.fs :as fs]
-            [dvergr.runtime.ctx :as rctx]
             [dvergr.substrate.systems :as systems]
             [dvergr.system.rooms :as system-rooms]
             [dvergr.test-support :as test-support]
             [org.replikativ.spindel.core :as spindel]
-            [org.replikativ.spindel.yggdrasil :as ygg]
+            [dvergr.test-world :as tw]
+            [dvergr.rooms.settlement :as settlement]
+            [org.replikativ.spindel.stores :as stores]
             [yggdrasil.adapters.geschichte :as gy]
             [yggdrasil.protocols :as protocols]))
 
@@ -213,71 +210,71 @@
             (is (thrown? clojure.lang.ExceptionInfo
                          (sandbox-workspace/load-fn {:namespace 'attached-only})))))))))
 
+(defn- with-admitted [ids f]
+  (with-workspaces ids
+    (fn [w conns]
+      (tw/with-room! {:ctx w} (fn [_] (f w conns))))))
+
 (deftest selection-inherits-through-nested-forks-without-entangling-parents
-  ;; layer forks (Spindel yggdrasil): the selection is world state and forks by
-  ;; value; each fork branches the selected store at its recorded base
-  (with-workspaces ["room-repo-attached" "room-repo-owned"]
+  ;; Workspace selection and immutable store versions inherit together.
+  (with-admitted ["room-repo-attached" "room-repo-owned"]
     (fn [w conns]
       (g/select-workspace! w "room-repo-owned")
-      (let [child (ygg/fork! w {})
+      (let [child (tw/fork! w {})
             cw (:world child)]
         (try
           (is (= "room-repo-owned" (g/selected-system-id cw) (current-id cw)))
-          (is (not (identical? (get conns "room-repo-owned") (:conn (g/current-workspace cw)))))
+          (is (nil? (:conn (g/current-workspace cw))))
           (g/select-workspace! cw "room-repo-attached")
-          (let [grandchild (ygg/fork! cw {})
+          (let [grandchild (tw/fork! cw {})
                 gw (:world grandchild)]
             (try
               (is (= "room-repo-attached" (g/selected-system-id gw) (current-id gw)))
               (g/select-workspace! gw "room-repo-owned")
               (is (= "room-repo-owned" (current-id gw)))
               (fs/write-string! (g/filesystem (g/current-workspace gw)) "/out/selected.txt" "grandchild" false)
-              (finally (ygg/discard! grandchild {}))))
+              (finally (tw/discard! grandchild))))
           (is (= "room-repo-attached" (g/selected-system-id cw) (current-id cw)))
           (is (= "room-repo-owned" (g/selected-system-id w) (current-id w)))
           (is (= "unchanged parent" (fs/read-file (g/filesystem (g/current-workspace w)) "/out/selected.txt")))
-          (finally (ygg/discard! child {}))))
+          (finally (tw/discard! child))))
       (is (= "room-repo-owned" (g/selected-system-id w) (current-id w))))))
 
 (deftest a-fork-does-not-follow-later-parent-choices
-  (with-workspaces ["room-repo-attached" "room-repo-owned"]
+  (with-admitted ["room-repo-attached" "room-repo-owned"]
     (fn [w _]
       (g/select-workspace! w "room-repo-owned")
-      (let [child (ygg/fork! w {})]
+      (let [child (tw/fork! w {})]
         (try
           (g/select-workspace! w "room-repo-attached")
           (is (= "room-repo-owned" (g/selected-system-id (:world child)) (current-id (:world child))))
           (is (= "room-repo-attached" (current-id w)))
-          (finally (ygg/discard! child {})))))))
+          (finally (tw/discard! child)))))))
 
-(deftest inherited-selection-branches-only-the-selected-system
-  ;; a fork resolves the selected workspace only: the parent's other
-  ;; systems stay unbranched at their recorded bases (port step 5c: a fork
-  ;; branches only what it touches)
-  (with-workspaces ["room-repo-attached" "room-repo-owned"]
+(deftest inherited-selection-does-not-allocate-a-writer
+  (with-admitted ["room-repo-attached" "room-repo-owned"]
     (fn [w _]
       (g/select-workspace! w "room-repo-owned")
-      (let [child (systems/fork! w {})
+      (let [child (tw/fork! w {})
             cw (:world child)]
         (try
           (is (= "room-repo-owned" (g/selected-system-id cw) (current-id cw)))
           (is (some? (g/current-workspace cw)))
-          (is (= #{"room-repo-owned"} (set (keys (systems/held cw)))))
-          (let [locators (ygg/locators child)
-                workspace-id (gy/workspace-id (g/current-system cw))]
-            (is (some? workspace-id))
-            (is (= workspace-id (get-in locators ["room-repo-owned" :workspace-id])))
-            (is (= #{:base} (set (keys (get locators "room-repo-attached"))))))
-          (finally (ygg/discard! child {})))))))
+          (is (= {} (systems/held cw)))
+          (is (= (stores/versions w) (stores/versions cw)))
+          (is (= {} @(stores/changes cw)))
+          (is (fs/write-string! (g/filesystem (g/current-workspace cw)) "/changed" "child" false))
+          (is (= #{"room-repo-owned"} (set (keys @(stores/changes cw)))))
+          (finally (tw/discard! child)))))))
 
 (deftest substrate-merge-does-not-publish-the-childs-computation-selection
-  (with-workspaces ["room-repo-attached" "room-repo-owned"]
+  (with-admitted ["room-repo-attached" "room-repo-owned"]
     (fn [w _]
       (g/select-workspace! w "room-repo-owned")
-      (let [child (systems/fork! w {})]
+      (let [child (tw/fork! w {})]
         (g/select-workspace! (:world child) "room-repo-attached")
         (is (= "room-repo-attached" (current-id (:world child))))
-        (is (= :merged (:status (ygg/merge! child {}))))
+        (is (= :merged (:status (settlement/settle! child :merge {}))))
         (is (= "room-repo-owned" (g/selected-system-id w) (current-id w))
             "world state does not merge (F7): only stores do")))))
 
@@ -285,54 +282,54 @@
   ;; forks are frozen: an explicit selection in the fork, and an
   ;; untouched one alike (`a-fork-does-not-follow-later-parent-choices`),
   ;; keep the fork's choice whatever the parent selects after
-  (with-workspaces ["room-repo-attached" "room-repo-owned"]
+  (with-admitted ["room-repo-attached" "room-repo-owned"]
     (fn [w _]
       (g/select-workspace! w "room-repo-owned")
-      (let [child (systems/fork! w {})
+      (let [child (tw/fork! w {})
             cw (:world child)]
         (try
           (g/select-workspace! cw "room-repo-owned")
           (g/select-workspace! w "room-repo-attached")
           (is (= "room-repo-owned" (g/selected-system-id cw) (current-id cw)))
           (is (= "room-repo-attached" (current-id w)))
-          (finally (ygg/discard! child {})))))))
+          (finally (tw/discard! child)))))))
+
+(defn- trees [conn] (mapv #(repo/tree conn %) [:head :index :worktree]))
 
 (deftest implicit-descendants-inherit-the-same-workspace-before-and-after-a-parent-read
-  (with-workspaces ["room-repo-owned"]
-    (fn [w conns]
+  (with-admitted ["room-repo-owned"]
+    (fn [w _]
       (let [sid "room-repo-owned"
-            conn (get conns sid)
-            head (:geschichte.commit/id (repo/head-commit conn))
-            text #(.getBytes ^String % "UTF-8")]
-        (repo/write! conn "identity.txt" (text "staged"))
-        (repo/stage-all! conn)
-        (repo/write! conn "identity.txt" (text "working"))
-        (repo/write! conn "untracked.txt" (text "draft"))
-        (let [expected (mapv #(repo/tree conn %) [:head :index :worktree])
-              parent (systems/fork! w {})
-              pw (:world parent)]
-          (try
-            (repo/write! conn "untracked.txt" (text "later root edit"))
-            (is (= (peek expected) (systems/view pw sid)))
-            (is (not (contains? (get (ygg/locators parent) sid) :workspace-id)))
-            (let [unopened (systems/fork! pw {})
-                  pc (gy/connection (systems/system pw sid))
-                  opened (systems/fork! pw {})
-                  logical (systems/fork! pw {:bases {sid {:snapshot head}}})]
-              (try
-                (repo/write! pc "untracked.txt" (text "later parent edit"))
-                (doseq [child [unopened opened]]
-                  (let [cc (gy/connection (systems/system (:world child) sid))]
-                    (is (= expected (mapv #(repo/tree cc %) [:head :index :worktree])))
-                    (repo/write! cc "child-only.txt" (text "child"))
-                    (is (nil? (repo/read pc "child-only.txt")))))
-                (let [cc (gy/connection (systems/system (:world logical) sid))]
-                  (is (= (repeat 3 (first expected))
-                         (mapv #(repo/tree cc %) [:head :index :worktree]))))
-                (finally
-                  (doseq [child [logical opened unopened]]
-                    (ygg/discard! child {})))))
-            (finally (ygg/discard! parent {}))))))))
+            ws (g/current-workspace w)
+            initial (get (stores/versions w) sid)
+            text #(.getBytes ^String % "UTF-8")
+            expected (g/with-canonical!
+                       ws (fn [{:keys [conn]}]
+                            (repo/write! conn "identity.txt" (text "staged"))
+                            (repo/stage-all! conn)
+                            (repo/write! conn "identity.txt" (text "working"))
+                            (repo/write! conn "untracked.txt" (text "draft"))
+                            (trees conn)))
+            parent (tw/fork! w {})
+            pw (:world parent)]
+        (try
+          (g/with-canonical! ws #(repo/write! (:conn %) "untracked.txt" (text "later root edit")))
+          (let [unopened (tw/fork! pw {})
+                pc (g/current-workspace pw)
+                _ (is (= expected (g/read-workspace! pc trees)))
+                opened (tw/fork! pw {})
+                restored (tw/fork! pw {:bases {sid {:snapshot (str initial)}}})]
+            (try
+              (fs/write-string! (g/filesystem pc) "/untracked.txt" "later parent edit" false)
+              (doseq [child [unopened opened]]
+                (let [cc (g/current-workspace (:world child))]
+                  (is (= expected (g/read-workspace! cc trees)))
+                  (fs/write-string! (g/filesystem cc) "/child-only.txt" "child" false)
+                  (is (nil? (fs/read-file (g/filesystem pc) "/child-only.txt")))))
+              (is (= (repeat 3 (first expected))
+                     (g/read-workspace! (g/current-workspace (:world restored)) trees)))
+              (finally (doseq [child [restored opened unopened]] (tw/discard! child)))))
+          (finally (tw/discard! parent)))))))
 
 (deftest storage-gc-keeps-the-exact-base-of-an-unopened-workspace
   ;; The file backend persists index roots, unlike the memory fixture.
@@ -350,18 +347,20 @@
             (repo/commit! conn {:message "seed"})
             (systems/register! w (gy/create conn {:system-name sid}) :repo)
             (repo/write! conn "pending.txt" (.getBytes "original unpublished data" "UTF-8"))
-            (let [fork (systems/fork! w {})
-                  before (repo/worktree conn)]
-              (try
-                (repo/remove! conn "pending.txt")
-                (is (not (contains? (get (ygg/locators fork) sid) :workspace-id)))
+            (tw/with-room! {:ctx w}
+              (fn [_]
+                (let [fork (tw/fork! w {})
+                      before (repo/worktree conn)]
+                  (try
+                    (g/with-canonical! (g/current-workspace w) #(repo/remove! (:conn %) "pending.txt"))
+                    (is (= {} (systems/held (:world fork))))
                 ;; Use the adapter's all-history mark and zero native sweep grace.
-                (let [result (async/<!! (gc/gc-storage! @conn (java.util.Date. 0) {:min-age-ms 0}))]
-                  (is (and (some? result) (not (instance? Throwable result))) (pr-str result)))
-                (is (= before (systems/view (:world fork) sid)))
-                (let [child (g/current-workspace (:world fork))]
-                  (is (= "original unpublished data" (fs/read-file (g/filesystem child) "/pending.txt"))))
-                (finally (ygg/discard! fork {}))))
+                    (let [result (async/<!! (gc/gc-storage! @conn (java.util.Date. 0) {:min-age-ms 0}))]
+                      (is (and (some? result) (not (instance? Throwable result))) (pr-str result)))
+                    (is (= before (g/read-workspace! (g/current-workspace (:world fork)) repo/worktree)))
+                    (let [child (g/current-workspace (:world fork))]
+                      (is (= "original unpublished data" (fs/read-file (g/filesystem child) "/pending.txt"))))
+                    (finally (tw/discard! fork))))))
             (finally
               (systems/unregister! w sid)
               (d/release conn)
@@ -369,24 +368,17 @@
         (finally (file/delete-tree dir))))))
 
 (deftest an-unavailable-explicit-checkpoint-cannot-fall-back-to-a-live-workspace
-  (with-workspaces ["room-repo-owned"]
+  (with-admitted ["room-repo-owned"]
     (fn [w _]
       (let [sid "room-repo-owned"
-            unavailable (assoc (systems/geschichte-origin (systems/system w sid)) :commit (random-uuid))
-            parent (systems/fork! w {:bases {sid {:checkpoint unavailable}}})
-            child (systems/fork! (:world parent) {})]
-        (try
-          (is (= {:checkpoint unavailable} (get-in (ygg/locators child) [sid :base])))
-          (let [error (try (systems/view (:world child) sid) nil
-                           (catch clojure.lang.ExceptionInfo error error))]
-            (is (= ::gworkspace/checkpoint-unavailable (:type (ex-data error)))))
-          (is (not (contains? (get (ygg/locators parent) sid) :workspace-id)))
-          (finally
-            (ygg/discard! child {})
-            (ygg/discard! parent {})))))))
+            before (stores/versions w)]
+        (is (thrown? clojure.lang.ExceptionInfo
+                     (tw/fork! w {:bases {sid {:snapshot (str (random-uuid))}}})))
+        (is (= before (stores/versions w)))
+        (is (= "room-repo-owned" (fs/read-file (g/filesystem (g/current-workspace w)) "/identity.txt")))))))
 
 (deftest publication-also-checks-the-parents-checked-out-ref
-  (with-workspaces ["room-repo-owned"]
+  (with-admitted ["room-repo-owned"]
     (fn [w conns]
       (let [sid "room-repo-owned"
             parent (get conns sid)
@@ -396,58 +388,61 @@
             inherited (.getBytes "inherited dirty file" "UTF-8")]
         (repo/create-ref! parent topic (repo/head-commit parent))
         (repo/write! parent path inherited)
-        (let [fork (systems/fork! w {})
-              child (gy/connection (systems/system (:world fork) sid))]
+        (stores/refresh! w)
+        (let [fork (tw/fork! w {})
+              child (g/current-workspace (:world fork))
+              publish (fn [conn]
+                        (repo/checkout! conn topic {:force? true})
+                        (repo/write! conn path inherited)
+                        (repo/stage-all! conn)
+                        (repo/commit! conn {:message "Commit inherited edit"})
+                        nil)]
           (try
-            (doseq [conn [parent child]]
-              (repo/checkout! conn topic {:force? true})
-              (repo/write! conn path inherited)
-              (repo/stage-all! conn)
-              (repo/commit! conn {:message "Commit inherited edit"}))
-            (repo/checkout! parent main)
+            (g/edit-workspace! child publish)
+            (g/with-canonical! (g/current-workspace w)
+              (fn [{:keys [conn]}] (publish conn) (repo/checkout! conn main)))
             (let [before (repo/refs parent)
                   error (try
-                          (locking (g/workspace-lock parent)
-                            (ygg/merge! fork {:force? true
-                                              :precheck (fn [_] (g/assert-publication-basis! fork :head))}))
+                          (locking (g/workspace-lock (g/current-workspace w))
+                            (g/assert-publication-basis! fork :head))
                           nil
-                          (catch clojure.lang.ExceptionInfo error error))
-                  basis-error (some-> error ex-cause ex-data)]
-              (is (= ::ygg/refused (:type (ex-data error))))
-              (is (= ::g/inherited-edits-diverged (:type basis-error)))
-              (is (= [path] (:paths basis-error)))
+                          (catch clojure.lang.ExceptionInfo error error))]
+              (is (= ::g/inherited-edits-diverged (:type (ex-data error))))
+              (is (= [path] (:paths (ex-data error))))
               (is (= before (repo/refs parent))))
-            (finally
-              (when (= :open (:status (ygg/describe fork)))
-                (ygg/discard! fork {})))))))))
+            (finally (tw/discard! fork))))))))
 
 (deftest review-diff-compares-the-same-logical-system-despite-a-different-parent-choice
-  (with-workspaces ["room-repo-attached" "room-repo-owned"]
+  (with-admitted ["room-repo-attached" "room-repo-owned"]
     (fn [w conns]
       (let [id "room-repo-owned"
             conn (get conns id)]
         (repo/write! conn "inherited.txt" (.getBytes "inherited dirty file" "UTF-8"))
-        (let [child (systems/fork! w {})
+        (stores/refresh! w)
+        (let [child (tw/fork! w {})
               cw (:world child)]
           (try
             (g/select-workspace! cw id)
-            (repo/write! conn "inherited.txt" (.getBytes "parent moved on" "UTF-8"))
+            (g/with-canonical! (g/workspace-by-id! w id)
+              #(repo/write! (:conn %) "inherited.txt" (.getBytes "parent moved on" "UTF-8")))
             (is (= [] (:files (g/diff-since-fork cw))))
             (fs/write-string! (g/filesystem (g/current-workspace cw)) "/out/selected.txt"
                               "only selected child changed" false)
             (is (= "room-repo-attached" (current-id w)))
             (is (= ["out/selected.txt"] (:files (g/diff-since-fork cw))))
-            (finally (ygg/discard! child {}))))))))
+            (finally (tw/discard! child))))))))
 
 (deftest explicit-selected-diff-refuses-a-missing-parent-counterpart
-  (with-workspaces ["room-repo-attached" "room-repo-owned"]
+  (with-admitted ["room-repo-attached" "room-repo-owned"]
     (fn [w _]
-      (let [child (systems/fork! w {})]
+      (let [child (tw/fork! w {})]
         (try
           (g/select-workspace! (:world child) "room-repo-owned")
-          (systems/unregister! w "room-repo-owned")
-          (is (thrown? clojure.lang.ExceptionInfo (g/diff-since-fork (:world child))))
-          (finally (ygg/discard! child {})))))))
+          (is (thrown? clojure.lang.ExceptionInfo (systems/unregister! w "room-repo-owned")))
+          (let [has? systems/has?]
+            (with-redefs [systems/has? (fn [x sid] (and (not (identical? x w)) (has? x sid)))]
+              (is (thrown? clojure.lang.ExceptionInfo (g/diff-since-fork (:world child))))))
+          (finally (tw/discard! child)))))))
 
 (defn- sci-team []
   (let [child {:kind :sci :source "(ns selected.child)(defn main [_] (slurp \"/identity.txt\"))"
@@ -463,56 +458,47 @@
     (roster/make-agent (roster/make-roster) {:id :candidate :tools #{} :sandbox #{} :program parent})))
 
 (deftest async-sci-parent-child-tools-and-capture-use-the-same-selected-cloned-workspace
-  ;; an evaluation in `:ctx` Run worlds with SCI programs: green with port
-  ;; steps 5d/6
-  (let [room (discourse/make-room {:id (keyword (str "selected-sci-" (random-uuid))) :ctx (rctx/world)
-                                   :store (memory/make)})
-        opened (atom [])
-        selected "room-repo-owned"]
-    (try
-      (let [w (:ctx room)]
-        (registry/register! room)
-        ;; The wrong attachment is first: no ordering convention may decide.
-        (doseq [id ["room-repo-attached" selected]]
-          (swap! opened conj [id (register-repository! w id id)]))
-        (is (= "room-repo-attached" (current-id w)))
-        (let [setup (evaluation/make-world-setup
-                     {:id :test/selected-workspace :version 1 :basis selected
-                      :prepare (fn [{world :room}]
-                                 (g/select-workspace! (:ctx world) selected))})
-              evaluator (evaluation/make-evaluator
-                         {:id :test/selected-capture :version 1 :basis selected
-                          :capture (fn [{world :world/room}]
-                                     (let [w (:ctx world)]
-                                       {:id (current-id w) :selected (g/selected-system-id w)
-                                        :repository (:geschichte.repo/id (query/repository @(:conn (g/current-workspace w))))
-                                        :text (fs/read-file (g/filesystem (g/current-workspace w)) "/out/selected.txt")}))
-                          :observe (fn [{:keys [default] evidence :execution/evidence}]
-                                     (assoc default :workspace evidence))
-                          :verify (fn [_ evidence]
-                                    (let [right? (= selected (get-in evidence [:workspace :id])
-                                                    (get-in evidence [:workspace :selected])
-                                                    (get-in evidence [:workspace :text]))]
-                                      {:checks {:selected? right?} :reward (if right? 1.0 0.0)}))})
-              ref (evaluation/evaluator-ref evaluator)
-              env (environment/make-environment
-                   {:id :test/selected-sci :task :work
-                    :verifier {:id (:verifier/id ref) :version (:verifier/version ref) :basis (:verifier/basis ref)}
-                    :limits {:timeout-ms 60000 :cancel-timeout-ms 5000}
-                    :world {:isolation :ctx :settlement :discard :setup (evaluation/world-setup-ref setup)}})
-              result @(evaluation/evaluate room (sci-team) :candidate env evaluator
-                                           {:world-setup setup
-                                            :delegation-policy {:tools #{} :sandboxes #{#{}} :providers #{}
-                                                                :program-kinds #{:sci} :max-attempts 2 :max-parallelism 1}})
-              certified (episode/attempt room (:run/id result))]
-          (is (= :completed (get-in result [:attempt-receipt :attempt/status])))
-          (is (= {:selected? true} (get-in result [:attempt-receipt :attempt/checks])))
-          (is (= selected (get-in certified [:attempt/evidence :workspace :text])))
-          (is (= "room-repo-attached" (current-id w)) "Run selection did not mutate the control Room")
-          (is (nil? (g/selected-system-id w)))
-          (doseq [[_ conn] @opened]
-            (is (= "unchanged parent" (fs/read-file (g/filesystem {:conn conn :repository {:conn conn :config (:config @conn)}})
-                                                    "/out/selected.txt"))))))
-      (finally
-        (discourse/close-room! room)
-        (doseq [[_ conn] @opened] (d/release conn))))))
+  (let [selected "room-repo-owned"
+        systems (into {} (for [sid ["room-repo-attached" selected]]
+                           [sid {:type :repo :files {"identity.txt" sid "out/selected.txt" "unchanged parent"}}]))]
+    (tw/with-room! {:systems systems}
+      (fn [room]
+        (let [w (:ctx room)]
+          (is (= "room-repo-attached" (current-id w)))
+          (let [setup (evaluation/make-world-setup
+                       {:id :test/selected-workspace :version 1 :basis selected
+                        :prepare (fn [{world :room}]
+                                   (g/select-workspace! (:ctx world) selected))})
+                evaluator (evaluation/make-evaluator
+                           {:id :test/selected-capture :version 1 :basis selected
+                            :capture (fn [{world :world/room}]
+                                       (let [w (:ctx world)]
+                                         {:id (current-id w) :selected (g/selected-system-id w)
+                                          :repository (g/read-workspace! (g/current-workspace w) #(:geschichte.repo/id (query/repository @%)))
+                                          :text (fs/read-file (g/filesystem (g/current-workspace w)) "/out/selected.txt")}))
+                            :observe (fn [{:keys [default] evidence :execution/evidence}]
+                                       (assoc default :workspace evidence))
+                            :verify (fn [_ evidence]
+                                      (let [right? (= selected (get-in evidence [:workspace :id])
+                                                      (get-in evidence [:workspace :selected])
+                                                      (get-in evidence [:workspace :text]))]
+                                        {:checks {:selected? right?} :reward (if right? 1.0 0.0)}))})
+                ref (evaluation/evaluator-ref evaluator)
+                env (environment/make-environment
+                     {:id :test/selected-sci :task :work
+                      :verifier {:id (:verifier/id ref) :version (:verifier/version ref) :basis (:verifier/basis ref)}
+                      :limits {:timeout-ms 60000 :cancel-timeout-ms 5000}
+                      :world {:isolation :ctx :settlement :discard :setup (evaluation/world-setup-ref setup)}})
+                result @(evaluation/evaluate room (sci-team) :candidate env evaluator
+                                             {:world-setup setup
+                                              :delegation-policy {:tools #{} :sandboxes #{#{}} :providers #{}
+                                                                  :program-kinds #{:sci} :max-attempts 2 :max-parallelism 1}})
+                certified (episode/attempt room (:run/id result))]
+            (is (= :completed (get-in result [:attempt-receipt :attempt/status])))
+            (is (= {:selected? true} (get-in result [:attempt-receipt :attempt/checks])))
+            (is (= selected (get-in certified [:attempt/evidence :workspace :text])))
+            (is (= "room-repo-attached" (current-id w)) "Run selection did not mutate the control Room")
+            (is (nil? (g/selected-system-id w)))
+            (doseq [sid (keys systems)]
+              (is (= "unchanged parent" (fs/read-file (g/filesystem (g/workspace-by-id! w sid))
+                                                      "/out/selected.txt"))))))))))
