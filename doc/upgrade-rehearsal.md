@@ -60,3 +60,32 @@ Active Runs, outstanding approvals or publications, interrupted shutdown,
 external providers, relocation and deployment-specific schemas need
 separate checks. The two-store approval is observed after successful
 completion. This exercise makes no claim of atomic cross-store publication.
+
+## Recovering a withheld publication
+
+A process may stop after a store advanced and before Dvergr saved its
+receipt. Keep the original home, control ledger, providers and journals
+together. Start one daemon with exclusive ownership of the home. The room
+stays out of the registry while any decision is pending.
+
+Use the trusted host API in `dvergr.orchestration.daemon`. Call
+`(pending-publications daemon)` to list the withheld room incarnation UUIDs
+and their approval UUIDs. Pass an exact pair to
+`(reconcile-publication! daemon room-id decision-id confirm!)`.
+The host function receives the durable journal row and the observed
+outcome of each guarded store. Check the approval identity, the observed
+effects and independent business and wallet receipts. The function must
+be idempotent by approval UUID, and may return literal `true` only for a
+verified settlement. Reject missing evidence. An advance of one store
+alone cannot confirm the business decision.
+
+Reconciliation never dispatches a store change again. Record the returned
+receipt, including any partially published stores. After all withheld
+decisions are resolved, stop the daemon normally and restart it. This
+keeps admission closed until the regular boot sequence can rebuild the
+room, recover reviews and finish receipt-based fork cleanup. Recheck the
+room and its application state before sending it work.
+
+The separate test `dvergr.system.publication-recovery-test` terminates a
+writer JVM after a backend advance and exercises this path on a synthetic
+file-backed home. It uses an unfunded fork and a single changed store.

@@ -56,6 +56,7 @@
             [dvergr.scheduler.core :as scheduler]
             [dvergr.security.allowlist :as allowlist]
             [dvergr.rooms :as rooms]
+            [dvergr.rooms.world :as world]
             [dvergr.resource.lifecycle :as lifecycle]
             [dvergr.room.registry :as rreg]
             [dvergr.runtime.control :as control]
@@ -751,20 +752,69 @@
 (defn report-interrupted-fork!
   "Boot (F6a): tell the parent room of a fork whose settlement a crash
    interrupted which of its stores landed."
-  [parent-room-id {:keys [landed operation] :as report}]
-  (when-let [room (dvergr.room.registry/lookup parent-room-id)]
-    (d/post! room (d/message :dvergr nil
-                             (str "A fork's " (name (or operation :settlement)) " was interrupted by a restart; "
-                                  (if (seq landed)
-                                    (str "these stores had landed: " (clojure.string/join ", " landed))
-                                    "no store had landed")
-                                  ". The fork was cleaned up.")
-                             nil {:dvergr/fork-interrupted report}))))
+  [parent-room-id {:keys [landed operation] fork-id :fork/id}]
+  (when-let [room (rreg/lookup parent-room-id)]
+    ;; The fork row is the durable report. Name it using the store's typed
+    ;; metadata and deduplicate a retry after an interrupted cleanup.
+    (let [id (java.util.UUID/nameUUIDFromBytes (.getBytes (str "dvergr/fork-interrupted/" fork-id) "UTF-8"))
+          msg (d/message :dvergr nil
+                         (str "A restart interrupted a fork's " (name (or operation :settlement)) ". "
+                              (if (seq landed)
+                                (str "Stores updated before restart were " (str/join ", " landed) ".")
+                                "No store had advanced."))
+                         nil {:kind :dvergr/fork-interrupted :object {:kind :fork :id fork-id}})]
+      (d/post! room (assoc msg :id id :thread-root-id id)))))
 
 (def lifecycle-lock
   "The process monitor that serializes a daemon's start and stop: a stop's
    release of the home and a start's claim of it never interleave."
   (Object.))
+
+(defn- withheld-publications []
+  (into {}
+        (for [[room-id ctx] (srooms/room-contexts)
+              :let [h (world/host ctx)]
+              :when (and h @(:ready? h) (not (rreg/lookup (get-in h [:room :id]))))
+              :let [ids (set (keys (:pending @(:state h))))]
+              :when (seq ids)]
+          [room-id ids])))
+
+(defn- require-recovery-host! [daemon]
+  (when-not (and daemon (identical? daemon @current-daemon)
+                 (not (spindel/in-run?)))
+    (throw (ex-info "Use the current daemon on a host thread" {:type ::invalid-recovery-host}))))
+
+(defn pending-publications
+  "HOST ONLY. Return the withheld room incarnation UUIDs and approval
+   UUIDs left by an interrupted publication on this boot. Live settlements
+   are not candidates for this recovery path."
+  [daemon]
+  (locking lifecycle-lock
+    (require-recovery-host! daemon)
+    @(::withheld daemon)))
+
+(defn reconcile-publication!
+  "HOST ONLY. Confirm one withheld decision after verifying independent
+   business and wallet evidence. confirm! takes [journal-row observations],
+   must be idempotent by approval UUID and return literal true to confirm.
+   No store dispatch occurs. After resolving all pending decisions, stop
+   and restart the daemon to admit rooms and finish normal boot cleanup."
+  [daemon room-id decision-id confirm!]
+  (locking lifecycle-lock
+    (when-not (and (contains? (get (pending-publications daemon) room-id) decision-id)
+                   (fn? confirm!))
+      (throw (ex-info "Expected a pending decision and confirmation function"
+                      {:type ::invalid-recovery})))
+    (let [h (some-> (srooms/room-ctx-for room-id) world/host)]
+      (when-not (and (= room-id (get-in h [:room :incarnation]))
+                     (not (rreg/lookup (get-in h [:room :id]))))
+        (throw (ex-info "The original room is no longer withheld" {:type ::invalid-recovery})))
+      (let [result (world/reconcile-cold! h decision-id confirm!)]
+        (swap! (::withheld daemon)
+               (fn [pending]
+                 (let [left (disj (get pending room-id) decision-id)]
+                   (if (seq left) (assoc pending room-id left) (dissoc pending room-id)))))
+        (assoc result :restart-required? true)))))
 
 (declare boot!)
 
@@ -824,8 +874,8 @@
                          ;; until the start completes, `abort-start!` closes it
                          (->> (reset! starting-room)))
         status-a       (atom :starting)
-        daemon         (->Daemon config control discourse-room
-                                 nil status-a)]
+        daemon         (assoc (->Daemon config control discourse-room nil status-a)
+                              ::withheld (atom {}))]
     ;; Name the root discourse-room in the host registry so the SCI sandbox
     ;; (and any other consumer) can reach it without a Daemon handle.
     (rreg/set-discourse-root! discourse-room)
@@ -867,6 +917,7 @@
       ;; before any Room admits work again (design v4 §7)
       (rooms/recover-ledgers!)
       (rooms/hydrate-registry!)
+      (reset! (::withheld daemon) (withheld-publications))
       (rooms-tree/refresh!)
       (doseq [room (dvergr.room.registry/list-rooms :where #(some? (:store %)))]
         (review/recover-interrupted! room))
