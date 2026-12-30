@@ -70,7 +70,6 @@
     {#'systems/registered (fn [x & _] (world! x) @registry)
      #'systems/metas (fn [x] (world! x) (update-vals @registry (constantly {})))
      #'systems/system (fn [x id] (world! x) (get @registry id))
-     #'systems/view (fn [x id] (world! x) (get @registry id))
      #'systems/held (fn [x] (world! x) @registry)
      #'systems/has? (fn [x id] (world! x) (contains? @registry id))
      #'systems/register! (or register

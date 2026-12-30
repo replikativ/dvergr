@@ -276,15 +276,7 @@
              {:system sid :kind :moved :base (:version before) :target (get versions sid)})))))
 
 (defn- delta-trivial?
-  "Did the FORK contribute nothing meaningful in this system? Duck-typed over
-   the yggdrasil diff records (GitDiff :files, DatahikeDiff :summary, DiffError).
-
-   For datahike we key on `:added-datoms` (the fork's OWN additions), not
-   `:entities-touched` — because diffing parent→fork in a live system also
-   reports the parent's concurrent advance as `removed`, which is a
-   merge-from-parent (staleness) concern, not the fork's work. The precise fix
-   is to diff against the merge-base (common-ancestor) so only fork-local
-   changes show; `:added-datoms` is the safe first cut until then."
+  "Compare with the immutable fork base. Retractions count as edits."
   [delta]
   (cond
     (nil? delta)               true
@@ -319,31 +311,33 @@
     (some-> (git/held-workspace (:ctx room)) changed-paths)
     (catch Throwable _ nil)))
 
-(defn- stage-and-commit! [room workspace message]
-  (doseq [argv [["add" "."] ["commit" "-m" message]]]
-    (let [{:keys [exit stderr]} (git/execute-git workspace argv)]
-      (when-not (zero? exit)
-        (throw (ex-info (str "git " (first argv) " failed in " (:id room) ": " stderr)
-                        {:type ::workspace-commit-failed :room (:id room) :argv argv}))))))
-
-(defn commit-workspace!
-  "Commit every change in `room`'s workspace with `message`. A merge adopts
-   commits only: uncommitted files in a fork are lost on merge, and a dirty
-   parent refuses one. Returns the changed paths, or nil when clean."
-  [room message]
-  (when-let [changes (workspace-changes room)]
-    (let [workspace (git/current-workspace (:ctx room))]
-      (locking (git/workspace-lock workspace)
-        (stage-and-commit! room workspace message)))
-    changes))
-
-(defn- configured-author
+(defn configured-author
   "The author a Git commit in this repository gets: its user.name and
    user.email, as geschichte's `git commit` reads them."
   [conn]
   (let [cfg (repo/configuration conn)
         n (get cfg "user.name") e (get cfg "user.email")]
     (cond (and n e) (str n " <" e ">") n n :else "unknown")))
+
+(defn- stage-and-commit! [room workspace message]
+  (let [commit! (fn [conn]
+                  (repo/stage-all! conn)
+                  (when (seq (:staged (repo/status conn)))
+                    (str (:geschichte.commit/id
+                          (repo/commit! conn {:message message :author (configured-author conn)})))))]
+    (if (systems/parent-world (:ctx room))
+      (git/edit-workspace! workspace commit!)
+      (git/with-canonical! workspace #(commit! (:conn %))))))
+
+(defn commit-workspace!
+  "Stage and commit the selected workspace together. Return its changed
+   paths, or nil when clean."
+  [room message]
+  (when-let [changes (workspace-changes room)]
+    (let [workspace (git/current-workspace (:ctx room))]
+      (locking (git/workspace-lock workspace)
+        (stage-and-commit! room workspace message)))
+    changes))
 
 (defn commit-paths-in-workspace!
   "HOST API: commit exactly the paths of `expected` (`{path content-id}`, nil
