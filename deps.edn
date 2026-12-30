@@ -72,7 +72,7 @@
         ;; 0.2.231 adds :latest to bounded work processors.
         ;; 0.2.236 lets the host wrap every slice of a task's interpreted code (spindel.sci `:around`).
         ;; 0.3 supports immutable store versions and guarded fork review.
-        org.replikativ/spindel     {:mvn/version "0.3.240"
+        org.replikativ/spindel     {:mvn/version "0.3.243"
                                     :exclusions [org.replikativ/yggdrasil]}
         ;; probabilistic inference in forkable worlds, split out of spindel:
         ;; the sandbox's infer/ and dist/ namespaces (foerster.core, .dist).
@@ -221,7 +221,7 @@
   ;; fast-forward and a released guarded writer. It does not qualify rooms.
   :world-versions
   {:replace-paths ["src" "integration/world-versions"]
-   :replace-deps {org.replikativ/spindel {:mvn/version "0.3.240"}
+   :replace-deps {org.replikativ/spindel {:mvn/version "0.3.243"}
                   org.replikativ/yggdrasil {:mvn/version "0.5.70"}
                   org.replikativ/datahike {:mvn/version "0.8.2080" :exclusions [is.simm/partial-cps]}
                   org.replikativ/geschichte {:mvn/version "0.1.107" :exclusions [is.simm/partial-cps]}}
