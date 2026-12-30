@@ -95,3 +95,53 @@
            (world/release-review! host review))
          (is (= original (d/commit-id @conn)))
          (is (not (systems/has? (:ctx room) sid))))))))
+
+(deftest read-only-attachment
+  (wt/room-fixture
+   {}
+   (fn [{:keys [host room registry dbs]}]
+     (let [child (world/workspace! host room :worker)
+           w (:ctx child)
+           id (:system-id (systems/registration w :attached))]
+       (try
+         (let [grant (d/q '[:find ?g . :in $ ?id :where [?s :system/id ?id] [?g :grant/system ?s]]
+                          @registry id)]
+           (d/transact registry [[:db/add grant :grant/permission :read]]))
+         (systems/attach! w :attached)
+         (is (= (d/commit-id @(:attached dbs)) (systems/read! w :attached d/commit-id)))
+         (is (= ::world/revoked (try (systems/edit! w :attached (constantly :unexpected)) nil
+                                     (catch clojure.lang.ExceptionInfo e (:type (ex-data e))))))
+         (finally (stores/await-closed (stores/close! w) 10000)))))))
+
+(deftest cold-start-without-reopening-an-unused-proposal-mount
+  (wt/room-fixture
+   {}
+   (fn [{:keys [host room dbs opts]}]
+     (let [id (random-uuid)
+           release! (fn [_] nil)
+           spec {:system-id id :owned? false :proposal-only? true :release! release!}
+           initial (fn [options]
+                     (let [root (assoc room :ctx (org.replikativ.spindel.core/world) :meta (atom {}))]
+                       (systems/register! (:ctx root) (dh/create (:base dbs)) :kb {:id :base})
+                       (systems/admit! root (update-in options [:registrations :base] dissoc :provider))))]
+       (is (= :unloaded (:status (world/unload! host))))
+       ;; An ordinary pending mount must still be present on reopen.
+       (is (= ::world/wrong-room
+              (try (initial (update opts :registrations dissoc :attached)) nil
+                   (catch clojure.lang.ExceptionInfo e (:type (ex-data e))))))
+       (let [h (initial opts)
+             cfg {:store {:backend :memory :id id} :schema-flexibility :read}
+             _ (d/create-database cfg)
+             conn (d/connect cfg)]
+         (try
+           (d/transact (:registry h) [{:system/id id :system/name "borrowed" :system/type :kb}])
+           (d/transact (:registry h) [{:grant/id (random-uuid) :grant/permission :read
+                                      :grant/system [:system/id id]
+                                      :grant/room [:room/id (:incarnation room)]}])
+           (world/stage! h :borrowed (systems/mount (dh/create conn) :kb spec))
+           (is (= :unloaded (:status (world/unload! h))))
+           (let [fresh (initial opts)]
+             (is (world/active? fresh))
+             (is (not (contains? (:catalog @(:state fresh)) :borrowed)))
+             (is (= :unloaded (:status (world/unload! fresh)))))
+           (finally (d/release conn true) (d/delete-database cfg))))))))

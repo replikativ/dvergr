@@ -216,6 +216,20 @@
         (refuse! ::unsettled "Prior publication could not be protected"))
       (save! h assoc-in [:pending id] {:status (:status row) :observations (:observations result)}))))
 
+(defn- compatible-inventory? [prior inventory records]
+  (let [previous (:catalog prior)
+        omitted (set/difference (set (keys previous)) (set (keys inventory)))]
+    (and (= inventory (select-keys previous (keys inventory)))
+         (or (empty? omitted)
+             (and (#{:active :unloaded} (:phase prior))
+                  (empty? (:pending prior))
+                  (every? #(contains? (:settled prior) (get-in % [:approval :id])) records)
+                  (every? (fn [sid]
+                            (let [{:keys [owned? proposal-only?]} (get previous sid)]
+                              (and proposal-only? (false? owned?)
+                                   (not (contains? (:members prior) sid)))))
+                          omitted))))))
+
 (defn admit!
   "Admit one cold room, or return its fenced host for reconciliation.
    Register durable member stores in the root first. :registrations includes
@@ -243,8 +257,10 @@
         (when (or (host ctx) (seq (run/active-runs id))
                   (and (nil? prior) (seq records))
                   (not (set/subset? members (set (keys inventory))))
-                  (and prior (not= (select-keys prior [:format :room :catalog :members])
-                                   (select-keys initial [:format :room :catalog :members]))))
+                  (and prior
+                       (or (not= (select-keys prior [:format :room :members])
+                                 (select-keys initial [:format :room :members]))
+                           (not (compatible-inventory? prior inventory records)))))
           (refuse! ::wrong-room "Room identity, control ledger or provider inventory changed"))
         (when (= :retired (:phase prior)) (refuse! ::retired "Room is retired"))
         (when (and prior (not (true? (quiescent? prior))))
@@ -252,6 +268,10 @@
         (when (or (nil? prior) (#{:active :unloaded :unloading} (:phase prior)))
           (doseq [sid members] (grant! h sid :read)))
         (run/close-room-admission! room)
+        ;; A host may drop an unused borrowed proposal lease on cold start.
+        ;; Omission never resolves the revoked provider or dispatches cleanup.
+        (when (and prior (not= inventory (:catalog prior)))
+          (save! h assoc :catalog inventory))
         (if prior
           (when (#{:unloaded :unloading} (:phase prior))
             (save! h assoc :phase :active :lease (random-uuid) :completed #{}))
@@ -284,7 +304,7 @@
   (ensure-room! h workspace)
   (when (identical? (:ctx workspace) (:ctx (:room h)))
     (refuse! ::wrong-room "Canonical attachment requires a durable decision"))
-  (with-grant! h sid :write
+  (with-grant! h sid :read
     #(stores/register! (:ctx workspace) sid (get-in @(:registrations h) [sid :provider]))))
 
 (defn read! [h workspace sid f]

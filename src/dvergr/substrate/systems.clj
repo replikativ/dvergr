@@ -319,14 +319,17 @@
 (defn versions [w]
   (stores/versions (require-world! w "versions")))
 
+(defn mount
+  "Construct a provider and its host policy without registering it."
+  [system type spec]
+  (when-not (application-types type) (refuse! ::invalid-mount (:system-id spec)))
+  (let [meta (assoc (:meta spec) :type type :merge-rank (merge-rank type))]
+    (assoc spec :provider (ygg/world-store system) :meta meta)))
+
 (defn stage!
   "Hold a new provider for the host without attaching it to any world."
   [w sid system type spec]
-  (when-not (application-types type) (refuse! ::invalid-mount sid))
-  (let [h (require-host! w sid)
-        meta (assoc (:meta spec) :type type :merge-rank (merge-rank type))
-        mount (assoc spec :provider (ygg/world-store system) :meta meta)]
-    (room/stage! h sid mount)))
+  (room/stage! (require-host! w sid) sid (mount system type spec)))
 
 (defn attach!
   "Install an already authorized provider in one private workspace."
