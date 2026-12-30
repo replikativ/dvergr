@@ -43,6 +43,11 @@
                   :authorize (fn [_ _ sid system-id _]
                                (when (= system-id (get-in inventory [sid :system-id]))
                                  {:revision system-id}))}
+            ;; A registry-backed fixture supplies real grants and revision
+            ;; checks instead of the fixture's identity-only authority.
+            spec (if-let [registry-spec (:world-spec opts)]
+                   (merge (dissoc spec :authorize) registry-spec)
+                   spec)
             room (discourse/make-room (assoc (dissoc opts :systems :registrations) :id id :ctx w :store store :world-spec spec))]
         (try (f room)
              (finally
