@@ -131,10 +131,11 @@
 
 (defn- run-steps!
   "Hire the worker in `r`'s Room whose model steps are `steps`; await its end."
-  [{:keys [room]} steps & [{:keys [settlement] :or {settlement :discard}}]]
+  [{:keys [room]} steps & [{:keys [settlement on-stage] :or {settlement :discard}}]]
   (with-redefs [chat-agent/run-agent-turn! (fn [chat-ctx opts] ((nth steps (:turn-number opts)) chat-ctx opts))]
     (let [handle (spindel/with-world (:ctx room)
-                   (program/hire! room team :worker {:task "checkpoint" :settlement settlement}))]
+                   (program/hire-prepared-in! room room team :worker {:task "checkpoint" :settlement settlement}
+                                              nil nil (cond-> {} on-stage (assoc :on-stage on-stage))))]
       [(program/run-id handle) (spindel/with-world (:ctx room) (deref handle 120000 ::timeout))])))
 
 (defn- write-kb! [r w value]
@@ -145,6 +146,7 @@
 
 (deftest each-gap-records-exact-bases-and-pins-them-and-supersedes-the-previous-pins
   (let [r (room! "ckpt-bases")
+        stages (atom [])
         s0 (atom nil) at-1 (atom nil) at-2 (atom nil)
         [id result]
         (run-steps!
@@ -177,7 +179,12 @@
                 (reset! at-2 {:record record :pins (pins-of r record)
                               :superseded (pins-of r (:record @at-1))})
                 (say c "done")
-                :complete))])]
+                :complete))]
+         {:on-stage (fn [stage elapsed]
+                      (swap! stages conj [stage (some? elapsed)])
+                      (throw (ex-info "observer failed" {})))})]
+    (is (= (repeat 2 [[:checkpoint false] [:checkpoint true]])
+           (partition 2 @stages)))
     (is (= :completed (:run/status result)) (pr-str (select-keys result [:run/status :run/error])))
     (let [{rec0 :record pins0 :pins} @at-1
           {rec1 :record pins1 :pins superseded :superseded} @at-2]

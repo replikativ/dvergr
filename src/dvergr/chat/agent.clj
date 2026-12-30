@@ -416,11 +416,23 @@
                      (assoc data :exception (.getName (class e)))))
         :error))))
 
+(defn observe-stage
+  "Call f once. A local observer receives only the stage and elapsed nanoseconds
+   (nil on entry). Its failure must never turn success into a retry."
+  [observer stage f]
+  (if-not observer
+    (f)
+    (let [signal (fn [elapsed] (try (observer stage elapsed) (catch Exception _ nil)))
+          _ (signal nil)
+          start (System/nanoTime)]
+      (try (f)
+           (finally (signal (- (System/nanoTime) start)))))))
+
 (defn- run-model-step!
   "The model call of `run-agent-turn!` and what follows it: its answer
    accounted, its tool calls executed."
   [chat-ctx {:keys [provider model tools tool-ctx actor on-text turn-number cancel?
-                    on-reply run-id model-opts before-dispatch]}
+                    on-reply run-id model-opts before-dispatch on-stage]}
    api-messages schemas]
   (let [_ (log/info :agent/llm-call "LLM call starting" {:provider provider :model model
                                                          :messages (count api-messages)
@@ -430,12 +442,15 @@
           ;; Call LLM using new model abstraction. :cancel? is polled
           ;; per SSE event inside model-chat/chat so Esc closes the
           ;; socket mid-stream and stops billed-token generation.
-        response (binding [model-provider/*before-dispatch* before-dispatch]
-                   (model-chat/tracked-chat
-                    api-messages
-                    (merge model-opts {:model model :provider provider :tools schemas
-                                       :on-text (or on-text (fn [_])) :cancel? cancel?})
-                    #(chat-ctx/mark-usage-incomplete! chat-ctx nil)))
+        response (observe-stage
+                  on-stage :provider
+                  (fn []
+                    (binding [model-provider/*before-dispatch* before-dispatch]
+                      (model-chat/tracked-chat
+                       api-messages
+                       (merge model-opts {:model model :provider provider :tools schemas
+                                          :on-text (or on-text (fn [_])) :cancel? cancel?})
+                       #(chat-ctx/mark-usage-incomplete! chat-ctx nil)))))
 
           ;; Extract from new response format
         {:keys [content tool-calls usage stop-reason reasoning]} response
@@ -548,7 +563,7 @@
                                     ;; the room's own and attached repos.
                                  result (try
                                           (binding [workspace/*workspace-roots* (:workspace-roots ctx)]
-                                            (tools/execute name input (assoc ctx :tool-use-id id)))
+                                            (observe-stage on-stage :tool #(tools/execute name input (assoc ctx :tool-use-id id))))
                                           (catch Throwable t
                                             (when call-id
                                               (record-tool-call-end! conn call-id
