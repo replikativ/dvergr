@@ -120,7 +120,12 @@
    h (fn []
        (let [invoke (fn []
                       (let [before (grant! h sid action)
-                            value (f)]
+                            value (try (f)
+                                       (catch clojure.lang.ExceptionInfo error
+                                         (if (= ::stores/denied (:type (ex-data error)))
+                                           (throw (ex-info "Store access was revoked"
+                                                           {:type ::revoked :sid sid} error))
+                                           (throw error))))]
                         (require-active! h)
                         (when-not (= before (grant! h sid action))
                           (refuse! ::revoked "Authorization changed during use"))
