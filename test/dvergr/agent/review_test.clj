@@ -13,6 +13,12 @@
             [dvergr.agent.roster :as roster]
             [dvergr.agent.run :as run]
             [dvergr.room.store :as store]
+            [dvergr.runtime.bus :as bus]
+            [dvergr.rooms.history :as history]
+            [dvergr.system.forks :as lifecycle]
+            [dvergr.resource :as resource]
+            [dvergr.test-support :as support]
+            [org.replikativ.spindel.stores :as stores]
             [dvergr.model.chat :as model-chat]
             [dvergr.catalog :as catalog]
             [dvergr.catalog.wiki-gen :as gen]
@@ -391,3 +397,76 @@
     (is (= {:pass? false :evidence {:files 3 :max 2}}
            (review/run-check [:diff/max-files 2] ctx)))
     (is (:pass? (review/run-check [:diff/max-files 3] ctx)))))
+
+(deftest interrupted-import-is-replayed-only-for-the-landed-decision
+  (doseq [write? [false true]]
+    (let [[parent id] (room-with-fork (str "rv-history-" write?) {} (when write? {"wiki/h.md" "hello"}))
+          child (ops/resolve-room *daemon* id)
+          fid (:id (d/fork-handle child))
+          _ (support/mint! parent {:id (random-uuid) :resources {resource/microdollars 3M}})
+          _ (lifecycle/grant! parent fid (:ctx parent) (:ctx child) {resource/microdollars 1M})
+          wallet (:wallet (sdb/fork-row fid))
+          m (d/post! child (d/message :operator nil "first"))
+          reply (d/post! child (into {} (d/message :helper nil "second" (:id m))))
+          ids #{(:id m) (:id reply)}
+          imported #(filterv (comp ids :id) (d/log parent))
+          append! bus/append-log!
+          write-row! sdb/write-fork-row!]
+      (is (thrown? Exception (history/capture parent fid [(assoc m :content (atom 0))])))
+      (is (= :funded (:funding wallet)))
+      (with-redefs [d/fork-merged! (fn [& _] (throw (ex-info "interrupted before import" {})))
+                    sdb/write-fork-row! (fn [i row]
+                                          (write-row! i row)
+                                          (when (and (= i fid) (= :history-only (get-in row [:plan :kind]))
+                                                     (= :settling (:status row)))
+                                            (throw (ex-info "lost dispatch ack" {}))))]
+        (is (false? (:ok? (forks/merge! child)))))
+      (let [{:keys [plan status]} (sdb/fork-row fid)]
+        (is (= :settling status))
+        (is (= (if write? :world-publication :history-only) (:kind plan)))
+        (is (= 2 (count (get-in plan [:history :entries]))))
+        (is (empty? (imported)))
+        (with-redefs [sdb/open-fork-rows (fn [] [(sdb/fork-row fid)])]
+          (with-redefs [bus/append-log! (fn [b entries]
+                                          (append! b (take 1 entries))
+                                          (throw (ex-info "interrupted mid-import" {})))]
+            (is (= [] (lifecycle/cleanup-fork-rows! {}))))
+          (is (= [(:id m)] (mapv :id (imported))))
+          (is (= [fid] (lifecycle/cleanup-fork-rows! {})))))
+      (is (= [m reply] (imported)))
+      (is (every? bus/history? (imported)))
+      (is (record? (first (imported))))
+      (is (not (record? (second (imported)))))
+      (is (= :cleaned (:status (sdb/fork-row fid))))
+      (is (nil? (get-in (sdb/fork-row fid) [:plan :history])))
+      (is (= wallet (:wallet (sdb/fork-row fid))))
+      (is (:ok? (forks/merge! child)) (some-> (d/fork-handle child) :state deref :hook-error ex-message))
+      (is (= [m reply] (imported))))))
+
+(deftest interrupted-merge-waits-for-its-one-retained-holder
+  (let [[_ id] (room-with-fork "rv-interrupt" {} {"wiki/h.md" "hello"})
+        child (ops/resolve-room *daemon* id)
+        retain! stores/retain!
+        entered (promise)
+        gate (promise)
+        done (promise)
+        worker (Thread. (bound-fn []
+                          (let [result (forks/merge! child)]
+                            (deliver done [result (.isInterrupted (Thread/currentThread))]))))]
+    (with-redefs [stores/retain! (fn [delta]
+                                   (if (identical? worker (Thread/currentThread))
+                                     (do (deliver entered (retain! delta)) gate)
+                                     (retain! delta)))]
+      (.start worker)
+      (let [underlying (deref entered 10000 nil)]
+        (when (is (some? underlying))
+          (try
+            (.interrupt worker)
+            (is (= :pending (deref done 100 :pending)))
+            (finally (deliver gate @underlying)))
+          (let [[outcome interrupted?] (deref done 15000 nil)]
+            (is (:ok? outcome) (pr-str outcome))
+            (is interrupted?)
+            (is (= :deleted (:status (stores/await-closed (stores/close! (:holder @gate)) 2000))))))))
+    (.join worker 5000)
+    (is (not (.isAlive worker)))))

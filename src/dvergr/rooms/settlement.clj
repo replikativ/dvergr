@@ -3,6 +3,7 @@
    changes cross the boundary. Spending authority stays on the control ledger."
   (:require [clojure.set :as set]
             [dvergr.rooms.world :as world]
+            [dvergr.rooms.completion :as completion]
             [org.replikativ.spindel.core :as sp]
             [org.replikativ.spindel.stores :as stores]
             [org.replikativ.spindel.stores.store :as provider])
@@ -131,7 +132,7 @@
 
 (defn- retained [f]
   (when-let [p (:retention @(:state (root f)))]
-    (let [{:keys [status error changes]} @p]
+    (let [{:keys [status error changes]} (completion/wait! p)]
       (if (= :retained status) changes (throw error)))))
 
 (defn retained? [world]
@@ -183,9 +184,10 @@
                   (:acknowledged? @state))
       (let [delta (changes f)]
         (when (seq @delta)
-          (let [p (stores/retain! delta)]
-            (swap! state assoc :retention p)
-            (retained f)))
+          (let [p (stores/retain! delta)
+                {:keys [status error]} (completion/wait! p)]
+            (when-not (= status :retained) (throw error))
+            (swap! state assoc :retention p)))
         (swap! state assoc :frozen? true
                :membership (set (for [[sid {:keys [before]}] @delta :when before] sid)))))
     f))
@@ -291,7 +293,7 @@
           target :prepare
           (fn []
             (let [review (world/frozen! host sibling (:id source) (get-in source [:meta :room-id])
-                                        (retained source) (:holder @(:retention @state))
+                                        (retained source) (:holder (completion/wait! (:retention @state)))
                                         (:membership @state) #{})]
               (try
                 (let [prepared (world/prepare! host sibling review resolve!)]
@@ -315,7 +317,7 @@
         (let [h (or (world/host parent-world)
                     (refuse! ::guard-refused "A durable room host is required for publication"))
               original (world/frozen! h parent (:id f) (:room-id meta) delta
-                                      (:holder @(:retention @(:state (root f))))
+                                      (:holder (completion/wait! (:retention @(:state (root f)))))
                                       (:membership @(:state (root f))) (:excluded f))
               _ (swap! state assoc :decision original)
               decision (world/prepare-required! h parent original)
@@ -330,9 +332,10 @@
                                                              (or before (not= (:version after) (get-in after [:reg :origin])))))
                                                          writes)))
                              p (world/proposal h decision order)]
-                         (swap! state assoc :plan {:kind :world-publication
-                                                   :room (:room @(:state h))
-                                                   :decision (get-in p [:state :id])})
+                         (swap! state assoc :plan (cond-> {:kind :world-publication
+                                                           :room (:room @(:state h))
+                                                           :decision (get-in p [:state :id])}
+                                                    (:history opts) (assoc :history (:history opts))))
                          (journal! f :dispatch)
                          (world/publish! h p (:state p)))
                        (world/land! h parent decision (:state decision)))]
@@ -362,7 +365,7 @@
           (swap! state assoc :close-report report)
           (refuse! ::incomplete "The runtime still holds the workspace")))
       (when-let [before (:before-cleanup r)] (before {:operation operation}))
-      (doseq [resource (remove nil? [world (some-> @(:state r) :retention deref :holder)])]
+      (doseq [resource (remove nil? [world (some-> @(:state r) :retention completion/wait! :holder)])]
         (when-not (= :deleted (:status (stores/await-closed
                                         (stores/close! resource) (or (:deadline-ms callbacks) 10000))))
           (refuse! ::incomplete "Store cleanup remains pending")))
@@ -405,7 +408,24 @@
         (finally (swap! state dissoc :finishing?))))
     (status f)))
 
-(defn settle!
+(defn- commit-history! [{:keys [host parent state id] :as f} history]
+  ;; A message-only merge cannot publish a store plan. Its exact daemon
+  ;; row is the commit. Keep the original input guards through that write.
+  (world/with-room!
+    host parent
+    #((:with-fence! host)
+      (fn []
+        (let [inputs (entries f)]
+          (world/check-authority! host inputs)
+          (when-not (= (update-vals inputs (fn [pair] (get-in pair [:before :version])))
+                       (stores/refresh! (:ctx parent)))
+            (refuse! ::conflicts "The parent moved before history import")))
+        (swap! state assoc :plan {:kind :history-only :decision id
+                                  :room (:room @(:state host)) :history history})
+        (journal! f :dispatch)
+        (swap! state assoc :landed? true)))))
+
+(defn- settle-once!
   "Claim once, stop work, run the business checks, decide, then clean up.
    An uncertain backend outcome never restarts a live workspace."
   [{:keys [state world] :as f} operation {:keys [owner stop restart precheck] :as opts}]
@@ -420,7 +440,10 @@
           (binding [*final-editor* {:state state :thread (Thread/currentThread)}]
             (precheck f)))
         (freeze! f)
-        (publish-changes! f opts))
+        (let [history (when-let [capture (:history opts)] (capture))]
+          (publish-changes! f (assoc opts :history history))
+          (when (and history (not (:landed? @state)))
+            (commit-history! f history))))
       (let [locators (:locators (describe f))]
         (swap! state assoc :locators locators))
       (swap! state assoc :status (if (= operation :merge) :merged :discarded)
@@ -438,10 +461,16 @@
             (do
               (when-let [decision (:decision @state)] (world/release-review! h decision))
               (when (and (:retention @state) (not (:retention prior)))
-                (stores/close! (:holder @(:retention @state))))
+                (stores/close! (:holder (completion/wait! (:retention @state)))))
               (reset! state prior)
               (when restart (restart))
               (throw (ex-info "Settlement was refused" {:type ::refused :reason :precheck} t)))))))))
+
+(defn settle!
+  "Own each submitted effect until its outcome is recorded. A cancelled
+   wait never resubmits publication or loses the retained holder."
+  [f operation opts]
+  (completion/call! #(settle-once! f operation opts)))
 
 (defn reconcile-merge!
   "Confirm a previously interrupted merge under its original owner. The

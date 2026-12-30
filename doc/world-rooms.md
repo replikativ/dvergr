@@ -47,6 +47,25 @@ forward on that copy.
    Release attached providers without deleting them. Resume unfinished
    retirement at startup with the same effect identities.
 
+## History and interrupted publication
+
+For a daemon merge into the canonical Room, freeze the child's message
+suffix at the stopped cut. Validate typed envelopes and require a lossless
+portable data round trip before dispatch. Write the suffix into the same
+fork row as the canonical decision. Preserve any preexisting wallet. A
+message-only merge checks its read guards under exclusion and commits by
+writing that row. An interrupted waiter still owns any submitted store
+request through its reply and records its outcome before returning.
+
+Boot verifies the room incarnation and checks the exact publication
+receipt. Only a landed decision imports the suffix. A partial or
+unresolved publication cannot import it. Import via the ordered durable
+bus as history without live delivery. A retry deduplicates by message id
+even after part of the suffix landed. Clear the pending suffix only after
+successful import or proof that the decision did not land. The wallet
+still requires its own settlement evidence. External hosts supply their
+own control journal.
+
 ## Using a Memory
 
 A host acquires the native providers once. A child inherits an immutable

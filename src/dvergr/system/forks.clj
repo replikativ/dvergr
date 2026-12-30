@@ -20,6 +20,7 @@
   (:require [clojure.walk :as walk]
             [dvergr.room.registry :as rreg]
             [dvergr.rooms.world :as world]
+            [dvergr.rooms.history :as history]
             [dvergr.room.store :as store]
             [dvergr.resource :as resource]
             [dvergr.resource.lifecycle :as lifecycle]
@@ -109,12 +110,22 @@
           id (:fork/id descriptor)
           status (if (= :abandoned (:event descriptor)) :abandoned (:status descriptor))
           locators (plain (:locators descriptor))]
-      (sdb/write-fork-row! id
-                           (cond-> {:room room-id :parent-room parent-id :origin-slug origin-slug
-                                    :status status
-                                    :locators locators
-                                    :plan (plain (:plan descriptor)) :done (plain (:done descriptor))}
-                             (:operation descriptor) (assoc :operation (:operation descriptor))))
+      (let [plan (plain (cond-> (:plan descriptor)
+                          (and (map? (:plan descriptor)) (contains? sdb/fork-row-terminal status)) (dissoc :history)))
+            row (cond-> {:room room-id :parent-room parent-id :origin-slug origin-slug
+                         :status status :locators locators
+                         :plan plan :done (plain (:done descriptor))}
+                  (:operation descriptor) (assoc :operation (:operation descriptor)))]
+        (try (sdb/write-fork-row! id row)
+             (catch Throwable error
+               ;; A history-only dispatch is itself the commit. A lost
+               ;; acknowledgment can be recovered by reading the exact row.
+               (when-not (and (= :dispatch (:event descriptor)) (= :history-only (:kind plan))
+                              (try (= plan (:plan (sdb/fork-row id)))
+                                   (catch Throwable unavailable
+                                     (throw (ex-info "Cannot prove the outcome of the history commit"
+                                                     {:type :dvergr.rooms.settlement/incomplete} unavailable)))))
+                 (throw error)))))
       (if (contains? (conj sdb/fork-row-terminal :abandoned) status)
         (swap! journaled dissoc id)
         (swap! journaled assoc id locators)))))
@@ -276,12 +287,19 @@
     (when-not h
       (throw (ex-info "The publication owner has not recovered"
                       {:type ::pending-publication :room/id room-id})))
-    (world/boot-receipt! h plan)))
+    (let [receipt (world/boot-receipt! h plan)]
+      (if (= :history-only (:kind plan))
+        (do
+          (when-not (and (:history plan) (= :undispatched (:status receipt)))
+            (throw (ex-info "A history-only decision cannot dispatch stores" {:type ::pending-publication})))
+          {:status :landed :published #{}})
+        receipt))))
 
 (defn cleanup-fork-rows!
   "Boot, before `gc-orphan-fork-branches!`: settle every fork row a crash or
    a daemon stop left non-terminal. Forks do not survive a restart and no
-   settlement is resumed. Per row: `report!` is called with the parent room
+   backend dispatch is resumed. Import history only for a landed decision
+   of the same parent incarnation. Per row: `report!` is called with the parent room
    id and `{:fork/id :status :operation :landed [sid …]}` when a settlement
    was interrupted (which stores landed); the listed Datahike branches are
    deleted in the durable room's stores (`resolve-system`, `(fn [origin-slug
@@ -297,7 +315,15 @@
      (let [fork-id (:fork/id row)]
        (try
          (let [plan (:plan row)
-               receipt (when (= :world-publication (:kind plan)) (world-receipt! plan))]
+               receipt (when (#{:world-publication :history-only} (:kind plan)) (world-receipt! plan))]
+           (when (and (:history plan) (not receipt))
+             (throw (ex-info "History without a named decision" {:type ::pending-publication})))
+           (when (and (:history plan) (= :landed (:status receipt)))
+             (let [[target] (:room plan)]
+               (when-not (and (= :merge operation) (= target parent-room)
+                              (or (= :world-publication (:kind plan)) (= fork-id (:decision plan))))
+                 (throw (ex-info "History owner does not match this merge" {:type ::pending-publication})))
+               (history/replay! (rreg/lookup target) fork-id (:history plan))))
            (when (and report! (contains? #{:settling :incomplete} status))
              (report! parent-room (cond-> {:fork/id fork-id :status status :operation operation
                                            :landed (vec (sort-by str (if receipt (:published receipt) done)))}
@@ -314,7 +340,8 @@
                                    {:room origin-slug :system sid :branch branch})))
                  (when (contains? datahike-types (:type meta))
                    (delete-branch! sys branch))))))
-         (sdb/write-fork-row! fork-id {:status :cleaned})
+         (sdb/write-fork-row! fork-id (cond-> {:status :cleaned}
+                                        (get-in row [:plan :history]) (assoc :plan (dissoc (:plan row) :history))))
          (conj cleaned fork-id)
          (catch Throwable t
            (log/warn ::fork-row-cleanup-failed "A fork row's boot cleanup failed: it stays for the next boot" {:fork/id fork-id :error (ex-message t)})
