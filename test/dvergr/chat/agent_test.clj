@@ -78,6 +78,7 @@
 
 (deftest dispatch-correlates-each-tool-call
   (let [ctx (make-chat "tool-correlation")
+        stages (atom [])
         calls [{:id "call-a" :name "fixture" :input {}}
                {:id "call-b" :name "fixture" :input {}}]
         observed (atom [])]
@@ -91,9 +92,16 @@
                                                      :sources #{:test}}})]
         (is (= :continue
                (agent/run-agent-turn! ctx {:provider :test :model "stub" :tools {}
+                                           :on-stage (fn [stage elapsed]
+                                                       (swap! stages conj [stage elapsed])
+                                                       (throw (ex-info "observer failed" {})))
                                            :tool-ctx {:tool-use-id "stale"}
                                            :auto-compact? false :turn-number 0})))
-        (is (= ["call-a" "call-b"] @observed)))
+        (is (= ["call-a" "call-b"] @observed))
+        (is (= [:provider :provider :tool :tool :tool :tool] (map first @stages)))
+        (doseq [[[_ start] [_ end]] (partition 2 @stages)]
+          (is (nil? start))
+          (is (nat-int? end))))
       (finally (close-chat! ctx)))))
 
 (deftest provider-usage-is-accounted-once-with-model-pricing
@@ -454,15 +462,18 @@
       (finally (close-chat! ctx)))))
 
 (deftest a-tool-that-throws-still-closes-its-record
-  (let [ctx (make-chat "tool-throws")]
+  (let [ctx (make-chat "tool-throws")
+        stages (atom [])]
     (try
       (with-redefs [agent/messages->api-format (fn [messages _ _] messages)
                     model-chat/chat (fn [& _] (assoc (response "")
                                                      :tool-calls [{:id "call-bad" :name "fixture" :input {}}]))
                     tools/execute (fn [& _] (throw (ex-info "tool exploded" {})))]
         (try (agent/run-agent-turn! ctx {:provider :test :model "stub" :tools {}
+                                         :on-stage (fn [k n] (swap! stages conj [k (some? n)]))
                                          :auto-compact? false :turn-number 0})
              (catch Throwable _ nil))
+        (is (= [[:provider false] [:provider true] [:tool false] [:tool true]] @stages))
         (let [[row] (tool-call-rows ctx)]
           (is (= :error (:tool-call/status row)) "not left :running")
           (is (str/includes? (:tool-call/result row) "tool exploded"))))

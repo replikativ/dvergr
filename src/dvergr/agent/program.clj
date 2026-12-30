@@ -112,6 +112,7 @@
            ;; LIFO; closed once the host finish runs them
            :cleanups (atom {:open? true :stack []})}
     deadline-nanos (assoc :deadline-nanos deadline-nanos)
+    (:on-stage host-options) (assoc :on-stage (:on-stage host-options))
     (:on-text host-options) (assoc :on-text (:on-text host-options))
     (:on-wait host-options) (assoc :on-wait (:on-wait host-options))
     (:take-guidance! host-options) (assoc :take-guidance! (:take-guidance! host-options)
@@ -1299,6 +1300,7 @@
                         (chat-context/add-message! chat-ctx {:role :user :content note}))
                       (chat-agent/run-agent-turn!
                        chat-ctx (cond-> (assoc opts :turn-number model-step)
+                                  (:on-stage rc) (assoc :on-stage (:on-stage rc))
                                   (:on-text rc)
                                   (assoc :on-text (fn [delta]
                                                     ;; A failed display must not retry a paid call.
@@ -1499,16 +1501,19 @@
             :else
             (let [saved (try
                           (host/blocking
-                           (checkpoint/write!
-                            {:control-room control-room :work-world (:ctx work-room) :run-id run-id
-                             :step model-step :agent (dissoc agent ::protocol ::resume ::limits) :task task
-                             :outputs-nudged? (:outputs-nudged? @activity)
-                             :delegation-policy (:delegation-policy rc)
-                             :authority (checkpoint-authority rc)
-                             :limits (::limits agent)
-                             :messages (chat-context/get-messages chat-ctx) :tools (:tools opts)
-                             :family-quiescent? #(run/family-quiescent? run-id)
-                             :text-cache text-cache}))
+                           (chat-agent/observe-stage
+                            (:on-stage rc) :checkpoint
+                            (fn []
+                              (checkpoint/write!
+                               {:control-room control-room :work-world (:ctx work-room) :run-id run-id
+                                :step model-step :agent (dissoc agent ::protocol ::resume ::limits) :task task
+                                :outputs-nudged? (:outputs-nudged? @activity)
+                                :delegation-policy (:delegation-policy rc)
+                                :authority (checkpoint-authority rc)
+                                :limits (::limits agent)
+                                :messages (chat-context/get-messages chat-ctx) :tools (:tools opts)
+                                :family-quiescent? #(run/family-quiescent? run-id)
+                                :text-cache text-cache}))))
                           (catch Throwable t
                             (rethrow-cancelled t)
                             (log/warn ::checkpoint/checkpoint-not-written "A Run checkpoint was not written; the Run goes on" {:run/id run-id :model-step model-step
@@ -2817,6 +2822,7 @@
                (assoc :experiment-capability-kinds (into (sorted-set) (keys caps)))
                (:on-text host-options) (assoc :on-text (operation/identify :on-text (:on-text host-options)))
                (:take-guidance! host-options) (assoc :take-guidance! (operation/identify :take-guidance! (:take-guidance! host-options)))
+               (:on-stage host-options) (assoc :on-stage (operation/identify :on-stage (:on-stage host-options)))
                (:on-wait host-options) (assoc :on-wait (operation/identify :on-wait (:on-wait host-options)))
                (:guidance-ready? host-options) (assoc :guidance-ready? true)
                (contains? host-options :allocation) (assoc :allocation (:allocation host-options))
@@ -2859,6 +2865,11 @@
    Reset it to true after journaling guidance to wake a parked coordinator.
    Only the callback can supply text. The flag carries no authority.
    :on-wait observes parking for helpers (true) and waking (false).
+   :on-stage observes a bounded model Run's :provider (tracked chat), :tool
+   (each execution) and :checkpoint (each write attempt, even if skipped).
+   Called synchronously with stage and nil on entry, stage and elapsed ns
+   on exit including failures. Keep it nonblocking. As with :on-wait,
+   name it for journaled hires. Neither is inherited by child Runs.
 
    With `:op-id` in `opts` (an operation id, `dvergr.room.operation`) the
    Run is hired once per id in `room`'s control room: the first call
