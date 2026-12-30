@@ -2679,6 +2679,7 @@
           (preparation/assert-quiescent! room true)
           (let [fork (settlement/open! room
                                        (cond-> {:inherit! systems/inherit!
+                                                :run-world? (uuid? (:dvergr/run-id birth))
                                                 :provider-of systems/provider
                                                 :metas systems/metas
                                                 :meta {:room-id new-id :parent-id (:id room)

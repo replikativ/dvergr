@@ -51,11 +51,14 @@
   (let [w (:ctx parent)
         h (world/host w)
         _ (check-parent! w)
-        child (stores/fork! w (cond-> {}
-                                init-state (assoc :init-state init-state)
-                                (seq bases) (assoc :begin (origins w bases provider-of))))
+        cut (cond-> {}
+              init-state (assoc :init-state init-state)
+              (seq bases) (assoc :begin (origins w bases provider-of)))
+        {child :world excluded :excluded} (if (and h (:run-world? opts))
+                                            (world/run-cut! h parent cut)
+                                            {:world (stores/fork! w cut) :excluded #{}})
         f (assoc (select-keys opts [:meta :journal :before-cleanup :on-discard :metas :forget!])
-                 :world child :host h :parent-world w :parent parent :id (random-uuid)
+                 :world child :excluded excluded :host h :parent-world w :parent parent :id (random-uuid)
                  :state (atom {:status :open}))]
     (try
       (when h
@@ -225,7 +228,7 @@
                     (refuse! ::guard-refused "A durable room host is required for publication"))
               decision (world/frozen! h parent (:id f) (:room-id meta) delta
                                       (:holder @(:retention @(:state (root f))))
-                                      (:membership @(:state (root f))))
+                                      (:membership @(:state (root f))) (:excluded f))
               adopted (into {} (for [[sid {:keys [before after]}] @delta :when (and (nil? before) after)]
                                  [sid (get-in @(:registrations h) [sid :meta])]))
               _ (swap! state assoc :decision decision :adopted adopted)

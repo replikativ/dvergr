@@ -128,7 +128,7 @@
    engine forks inherit the same gate. Do not do IO on the engine thread."
   ([{:keys [world-id] :as event}]
    (boolean (some (fn [[w _]] (when (= world-id (sp/world-id w)) (access? w event))) @hosts)))
-  ([root {:keys [world-id sid operation registration operation-context]}]
+  ([root {:keys [world-id sid sids operation registration operation-context]}]
    (boolean
     (when-let [{:keys [state access] :as h} (host root)]
       (let [allowed @access]
@@ -138,7 +138,7 @@
                       (seq (:pending @state))
                       (#{:publish :adopt} (or operation-context operation))))
              (case operation
-               :membership (every? #(contains? % :read) (vals allowed))
+               :membership (every? #(contains? (get allowed %) :read) (or sids (keys allowed)))
                (and (not (and (or (= :publish operation)
                                   (and (= :adopt operation) (= world-id (sp/world-id root))))
                               (get-in @state [:catalog sid :proposal-only?])))
@@ -420,6 +420,39 @@
   (when-not (identical? h (host ctx))
     (refuse! ::wrong-room "World belongs to a different host")))
 
+(defn- excludable?
+  [{:keys [exclude-at-fork? registrations room] :as h} db sid]
+  (let [{:keys [proposal-only? system-id]} (get @registrations sid)]
+    (and proposal-only? exclude-at-fork?
+         (true? (exclude-at-fork? db room sid system-id))
+         (try (grant-at! h db sid :read) false
+              (catch clojure.lang.ExceptionInfo e
+                (if (= ::revoked (:type (ex-data e))) true (throw e)))))))
+
+(defn- exclusions-valid? [h excluded]
+  (or (empty? excluded)
+      (let [db @(:registry h)]
+        (every? #(excludable? h db %) excluded))))
+
+(defn run-cut!
+  "A new Run may omit a detached proposal-only mount only under explicit
+   host policy and denied read access. The exclusion is part of the new cut.
+   Never remove a read guard from an existing decision."
+  [{:keys [with-fence! registry exclude-at-fork?] :as h} parent opts]
+  (ensure-room! h parent)
+  (admitted!
+   h (fn []
+       (with-fence!
+         (fn []
+           (require-active! h)
+           (let [w (:ctx parent)
+                 excluded (if exclude-at-fork?
+                            (let [db @registry]
+                              (into #{} (filter #(excludable? h db %)) (keys (stores/versions w))))
+                            #{})]
+             {:world (stores/fork! w (cond-> opts (seq excluded) (assoc :exclude excluded)))
+              :excluded excluded}))))))
+
 (defn workspace!
   "A reviewable working world within this room's lifetime."
   [h parent id]
@@ -474,13 +507,13 @@
 (defn frozen!
   "Borrow the exact retained cut of a stopped room. The caller owns its
    holder through this decision and every dependent settlement."
-  [h parent id actor changes holder membership]
+  [h parent id actor changes holder membership excluded]
   (ensure-room! h parent)
   (let [entries @changes
         reads (set (for [[sid {:keys [before after]}] entries :when (= before after)] sid))
         state {:parent [(:id parent) (:incarnation parent) (sp/world-id (:ctx parent))]
                :fork id :borrowed? true
-               :membership membership
+               :membership (into membership excluded) :excluded excluded
                :writes (set/difference (set (keys entries)) reads) :reads reads}]
     (own-review! h actor parent state
                  (deliver (promise) {:status :retained :changes changes :holder holder}))))
@@ -508,6 +541,7 @@
                  (= (:parent state) [(:id parent) (:incarnation parent) (sp/world-id target)])
                  (identical? r (get @(:reviews h) (:id state)))
                  (= approved state)
+                 (exclusions-valid? h (:excluded state))
                  (= (:membership state) (set (keys (stores/versions target))))
                  (= (:authority state) (authority h (get-in state [:authority :actor]) (:entries state))))
     (refuse! ::unapproved "The exact decision, target or grant changed")))
@@ -789,7 +823,8 @@
               (save! h update-in [:pending id] merge {:confirmed? true :observations observations}))
             (if (contains? (:activation @state) id)
               (do
-                (when-not (= auth (authority h (:actor auth) entries))
+                (when-not (and (exclusions-valid? h (get-in row [:approval :excluded]))
+                               (= auth (authority h (:actor auth) entries)))
                   (refuse! ::revoked "Grant changed before recovered activation"))
                 (when-not (= :landed (:status (activate! h id changes (providers h (additions entries)))))
                   (refuse! ::unsettled "Activation requires another observation")))

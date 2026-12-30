@@ -124,6 +124,7 @@
                    (= reads (apply disj (set (keys entries)) writes)))
       (refuse! ::invalid-review "The room, retained entries or guards do not match the review"))
     (cond-> {:id id :parent parent :fork fork :writes writes :reads reads :plan plan}
+      (seq (:excluded state)) (assoc :excluded (:excluded state))
       (:authority state) (assoc :authority (:authority state)))))
 
 (defn proposal
