@@ -22,7 +22,7 @@
     (rooms/clear-room-ctxs!)
     (try
       (with-redefs [system-db/all-rooms (fn [] [{:room/id room-id}])
-                    system-db/systems-for-room (fn [_] (swap! lookups inc) [])]
+                    system-db/mounts-for-room (fn [_] (swap! lookups inc) [])]
         (let [first-context (do (rooms/hydrate-rooms!) (rooms/room-ctx-for room-id))]
           (is (some? first-context))
           (rooms/hydrate-rooms!)
@@ -38,7 +38,7 @@
     (try
       (with-redefs-fn
         {#'system-db/all-rooms (fn [] [{:room/id room-id}])
-         #'system-db/systems-for-room (fn [_] [{:system {:system/type :msgs :system/scope "fixture"}}])
+         #'system-db/mounts-for-room (fn [_] [{:system {:system/type :msgs :system/scope "fixture"}}])
          #'rooms/register-system-into! (fn [w _]
                                          (is (some? w) "registration names the room's world")
                                          (swap! attempts inc)
@@ -60,7 +60,7 @@
     (rooms/clear-room-ctxs!)
     (try
       (with-redefs [system-db/all-rooms (fn [] [{:room/id room-id :room/slug slug :room/name "Identity"}])
-                    system-db/systems-for-room (constantly [])]
+                    system-db/mounts-for-room (constantly [])]
         (rooms/hydrate-rooms!)
         (let [first-context (rooms/room-ctx-for room-id)
               live (discourse/make-room {:id keyword-id :ctx first-context :title "Identity"})]
@@ -110,7 +110,7 @@
     (try
       (with-redefs-fn
         {#'system-db/all-rooms (fn [] [{:room/id room-id}])
-         #'system-db/systems-for-room
+         #'system-db/mounts-for-room
          (fn [_] [{:system {:system/type :kb :system/scope "kb"}}
                   {:system {:system/type :msgs :system/scope "broken"}}
                   {:system {:system/type :repo :system/scope "repo"}}])
@@ -140,7 +140,7 @@
       (with-redefs-fn
         {#'system-db/all-rooms (fn [] [{:room/id room-id :room/slug slug :room/name slug}])
          #'system-db/room-by-slug (fn [s] (when (= s slug) {:room/id room-id :room/slug slug}))
-         #'system-db/systems-for-room
+         #'system-db/mounts-for-room
          (fn [_] [{:system {:system/type :msgs :system/scope "broken"}}])
          #'rooms/register-system-into!
          (fn [_ _] (throw (ex-info "governance unavailable" {})))}

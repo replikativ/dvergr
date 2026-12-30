@@ -328,6 +328,36 @@
   (settlement/with-edit!
    w :edit (fn [] (room/edit! (require-host! w sid) {:ctx w} sid #(realized-data (f %))))))
 
+(defn host-edit!
+  "Apply an authorized host command once in a temporary child of the root.
+   The caller checks command policy. Store grants and the reviewed basis
+   are rechecked during settlement. Reconcile a pending scope before retry."
+  [w apply!]
+  (let [h (require-host! w nil)]
+    (when-not (and (identical? w (get-in h [:room :ctx]))
+                   (not (spindel/in-run?))
+                   (or (nil? (spindel/current-world)) (identical? w (spindel/current-world))))
+      (refuse! ::not-canonical nil))
+  (let [room (:room h)
+        scope (settlement/open! room {:inherit! inherit! :metas metas
+                                      :forget! forget-world-state!
+                                      :meta {:room-id (:id room)}})
+        w (:world scope)]
+    (try
+      (let [result (spindel/with-world w (realized-data (apply! w)))
+            report (settlement/settle! scope :merge {})]
+        (when-not (:acknowledged? report)
+          (throw (ex-info "Room settlement is pending" {:type ::pending})))
+        result)
+      (catch Throwable error
+        (when (= :open (:status (settlement/status scope)))
+          (try (settlement/settle! scope :discard {})
+               (catch Throwable cleanup (.addSuppressed error cleanup))))
+        (if (:acknowledged? (settlement/status scope))
+          (throw error)
+          (throw (ex-info "Reconcile the existing room operation before retry"
+                          {:type ::pending :scope scope} error))))))))
+
 (defn with-canonical!
   "Trusted host dispatch for an operation that owns its own durable receipt
    and conditional write. Invoke f once, under the publication fence. Refresh

@@ -10,6 +10,7 @@
             [dvergr.substrate.paths :as paths]
             [dvergr.substrate.systems :as systems]
             [dvergr.system.db :as sdb]
+            [dvergr.system.rooms :as rooms]
             [dvergr.test-support :as test-support]
             [konserve.core :as k]))
 
@@ -45,7 +46,9 @@
         (let [room (ops/resolve-room *daemon* "scoped-room")]
           (testing "the room holds only the room's own systems"
             (is (not (contains? (system-ids (:ctx room)) "kb:embedder")))
-            (is (some #(re-find #"^room-msgs-" %) (system-ids (:ctx room)))))
+            (is (rooms/holds-msgs-store? (:ctx room) "scoped-room"))
+            (is (not (contains? (system-ids (:ctx room)) (rooms/msgs-system-for-slug "scoped-room"))))
+            (is (some #(re-find #"^room-kb-" %) (system-ids (:ctx room)))))
           (testing "nor does it branch the embedder's store"
             (is (= before (branches)))))
         (finally

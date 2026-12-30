@@ -272,7 +272,8 @@
              (assert-canonical-write! h sid)
              (grant! h sid :read)
              (let [w (:ctx room)
-                   {:keys [provider]} (get @registrations sid)]
+                   {:keys [provider system-id]} (get @registrations sid)]
+               (when-let [check! (:check-enroll! h)] (check! system-id))
                (when-not (contains? (:members @state) sid)
                  (save! h update :members conj sid))
                (when-not (contains? (stores/versions w) sid)

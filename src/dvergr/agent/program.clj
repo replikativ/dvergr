@@ -932,19 +932,15 @@
         ;; Model messages, tool results, authorization receipts, and costs are
         ;; control-plane evidence. Keep that trace in the parent even when the
         ;; work plane is later discarded.
-        ;; A durable control room's work database is the fork's own store.
-        ;; Storeless control rooms provide a scratch database for their work,
-        ;; created when the Run first uses it (installing the chat schema
-        ;; costs more than most Runs).
-        ;; Resolved on first use, holding no Room or world: a session keeps
-        ;; what its Run's sandbox holds. With a system id the sandbox
-        ;; resolves `*room*` by room id in the world then selected (a fork
-        ;; branches its parent's database only then).
+        ;; The control room can have a durable ledger while the Run has
+        ;; no message store. Give storeless work its own lazy scratch DB.
+        ;; Its delay holds neither the Room nor its world. With a system
+        ;; id the sandbox resolves `*room*` in the selected world.
         work-db (let [st (:store work-room)]
                   (cond
                     system-id nil
                     (store-dh/datahike-store? st) (delay (:conn st))
-                    (not (get-in control-room [:store :conn])) (run-traces/scratch-connection work-room)))
+                    :else (run-traces/scratch-connection work-room)))
         trace-db (run-traces/ensure-connection! control-room)
         ws (::workspace rc)
         chat-ctx (turn/new-working-ctx
@@ -2599,6 +2595,7 @@
                                  (cond-> {:world-finish world-finish
                                           :workspace (::workspace host-options)
                                           :review-basis (:review-basis host-options)
+                                          :commit-for-review? (:commit-for-review? host-options)
                                           :bases (or (:bases host-options)
                                                      (some-> (:checkpoints host-options)
                                                              (update-vals #(hash-map :checkpoint %))))
@@ -2826,6 +2823,7 @@
                (contains? host-options :operations) (assoc :operations (:operations host-options))
                (contains? host-options :checkpoints) (assoc :checkpoints (:checkpoints host-options))
                (contains? host-options :bases) (assoc :bases (:bases host-options))
+               (:commit-for-review? host-options) (assoc :commit-for-review? true)
                (contains? host-options :resume) (assoc :resume (:resume host-options))
                (:speaker-source host-options) (assoc :speaker (speaker-id (:speaker-source host-options))))]
     (when-not (roster/data-value? host)

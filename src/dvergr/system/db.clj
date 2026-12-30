@@ -705,8 +705,9 @@
 
 (defn mounts-for-room
   "Host inventory. Staged owner grants are private until durable activation."
-  [db room-id]
-  (mapv (fn [[sys grant]]
+  ([room-id] (mounts-for-room @(get-conn) room-id))
+  ([db room-id]
+   (mapv (fn [[sys grant]]
           (cond-> {:system sys :permission (:grant/permission grant)}
             (:grant/discarded? grant) (assoc :discarded? true)
             (:grant/staged? grant) (assoc :staged? true)))
@@ -714,7 +715,7 @@
                :in $ ?r
                :where [?g :grant/room ?re] [?re :room/id ?r]
                [?g :grant/system ?se] [?g :grant/permission _]]
-             db room-id)))
+             db room-id))))
 
 (defn systems-for-room
   "Discover committed attachments only."

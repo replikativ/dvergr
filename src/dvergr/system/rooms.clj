@@ -666,8 +666,8 @@
    provisional store while any other branch, checkpoint or publication
    could still reach it. A durable removal intent covers either lost reply."
   [room-id]
-  (let [directory (io/file (paths/dir "world-journals" (str room-id)))]
-    (when (and (home-lock/held?) (.isDirectory directory) (not (room-ctx-for room-id)))
+  (let [directory (io/file (paths/home) "world-journals" (str room-id))]
+    (when (and (home-lock/held?) (.isDirectory directory) (nil? (get @room-ctxs room-id)))
       (sdb/with-publication-fence!
        (fn []
          (let [state (journal/room-state directory)]
@@ -721,7 +721,7 @@
                              (= :ready (:room/provisioning-state room-intent)))))
           (throw (ex-info "Room creation intent is not ready for ordinary hydration"
                           {:type ::unready-room-intent :room/id id})))
-        (let [attachments (sdb/mounts-for-room @(sdb/get-conn) id)
+        (let [attachments (sdb/mounts-for-room id)
               systems (mapv :system attachments)
               owned-system-ids (into #{} (comp (filter #(= :owner (:permission %)))
                                                (map #(get-in % [:system :system/id]))) attachments)]
@@ -1107,9 +1107,7 @@
              (get (systems/registered w #{:msgs :mail}) sid)))))
 
 (defn room-msgs-conn
-  "Fork-aware conn to a room's OWN messages store in world `w` — where the
-   room store writes conversation. nil if the room isn't provisioned / its
-   store is not registered in `w`."
+  "Host connection for the canonical control room. Private worlds have no messages lease."
   [w room-id]
   (systems/require-world! w "room-msgs-conn")
   (some->> (room-msgs-path room-id) msgs-system-name (conn-of w)))
@@ -1122,18 +1120,15 @@
     (some-> (room-msgs-path (:room/id r)) msgs-system-name)))
 
 (defn msgs-conn-for-slug
-  "Fork-aware conn, in world `w`, to the OWN messages store of the system-DB
-   room with `slug`, or nil if it isn't provisioned. The conn a Room's
-   `:store` wraps. In a fork the first call branches the store."
+  "The canonical messages connection, unavailable in private workspaces."
   [w slug]
   (systems/require-world! w "msgs-conn-for-slug")
   (some->> (msgs-system-for-slug slug) (conn-of w)))
 
 (defn holds-msgs-store?
-  "Whether world `w` holds the OWN messages store of the system-DB room with
-   `slug`, without branching it: `msgs-conn-for-slug` would return a conn."
+  "Whether this host owns the canonical messages lease."
   [w slug]
-  (boolean (some->> (msgs-system-for-slug slug) (systems/has? w))))
+  (boolean (msgs-conn-for-slug w slug)))
 
 (defn writable-kbs
   "The room's writable KBs, `:owner` first — every one `knowledge_add` MAY
@@ -1832,6 +1827,13 @@
                                 :let [sid (system-name (:system/type system) (:system/scope system))]
                                 :when (not (contains? (:catalog prior) sid))]
                             sid))
+     :check-enroll! (fn [id]
+                      ;; An owner grant also exists during staging. Only a
+                      ;; published grant can bypass proposal review.
+                      (when-not (some #(= id (get-in % [:system :system/id]))
+                                      (sdb/systems-for-room @registry room-id))
+                        (throw (ex-info "A provisional database requires review"
+                                        {:type ::unpublished-grant}))))
      :check-additions! #(sdb/check-data-names! room-id %)
      :activate-grants! #(sdb/activate-grants! room-id %)
      :discard-staged!
@@ -1865,7 +1867,9 @@
                (when-not (and (uuid? id) (= type (get-in (systems/metas ctx) [sid :type]))
                               (= :file (:backend actual))
                               (= (.getCanonicalPath path) (.getCanonicalPath (io/file (:path actual))))
-                              (= (:id actual) (store-id (.getCanonicalPath path))))
+                              (= (:id actual)
+                                 (store-ids/store-id (.getCanonicalPath path)
+                                                     (if (= :repo type) geschichte/legacy-store-id legacy-store-id))))
                  (throw (ex-info "Room provider does not match its registry system"
                                  {:type ::wrong-provider :system/id id :sid sid})))
                [sid {:system-id id :owned? false
