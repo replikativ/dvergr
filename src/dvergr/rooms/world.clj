@@ -12,6 +12,7 @@
             [dvergr.resource.lifecycle :as lifecycle]
             [dvergr.resource.recovery :as recovery]
             [dvergr.room.store :as store]
+            [dvergr.rooms.completion :as completion]
             [dvergr.rooms.world-publication :as journal]
             [dvergr.rooms.world-review :as review]
             [dvergr.scheduler.occurrence :as occurrence]
@@ -151,7 +152,7 @@
 
 (defn- admitted! [{:keys [state running] :as h} f]
   (locking state (require-active! h) (swap! running inc))
-  (try (f) (finally (swap! running dec))))
+  (try (completion/call! f) (finally (swap! running dec))))
 
 (defn with-room!
   "Keep the canonical room alive through one admitted control operation.
@@ -317,7 +318,7 @@
   (when (and (current? h) @ready? (= :active (:phase @state)) (empty? (:pending @state)))
     (run/open-room-admission! (:id room) (:ctx room))))
 
-(defn- recover-startup! [{:keys [registry directory room ready?] :as h}]
+(defn- recover-startup* [{:keys [registry directory room ready?] :as h}]
   (when-not (current? h) (refuse! ::wrong-room "Stale room host"))
   (when-not @ready?
     (try
@@ -331,6 +332,9 @@
                         {:type ::unsettled :host h} error)))))
   (open-if-ready! h)
   h)
+
+(defn- recover-startup! [h]
+  (completion/call! #(recover-startup* h)))
 
 (defn resume!
   "Retry startup on the same fenced host. Pending decisions require reconcile!
@@ -493,8 +497,15 @@
   (ensure-room! h workspace)
   (when (identical? (:ctx workspace) (:ctx (:room h)))
     (refuse! ::wrong-room "Use a private workspace for edits"))
+  (when (sp/in-run?) (refuse! ::invalid-call "An edit requires a host thread"))
   (with-grant! h sid :write
-    #(sp/value (sp/with-world (:ctx workspace) (task (stores/write sid f))))))
+    (fn []
+      ;; Withdrawing the value wait cannot undo an accepted private write.
+      (let [reply (promise)
+            handle (sp/with-world (:ctx workspace) (task (stores/write sid f)))
+            _ (sp/value-async handle (fn [value error?] (deliver reply [value error?])))
+            [value error?] (completion/wait! reply)]
+        (if error? (throw value) value)))))
 
 (defn- authority [h actor entries]
   (when-not actor (refuse! ::revoked "A review requires an actor"))
@@ -507,17 +518,29 @@
   [h entries]
   (admitted! h #(do (authority h :preflight entries) true)))
 
+(declare release-review!)
+
 (defn- own-review! [h actor parent state retention]
   (let [id (random-uuid)
-        {:keys [status changes error]} @retention]
+        {:keys [status changes error]} (completion/wait! retention)]
     (when (= status :failed) (throw error))
     (when (= status :conflict) (refuse! ::conflict "A review input changed"))
-    (let [entries @changes
-          decision (assoc state :id id :entries entries :authority (authority h actor entries))
-          r {:state decision :retention retention :target (:ctx parent)
-             :bindings (providers h (additions entries))}]
-      (swap! (:reviews h) assoc id r)
-      r)))
+    (try
+      (let [entries @changes
+            decision (assoc state :id id :entries entries :authority (authority h actor entries))
+            r {:state decision :retention retention :target (:ctx parent)
+               :bindings (providers h (additions entries))}]
+        (swap! (:reviews h) assoc id r)
+        r)
+      (catch Throwable error
+        ;; No caller received this review. Keep failed cleanup visible to
+        ;; drain! without granting authority to use the retained versions.
+        (when-not (:borrowed? state)
+          (let [r {:state {:id id :cleanup-only? true} :retention retention}]
+            (swap! (:reviews h) assoc id r)
+            (try (release-review! h r)
+                 (catch Throwable cleanup (.addSuppressed error cleanup)))))
+        (throw error)))))
 
 (defn frozen!
   "Borrow the exact retained cut of a stopped room. The caller owns its
@@ -578,8 +601,6 @@
                         (stores/prepare! (review/retained retention) (:ctx parent)
                                          dispatch {:bindings bindings :merge (set (keys mandatory))})))))))
 
-(declare release-review!)
-
 (defn prepare-required!
   "A routine settlement may replay an application policy on the reviewed
    base only. A changed parent requires explicit re-preparation and approval."
@@ -599,7 +620,7 @@
        (fn []
          (authorize! h parent r approved)
          (require-prepared! h (:state r))
-         @(stores/land-in-fork! (:ctx parent) (review/retained retention) {:bindings bindings})))))
+         (completion/wait! (stores/land-in-fork! (:ctx parent) (review/retained retention) {:bindings bindings}))))))
 
 (defn release-review! [{:keys [state reviews]} r]
   (let [id (get-in r [:state :id])]
@@ -609,7 +630,10 @@
       (when (identical? r (get @reviews id))
         (let [result (if (get-in r [:state :borrowed?])
                        {:status :deleted}
-                       (stores/await-closed (stores/close! (:holder @(:retention r))) 10000))]
+                       (let [holder (:holder @(:retention r))]
+                         (stores/close! holder)
+                         (stores/retry! holder)
+                         (stores/await-closed holder 10000)))]
           (when (= :deleted (:status result)) (swap! reviews dissoc id))
           result)))))
 
@@ -657,6 +681,8 @@
       (when (and (= phase :unloading) (= :active (:phase @state)))
         (save! h assoc :phase :unloading)
         (run/close-room-admission! room))
+      (doseq [r (vals @reviews) :when (get-in r [:state :cleanup-only?])]
+        (release-review! h r))
       (doseq [id @wallets
               :when (#{:sealed :absent} (:state (lifecycle/await-closed! room id 0)))]
         (swap! wallets disj id))
@@ -765,7 +791,7 @@
 (defn- activate! [{:keys [room state] :as h} id changes bindings]
   (when-not (contains? (:activation @state) id)
     (refuse! ::unapproved "No durable activation decision"))
-  (let [result @(stores/activate! (:ctx room) changes {:bindings bindings})]
+  (let [result (completion/wait! (stores/activate! (:ctx room) changes {:bindings bindings}))]
     (when (= :landed (:status result))
       ;; Activation intent is durable and admission is still fenced. Recovery
       ;; can repeat this exact registry operation before reopening the room.
@@ -835,11 +861,7 @@
       (refuse! ::unsettled "Recovered holder cleanup remains pending")))
   (swap! recovered dissoc id))
 
-(defn reconcile!
-  "Observe a physically quiescent decision without re-dispatching it.
-   The callback must confirm separate business and wallet settlement using
-   the evidence supplied. It must be idempotent by approval id. A dispatch
-   with no durable activation never adopts."
+(defn- reconcile*
   [{:keys [state recovered with-fence! ready?] :as h} id settled?]
   (with-fence!
     (fn []
@@ -875,3 +897,11 @@
         (swap! (:physical h) disj id)
         (open-if-ready! h)
         {:status :settled :id id :receipt (receipt h id)}))))
+
+(defn reconcile!
+  "Observe a physically quiescent decision without re-dispatching it.
+   The callback must confirm separate business and wallet settlement using
+   the evidence supplied. It must be idempotent by approval id. A dispatch
+   with no durable activation never adopts."
+  [h id settled?]
+  (completion/call! #(reconcile* h id settled?)))

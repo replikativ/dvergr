@@ -2,6 +2,7 @@
   "Single-host journal for approved canonical room changes. See PUBLICATION.md."
   (:require [clojure.edn :as edn]
             [clojure.java.io :as io]
+            [dvergr.rooms.completion :as completion]
             [org.replikativ.spindel.core :as sp]
             [org.replikativ.spindel.stores :as stores])
   (:import [java.io PushbackReader StringReader]
@@ -19,7 +20,7 @@
 (defn- busy! []
   (refuse! ::busy "Another operation holds the publication journal"))
 
-(defn- exclusive [directory f]
+(defn- exclusive* [directory f]
   ;; Some filesystems release every process lock for a file when a second
   ;; channel to that file closes. Refuse competing local opens first.
   (let [dir (.toRealPath (.toPath (io/file directory)) (make-array LinkOption 0))]
@@ -31,6 +32,9 @@
           (when-not lock (busy!))
           (with-open [_held lock] (f dir))))
       (finally (swap! active disj dir)))))
+
+(defn- exclusive [directory f]
+  (completion/call! #(exclusive* directory f)))
 
 (defn- path ^Path [^Path dir id]
   (when-not (uuid? id) (refuse! ::invalid-id "A publication requires a UUID"))
@@ -154,9 +158,10 @@
           (catch NoSuchFileException _ nil))
      (let [intent (persist! dir {:format 1 :approval approved :status :dispatching
                                  :outcomes (outcomes approved nil) :recoveries []})
-           result @(if (seq (:bindings review))
+           result (completion/wait!
+                   (if (seq (:bindings review))
                      (stores/publish! (:ctx room) (retained review) plan {:bindings (:bindings review)})
-                     (stores/publish! (:ctx room) (retained review) plan))]
+                     (stores/publish! (:ctx room) (retained review) plan)))]
        (when completed! (completed!))
        (persist! dir (assoc intent :status (:status result)
                             :outcomes (outcomes approved result)
@@ -181,9 +186,10 @@
               _ (persist! dir started)
               protection (last (filter #(= :recovered (:status %)) recoveries))
               prior (merge plan (select-keys protection [:session :roots]))
-              result @(if (seq bindings)
+              result (completion/wait!
+                      (if (seq bindings)
                         (stores/recover! ctx prior {:bindings bindings})
-                        (stores/recover! ctx prior))
+                        (stores/recover! ctx prior)))
               report (assoc (select-keys result [:status :observations :roots]) :session stores/session)]
          ;; On a lost journal acknowledgment, both the old and new holds
          ;; may be needed. Give the host the new holder even on failure.
