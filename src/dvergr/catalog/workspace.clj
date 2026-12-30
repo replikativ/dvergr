@@ -15,8 +15,6 @@
             [muschel.fs.geschichte :as primary-fs]
             [org.replikativ.spindel.core :as spindel]
             [dvergr.substrate.systems :as systems]
-            [yggdrasil.adapters.geschichte :as gy]
-            [yggdrasil.protocols :as yp]
             [dvergr.rooms.files :as files])
   (:import [java.nio CharBuffer]
            [java.nio.charset CharacterCodingException CodingErrorAction StandardCharsets]))
@@ -216,34 +214,29 @@
 (declare open-memory-workspace!)
 
 (defn ensure-workspace!
-  "`room`'s workspace: the one it has (a daemon room's forked repository), or
-   a fresh in-memory one registered in its context when its store has none
-   (an experiment store). Fork settlement disposes of a discarded workspace
-   after the evaluator has captured its files."
+  "Use the room's registered workspace. In a standalone experiment with
+   none, open an in-memory repository. Admitted worlds need an explicit
+   attachment from their host."
   [room]
   (or (gs/current-workspace (:ctx room))
       (do (open-memory-workspace! room)
           (gs/current-workspace (:ctx room)))))
 
 (defn open-memory-workspace!
-  "Register a fresh in-memory workspace in `room`'s world (see
-   `ensure-workspace!`)."
+  "Register a fresh in-memory repository before admission. The caller
+   owns the returned connection and releases it after the room closes."
   [room]
+  (when (systems/versioned? (:ctx room))
+    (throw (ex-info "An admitted room needs a host-approved workspace"
+                    {:type ::systems/requires-attachment})))
   (let [cfg (assoc gs/repository-options :store {:backend :memory :id (random-uuid)})]
     (d/create-database cfg)
     (try
       (let [conn (d/connect cfg)]
         (try
           (repo/init! conn {:name "attempt workspace"})
-          (let [system (gy/create conn {:system-name (str "room-repo-attempt-" (random-uuid))})
-                cleanup (fn [{:keys [handle]}]
-                          ;; The policy follows the repository on adoption. A
-                          ;; descendant using it owns only its overlay.
-                          (if (identical? handle system)
-                            (do (d/release conn) (d/delete-database cfg))
-                            (yp/discard! handle)))]
-            (systems/register! (:ctx room) system :repo {:policy {:cleanup cleanup}})
-            conn)
+          (gs/register! (:ctx room) (str "room-repo-attempt-" (random-uuid)) conn)
+          conn
           (catch Throwable error
             (d/release conn)
             (throw error))))
