@@ -19,6 +19,7 @@
             [dvergr.substrate.git :as git]
             [dvergr.runtime.ctx :as rctx]
             [dvergr.test-support :as ts]
+            [dvergr.test-world :as tw]
             [org.replikativ.spindel.core :as spindel]
             [sci.core :as sci]))
 
@@ -242,19 +243,21 @@
       (finally (#'fixtures/close-resource-test-room! room conn)))))
 
 (deftest source-and-files-are-private-to-each-work-world
-  (let [room (discourse/make-room {:id :sci-private-world-test :ctx (rctx/world) :store (memory/make)})
-        code (definition "(def private-counter (atom 0)) (defn main [task] (spit \"/out/value.edn\" (pr-str task)) {:count (swap! private-counter inc) :file (slurp \"/out/value.edn\")})")]
-    (try
-      (spindel/with-world (:ctx room)
-        (registry/register! room)
-        (workspace/ensure-workspace! room)
-        (workspace/seed! room {"/out/value.edn" "trunk"})
-        (doseq [task [:one :two]]
-          (let [result @(program/hire! room (team code) :coordinator {:task task :settlement :discard})]
-            (is (= :completed (:run/status result)))
-            (is (= {:count 1 :file (pr-str task)} (:run/value result)))))
-        (is (= "trunk" (get (workspace/read-tree room "/out") "/out/value.edn"))))
-      (finally (discourse/close-room! room)))))
+  (tw/with-room!
+    {:id :sci-private-world-test :systems {"room-repo-test" {:type :repo}}}
+    (fn [room]
+      (let [code (definition "(def private-counter (atom 0)) (defn main [task] (spit \"/out/value.edn\" (pr-str task)) {:count (swap! private-counter inc) :file (slurp \"/out/value.edn\")})")]
+        (try
+          (spindel/with-world (:ctx room)
+            (registry/register! room)
+            (workspace/ensure-workspace! room)
+            (workspace/seed! room {"/out/value.edn" "trunk"})
+            (doseq [task [:one :two]]
+              (let [result @(program/hire! room (team code) :coordinator {:task task :settlement :discard})]
+                (is (= :completed (:run/status result)))
+                (is (= {:count 1 :file (pr-str task)} (:run/value result)))))
+            (is (= "trunk" (get (workspace/read-tree room "/out") "/out/value.edn"))))
+          (finally (discourse/close-room! room)))))))
 
 (deftest a-caught-timeout-cannot-be-published-as-success
   (let [room (discourse/make-room {:id :sci-timeout-test :ctx (rctx/world) :store (memory/make)})
@@ -404,61 +407,65 @@
                                                  :world-setups {}}})))
 
 (deftest nested-experiment-cell-enumerates-repairs-and-returns-to-its-driver
-  (let [room (discourse/make-room {:id :nested-repairs :ctx (rctx/world) :store (memory/make)})
-        observed (atom [])]
-    (try
-      (spindel/with-world (:ctx room)
-        (let [handle (start-nested-repairs! room observed)
-              result @handle
-              [marker status job-id] (:run/value result)
-              runs (run/runs room)
-              cells (filter #(= job-id (:run/parent %)) runs)
-              writers (filter #(= (:run/id (first cells)) (:run/parent %)) runs)]
-          (is (= :completed (:run/status result)) (pr-str (:run/error result)))
-          (is (= [:resumed :completed] [marker status]))
-          (is (= [#{[:repair "undecided" :rate] [:repair "undecided" :zero]}] (mapv (comp set :alternatives) @observed)))
-          (is (= ["undecided"] (mapv :after @observed)))
-          (is (= (program/run-id handle) (:run/parent (run/run room job-id))))
-          (is (= 1 (count cells)))
-          (is (= 2 (count writers)))
-          (is (every? #(= :completed (:run/status %)) runs))
-          (is (every? #(= :discarded (:run/settlement-status %)) writers))))
-      (finally (discourse/close-room! room)))))
+  (tw/with-room!
+    {:id :nested-repairs :systems {"room-repo-test" {:type :repo}}}
+    (fn [room]
+      (let [observed (atom [])]
+        (try
+          (spindel/with-world (:ctx room)
+            (let [handle (start-nested-repairs! room observed)
+                  result @handle
+                  [marker status job-id] (:run/value result)
+                  runs (run/runs room)
+                  cells (filter #(= job-id (:run/parent %)) runs)
+                  writers (filter #(= (:run/id (first cells)) (:run/parent %)) runs)]
+              (is (= :completed (:run/status result)) (pr-str (:run/error result)))
+              (is (= [:resumed :completed] [marker status]))
+              (is (= [#{[:repair "undecided" :rate] [:repair "undecided" :zero]}] (mapv (comp set :alternatives) @observed)))
+              (is (= ["undecided"] (mapv :after @observed)))
+              (is (= (program/run-id handle) (:run/parent (run/run room job-id))))
+              (is (= 1 (count cells)))
+              (is (= 2 (count writers)))
+              (is (every? #(= :completed (:run/status %)) runs))
+              (is (every? #(= :discarded (:run/settlement-status %)) writers))))
+          (finally (discourse/close-room! room)))))))
 
 (deftest cancelling-the-driver-joins-an-edit-inside-its-child-experiment
-  (let [room (discourse/make-room {:id :nested-cancel :ctx (rctx/world) :store (memory/make)})
-        entered (promise)
-        interrupted (promise)
-        release (promise)
-        execute! source/execute!]
-    (try
-      (spindel/with-world (:ctx room)
-        (with-redefs [source/execute!
-                      (fn [sci-ctx program task check!]
-                        (let [result (execute! sci-ctx program task check!)]
-                          (when (and (vector? task) (= :repair (first task)))
-                            (deliver entered true)
-                            (loop []
-                              (when-not (try @release (catch InterruptedException _ (deliver interrupted true) false))
-                                (recur)))
-                            (check!))
-                          result))]
-          (let [handle (start-nested-repairs! room (atom []))
-                ended (future @handle)]
-            (is (= true (deref entered 30000 :missing-writer)))
-            (let [stop (future (program/cancel! room handle))]
-              (try
-                (is (= true (deref interrupted 10000 :missing-interrupt)))
-                (is (not (realized? ended)))
-                (finally (deliver release true)))
-              (is (= :cancelled (:run/status (deref ended 30000 {}))))
-              (is (not= ::timeout (deref stop 10000 ::timeout)))
-              (let [runs (run/runs room)]
-                (is (= 4 (count runs)) "driver, experiment, cell and one writer")
-                (is (empty? (run/active-runs (:id room))))
-                (is (every? #(= :discarded (:run/settlement-status %))
-                            (remove #(= :experiment (:run/kind %)) runs))))))))
-      (finally (deliver release true) (discourse/close-room! room)))))
+  (tw/with-room!
+    {:id :nested-cancel :systems {"room-repo-test" {:type :repo}}}
+    (fn [room]
+      (let [entered (promise)
+            interrupted (promise)
+            release (promise)
+            execute! source/execute!]
+        (try
+          (spindel/with-world (:ctx room)
+            (with-redefs [source/execute!
+                          (fn [sci-ctx program task check!]
+                            (let [result (execute! sci-ctx program task check!)]
+                              (when (and (vector? task) (= :repair (first task)))
+                                (deliver entered true)
+                                (loop []
+                                  (when-not (try @release (catch InterruptedException _ (deliver interrupted true) false))
+                                    (recur)))
+                                (check!))
+                              result))]
+              (let [handle (start-nested-repairs! room (atom []))
+                    ended (future @handle)]
+                (is (= true (deref entered 30000 :missing-writer)))
+                (let [stop (future (program/cancel! room handle))]
+                  (try
+                    (is (= true (deref interrupted 10000 :missing-interrupt)))
+                    (is (not (realized? ended)))
+                    (finally (deliver release true)))
+                  (is (= :cancelled (:run/status (deref ended 30000 {}))))
+                  (is (not= ::timeout (deref stop 10000 ::timeout)))
+                  (let [runs (run/runs room)]
+                    (is (= 4 (count runs)) "driver, experiment, cell and one writer")
+                    (is (empty? (run/active-runs (:id room))))
+                    (is (every? #(= :discarded (:run/settlement-status %))
+                                (remove #(= :experiment (:run/kind %)) runs))))))))
+          (finally (deliver release true) (discourse/close-room! room)))))))
 
 (deftest evaluate-certifies-one-candidate-as-a-task
   (let [room (discourse/make-room {:id :sci-evaluate-test :ctx (rctx/world) :store (memory/make)})
@@ -491,13 +498,14 @@
     (try
       (spindel/with-world (:ctx room)
         (registry/register! room)
-        (let [result @(program/hire-in! room room (team code) :coordinator
-                                        {:task :work :settlement :discard}
-                                        {:delegation-policy (-> policy
-                                                                (update :program-kinds conj :llm)
-                                                                (assoc :providers #{:fireworks}))
-                                         :experiment-capabilities {:evaluators {(evaluation/evaluator-ref scorer) scorer}
-                                                                   :world-setups {}}})]
+        (let [result (deref (program/hire-in! room room (team code) :coordinator
+                                              {:task :work :settlement :discard}
+                                              {:delegation-policy (-> policy
+                                                                      (update :program-kinds conj :llm)
+                                                                      (assoc :providers #{:fireworks}))
+                                               :experiment-capabilities {:evaluators {(evaluation/evaluator-ref scorer) scorer}
+                                                                         :world-setups {}}})
+                            90000 :missing-completion)]
           (is (= :completed (:run/status result)) (pr-str (select-keys result [:run/error])))
           (testing "each call is one certified Attempt; the calls run as tasks a body awaits together"
             (is (= [1.0 0.0 1.0] (mapv :reward (get-in result [:run/value :results]))))

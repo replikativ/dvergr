@@ -50,8 +50,7 @@
             [dvergr.system.rooms :as rooms]
             [hasch.core :as hasch]
             [org.replikativ.spindel.core :as spindel]
-            [dvergr.substrate.systems :as systems]
-            [yggdrasil.protocols :as yp]
+            [dvergr.rooms.settlement :as settlement]
             [dvergr.agent.workflow :as workflow]
             [dvergr.substrate.load :as load]))
 
@@ -133,18 +132,14 @@
     (rooms/kb-system-name (:system/scope system))))
 
 (defn- kb-snapshots [fork sid]
-  ;; the fork's KB and its parent world's (the world it was forked from)
-  (do
-    (let [parent-w (systems/parent-world (:ctx fork))
-          child (when parent-w (systems/system (:ctx fork) sid))
-          parent (when child (systems/system parent-w sid))]
-      (when-not (and child parent)
-        (throw (ex-info "Review KB is missing from fork or parent" {:system sid})))
-      (let [head (yp/snapshot-id child)
-            base (yp/common-ancestor child (yp/snapshot-id parent) head)]
-        (when-not base
-          (throw (ex-info "Review KB has no merge base" {:system sid})))
-        [(yp/as-of parent base) (yp/as-of child head)]))))
+  ;; An advancing parent cannot redefine what the author changed. Keep
+  ;; native views inside their grants, including on an ended Run.
+  (let [w (:ctx fork)
+        [before attrs] (settlement/view! w sid :before #(vector (kb-wiki/datoms %) (kb-wiki/attrs % nil)))
+        after (settlement/view! w sid :after kb-wiki/datoms)]
+    (when-not (and before after)
+      (throw (ex-info "Review KB is missing an inherited side" {:system sid})))
+    [before after attrs]))
 
 (defn- kb-offenders
   ([before after kinds] (kb-offenders before after kinds (kb-wiki/attrs nil nil)))
@@ -177,8 +172,8 @@
 (defmethod run-check :diff/only-kb-pages
   [[_ {:keys [system kinds]}] {:keys [fork other-systems kb-systems]}]
   (let [sid (kb-system-id system)
-        [before after] (kb-snapshots fork sid)
-        offenders (kb-offenders (kb-wiki/datoms before) (kb-wiki/datoms after) kinds (kb-wiki/attrs before nil))
+        [before after attrs] (kb-snapshots fork sid)
+        offenders (kb-offenders before after kinds attrs)
         others (vec (remove (conj (set kb-systems) sid) other-systems))]
     {:pass? (and (empty? offenders) (empty? others))
      :evidence (cond-> {:offenders offenders}

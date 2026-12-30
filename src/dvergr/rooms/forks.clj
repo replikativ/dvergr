@@ -550,6 +550,31 @@
                            " (reviewed " expect-state ", now " now "); review it again")
                       {:type ::fork-changed :expected expect-state :actual now})))))
 
+(defn prepare!
+  "HOST only. Prepare an open private proposal against the current parent.
+   The resolver runs on a private writer for each moved write, with immutable
+   :before, :after and :target views. A moved guard or a thrown resolver
+   refuses the preparation. Return a separate sibling for a new review.
+   The source remains independently reviewable with its runtime stopped."
+  [parent fork expect-state resolve!]
+  (require-settleable! fork :prepare)
+  (let [source (d/fork-handle fork)]
+    (when-not (and source (identical? parent (:parent source)) (= :open (d/fork-status fork)))
+      (throw (ex-info "Proposal does not belong to this parent" {:type ::not-reviewable})))
+    (assert-state! fork expect-state)
+    (when (d/close-room! fork)
+      (throw (ex-info "Proposal has not stopped" {:type ::runtime-live})))
+    (assert-state! fork expect-state)
+    (git/assert-publication-basis! source :head)
+    (let [prepared (d/fork-room parent {:isolation :ctx :clone-participants? false})]
+      (try
+        (settlement/prepare-into! source prepared resolve!)
+        prepared
+        (catch Throwable t
+          (try (d/discard prepared)
+               (catch Throwable cleanup (.addSuppressed t cleanup)))
+          (throw t))))))
+
 (defn- merge-opts [parent fork expect-state]
   {:workspace-lock (some-> (git/held-workspace (:ctx parent)) git/workspace-lock)
    :precheck (fn []

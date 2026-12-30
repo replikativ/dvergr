@@ -21,7 +21,9 @@
             [dvergr.discourse :as d]
             [muschel.fs]
             [dvergr.ops :as ops]
-            [dvergr.rooms.forks]
+            [dvergr.rooms.forks :as forks]
+            [dvergr.substrate.systems :as systems]
+            [geschichte.repo :as repo]
             [dvergr.orchestration.daemon :as daemon]
             [dvergr.principal :as principal]
             [dvergr.substrate.paths :as paths]
@@ -260,36 +262,52 @@
         rb (review/review! (r) (fork-id b) spec)
         _ (post! "after B")]
     (is (:merged (op :room/merge {:room a :expect-state (:review/state-token ra)})))
-    (is (:merged (op :room/merge {:room b :expect-state (:review/state-token rb)})))
-    (is (= {"/wiki/a.md" "a\n" "/wiki/b.md" "b\n"} (catalog/read-tree (r) "/wiki")))
-    (is (= #{(:review/id ra) (:review/id rb)} (set (map :review/id (review/reviews (r)))))
-        "each Review once")))
+    (let [original (ops/resolve-room *daemon* b)
+          resolve! (fn [{:keys [before target after writer]}]
+                     (when (or (repo/read (delay before) "wiki/b.md") (repo/read (delay target) "wiki/b.md"))
+                       (throw (ex-info "Addition conflicts" {})))
+                     (repo/write! writer "wiki/b.md" (repo/read (delay after) "wiki/b.md"))
+                     (repo/stage! writer ["wiki/b.md"])
+                     (repo/commit! writer {:message "Review addition"}))
+          _ (is (thrown? Exception (forks/prepare! (r) original (:review/state-token rb)
+                                                   (fn [_] (throw (ex-info "Refused" {}))))))
+          prepared (forks/prepare! (r) original (:review/state-token rb) resolve!)
+          rc (review/review! (r) (:id prepared) spec)]
+      (is (= {"/wiki/a.md" "a\n"} (catalog/read-tree (r) "/wiki")))
+      (is (= (:review/state-token rb) (forks/state-token original)))
+      (is (false? (:ok? (forks/merge! prepared :expect-state (:review/state-token rb)))))
+      (is (:ok? (forks/merge! prepared :expect-state (:review/state-token rc))))
+      (is (= {"/wiki/a.md" "a\n" "/wiki/b.md" "b\n"} (catalog/read-tree (r) "/wiki")))
+      (is (= #{(:review/id ra) (:review/id rb) (:review/id rc)} (set (map :review/id (review/reviews (r)))))
+          "each Review once")
+      (d/discard original))))
 
 (deftest kb-review-reads-the-merge-base-and-composes-with-paths
   (let [room (:id (op :room/create {:title "rv-kb" :slug "rv-kb"}))
         parent (ops/resolve-room *daemon* room)
         rid (:room/id (sdb/room-by-slug "rv-kb"))
-        registry-id (spindel/with-world (:ctx parent)
-                      (let [conn (rooms/room-kb-conn (:ctx parent) rid)]
-                        (dh/transact conn kb-pages/schema)
-                        (dh/transact conn (mapv #(cond-> (update % :db/id + 10000)
-                                                   (:block/parent %) (update :block/parent + 10000))
-                                                kb-pages/fixture))
-                        (:system/id (:system (first (sdb/systems-for-room-of-type rid :kb))))))
+        system (:system (first (sdb/systems-for-room-of-type rid :kb)))
+        sid (rooms/kb-system-name (:system/scope system))
+        registry-id (:system/id system)
+        _ (systems/with-canonical!
+            (:ctx parent) sid
+            (fn [{:keys [conn]}]
+              (dh/transact conn kb-pages/schema)
+              (dh/transact conn (mapv #(cond-> (update % :db/id + 10000)
+                                         (:block/parent %) (update :block/parent + 10000))
+                                      kb-pages/fixture))))
         fork-name (:id (op :room/fork {:room room}))
         fork (ops/resolve-room *daemon* fork-name)
         spec {:review/checks [[:diff/only-paths ["wiki/"]]
                               [:diff/only-kb-pages {:system registry-id
                                                     :kinds #{:wiki/atom :wiki/overview :wiki/index}}]]
               :review/on-pass :propose}]
-    (spindel/with-world (:ctx parent)
-      (dh/transact (rooms/room-kb-conn (:ctx parent) rid) [{:db/id 10300 :S.Page/title "Concurrent notes" :S.Page/kind :note}]))
-    (spindel/with-world (:ctx fork)
-      (dh/transact (rooms/room-kb-conn (:ctx fork) rid) [{:db/id 10104 :block/content "<p>Edited</p>" :block/references 10100}]))
+    (systems/with-canonical! (:ctx parent) sid
+      #(dh/transact (:conn %) [{:db/id 10300 :S.Page/title "Concurrent notes" :S.Page/kind :note}]))
+    (systems/edit! (:ctx fork) sid #(do (dh/transact % [{:db/id 10104 :block/content "<p>Edited</p>" :block/references 10100}]) :ok))
     (let [rv (review/review! parent (:id fork) spec)]
       (is (every? :pass? (:review/checks rv)) (pr-str (:review/checks rv))))
-    (spindel/with-world (:ctx fork)
-      (dh/transact (rooms/room-kb-conn (:ctx fork) rid) [{:db/id 10100 :grant/permission :owner}]))
+    (systems/edit! (:ctx fork) sid #(do (dh/transact % [{:db/id 10100 :grant/permission :owner}]) :ok))
     (let [rv (review/review! parent (:id fork) spec)]
       (is (not (get-in rv [:review/checks 1 :pass?])))
       (is (= [{:entity 10100 :attribute :grant/permission}]
@@ -338,18 +356,20 @@
         (with-redefs [dvergr.agent.workflow/candidates
                       (fn [_]
                         {:team (roster/make-agent (roster/make-roster {:id :scope/test})
-                                                  {:id :echo :prompt "Echo" :tools #{} :program {:kind :echo}})
+                                                  {:id :echo :prompt "Echo" :tools #{} :sandbox #{}
+                                                   :program {:kind :sci
+                                                             :source (str "(ns review.write) (defn main [_] (spit "
+                                                                          (pr-str (str "/" changed)) " \"Scoped change\"))")
+                                                             :entrypoint 'review.write/main :args [] :timeout-ms 30000}})
                          :ids [:echo]})]
           (let [started (dvergr.agent.workflow/start
                          parent {:task "prepare" :principal caller :daemon dmn
                                  :workflow/writes {:repo declared}
                                  :review {:review/checks [] :review/on-pass :merge}})
                 rs (spindel/value (:task started))
-                world (get-in (first rs) [:run/result :run/world])
-                _ (op :room/write {:room (name world) :files {changed {:text "Scoped change"}}})
                 [row] ((:finish started) rs)
                 rv (:decision row)]
-            (is (= expected (:review/decision rv)) suffix)
+            (is (= expected (:review/decision rv)) (pr-str [suffix (:review/reasons rv) (:review/checks rv)]))
             (is (= (assoc scope :kb {}) (get-in rv [:review/effective-policy :review/write-scope])))
             (is (= {:repo declared} (get-in rv [:review/effective-policy :review/declared-writes])))
             (is (= scope (get-in rv [:review/effective-policy :review/delegation-scope])))
