@@ -1783,7 +1783,9 @@
                             sid))
      :activate-grants! #(sdb/activate-grants! room-id %)
      :permits? (fn [permission action]
-                 (if (= :read action) (contains? #{:owner :read-write :read} permission)
+                 (if (= :read action)
+                   (or (contains? #{:owner :read-write :read} permission)
+                       (grant-permits? permission :read) (grant-permits? permission :write))
                      (grant-permits? permission action)))
      :directory directory
      :quiescent? (fn [_] (and (current?) (nil? (room-registry/lookup (room-store/slug->room-id slug)))))
@@ -1898,8 +1900,17 @@
   "Inspect only the exact changed sides selected for settlement, including
    newly attached stores. Unchanged read guards require no write grant."
   [fork]
-  (into {}
-        (for [[sid {:keys [before after]}] (settlement/entries fork)
+  (let [entries (settlement/entries fork)]
+    (when-not (and (map? entries)
+                   (or (nil? (:systems fork))
+                       (and (every? #(contains? entries %) (:systems fork))
+                            (every? (fn [[sid {:keys [before after]}]]
+                                      (or (contains? (:systems fork) sid) (= before after)))
+                                    entries)))
+                   (every? (fn [[_ {:keys [after]}]] (some? (:version after))) entries))
+      (throw (ex-info "Incomplete retained decision" {:type ::unreadable-decision})))
+    (into {}
+        (for [[sid {:keys [before after]}] entries
               :when (not= before after)]
           (let [read-side (fn [side]
                             (or (settlement/view! (:world fork) sid side evidence-values)
@@ -1910,7 +1921,7 @@
             (when-not (= previous current)
               (throw (ex-info "A workspace cannot modify control evidence"
                               {:type :dvergr.room.evidence/evidence-in-settlement :sid sid})))
-            [sid (if before :changed ::introduced)]))))
+            [sid (if before :changed ::introduced)])))))
 
 (defn- refused-systems [room-id changes]
   (let [may-write? (system-write-check room-id false)]

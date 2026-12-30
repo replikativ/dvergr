@@ -72,6 +72,19 @@
         (when h (world/end-scope! h (:id f)))
         (throw error)))))
 
+(defn with-edit!
+  "Exclude settlement from an admitted host mutation, without holding
+   the global scope lock across a store worker or user callback."
+  [w edit]
+  (if-let [state (:state (get @scopes w))]
+    (do
+      (locking scopes
+        (when-not (and (= :open (:status @state)) (not (:frozen? @state)))
+          (refuse! ::settling "Workspace settlement is not open"))
+        (swap! state update :active-edits (fnil inc 0)))
+      (try (edit) (finally (swap! state update :active-edits dec))))
+    (edit)))
+
 (defn- retained [f]
   (when-let [p (:retention @(:state (root f)))]
     (let [{:keys [status error changes]} @p]
@@ -197,6 +210,8 @@
 (defn- claim! [{:keys [state world] :as f} operation owner]
   (locking scopes
     (let [prior @state]
+      (when (pos? (:active-edits prior 0))
+        (refuse! ::settling "Workspace edits are still in progress"))
       (case (:status prior)
         :partitioned (refuse! ::partitioned "A partition can only settle by its leaves")
         :settling (refuse! ::settling "Already settling")

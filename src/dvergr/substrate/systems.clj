@@ -7,6 +7,7 @@
    Control databases stay with the host."
   (:require [datahike.api :as dh]
             [dvergr.rooms.world :as room]
+            [dvergr.rooms.settlement :as settlement]
             [dvergr.rooms.world-publication :as journal]
             [geschichte.query :as gquery]
             [org.replikativ.spindel.core :as spindel]
@@ -169,9 +170,16 @@
    (require-world! w "registered")
    (if (parent-world? w)
      {}
-     (into {} (for [[sid {:keys [handle meta]}] @(record-of w)
-                    :when (and handle (or (nil? types) (types (:type meta))))]
-                [sid handle])))))
+     (let [h (room/host w)
+           late (when (and h (identical? w (get-in h [:room :ctx])) (room/active? h))
+                  (for [[sid {:keys [native meta]}] @(:registrations h)
+                        :when (and native (or (nil? types) (types (:type meta)))
+                                   (contains? (:members @(:state h)) sid))]
+                    [sid native]))]
+       (into (into {} late)
+             (for [[sid {:keys [handle meta]}] @(record-of w)
+                   :when (and handle (or (nil? types) (types (:type meta))))]
+               [sid handle]))))))
 
 (defn held [w]
   (if (versioned? w) {} (registered w)))
@@ -314,7 +322,8 @@
 (defn edit!
   "Run a retryable operation on a private writer. No external effects."
   [w sid f]
-  (room/edit! (require-host! w sid) {:ctx w} sid #(realized-data (f %))))
+  (settlement/with-edit!
+   w (fn [] (room/edit! (require-host! w sid) {:ctx w} sid #(realized-data (f %))))))
 
 (defn with-canonical!
   "Trusted host dispatch for an operation that owns its own durable receipt
@@ -370,7 +379,7 @@
 (defn attach!
   "Install an already authorized provider in one private workspace."
   [w sid]
-  (room/attach! (require-host! w sid) {:ctx w} sid))
+  (settlement/with-edit! w #(room/attach! (require-host! w sid) {:ctx w} sid)))
 
 (defn read-origin!
   "Read the immutable checkpoint where a registration was first attached."
