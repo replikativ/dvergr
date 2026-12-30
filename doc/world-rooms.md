@@ -17,11 +17,17 @@ a branch created while it walks that set, especially when its source moves
 or is deleted and reused. Run destructive collection only with exclusive
 ownership and no branch creation, deletion, writes or active worlds.
 
-Under heavy concurrent branch creation the 0.8.2083 registry can exhaust
-its retry bound. Limit concurrent jobs per store and retain failed cleanup
-for reconciliation. A missing acknowledgement never permits repeating a
-publication. The [cold upgrade rehearsal](upgrade-rehearsal.md) covers
-restoring a clean copy and verifying the offline original.
+All branches in a Datahike store share one registry. Yggdrasil serializes
+private branch creation and removal per physical store in this JVM. Run
+checkpoint pins for Datahike and Geschichte take the same lock, including
+when confirming a pin after a retry. Acquire the host grant before taking
+the registry lock. Private writes and reads can still run concurrently.
+
+Other processes and direct branch changes outside this lock can exhaust
+the 0.8.2083 registry retry bound. Keep a single owner and retain failed
+cleanup for reconciliation. A missing acknowledgement never permits
+repeating a publication. The [cold upgrade rehearsal](upgrade-rehearsal.md)
+covers restoring a clean copy and verifying the offline original.
 
 ## Authority and lifetime
 
