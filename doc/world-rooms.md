@@ -8,7 +8,7 @@ legacy settlement and an inventory of protected backend versions. Preserve
 the original room and journal. Once any candidate publication starts, recover
 forward on that copy.
 
-## Datahike 0.8.2083
+## Datahike 0.8.2087
 
 The host uses the released guarded writer. It does not depend on the
 proposed branch-registry changes or on a new storage format. Keep automatic
@@ -24,7 +24,7 @@ when confirming a pin after a retry. Acquire the host grant before taking
 the registry lock. Private writes and reads can still run concurrently.
 
 Other processes and direct branch changes outside this lock can exhaust
-the 0.8.2083 registry retry bound. Keep a single owner and retain failed
+the 0.8.2087 registry retry bound. Keep a single owner and retain failed
 cleanup for reconciliation. A missing acknowledgement never permits
 repeating a publication. The [cold upgrade rehearsal](upgrade-rehearsal.md)
 covers restoring a clean copy and verifying the offline original.
@@ -71,6 +71,17 @@ covers restoring a clean copy and verifying the offline original.
    dead-session roots. Delete owned physical data only after this barrier.
    Release attached providers without deleting them. Resume unfinished
    retirement at startup with the same effect identities.
+
+### Reclaiming a stopped process
+
+Inventory every provider, including stores that the fork inherited but
+did not publish. A knowledge base can still have a hold when the only
+publication was a file change. First prove that the prior process stopped,
+protect the decisions and retained reviews it left behind, then settle
+them. Only remove a session from a provider when the host controls all
+uses of that session there. For a shared provider this may require
+coordinating multiple rooms. A single publication receipt cannot authorize
+this cleanup. Check the remaining holds again after reopening.
 
 ## History and interrupted publication
 
@@ -173,7 +184,7 @@ against the real control store, scheduler and ledger with the pinned candidates,
 then repeat on released artifacts. Exercise a late mount, divergent helpers,
 a concurrent human change, a process loss after the first dispatch, a revoked
 review and retirement with a pending read. Preserve the refusal suite on
-Datahike 0.8.2080 separately from the guarded writer on 0.8.2083.
+Datahike 0.8.2080 separately from the guarded writer on 0.8.2087.
 
 ## Discarding a workspace
 

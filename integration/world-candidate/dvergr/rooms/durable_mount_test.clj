@@ -1,5 +1,11 @@
 (ns dvergr.rooms.durable-mount-test
-  (:require [clojure.test :refer [deftest is]]
+  (:require [clojure.java.io :as io]
+            [dvergr.resource :as budget]
+            [dvergr.rooms.world-publication :as journal]
+            [dvergr.rooms.workspace-test :as files]
+            [dvergr.scheduler.occurrence :as occurrence]
+            [geschichte.repo :as repo]
+            [clojure.test :as test :refer [deftest is]]
             [datahike.api :as d]
             [dvergr.room.store :as store]
             [dvergr.drive.core :as drive]
@@ -17,7 +23,8 @@
             [dvergr.system.rooms :as rooms]
             [org.replikativ.spindel.stores :as stores])
   (:import [java.nio.file Files]
-           [java.nio.file.attribute FileAttribute]))
+           [java.nio.file.attribute FileAttribute]
+           [java.util.concurrent TimeUnit]))
 
 (defn- open! [w slug]
   (let [spec (rooms/world-spec w slug)
@@ -213,3 +220,130 @@
       (finally
         (try (stop!) (finally (paths/set-home! old)))
         (run! #(.delete %) (reverse (file-seq dir)))))))
+
+(def ^:private slug "transport")
+
+(defn- approval! []
+  (let [{:keys [room-ctx repo-path]}
+        (with-redefs-fn {#'gs/import-seed! (fn [& _] (throw (ex-info "offline" {})))}
+          #(rooms/provision-room! {:slug slug :name "Transport" :type :internal}))
+        room (open! room-ctx slug)
+        host (world/host room-ctx)
+        sid (rooms/repo-system-name repo-path)
+        control (rooms/msgs-conn-for-slug room-ctx slug)
+        result (promise)]
+    (gs/select-workspace! room-ctx sid)
+    (gs/with-canonical! (gs/current-workspace room-ctx)
+      #(repo/write! (:conn %) "seed.txt" (.getBytes "old" "UTF-8")))
+    (wt/scheduled! {:room room :host host :control control}
+                   #(deliver result (files/prepare-collaboration! host room sid)))
+    [host (deref result 0 nil)]))
+
+(defn -main [dir]
+  (when-not (and (Boolean/getBoolean "dvergr.test.room-child")
+                 (.isDirectory (io/file dir))
+                 (= 0 (count (.listFiles (io/file dir)))))
+    (throw (ex-info "Expected a fresh child home" {})))
+  (paths/set-home! dir)
+  (binding [test/*report-counters* (ref test/*initial-report-counters*)]
+    (let [[host proposal] (approval!)
+          publish d/compare-and-fast-forward!]
+      (when-not (and proposal (test/successful? @test/*report-counters*))
+        (throw (ex-info "Collaboration failed before dispatch" {})))
+      ;; The backend advances durably. The host never sees its response.
+      (with-redefs [d/compare-and-fast-forward!
+                    (fn [conn expected prepared]
+                      (publish conn expected prepared)
+                      (.halt (Runtime/getRuntime) 17))]
+        (world/publish! host proposal (:state proposal)))
+      (throw (ex-info "Did not reach publication" {})))))
+
+(defn- crash! [dir]
+  (let [log (io/file dir "writer.log")
+        home (io/file dir "home")
+        _ (.mkdir home)
+        cmd [(str (io/file (System/getProperty "java.home") "bin" "java"))
+             "-Ddvergr.test.room-child=true" "-Dspindel.missing-state=throw"
+             "-Xmx1100m" "-XX:TieredStopAtLevel=1" "-XX:ActiveProcessorCount=2"
+             "-cp" (System/getProperty "java.class.path")
+             "clojure.main" "-m" "dvergr.rooms.durable-mount-test" (.getPath home)]
+        child (.start (doto (ProcessBuilder. ^java.util.List cmd)
+                        (.redirectErrorStream true)
+                        (.redirectOutput log)))]
+    (try
+      (when-not (and (.waitFor child 240 TimeUnit/SECONDS) (= 17 (.exitValue child)))
+        (throw (ex-info "Child failed to publish" {:log (slurp log)})))
+      home
+      (finally
+        (when (.isAlive child)
+          (.destroyForcibly child)
+          (.waitFor child))))))
+
+(defn- recover-collaboration! []
+  (let [row (db/room-by-slug slug)
+        _ (rooms/hydrate-room! row {})
+        w (rooms/room-ctx-for (:room/id row))
+        room (open! w slug)
+        h (world/host w)
+        control (rooms/msgs-conn-for-slug w slug)
+        records (journal/records (:directory h))
+        {:keys [approval status]} (first records)
+        {:keys [plan id]} approval
+        sid (first (:order plan))
+        session (:session plan)
+        provider (systems/provider w sid)
+        confirmations (atom 0)
+        confirm! (fn [record observations]
+                   (swap! confirmations inc)
+                   (and (= approval (:approval record))
+                        (= :included (observations sid))
+                        (= 7M (get (budget/balance room) budget/schedule-admissions))
+                        (= 1 (count (occurrence/outstanding @control :ready)))))]
+    (is (= 1 (count records)))
+    (is (= :dispatching status))
+    (is (not= stores/session session))
+    (is (not (world/active? h)))
+    (is (thrown? clojure.lang.ExceptionInfo (world/workspace! h room :early)))
+    ;; No other owner or live process can be using this disposable home.
+    (is (seq (get (stores/leftovers provider) session)))
+    (with-redefs [stores/publish! (fn [& _] (throw (AssertionError. "redispatch")))]
+      (dotimes [_ 2]
+        (is (= {:status :landed :published #{sid}}
+               (:receipt (world/reconcile! h id confirm!))))))
+    (is (= 1 @confirmations))
+    (is (world/active? h))
+    ;; Inherited stores can also have holds in the dead process. The
+    ;; fixture owns the entire home and has settled its only decision.
+    (doseq [{:keys [provider]} (vals (systems/registrations w))]
+      (stores/remove-session! provider session)
+      (is (empty? (stores/leftovers provider))))
+    (is (= ["bus" "walk" "human"] (world/read! h room sid files/collaboration-files)))
+    (is (= 7M (get (budget/balance room) budget/schedule-admissions)))
+    (is (= 1 (count (occurrence/outstanding @control :ready))))
+    [id sid]))
+
+(defn- check-settled! [[id sid]]
+  (let [row (db/room-by-slug slug)
+        _ (rooms/hydrate-room! row {})
+        w (rooms/room-ctx-for (:room/id row))
+        room (open! w slug)
+        h (world/host w)]
+    (is (world/active? h))
+    (is (= {:status :landed :published #{sid}} (world/receipt h id)))
+    (is (= ["bus" "walk" "human"] (world/read! h room sid files/collaboration-files)))
+    (is (= 7M (get (budget/balance room) budget/schedule-admissions)))
+    (is (every? #(empty? (stores/leftovers (:provider %))) (vals (systems/registrations w))))))
+
+(deftest recover-scheduled-collaboration
+  (let [dir (.toFile (Files/createTempDirectory "dvergr-collaboration-" (make-array FileAttribute 0)))
+        old (paths/home-override)]
+    (try
+      (let [home (crash! dir)]
+        (paths/set-home! (.getPath home))
+        (let [decision (try (recover-collaboration!)
+                            (finally (stop!)))]
+          (try (check-settled! decision)
+               (finally (stop!)))))
+      (finally
+        (paths/set-home! old)
+        (run! io/delete-file (reverse (file-seq dir)))))))

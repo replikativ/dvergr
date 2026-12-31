@@ -12,8 +12,13 @@ Run lifecycle, scheduler receipts, Kontor wallet and durable publication
 journal. See the [versioned room contract](../../doc/world-rooms.md) for
 ownership, cutover and reopening requirements.
 
-The Geschichte test combines two helper edits with a later human edit and
-requires fresh approval. The [Scriptum fixture](dvergr/rooms/scriptum_test.clj)
+The Geschichte test runs two sibling helpers concurrently. A later
+human edit requires fresh approval. The [durable room test](dvergr/rooms/durable_mount_test.clj)
+also schedules this work, checks the charge and halts a child JVM after
+the guarded writer advances but before the host receives its reply. On
+restart, admission stays closed until settlement. The test repeats the
+decision, checks both helper files and the human edit, then reopens once
+more to check the receipt, wallet and hold inventory. The [Scriptum fixture](dvergr/rooms/scriptum_test.clj)
 runs a scheduled helper with three stores. It edits a file, writes a newly
 attached Datahike database and prepares a search index against a newer
 private target. After another edit it restores the exact versions held
@@ -28,7 +33,7 @@ search indexes stay unchanged.
 
 Check the writer compatibility boundary in separate JVMs. The first run
 uses Datahike 0.8.2080 and must refuse a missing guarded writer. The
-second uses 0.8.2083 and must publish with an exact expected head.
+second uses 0.8.2087 and must publish with an exact expected head.
 
 ```sh
 clojure -M:world-versions:world-versions-test
