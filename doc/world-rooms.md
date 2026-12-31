@@ -147,6 +147,30 @@ from that new cut. Revocation after admission blocks use and publication.
   target under their required resolver. Wallets and Run evidence always
   stay in the control room.
 
+### Reading across stores
+
+Choose the version boundary before starting a read.
+
+* For the current contents of several application stores, a trusted host
+  can scope one Spindel `stores/view-many` to the granted registrations
+  in one world. It selects one immutable version map. Keep every grant
+  through delivery and realize the result inside the callback. A read
+  needs no private branch.
+* For intentional historical comparisons,
+  `dvergr.substrate.datahike/with-snapshots!` honors each requested commit.
+  Two snapshots opened on opposite sides of a publication can legitimately
+  describe different versions, even inside the same query.
+* For durable messages, sample the control database once under the host's
+  lease. Use `dvergr.room.store.datahike/list-messages-at` for store filters
+  or `messages-at` for ordered pairs of entity id and message UUID selected
+  on that same value. The latter checks row identity and room membership.
+  The host supplies audience checks and page bounds.
+
+A control database and a world map are independent. Joining them requires
+an explicit relationship such as a Run's recorded input commits. Neither
+a historical grant nor a wallet balance in a read result authorizes an
+effect. Recheck live authority before delivery or dispatch.
+
 ### Refreshing a shared Memory
 
 When room C publishes to a Memory also mounted in room A, A continues to

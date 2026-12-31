@@ -568,6 +568,9 @@
        (:message/run-id m)
        (assoc-in [:metadata :run-id] (:message/run-id m))))))
 
+(defn- message-chat [db room-id]
+  (:db/id (dh/entity db [:room/slug (store/room-id->slug room-id)])))
+
 (defn messages-at
   "Decode a page of [entity-id message-uuid] pairs selected from one Datahike
    room snapshot. Preserve input order and duplicates. Reject a missing or
@@ -576,7 +579,7 @@
   [db room-id rows]
   (if (empty? rows)
     []
-    (let [chat (:db/id (dh/entity db [:room/slug (store/room-id->slug room-id)]))
+    (let [chat (message-chat db room-id)
           entities (dh/pull-many db (conj message-pull-pattern :message/chat)
                                  (mapv first rows))]
       (when-not (and chat (= (count rows) (count entities)))
@@ -587,6 +590,84 @@
                 (throw (ex-info "Message does not belong to this page" {:type :room-store/invalid-page})))
               (entity->message entity))
             rows entities))))
+
+(defn- execution-eids [db chat run-ids message-ids n]
+  (let [run-rows
+        (when (seq run-ids)
+          (dh/q
+           {:query
+            '[:find ?m ?created ?id
+              :in $ ?c [?rid ...]
+              :where
+              [?m :message/chat ?c]
+              [?m :message/run-id ?rid]
+              [?m :message/created-at ?created]
+              [?m :message/id ?id]]
+            :args [db chat (vec run-ids)]
+            :order-by '[?created :desc ?id :asc]
+            :limit n}))
+        exact-rows
+        (when (seq message-ids)
+          (dh/q
+           {:query
+            '[:find ?m ?created ?id
+              :in $ ?c [?id ...]
+              :where
+              [?m :message/chat ?c]
+              [?m :message/id ?id]
+              [?m :message/created-at ?created]]
+            :args [db chat (vec message-ids)]
+            :order-by '[?created :desc ?id :asc]
+            :limit n}))]
+    (->> (concat run-rows exact-rows)
+         distinct
+         (sort (fn [[_ left-time left-id]
+                    [_ right-time right-id]]
+                 (let [time-order (compare right-time left-time)]
+                   (if (zero? time-order)
+                     (compare (str left-id) (str right-id))
+                     time-order))))
+         (take n)
+         (mapv first))))
+
+(defn- message-eids [db chat thread-root-id]
+  (if thread-root-id
+    ;; Legacy rows without a typed root use their own id or immediate parent.
+    (dh/q '[:find [?m ...]
+            :in $ ?c ?root
+            :where
+            [?m :message/chat ?c]
+            (or-join [?m ?root]
+                     [?m :message/thread-root-id ?root]
+                     (and [?m :message/id ?root]
+                          (not [?m :message/thread-root-id _]))
+                     (and [?m :message/in-reply-to ?root]
+                          (not [?m :message/thread-root-id _])))]
+          db chat thread-root-id)
+    (dh/q '[:find [?m ...] :in $ ?c :where [?m :message/chat ?c]] db chat)))
+
+(defn list-messages-at
+  "List messages with the RoomStore filters on a single caller-owned DB
+   value. As with messages-at, authorization belongs to the caller."
+  [db room-id {:keys [limit since thread-root-id run-ids message-ids]}]
+  (let [execution? (or (some? run-ids) (some? message-ids))]
+    (when (and thread-root-id execution?)
+      (throw (ex-info "Thread and execution message filters cannot be combined"
+                      {:type :room-store/incompatible-message-filters})))
+    (when-let [chat (message-chat db room-id)]
+      (let [n (or limit 100)
+            ids (if execution?
+                  (execution-eids db chat run-ids message-ids n)
+                  (message-eids db chat thread-root-id))
+            rows (dh/pull-many db message-pull-pattern ids)
+            ;; Local entity ids break ties in append order. Preserve the
+            ;; execution query's UUID order for equal timestamps instead.
+            by-time #(some-> ^java.util.Date (:message/created-at %) .getTime)
+            ordered (sort-by (if execution? by-time (juxt by-time :db/id)) rows)
+            selected (if since
+                       (filter #(when-let [t (by-time %)] (> t (.getTime ^java.util.Date since))) ordered)
+                       ordered)]
+        (mapv entity->message (vec (take-last n selected)))))))
 
 (def ^:private run-pull-pattern
   '[:run/id :run/kind :run/room :run/actor :run/trigger :run/parent :run/caused-by
@@ -1456,16 +1537,15 @@
           :failed))))
 
   (-message-thread-root [_ room-id message-id]
-    (let [slug (store/room-id->slug room-id)]
-      (when-let [room (room-by-slug conn slug)]
+    (let [db @conn]
+      (when-let [chat (message-chat db room-id)]
         (let [message (dh/q '[:find (pull ?m [:message/id :message/in-reply-to
                                               :message/thread-root-id]) .
-                              :in $ ?cid ?mid
+                              :in $ ?c ?mid
                               :where
-                              [?c :chat/id ?cid]
                               [?m :message/chat ?c]
                               [?m :message/id ?mid]]
-                            @conn (:chat/id room) message-id)]
+                            db chat message-id)]
           ;; Legacy rows predate the typed root. Immediate parent is the best
           ;; bounded compatibility root; new nested replies always have the
           ;; explicit ancestor root.
@@ -1473,111 +1553,8 @@
               (:message/in-reply-to message)
               (:message/id message))))))
 
-  (-list-messages [_ room-id {:keys [limit since thread-root-id
-                                     run-ids message-ids]}]
-    (when (and thread-root-id (or (some? run-ids) (some? message-ids)))
-      (throw (ex-info "Thread and execution message filters cannot be combined"
-                      {:type :room-store/incompatible-message-filters})))
-    (let [slug (store/room-id->slug room-id)]
-      (when-let [ent (room-by-slug conn slug)]
-        (let [chat-id (:chat/id ent)
-              n (or limit 100)
-              ;; Resolve matching entity ids in Datalog before pulling message
-              ;; bodies. In particular, the indexed thread root now bounds the
-              ;; amount of data crossing the store boundary instead of loading
-              ;; the whole Room and filtering it in Clojure. The two legacy
-              ;; branches retain compatibility only for rows written before the
-              ;; typed root existed.
-              thread-message-eids
-              (cond
-                thread-root-id
-                (dh/q '[:find [?m ...]
-                        :in $ ?cid ?root
-                        :where
-                        [?c :chat/id ?cid]
-                        [?m :message/chat ?c]
-                        (or-join [?m ?root]
-                                 [?m :message/thread-root-id ?root]
-                                 (and [?m :message/id ?root]
-                                      (not [?m :message/thread-root-id _]))
-                                 (and [?m :message/in-reply-to ?root]
-                                      (not [?m :message/thread-root-id _])))]
-                      @conn chat-id thread-root-id)
-
-                (or (some? run-ids) (some? message-ids))
-                nil
-
-                :else
-                (dh/q '[:find [?m ...]
-                        :in $ ?cid
-                        :where
-                        [?c :chat/id ?cid]
-                        [?m :message/chat ?c]]
-                      @conn chat-id))
-              execution-message-eids
-              (when (or (some? run-ids) (some? message-ids))
-                (let [run-rows
-                      (when (seq run-ids)
-                        (dh/q
-                         {:query
-                          '[:find ?m ?created ?id
-                            :in $ ?cid [?rid ...]
-                            :where
-                            [?c :chat/id ?cid]
-                            [?m :message/chat ?c]
-                            [?m :message/run-id ?rid]
-                            [?m :message/created-at ?created]
-                            [?m :message/id ?id]]
-                          :args [@conn chat-id (vec run-ids)]
-                          :order-by '[?created :desc ?id :asc]
-                          :limit n}))
-                      exact-rows
-                      (when (seq message-ids)
-                        (dh/q
-                         {:query
-                          '[:find ?m ?created ?id
-                            :in $ ?cid [?id ...]
-                            :where
-                            [?c :chat/id ?cid]
-                            [?m :message/chat ?c]
-                            [?m :message/id ?id]
-                            [?m :message/created-at ?created]]
-                          :args [@conn chat-id (vec message-ids)]
-                          :order-by '[?created :desc ?id :asc]
-                          :limit n}))]
-                  (->> (concat run-rows exact-rows)
-                       distinct
-                       (sort (fn [[_ left-time left-id]
-                                  [_ right-time right-id]]
-                               (let [time-order (compare right-time left-time)]
-                                 (if (zero? time-order)
-                                   (compare (str left-id) (str right-id))
-                                   time-order))))
-                       (take n)
-                       (mapv first))))
-              selected-message-eids
-              (cond
-                (nil? thread-message-eids) execution-message-eids
-                (some? execution-message-eids)
-                (filterv (set execution-message-eids) thread-message-eids)
-                :else thread-message-eids)
-              base    (dh/pull-many @conn message-pull-pattern
-                                    selected-message-eids)
-              ;; The room writer creates entities in append order. Break
-              ;; millisecond ties by local entity id, never query iteration
-              ;; order. Execution queries already apply their own UUID ties.
-              by-time #(some-> ^java.util.Date (:message/created-at %) .getTime)
-              sorted (sort-by (if (some? execution-message-eids)
-                                by-time
-                                (juxt by-time :db/id)) base)
-              filtered (if since
-                         (filter #(when-let [t (:message/created-at %)]
-                                    (> (.getTime ^java.util.Date t)
-                                       (.getTime ^java.util.Date since)))
-                                 sorted)
-                         sorted)]
-          (mapv entity->message
-                (vec (take-last (or limit 100) filtered)))))))
+  (-list-messages [_ room-id opts]
+    (list-messages-at @conn room-id opts))
 
   (-store-run! [this room-id run]
     (let [slug (store/room-id->slug room-id)]
