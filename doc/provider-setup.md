@@ -101,17 +101,25 @@ encoded image URLs per message. This path never fetches URLs or reads local
 image paths. The Codex CLI compatibility transport remains text-only. Image
 input does not grant computer-control tools or permissions.
 
-### Plan an image inspection
+### Inspect an image
 
-In a Run with vision, choose the same model and options for the estimate and
-the call. This example uses Astra 6.3 on the native Codex subscription.
+For an ordinary inspection, call `vision/describe` directly at the detail
+you need. This example uses Astra 6.3 on the native Codex subscription.
 
 ```clojure
 (def opts {:model "codex-astra-6.3@high" :detail "high" :max-tokens 1024
            :prompt "Count the straps and point out any break."})
-(vision/estimate "pallet.png" opts)
-;; When ready
 (vision/describe "pallet.png" opts)
+```
+
+For a batch, an expensive inspection or a tight budget, you can compare
+estimates in one evaluation before choosing a view. Use the same file and
+options for the chosen call.
+
+```clojure
+(mapv (fn [detail]
+        [detail (vision/estimate "pallet.png" (assoc opts :detail detail))])
+      ["low" "high" "original"])
 ```
 
 The estimate sends nothing and holds no funds. A supported HTTP call reports
