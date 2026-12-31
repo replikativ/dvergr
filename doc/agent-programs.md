@@ -560,7 +560,11 @@ what the program did (`:completed`, `:waiting`, `:failed`, or `:cancelled`).
   reject merge/adoption until the host explicitly releases it.
 
 Failure and cancellation always discard the work plane. Waiting and automatic
-merge conflicts retain it for review. A later merge/discard through
+merge conflicts retain it for review. If publication finds a changed parent,
+the result can pair `:run/status :completed` with `:run/settlement-status :review`
+and `:run/settlement-reason :parent-moved`. Even siblings adding different files
+can share an outdated base. Inspect the retained work and prepare it against
+the current parent for review, or reject it. A later merge/discard through
 `dvergr.rooms.forks` updates the owning Run's settlement projection. World
 settlement runs only after the executor and native-worker supervisor have
 physically quiesced, outside the Spindel drain graph that used the fork.

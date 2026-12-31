@@ -3047,15 +3047,16 @@
       (ex-info (str "Fork " (:id fork) " was adopted: its owner settles it")
                {:type ::adopted :fork/id (:id fork) :reason (layer-type e)} e)
       ::settlement/refused
-      (let [cause (ex-cause e)]
+      (let [cause (ex-cause e)
+            reason (if (= ::settlement/conflicts (layer-type cause)) :parent-moved (:reason (ex-data e)))]
         (if (and cause (not (contains? #{::settlement/conflicts ::settlement/guard-refused ::settlement/precheck-refused}
                                        (layer-type cause))))
           cause
-          (ex-info (str "Merge of fork " (:id fork) " refused: " (name (:reason (ex-data e)))
+          (ex-info (str "Merge of fork " (:id fork) " refused: " (name reason)
                         (when-let [cs (seq (:conflicts (ex-data e)))]
                           (str " (" (count cs) " conflict(s))")))
                    {:type ::merge-refused :fork/id (:id fork) :landed? false
-                    :reason (:reason (ex-data e)) :conflicts (:conflicts (ex-data e))}
+                    :reason reason :conflicts (:conflicts (ex-data e))}
                    e)))
       ::settlement/incomplete
       (ex-info (str "Merge of fork " (:id fork) " is incomplete: some stores landed; recover it")
@@ -3341,7 +3342,9 @@
           (track-settlement-close! fork :merge))
         (let [ex (merge-failure fork e)]
           (when-not (#{::already-settled ::run-world-busy} (:type (ex-data ex)))
-            (log/error :dvergr/merge-failed "merge-room: the fork's settlement failed" {:fork (:id fork) :parent (:id parent) :error (ex-message ex)})
+            (if (and (= ::merge-refused (:type (ex-data ex))) (= :parent-moved (:reason (ex-data ex))))
+              (log/info :dvergr/parent-moved "The parent changed before publication" {:fork (:id fork) :parent (:id parent)})
+              (log/error :dvergr/merge-failed "merge-room: the fork's settlement failed" {:fork (:id fork) :parent (:id parent) :error (ex-message ex)}))
             (post-event! fork
                          {:type :dvergr/merge-failed :dvergr/origin (:id fork)
                           :dvergr/parent (:id parent) :error (ex-message ex)}))

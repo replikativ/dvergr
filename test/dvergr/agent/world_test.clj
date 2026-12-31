@@ -49,6 +49,27 @@
                                                 #(vec (content/read-by-id % (get-in after ["out/run.bin" :content]))))))))
           (finally (when-not (d/settlement (:work w)) (d/discard (:work w)))))))))
 
+(deftest sibling-writes-keep-the-reviewed-parent-version
+  (with-parent
+    (fn [parent]
+      (let [a (world/open! parent (random-uuid) :automatic)
+            b (world/open! parent (random-uuid) :automatic)]
+        (try
+          (doseq [[w path] [[a "/a.txt"] [b "/b.txt"]]]
+            (let [ctx (:ctx (:work w))]
+              (spindel/with-world ctx
+                (fs/write-string! (workspace/filesystem (workspace/current-workspace ctx)) path path false))))
+          (is (= :merged (:status (world/settle! a :completed))))
+          (let [result (world/settle! b :completed)]
+            (is (= [:review :parent-moved] ((juxt :status :reason) result)))
+            (is (false? (:landed? (ex-data (:error result)))))
+            (is (= :open (d/fork-status (:work b))))
+            (is (= ["b.txt"] (mapv :path (mapcat :files (vals (forks/fork-diff (:work b)))))))
+            (is (= #{"a.txt" "old.txt" "keep.txt"} (set (keys (tree parent))))))
+          (finally
+            (doseq [w [a b]]
+              (when-not (d/settlement (:work w)) (d/discard (:work w))))))))))
+
 (deftest dirty-parent-retains-fork-before-committing-any-of-its-work
   (with-parent
     (fn [parent]
