@@ -11,6 +11,7 @@
             [dvergr.agent.run :as run]
             [dvergr.chat.schema :as schema]
             [dvergr.discourse :as d]
+            [dvergr.media.vision :as vision]
             [dvergr.model.api.claude-code :as claude-code]
             [dvergr.model.api.codex-subscription :as codex]
             [dvergr.model.api.openai :as openai]
@@ -759,3 +760,27 @@
         (is (= "governed ok" (:content response)))
         (is (= "" (cap)) "no output limit is set outside governance")
         (is (not (contains? response :usage-settled)))))))
+
+(deftest the-vision-quote-matches-the-reservation-without-spending
+  (let [provider (codex/create {:credentials (gateway/static-credentials :fixture {} #{"https://chatgpt.com"})})
+        raw (byte-array 479039)
+        opts {:model "codex-astra-6.3@high" :prompt "Count the straps" :detail "original"}]
+    (with-redefs [providers/ensure-initialized! (constantly nil)
+                  providers/providers (atom {:codex-subscription provider})]
+      (doseq [funds [7880960M 1000M]]
+        (with-run {resource/microdollars funds} list-price
+          (fn [room run-id]
+            (let [seen (atom [])]
+              (binding [gateway/*request-fn* (fn [_]
+                                               (swap! seen conj (- funds (left room run-id)))
+                                               {:status 400})]
+                (let [{:keys [model reservation-microdollars wallet-microdollars fits-wallet?]}
+                      (vision/estimate raw "image/png" opts)]
+                  (is (empty? @seen))
+                  (is (= "codex-subscription-astra-6.3@high" model))
+                  (is (= funds wallet-microdollars (left room run-id)))
+                  (is (< 5120000M reservation-microdollars 6000000M))
+                  (is (= (> funds reservation-microdollars) fits-wallet?))
+                  (is (thrown? clojure.lang.ExceptionInfo (vision/describe raw "image/png" opts)))
+                  (is (= (if fits-wallet? [reservation-microdollars] []) @seen))
+                  (is (= funds (left room run-id))))))))))))

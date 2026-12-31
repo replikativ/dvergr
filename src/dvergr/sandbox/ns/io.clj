@@ -1303,6 +1303,7 @@
 
      (doc/extract-text \"/drive/telegram/report.pdf\")  ; pdf/text → string
      (vision/describe \"/drive/telegram/photo.jpg\")    ; image → description/OCR
+     (vision/estimate path opts)  ; reservation for describe, or nil when unknown
      (vision/describe path {:prompt \"read the receipt total\"})
      ;; structured extraction for business docs (invoice → JSON):
      (vision/extract \"/drive/inbox/invoice.jpg\"
@@ -1318,7 +1319,8 @@
    In the Run of a SCI program that declares models (`agent-program-ceiling`
    carries its `:model-grant`, `dvergr.sandbox.model-grant`) a vision call
    names one of the granted models in `:model`, as `llm/call` does: the
-   default vision model is not in the Run's inputs. It is the grant's one
+   default vision model is not in the Run's inputs. An estimate checks the
+   same grant without consuming a call. A model call is the grant's one
    call in flight (`model-grant/call!`), takes the Run's cancellation check
    and room, counts each model call it makes (`vision/extract` with
    `:verify-fields` makes several) and marks the grant faulted when one
@@ -1357,11 +1359,12 @@
         ;; makes takes the Run's cancellation check and room and counts; one
         ;; that fails on the way to the model faults the grant (a cancelled
         ;; Run's call ends that way too).
+        granted-opts (fn [opts]
+                       (cond-> (assoc opts :model (model-grant/model! grant (:model opts)))
+                         (contains? opts :max-tokens)
+                         (update :max-tokens model-grant/bounded-max-tokens)))
         granted-call (fn [opts f]
-                       (let [model (model-grant/model! grant (:model opts))
-                             opts (cond-> (assoc opts :model model)
-                                    (contains? opts :max-tokens)
-                                    (update :max-tokens model-grant/bounded-max-tokens))]
+                       (let [{:keys [model] :as opts} (granted-opts opts)]
                          (model-grant/call!
                           grant over-budget?
                           (fn []
@@ -1384,6 +1387,9 @@
         extract (fn [path]
                   (charged #(media-doc/extract-text
                              (read-bytes path) (guess-mime path))))
+        estimate (fn [path & [opts]]
+                   (let [opts (if grant (granted-opts opts) opts)]
+                     (vision/estimate (read-bytes path) (guess-mime path) opts)))
         describe (fn [path & [opts]]
                    (if grant
                      (granted-call opts #(vision/describe (read-bytes path) (guess-mime path) %))
@@ -1393,7 +1399,8 @@
                          (granted-call opts #(vision/extract (read-bytes path) (guess-mime path) %))
                          (charged #(vision/extract (read-bytes path) (guess-mime path) opts))))]
     (sci/add-namespace! sci-ctx 'doc {'extract-text (host/host-only "doc/extract-text" extract)})
-    (sci/add-namespace! sci-ctx 'vision {'describe (host/host-only "vision/describe" describe)
+    (sci/add-namespace! sci-ctx 'vision {'estimate (host/host-only "vision/estimate" estimate)
+                                         'describe (host/host-only "vision/describe" describe)
                                          'extract (host/host-only "vision/extract" extract-data)})))
 
 (defn- shell-quote [x]

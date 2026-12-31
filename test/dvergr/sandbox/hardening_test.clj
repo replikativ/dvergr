@@ -17,6 +17,9 @@
             [dvergr.room.store.memory :as memory]
             [dvergr.sandbox.ns.agent :as agent-ns]
             [dvergr.media.vision :as vision]
+            [dvergr.intake.bash :as bash]
+            [dvergr.resource :as resource]
+            [dvergr.sandbox.model-grant :as grant]
             [dvergr.model.chat :as model-chat]
             [dvergr.sandbox :as sandbox]
             [dvergr.sandbox.ns.io :as ns-io]
@@ -193,3 +196,24 @@
         (is (= :error (:type (run :var "huginn"))))
         (is (= :success (:type (run :mcp/admin "huginn"))) "an MCP connection keeps its reach")
         (is (= [:var :huginn] @written))))))
+
+(deftest vision-estimates-respect-the-program-grant-without-using-a-call
+  (let [ctx (sci/init {})
+        raw (byte-array [1 2 3])
+        reads (atom [])
+        grant (grant/grant (random-uuid) ["codex-subscription-astra-6.3"] (constantly false))]
+    (ns-io/add-media-ns! ctx ::chat nil {:model-grant grant})
+    (with-redefs [bash/read-file (fn [chat path] (swap! reads conj [chat path]) raw)
+                  vision/estimate (fn [data mime opts] [(identical? data raw) mime opts])]
+      (let [estimate #(sci/eval-string* ctx (str "(vision/estimate \"load.png\" " (pr-str %) ")"))
+            options {:model "codex-astra-6.3" :detail "original" :max-tokens 5000}]
+        (is (thrown? Exception (estimate options)) "outside the granted Run")
+        (binding [resource/*spend-wallet* (grant/spending grant nil)]
+          (is (thrown? Exception (estimate {})))
+          (is (thrown? Exception (estimate {:model "codex-astra-6.2"})))
+          (is (empty? @reads))
+          (is (= [true "image/png" {:model "codex-subscription-astra-6.3" :detail "original"
+                                    :max-tokens grant/max-output-tokens}]
+                 (estimate options)))
+          (is (= [[::chat "load.png"]] @reads))
+          (is (zero? (grant/calls grant))))))))

@@ -468,10 +468,12 @@ that call no model need none. A grant is not part of the EnvironmentDef or the A
 same experiment under another grant is the same experiment.
 
 - **A grant is a hard ceiling.** The cell's Run gets a wallet of its own with that much
-  (`resource/allocate-run!`, money-governed, at list prices). Every model call reserves its
-  worst case from the wallet before it starts (`dvergr.resource.dispatch/dispatch-bound`: the
-  request's bytes as input tokens at the dearest input-side rate the request can incur, plus its
-  output limit) and settles what the answer cost when it returns; the rest goes back. A call the
+  (`resource/allocate-run!`, money-governed, at list prices). Each call reserves an upper bound
+  from the wallet before it starts (`dvergr.resource.dispatch/dispatch-bound`). The bound
+  includes text bytes and image allowances at the highest applicable input rate, plus the
+  output limit at the output rate. For recognized inline images a model-specific allowance
+  replaces the Base64 payload. Other formats keep their full byte count. When the call
+  returns, Dvergr charges for usage and releases the balance. A call the
   wallet does not cover does not start (`:dvergr.resource.dispatch/insufficient-funds`): that is
   the cell's budget verdict (`:stopped-by :budget`), not a fault. Calls made together start only
   while the wallet covers their reservations. A call whose outcome is unknown (the transport

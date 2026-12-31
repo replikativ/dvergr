@@ -118,22 +118,41 @@
     (when *on-response* (*on-response* r))
     r))
 
+(defn- description [bytes mime {:keys [prompt model max-tokens detail]}]
+  (let [mid (model-id model)
+        msg (image-message (->data-url bytes mime) (or prompt default-prompt))]
+    (when (and (some? detail)
+               (not (and (#{:openai :codex-subscription} (registry/provider-of mid))
+                         (#{"low" "high" "original" "auto"} detail))))
+      (throw (ex-info "Use a supported OpenAI or Codex image detail level" {:type ::invalid-detail})))
+    [[(cond-> msg (some? detail) (assoc-in [:content 0 :image_url :detail] detail))]
+     {:model mid :model-config-key (if model :model "DVERGR_VISION_MODEL")
+      :max-tokens (or max-tokens 1024)}]))
+
+(defn estimate
+  "Quote one describe call with the same bytes and options. No model call.
+   Returns nil for an unsupported transport or an unknown bound."
+  [bytes mime opts]
+  (let [[messages options] (description bytes mime opts)]
+    (try
+      (chat/estimate messages options)
+      (catch Exception _
+        ;; Never pass a provider request, headers or inline data to SCI.
+        (throw (ex-info "Cannot estimate this vision request" {:type ::estimate-failed}))))))
+
 (defn describe
   "Describe image bytes → text. Throws on failure so frame intake can report it.
    Routes through dvergr.model.chat/chat with a base64 image_url content part.
    opts: :prompt (default: detailed description + OCR), :model, :max-tokens.
+   :detail passes a supported image detail string to OpenAI or Codex.
    Defaults to Fireworks Kimi K3; :model, DVERGR_VISION_MODEL, then the registry
    :vision-model default take precedence. Provider failures carry :status and
    :message in sanitized ex-data, including after retries are exhausted."
-  [^bytes bytes mime & [{:keys [prompt model max-tokens]}]]
-  (let [mid (model-id model)
-        messages [(image-message (->data-url bytes mime) (or prompt default-prompt))]
-        content (:content (call-model messages
-                                      {:model mid
-                                       :model-config-key (if model :model "DVERGR_VISION_MODEL")
-                                       :max-tokens (or max-tokens 1024)}))]
+  [^bytes bytes mime & [opts]]
+  (let [[messages options] (description bytes mime opts)
+        content (:content (call-model messages options))]
     (when (str/blank? content)
-      (throw (ex-info "Vision describe returned no text" {:model mid})))
+      (throw (ex-info "Vision describe returned no text" {:model (:model options)})))
     content))
 
 ;; ── Structured extraction ────────────────────────────────────────────────

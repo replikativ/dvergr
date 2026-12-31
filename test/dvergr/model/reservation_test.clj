@@ -835,3 +835,43 @@
             (dispatch/reconcile-dispatch-owner! owner room (resource/run-wallet-id run-id))
             (is (= :complete (:reservation-reconciliation (dispatch/dispatch-accounting-state owner))))
             (is (= 8900M (left room run-id)))))))))
+
+(deftest inline-image-reservations-are-independent-of-base64-length
+  (let [model (registry/get-model! "gpt-6.3-astra")
+        url #(str "data:image/png;base64," (.encodeToString (java.util.Base64/getEncoder) (byte-array %)))
+        amount (fn [provider body]
+                 (dispatch/dispatch-bound model body (alength (json/write-value-as-bytes body))
+                                          100 {:provider provider}))
+        small (url 3)
+        big (url 480000)
+        part (fn [x] {:type "image_url" :image_url {:url x}})
+        message (fn [x] {:role "user" :content [(part x)]})
+        request (fn [x] {:model (:id model) :messages [(message x)]})
+        cost #(amount :openai (request %))]
+    (is (= (cost small) (cost big)))
+    (is (< (cost big) 500000M))
+    (is (nil? (cost "https://example.org/x.png")))
+    (is (nil? (amount :codex-subscription {:model (:id model)
+                                           :input [{:type "message" :role "user"
+                                                    :content [{:type "input_image" :image_url "https://example.org/x.png"}]}]})))
+    (is (< (cost small) (amount :openai (assoc (request big) :messages [(message big) (message big)]))))
+    (is (< (cost big) (cost (str big "!"))) "invalid encoding keeps the entire byte bound")
+    (doseq [body [{:model (:id model) :messages [{:role "user" :content big}]}
+                  {:model (:id model) :tools [(message big)]}
+                  {:model (:id model) :messages [{:role "assistant" :content [(part big)]}]}
+                  {:model (:id model) :messages [{:role "user" :content [{:type "tool_use" :input (message big)}]}]}
+                  (assoc (request big) :model "other")
+                  (assoc (request big) :metadata (message big))]]
+      (is (< 12000000M (amount :openai body)) "ordinary text remains in the long price band"))
+    (is (< 12000000M (amount :other (request big))) "other providers retain the byte bound")
+    (is (< 12000000M (dispatch/dispatch-bound (dissoc model :image-token-bound)
+                                              (request big) 640100 100)) "unknown image pricing retains the byte bound")))
+
+(deftest astra-reserves-and-settles-at-the-same-context-boundary
+  (let [id "gpt-6.3-astra@high"
+        model (registry/get-model! id)]
+    (doseq [[n write output] [[272000 10 40] [272001 20 60]]]
+      (let [bound (dispatch/dispatch-bound model {} (- n dispatch/dispatch-overhead-tokens) 1)
+            usage {:input-tokens n :cache-write-tokens n :output-tokens 1}]
+        (is (= (bigdec (+ (* n write) output)) bound))
+        (is (== bound (:microdollars (pricing/priced-usage id usage))))))))

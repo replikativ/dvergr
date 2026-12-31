@@ -71,10 +71,10 @@ require the former.
 The explicit native model choices are `"codex-subscription-sol"`,
 `"codex-subscription-terra"`, and `"codex-subscription-luna"` (GPT-5.6), and
 `"codex-subscription-sol-6.1"`, `"codex-subscription-luna-6"`,
-`"codex-subscription-astra-6"`, `"codex-subscription-sol-6.2"` and
-`"codex-subscription-astra-6.2"` (GPT-6/6.1/6.2); their short aliases are
+`"codex-subscription-astra-6"`, `"codex-subscription-sol-6.2"`,
+`"codex-subscription-astra-6.2"` and `"codex-subscription-astra-6.3"`. Their short aliases are
 `"codex-sol"`, `"codex-terra"`, `"codex-luna"`, `"codex-sol-6.1"`,
-`"codex-luna-6"`, `"codex-astra-6"`, `"codex-sol-6.2"` and `"codex-astra-6.2"`.
+`"codex-luna-6"`, `"codex-astra-6"`, `"codex-sol-6.2"`, `"codex-astra-6.2"` and `"codex-astra-6.3"`.
 
 The native transport reads `$CODEX_HOME/auth.json`, falling back to
 `~/.codex/auth.json`. If you have configured
@@ -100,6 +100,38 @@ JPEG, WebP and GIF data is accepted, with at most sixteen images and 20 MiB of
 encoded image URLs per message. This path never fetches URLs or reads local
 image paths. The Codex CLI compatibility transport remains text-only. Image
 input does not grant computer-control tools or permissions.
+
+### Plan an image inspection
+
+In a Run with vision, choose the same model and options for the estimate and
+the call. This example uses Astra 6.3 on the native Codex subscription.
+
+```clojure
+(def opts {:model "codex-astra-6.3@high" :detail "original"
+           :prompt "Count the straps and point out any break."})
+(vision/estimate "pallet.png" opts)
+;; When ready
+(vision/describe "pallet.png" opts)
+```
+
+The estimate sends nothing and holds no funds. A supported HTTP call reports
+`:reservation-microdollars` for one dispatch. A Run with a paying wallet also
+sees `:wallet-microdollars` and `:fits-wallet?` before any top-up. An unknown
+bound or a direct transport gives nil. A program must name a granted model.
+The call still checks its grant and balance. The reservation covers the worst
+case, including the output limit. Native Codex does not send an output
+limit, so a list-price Run reserves up to the model’s full output capacity
+even for a short prompt. Dvergr settles the call using reported usage.
+
+Use a small overview to locate a feature. For fine print, crop that region
+at the original pixel scale or inspect the full image when context matters.
+Pass a supported `:detail` string on OpenAI and native Codex requests. The
+reservation for an Astra image covers even original detail, so two sizes can
+have the same reservation and different actual costs. See the
+[vision guide](https://developers.openai.com/api/docs/guides/images-vision)
+and [Astra pricing](https://developers.openai.com/api/docs/models/gpt-6.3-astra).
+
+### Local transcription
 
 Local Whisper uses `DVERGR_WHISPER_PYTHON` when configured, otherwise `python3`
 on the server's PATH. Install faster-whisper in that interpreter's environment,
@@ -184,8 +216,8 @@ Pin an agent to the native subscription model with:
 ```
 
 The optional aliases `codex-sol`, `codex-terra`, `codex-luna`,
-`codex-sol-6.1`, `codex-luna-6`, `codex-astra-6`, `codex-sol-6.2` and
-`codex-astra-6.2` select an explicit
+`codex-sol-6.1`, `codex-luna-6`, `codex-astra-6`, `codex-sol-6.2`,
+`codex-astra-6.2` and `codex-astra-6.3` select an explicit
 subscription model. To force the compatibility path, use provider and
 model `:codex-subscription-cli` / `"codex-subscription-cli"`.
 

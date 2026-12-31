@@ -47,6 +47,7 @@
    "codex-subscription-luna" "gpt-5.6-luna"
    "codex-subscription-sol-6.1" "gpt-6.1-sol"
    "codex-subscription-sol-6.2" "gpt-6.2-sol"
+   "codex-subscription-astra-6.3" "gpt-6.3-astra"
    "codex-subscription-astra-6.2" "gpt-6.2-astra"
    "codex-subscription-luna-6" "gpt-6-luna"
    "codex-subscription-astra-6" "gpt-6-astra"})
