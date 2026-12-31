@@ -22,7 +22,6 @@
      (list-agents d)
      (stop! d)"
   (:require [dvergr.substrate.config :as config]
-            [dvergr.substrate.home-lock :as home-lock]
             [dvergr.substrate.paths :as paths]
             [dvergr.principal :as principal]
             [dvergr.discourse :as d]
@@ -1224,8 +1223,7 @@
    connection first (the next `sdb/get-conn` claims the home again), then
    the home's lock, so no writable connection of this process outlives it."
   []
-  (sdb/reset-conn!)
-  (home-lock/release!))
+  (sdb/release-home!))
 
 (defn stop!
   "Orderly shutdown of the daemon (spec L7).

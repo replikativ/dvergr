@@ -5,6 +5,16 @@ the rooms registered there, and a few files beside them. A daemon runs on one ho
 experiment is kept in a room of one. This page says what is in a home, how a process picks
 it, how an experiment opens one of its own, and what happens when a home is moved or copied.
 
+## System database ownership
+
+The process takes the home lock before opening the registry and keeps it until the
+Datahike writer finishes accepted transactions and closes. The registry uses
+`:writer-ownership :exclusive`. Every dereference reads the committed value in
+memory. Other processes must use the owning daemon to change the registry.
+If shutdown cannot drain the writer, the home stays claimed. Retry shutdown
+before moving the directory or starting a replacement. Room and Memory stores
+have their own ownership rules.
+
 ## Which home a process uses
 
 `dvergr.substrate.paths/home` resolves the home, in this order:
