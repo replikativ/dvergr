@@ -152,7 +152,7 @@
         org.replikativ/hasch       {:mvn/version "0.4.105"}
         ;; Dvergr's drive blob store uses Konserve directly. Keep this aligned
         ;; with Datahike rather than relying on Datahike's transitive API.
-        org.replikativ/konserve    {:mvn/version "0.9.428"}
+        org.replikativ/konserve    {:mvn/version "0.9.429"}
 
         ;; tools.analyzer for code indexing
         org.clojure/tools.analyzer.jvm {:mvn/version "1.3.4"}
@@ -222,6 +222,7 @@
   :world-versions
   {:replace-paths ["src" "integration/world-versions"]
    :replace-deps {org.replikativ/spindel {:mvn/version "0.3.244"}
+                  org.replikativ/konserve {:mvn/version "0.9.429"}
                   org.replikativ/yggdrasil {:mvn/version "0.5.74"}
                   org.replikativ/datahike {:mvn/version "0.8.2080" :exclusions [is.simm/partial-cps]}
                   org.replikativ/geschichte {:mvn/version "0.1.107" :exclusions [is.simm/partial-cps]}}
