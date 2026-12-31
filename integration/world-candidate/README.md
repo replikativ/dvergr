@@ -12,6 +12,20 @@ Run lifecycle, scheduler receipts, Kontor wallet and durable publication
 journal. See the [versioned room contract](../../doc/world-rooms.md) for
 ownership, cutover and reopening requirements.
 
+The Geschichte test combines two helper edits with a later human edit and
+requires fresh approval. The [Scriptum fixture](dvergr/rooms/scriptum_test.clj)
+runs a scheduled helper with three stores. It edits a file, writes a newly
+attached Datahike database and prepares a search index against a newer
+private target. After another edit it restores the exact versions held
+for review while the owner remains open.
+
+This fixture uses a new dedicated index registered as `:data`. The host
+persists independent enrollment and authority UUIDs, sets
+`:proposal-only? true` to reject canonical publication before dispatch, and keeps the owner
+open through cleanup. The test checks the wallet and schedule receipt,
+then reopens the index and checks the immutable seed. Existing daemon
+search indexes stay unchanged.
+
 Check the writer compatibility boundary in separate JVMs. The first run
 uses Datahike 0.8.2080 and must refuse a missing guarded writer. The
 second uses 0.8.2083 and must publish with an exact expected head.

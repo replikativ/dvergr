@@ -111,31 +111,35 @@
        (is (= {[:release :base] 1 [:release :attached] 1 [:delete :base] 1}
               (frequencies (map #(subvec % 0 2) @actions))))))))
 
+(defn scheduled!
+  "Run the work inside a real scheduled claim and verify charging, retry and closure."
+  [{:keys [host room control]} perform!]
+  (let [id (random-uuid)
+        unit budget/schedule-admissions
+        fire {:schedule/id id :schedule/agent-id :agent :schedule/kind :once
+              :schedule/code "model" :schedule/active? true :schedule/next-fire (Date. 0)}
+        charges (atom [])]
+    (budget/install-unit! room {:symbol unit :name "Admission" :precision 0})
+    (budget/mint! room {:id (random-uuid) :resources {unit 10M}})
+    (d/transact control [fire])
+    (let [row (d/pull @control '[*] [:schedule/id id])
+          work (fn [{:keys [run-id]}]
+                 (let [charge {:id (random-uuid) :resources {unit 2M}}]
+                   (dotimes [_ 2]
+                     (swap! charges conj (:status (budget/consume! room run-id charge))))
+                   (perform!)
+                   "ok"))
+          execute #(world/fire! host control row (Date.) {unit 5M} work)
+          receipt (execute)]
+      (is (= :ready (:schedule.fire/state receipt)))
+      (is (nil? (execute)))
+      (is (= [:committed :duplicate] @charges))
+      (is (= {unit 7M} (budget/balance room)))
+      (is (empty? (run/active-runs (:id room))))
+      (is (= 1 (count (occurrence/outstanding @control :ready)))))))
+
 (deftest schedule-claims-and-wallets-survive-retries
-  (fixture
-   (fn [{:keys [host room control]}]
-     (let [id (random-uuid)
-           unit budget/schedule-admissions
-           fire {:schedule/id id :schedule/agent-id :agent :schedule/kind :once
-                 :schedule/code "model" :schedule/active? true :schedule/next-fire (Date. 0)}
-           charges (atom [])]
-       (budget/install-unit! room {:symbol unit :name "Admission" :precision 0})
-       (budget/mint! room {:id (random-uuid) :resources {unit 10M}})
-       (d/transact control [fire])
-       (let [row (d/pull @control '[*] [:schedule/id id])
-             work (fn [{:keys [run-id]}]
-                    (let [charge {:id (random-uuid) :resources {unit 2M}}]
-                      (dotimes [_ 2]
-                        (swap! charges conj (:status (budget/consume! room run-id charge))))
-                      "ok"))
-             execute #(world/fire! host control row (Date.) {unit 5M} work)
-             receipt (execute)]
-         (is (= :ready (:schedule.fire/state receipt)))
-         (is (nil? (execute)))
-         (is (= [:committed :duplicate] @charges))
-         (is (= {unit 7M} (budget/balance room)))
-         (is (empty? (run/active-runs (:id room))))
-         (is (= 1 (count (occurrence/outstanding @control :ready)))))))))
+  (fixture #(scheduled! % (constantly nil))))
 
 (deftest late-attachment-and-two-helpers
   (fixture
@@ -218,7 +222,7 @@
        (is (= 4 (count (set @actions))))
        (is (every? #(= :release (first %)) @actions))))))
 
-(defn- open-scope [room & [opts]]
+(defn open-scope [room & [opts]]
   (settlement/open! room (merge {:meta {:room-id :work}
                                  :inherit! systems/inherit!
                                  :provider-of systems/provider :metas systems/metas} opts)))

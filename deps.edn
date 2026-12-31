@@ -140,7 +140,7 @@
                                     :exclusions  [org.babashka/sci]}
 
         ;; Scriptum — CoW Lucene indices for fulltext search
-        org.replikativ/scriptum    {:mvn/version "0.1.37"
+        org.replikativ/scriptum    {:mvn/version "0.1.38"
                                     :exclusions [org.replikativ/yggdrasil]}
 
         ;; Briefkasten (local IMAP mirror) is OPTIONAL — it backs dvergr.intake.mail
@@ -225,7 +225,7 @@
                   org.replikativ/konserve {:mvn/version "0.9.429"}
                   org.replikativ/yggdrasil {:mvn/version "0.5.74"}
                   org.replikativ/datahike {:mvn/version "0.8.2080" :exclusions [is.simm/partial-cps]}
-                  org.replikativ/geschichte {:mvn/version "0.1.107" :exclusions [is.simm/partial-cps]}}
+                  org.replikativ/geschichte {:mvn/version "0.1.108" :exclusions [is.simm/partial-cps]}}
    :jvm-opts ["-Xmx1g" "-Ddvergr.test.datahike=0.8.2080" "-Dspindel.missing-state=throw"]}
 
   :guarded-writer

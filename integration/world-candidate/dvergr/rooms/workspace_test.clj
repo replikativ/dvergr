@@ -16,7 +16,7 @@
 
 (def sid "room-repo-test")
 
-(defn- setup [conn]
+(defn setup [conn]
   (repo/init! conn {:name sid})
   (repo/write! conn "seed.txt" (.getBytes "old" "UTF-8"))
   (repo/stage-all! conn)
