@@ -217,3 +217,13 @@
                  (estimate options)))
           (is (= [[::chat "load.png"]] @reads))
           (is (zero? (grant/calls grant))))))))
+
+(deftest truncated-vision-reports-usage-without-presenting-a-complete-answer
+  (let [seen (atom [])]
+    (with-redefs [model-chat/chat (fn [_ _] {:content "I can see" :stop-reason :max-tokens
+                                             :usage {:input-tokens 70 :output-tokens 16}})
+                  vision/model-id (constantly "codex-subscription-astra-6.3")]
+      (binding [vision/*on-response* #(swap! seen conj (:usage %))]
+        (is (thrown-with-msg? clojure.lang.ExceptionInfo #"output limit"
+                              (vision/describe (byte-array [1 2 3]) "image/png" {:max-tokens 16})))))
+    (is (= [{:input-tokens 70 :output-tokens 16}] @seen))))

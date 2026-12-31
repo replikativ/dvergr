@@ -188,14 +188,17 @@
       ([bs off len] (let [n (.read in ^bytes bs (int off) (int len))]
                       (host-scope/progress!) n)))))
 
-(defn- http-bound [provider model-def body]
+(defn- http-extent [provider model-def body]
   ;; Under a list-price scope a subscription uses the API model's prices
   ;; but the serving provider's actual output limit and cache policy.
-  (dispatch/dispatch-bound
-   (dispatch/charged-model-def model-def) body
-   (alength (.getBytes ^String (json/write-value-as-string body) "UTF-8"))
-   (dispatch/output-limit model-def (some body [:max_tokens :max_completion_tokens :max_output_tokens]))
-   {:provider (p/provider-id provider)}))
+  (let [requested (some body [:max_tokens :max_completion_tokens :max_output_tokens])
+        limit (dispatch/output-limit model-def requested)]
+    {:bound (dispatch/dispatch-bound
+             (dispatch/charged-model-def model-def) body
+             (alength (.getBytes ^String (json/write-value-as-string body) "UTF-8"))
+             limit {:provider (p/provider-id provider)})
+     :max-output-tokens limit
+     :output-limit-source (cond requested :request limit :model)}))
 
 (defn- stream-chat-impl
   "Internal implementation of streaming chat with a provider."
@@ -209,7 +212,7 @@
                                                        (dispatch/dispatch-facts model-def))
                            dispatch/*dispatch-bound*
                            (when resource/*model-scope*
-                             (http-bound provider model-def body))]
+                             (:bound (http-extent provider model-def body)))]
                    (make-request (p/provider-id provider) url headers body credentials opts))
         ^java.io.InputStream raw (:body response)
         ;; a cancelled call (its task cancelled, K1, or stalled, K5) closes the
@@ -521,9 +524,9 @@
   (let [[model-id model-def _ provider _ opts] (prepare-chat opts)]
     (when-not (p/implements-direct-chat? provider)
       (let [body (:body (p/build-request provider messages opts))
-            bound (http-bound provider model-def body)]
+            {:keys [bound] :as extent} (http-extent provider model-def body)]
         (when (some? bound)
-          (assoc (dispatch/quote-bound bound) :model model-id))))))
+          (merge (dispatch/quote-bound bound) (dissoc extent :bound) {:model model-id}))))))
 
 (defn chat
   "Send a chat completion request and accumulate the full response.

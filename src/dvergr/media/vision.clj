@@ -150,7 +150,10 @@
    :message in sanitized ex-data, including after retries are exhausted."
   [^bytes bytes mime & [opts]]
   (let [[messages options] (description bytes mime opts)
-        content (:content (call-model messages options))]
+        {:keys [content stop-reason]} (call-model messages options)]
+    (when (#{:max-tokens :length} stop-reason)
+      (throw (ex-info "Image description reached the output limit. Narrow the question or raise :max-tokens."
+                      {:type ::truncated :model (:model options) :max-tokens (:max-tokens options)})))
     (when (str/blank? content)
       (throw (ex-info "Vision describe returned no text" {:model (:model options)})))
     content))

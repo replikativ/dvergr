@@ -849,6 +849,12 @@
         request (fn [x] {:model (:id model) :messages [(message x)]})
         cost #(amount :openai (request %))]
     (is (= (cost small) (cost big)))
+    (let [at #(assoc-in (message big) [:content 0 :image_url :detail] %)
+          priced (fn [& details] (amount :openai {:model (:id model) :messages (mapv at details)}))]
+      (is (< (priced "low") (priced "high") (priced "original")))
+      (is (< (priced "high") (priced "auto")))
+      (is (< (priced "low" "high") (priced "original") (priced "low" "original")))
+      (is (< 12000000M (priced "unsupported"))))
     (is (< (cost big) 500000M))
     (is (nil? (cost "https://example.org/x.png")))
     (is (nil? (amount :codex-subscription {:model (:id model)

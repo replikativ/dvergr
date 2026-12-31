@@ -26,6 +26,12 @@
 ;; Default Models
 ;; ============================================================================
 
+(def ^:private astra-image-bounds
+  ;; 32px patches at 1.2 tokens each. Allow headroom above the low
+  ;; (512x512), high (2,500 patches) and original/auto (30,000) limits.
+  ;; https://developers.openai.com/api/docs/guides/images-vision
+  {"low" 1024 "high" 4096 :default 40000})
+
 (def default-models
   "Built-in model definitions — current-generation only.
 
@@ -348,12 +354,9 @@
     :pricing {:input 0.10 :output 0.50 :cache-read 0.01 :cache-write 0.125}
     :quirks {}}
 
-   ;; Astra image inputs allow up to 30,000 patches at 1.2 tokens each.
-   ;; Allow 40k even at original detail. Keep unknown formats byte-priced.
-   ;; https://developers.openai.com/api/docs/guides/images-vision
    "gpt-6-astra"
    {:id "gpt-6-astra"
-    :image-token-bound 40000
+    :image-token-bound astra-image-bounds
     :name "GPT-6 Astra"
     :provider :openai
     :api-type :openai-chat
@@ -385,7 +388,7 @@
 
    "gpt-6.2-astra"
    {:id "gpt-6.2-astra"
-    :image-token-bound 40000
+    :image-token-bound astra-image-bounds
     :name "GPT-6.2 Astra"
     :provider :openai
     :api-type :openai-chat
@@ -400,7 +403,7 @@
 
    "gpt-6.3-astra"
    {:id "gpt-6.3-astra"
-    :image-token-bound 40000
+    :image-token-bound astra-image-bounds
     :name "GPT-6.3 Astra"
     :provider :openai
     :api-type :openai-chat

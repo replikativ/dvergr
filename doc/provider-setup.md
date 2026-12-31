@@ -107,7 +107,7 @@ In a Run with vision, choose the same model and options for the estimate and
 the call. This example uses Astra 6.3 on the native Codex subscription.
 
 ```clojure
-(def opts {:model "codex-astra-6.3@high" :detail "original"
+(def opts {:model "codex-astra-6.3@high" :detail "high" :max-tokens 1024
            :prompt "Count the straps and point out any break."})
 (vision/estimate "pallet.png" opts)
 ;; When ready
@@ -119,15 +119,22 @@ The estimate sends nothing and holds no funds. A supported HTTP call reports
 sees `:wallet-microdollars` and `:fits-wallet?` before any top-up. An unknown
 bound or a direct transport gives nil. A program must name a granted model.
 The call still checks its grant and balance. The reservation covers the worst
-case, including the output limit. Native Codex does not send an output
-limit, so a list-price Run reserves up to the model’s full output capacity
-even for a short prompt. Dvergr settles the call using reported usage.
+case, including reasoning. Check `:max-output-tokens` and `:output-limit-source`
+to see whether the limit comes from the request or the model.
+
+Native Codex sends an explicit `:max-tokens` as `max_output_tokens` (minimum
+16). `vision/describe` defaults to 1,024. An uncapped Codex chat still
+reserves the model's full output capacity at list prices. When the provider
+cuts an answer short and reports both token counts, Dvergr settles those
+counts and discards interrupted tool calls. An uncertain outcome without
+final usage still costs the full reservation.
 
 Use a small overview to locate a feature. For fine print, crop that region
 at the original pixel scale or inspect the full image when context matters.
 Pass a supported `:detail` string on OpenAI and native Codex requests. The
-reservation for an Astra image covers even original detail, so two sizes can
-have the same reservation and different actual costs. See the
+Astra allowance depends on explicit detail. Low and high have smaller
+bounds. Automatic and original use the largest. Two crops at the same
+detail can have the same reservation and different actual costs. See the
 [vision guide](https://developers.openai.com/api/docs/guides/images-vision)
 and [Astra pricing](https://developers.openai.com/api/docs/models/gpt-6.3-astra).
 
@@ -332,7 +339,7 @@ Alias resolution follows successors and emits one warning naming the retired
 id and the resolved id per resolution. Kimi K2.6 and K2.5 resolve to image-capable
 Kimi K3, GLM 5.2 to GLM 5.3, and MiniMax M2.7 to MiniMax M3. A provider's 404
 "Model not found" error names the resolved model and its source config key
-(`:model` for direct calls). `vision/describe` throws on failed or empty
+(`:model` for direct calls). `vision/describe` throws on failed, truncated or empty
 descriptions so screen intake can report a failure instead of silently dropping
 a frame. Provider errors carry `:status` (HTTP status), `:message` (the provider's
 message), and `:model` in ex-data, including after retry exhaustion.

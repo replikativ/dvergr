@@ -448,6 +448,10 @@
 
 (defn- native-request [config credentials messages opts]
   (let [model (resolve-native-model (:model opts))
+        limit (:max-tokens opts)
+        _ (when (and (some? limit) (not (and (pos-int? limit) (<= 16 limit))))
+            (throw (ex-info "Native Codex needs an integer output limit of at least 16 tokens"
+                            {:type ::invalid-output-limit :max-tokens limit})))
         ;; The endpoint refuses `parallel_tool_calls` in responses-lite mode
         ;; (400), as the Codex client knows (`parallel && !use_responses_lite`).
         ;; A caller that asks for parallel calls gets them: that request goes
@@ -476,10 +480,10 @@
                    :include ["reasoning.encrypted_content"]
                    :prompt_cache_key cache-key
                    :text {:verbosity (or (:verbosity opts) "low")}}
-        body (if responses-lite?
-               body-base
-               (cond-> (assoc body-base :instructions instructions)
-                 (seq tools) (assoc :tools tools)))]
+        body (cond-> body-base
+               limit (assoc :max_output_tokens limit)
+               (not responses-lite?) (assoc :instructions instructions)
+               (and (not responses-lite?) (seq tools)) (assoc :tools tools))]
     {:url (str (or (:base-url config)
                    "https://chatgpt.com/backend-api/codex")
                "/responses")
@@ -540,10 +544,9 @@
       (let [item (:item event-data)]
         (case (:type item)
           "function_call"
-          (update state :tool-calls conj
-                  {:id (:call_id item)
-                   :name (quirks/clean-tool-name (:name item))
-                   :input (parse-arguments (:arguments item))})
+          ;; Even an output_item.done may contain truncated JSON. Wait for
+          ;; the terminal event before parsing or offering any call.
+          (update state :tool-calls conj item)
 
           "message"
           (if (str/blank? (:content state))
@@ -552,30 +555,27 @@
 
           state))
 
-      "response.completed"
+      ("response.completed" "response.incomplete")
       (let [response (:response event-data)
-            usage (:usage response)]
-        (-> state
-            (assoc :id (:id response)
-                   :model (:model response)
-                   :stop-reason (if (seq (:tool-calls state))
-                                  :tool-use
-                                  :end-turn)
-                   :usage-final? (and (p/token-count? (:input_tokens usage))
-                                      (p/token-count? (:output_tokens usage)))
-                   :usage {:input-tokens (or (:input_tokens usage) 0)
-                           :output-tokens (or (:output_tokens usage) 0)
-                           :cache-read-tokens (or (get-in usage
-                                                          [:input_tokens_details
-                                                           :cached_tokens])
-                                                  0)
-                           :reasoning-output-tokens
-                           (or (get-in usage
-                                       [:output_tokens_details :reasoning_tokens])
-                               0)})))
-
-      "response.incomplete"
-      (assoc state :stop-reason :max-tokens)
+            usage (:usage response)
+            incomplete? (= event-type "response.incomplete")
+            details (:input_tokens_details usage)]
+        (assoc state
+               :id (:id response)
+               :model (:model response)
+               :stop-reason (cond incomplete? :max-tokens
+                                  (seq (:tool-calls state)) :tool-use
+                                  :else :end-turn)
+               ;; A truncated answer can still have a final bill. Missing
+               ;; counts must never be taken for reported zeroes.
+               :usage-final? (and (p/token-count? (:input_tokens usage))
+                                  (p/token-count? (:output_tokens usage)))
+               :usage (cond-> {:input-tokens (or (:input_tokens usage) 0)
+                               :output-tokens (or (:output_tokens usage) 0)
+                               :cache-read-tokens (or (:cached_tokens details) 0)
+                               :reasoning-output-tokens (or (get-in usage [:output_tokens_details :reasoning_tokens]) 0)}
+                        (p/token-count? (:cache_write_tokens details))
+                        (assoc :cache-write-tokens (:cache_write_tokens details)))))
 
       "response.failed"
       (throw (ex-info (or (get-in event-data [:response :error :message])
@@ -595,11 +595,15 @@
                          :wanted wanted :served model}))))
     {:content (:content state)
      :reasoning (not-empty (:reasoning state))
-     :tool-calls (not-empty (:tool-calls state))
+     :tool-calls (when (= :tool-use (:stop-reason state))
+                   (mapv (fn [item]
+                           {:id (:call_id item)
+                            :name (quirks/clean-tool-name (:name item))
+                            :input (parse-arguments (:arguments item))})
+                         (:tool-calls state)))
      :usage (:usage state)
      :usage-final? (boolean (:usage-final? state))
-     :stop-reason (or (:stop-reason state)
-                      (if (seq (:tool-calls state)) :tool-use :end-turn))
+     :stop-reason (or (:stop-reason state) :end-turn)
      :model (:model state)
      :id (:id state)})
 

@@ -76,9 +76,8 @@
   "The output limit that bounds a dispatch of `model-def` (the executing
    model's registry entry) whose request enforces `requested` (nil when it
    sets none). Under a list-price scope a subscription request without its
-   own limit (Codex sends none) is bounded by the model's `:max-output`: the
-   provider never returns more than that, so the bound is sound without a
-   request field. Otherwise only the request's own limit counts."
+   own limit is bounded by the model's `:max-output`. Otherwise only the
+   request's own limit counts."
   [model-def requested]
   (or requested
       (when (and (:list-price? resource/*model-scope*) (:list-price-of model-def))
@@ -154,47 +153,52 @@
                                     (or (:type m) (get m "type"))))
                  (content-parts body))))
 
-(defn- inline-size
+(defn- inline-extent
   "Count only the base64 characters in a validated inline image. The MIME
    prefix, JSON syntax, detail and every other byte stay in the text bound."
-  [image]
+  [image bounds]
   (when (and (map? image) (string? (:url image)))
     (try
       (let [[part] (image-content/parts [{:type "image_url" :image_url image}])]
-        (count (:data part)))
+        {:bytes (count (:data part))
+         :tokens (get bounds (:detail part) (:default bounds))})
       (catch clojure.lang.ExceptionInfo _ nil))))
 
-(defn- image-bytes
+(defn- inline-images
   "Only direct user content at the transport's image slots. Never discount
    data in tools, arguments, message text, metadata or other providers."
-  [body provider]
+  [body provider bounds]
   (let [messages (case provider
                    :codex-subscription (:input body)
                    :openai (:messages body)
                    nil)]
-    (reduce + 0
-            (for [{:keys [role content type]} (when (vector? messages) messages)
-                  :when (and (= "user" role) (vector? content)
-                             (or (= provider :openai) (= "message" type)))
-                  part content
-                  :let [image (case provider
-                                :codex-subscription (when (= "input_image" (:type part))
-                                                      {:url (:image_url part) :detail (:detail part)})
-                                :openai (when (= "image_url" (:type part)) (:image_url part))
-                                nil)]
-                  :when image]
-              (or (inline-size image) 0)))))
+    (keep #(inline-extent % bounds)
+          (for [{:keys [role content type]} (when (vector? messages) messages)
+                :when (and (= "user" role) (vector? content)
+                           (or (= provider :openai) (= "message" type)))
+                part content]
+            (case provider
+              :codex-subscription (when (= "input_image" (:type part))
+                                    {:url (:image_url part) :detail (:detail part)})
+              :openai (when (= "image_url" (:type part)) (:image_url part))
+              nil)))))
 
 (defn- input-bound [model body body-bytes provider]
   (let [n (image-count body)
-        cap (:image-token-bound model)
-        known? (and (pos? n) (pos-int? cap)
+        bounds (:image-token-bound model)
+        known? (and (pos? n) (map? bounds) (pos-int? (:default bounds))
+                    (every? pos-int? (vals bounds))
                     (= (:model body) (or (:base-model model) (:id model)))
                     (#{:openai :codex-subscription} provider))
-        binary (if known? (image-bytes body provider) 0)]
-    (+ (if (< binary body-bytes) (- body-bytes binary) body-bytes)
-       dispatch-overhead-tokens
-       (* n (if known? (max image-tokens cap) image-tokens)))))
+        images (when known? (inline-images body provider bounds))
+        binary (reduce + 0 (map :bytes images))
+        fallback (if known? (:default bounds) image-tokens)]
+    (+ dispatch-overhead-tokens
+       (if (and (< binary body-bytes) (<= (count images) n))
+         (+ (- body-bytes binary)
+            (reduce + 0 (map :tokens images))
+            (* (- n (count images)) fallback))
+         (+ body-bytes (* n fallback))))))
 
 (defn- maps-of
   "Every map in request `body`, tool call arguments and tool definitions
