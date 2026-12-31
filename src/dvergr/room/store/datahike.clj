@@ -461,6 +461,133 @@
       :activity/status :activity/tool-name :activity/tool-use-id
       :activity/outcome :activity/critical? :activity/at]}])
 
+(defn- entity->message [m]
+  (let [attachment (cond-> {}
+                     (or (:message/attachment-store-ref m)
+                         (:message/attachment-blob-id m))
+                     (assoc :blob-id
+                            (or (:message/attachment-store-ref m)
+                                (:message/attachment-blob-id m)))
+                     (:message/attachment-node-id m)
+                     (assoc :node-id (:message/attachment-node-id m))
+                     (:message/attachment-mime m)
+                     (assoc :mime (:message/attachment-mime m))
+                     (:message/attachment-name m)
+                     (assoc :name (:message/attachment-name m))
+                     (:message/attachment-size m)
+                     (assoc :size (:message/attachment-size m)))
+        provenance (cond-> {}
+                     (:message/provenance-mode m)
+                     (assoc :mode (:message/provenance-mode m))
+                     (:message/provenance-source m)
+                     (assoc :source (:message/provenance-source m)))
+        object (cond-> {}
+                 (:message/object-kind m)
+                 (assoc :kind (:message/object-kind m))
+                 (:message/object-id m)
+                 (assoc :id (:message/object-id m)))
+        failure (cond-> {}
+                  (:message/failure-kind m)
+                  (assoc :kind (:message/failure-kind m))
+                  (:message/failure-participant m)
+                  (assoc :participant (:message/failure-participant m))
+                  (:message/failure-input m)
+                  (assoc :input (:message/failure-input m))
+                  (:message/failure-message m)
+                  (assoc :message (:message/failure-message m))
+                  (:message/failure-class m)
+                  (assoc :class (:message/failure-class m))
+                  (:message/failure-data m)
+                  (assoc :data (edn/read-string (:message/failure-data m))))
+        metadata (cond-> {:role (:message/role m)}
+                   (:message/source-user m)
+                   (assoc :source-user (:message/source-user m))
+                   (:message/source-username m)
+                   (assoc :source-username (:message/source-username m))
+                   (:message/source-user-id m)
+                   (assoc :source-user-id (:message/source-user-id m))
+                   (seq (:message/audience m))
+                   (assoc :audience (set (:message/audience m)))
+                   (seq (:message/recipients m))
+                   (assoc :dvergr/recipients (set (:message/recipients m)))
+                   (seq (:message/mention-handles m))
+                   (assoc :mentions (set (:message/mention-handles m)))
+                   (seq attachment) (assoc :attachment attachment)
+                   (seq provenance) (assoc :provenance provenance)
+                   (seq object) (assoc :object object)
+                   (seq failure) (assoc :failure failure)
+                   (:message/metadata-kind m)
+                   (assoc :kind (:message/metadata-kind m))
+                   (:message/context-from m)
+                   (assoc :from (:message/context-from m))
+                   (:message/source m)
+                   (assoc :source (:message/source m))
+                   (:message/schedule-id m)
+                   (assoc :schedule-id (:message/schedule-id m))
+                   (:message/plain? m)
+                   (assoc :plain? true)
+                   (:message/notification-type m)
+                   (assoc :notification/type
+                          (:message/notification-type m))
+                   (:message/notification-agent m)
+                   (assoc :notification/agent
+                          (:message/notification-agent m))
+                   (:message/notification-task m)
+                   (assoc :notification/task
+                          (:message/notification-task m))
+                   (:message/notification-elapsed m)
+                   (assoc :notification/elapsed
+                          (:message/notification-elapsed m))
+                   (seq (:message/tool-uses m))
+                   (assoc :tool-uses (:message/tool-uses m))
+                   (seq (:message/activities m))
+                   (assoc :activities (:message/activities m))
+                   (seq (:message/reasoning m))
+                   (assoc :reasoning (:message/reasoning m)))]
+    (store/normalize-message-thread
+     (cond-> {:id        (:message/id m)
+              :from      (or (:message/from m)
+                             (some-> (:message/source-user m) keyword))
+              :to        (:message/to m)
+              :content   (:message/content m)
+              :ts        (some-> (:message/created-at m) .getTime)
+              :role      (:message/role m)
+              :metadata  metadata}
+       (:message/in-reply-to m)
+       (assoc :in-reply-to (:message/in-reply-to m))
+       (:message/thread-root-id m)
+       (assoc :thread-root-id (:message/thread-root-id m))
+    ;; Surface structured tool-uses so rich frontends render an
+    ;; agent's tool activity inline (same as the chat-ctx view).
+       (seq (:message/tool-uses m))
+       (assoc :tool-uses (:message/tool-uses m))
+    ;; Surface the interleaved-thinking trace so seeding can feed
+    ;; it back to reasoning models (MiniMax M2 / Kimi / DeepSeek).
+       (seq (:message/reasoning m))
+       (assoc :reasoning (:message/reasoning m))
+       (:message/run-id m)
+       (assoc-in [:metadata :run-id] (:message/run-id m))))))
+
+(defn messages-at
+  "Decode a page of [entity-id message-uuid] pairs selected from one Datahike
+   room snapshot. Preserve input order and duplicates. Reject a missing or
+   mismatched row instead of mixing rooms or bases. The caller owns the DB
+   lifetime and selects the audience and page bounds."
+  [db room-id rows]
+  (if (empty? rows)
+    []
+    (let [chat (:db/id (dh/entity db [:room/slug (store/room-id->slug room-id)]))
+          entities (dh/pull-many db (conj message-pull-pattern :message/chat)
+                                 (mapv first rows))]
+      (when-not (and chat (= (count rows) (count entities)))
+        (throw (ex-info "Missing room or message" {:type :room-store/invalid-page})))
+      (mapv (fn [[eid id] entity]
+              (when-not (and (= eid (:db/id entity)) (uuid? id) (= id (:message/id entity))
+                             (= chat (get-in entity [:message/chat :db/id])))
+                (throw (ex-info "Message does not belong to this page" {:type :room-store/invalid-page})))
+              (entity->message entity))
+            rows entities))))
+
 (def ^:private run-pull-pattern
   '[:run/id :run/kind :run/room :run/actor :run/trigger :run/parent :run/caused-by
     :run/roster :run/agent-version :run/program-kind :run/interpreter-version
@@ -1449,115 +1576,7 @@
                                        (.getTime ^java.util.Date since)))
                                  sorted)
                          sorted)]
-          ;; Normalize to unified Message shape — consumers (sandbox, ops)
-          ;; see {:id :from :to :content :ts :role :metadata} regardless of
-          ;; which store backs the room.
-          (mapv (fn [m]
-                  (let [attachment (cond-> {}
-                                     (or (:message/attachment-store-ref m)
-                                         (:message/attachment-blob-id m))
-                                     (assoc :blob-id
-                                            (or (:message/attachment-store-ref m)
-                                                (:message/attachment-blob-id m)))
-                                     (:message/attachment-node-id m)
-                                     (assoc :node-id (:message/attachment-node-id m))
-                                     (:message/attachment-mime m)
-                                     (assoc :mime (:message/attachment-mime m))
-                                     (:message/attachment-name m)
-                                     (assoc :name (:message/attachment-name m))
-                                     (:message/attachment-size m)
-                                     (assoc :size (:message/attachment-size m)))
-                        provenance (cond-> {}
-                                     (:message/provenance-mode m)
-                                     (assoc :mode (:message/provenance-mode m))
-                                     (:message/provenance-source m)
-                                     (assoc :source (:message/provenance-source m)))
-                        object (cond-> {}
-                                 (:message/object-kind m)
-                                 (assoc :kind (:message/object-kind m))
-                                 (:message/object-id m)
-                                 (assoc :id (:message/object-id m)))
-                        failure (cond-> {}
-                                  (:message/failure-kind m)
-                                  (assoc :kind (:message/failure-kind m))
-                                  (:message/failure-participant m)
-                                  (assoc :participant (:message/failure-participant m))
-                                  (:message/failure-input m)
-                                  (assoc :input (:message/failure-input m))
-                                  (:message/failure-message m)
-                                  (assoc :message (:message/failure-message m))
-                                  (:message/failure-class m)
-                                  (assoc :class (:message/failure-class m))
-                                  (:message/failure-data m)
-                                  (assoc :data (edn/read-string (:message/failure-data m))))
-                        metadata (cond-> {:role (:message/role m)}
-                                   (:message/source-user m)
-                                   (assoc :source-user (:message/source-user m))
-                                   (:message/source-username m)
-                                   (assoc :source-username (:message/source-username m))
-                                   (:message/source-user-id m)
-                                   (assoc :source-user-id (:message/source-user-id m))
-                                   (seq (:message/audience m))
-                                   (assoc :audience (set (:message/audience m)))
-                                   (seq (:message/recipients m))
-                                   (assoc :dvergr/recipients (set (:message/recipients m)))
-                                   (seq (:message/mention-handles m))
-                                   (assoc :mentions (set (:message/mention-handles m)))
-                                   (seq attachment) (assoc :attachment attachment)
-                                   (seq provenance) (assoc :provenance provenance)
-                                   (seq object) (assoc :object object)
-                                   (seq failure) (assoc :failure failure)
-                                   (:message/metadata-kind m)
-                                   (assoc :kind (:message/metadata-kind m))
-                                   (:message/context-from m)
-                                   (assoc :from (:message/context-from m))
-                                   (:message/source m)
-                                   (assoc :source (:message/source m))
-                                   (:message/schedule-id m)
-                                   (assoc :schedule-id (:message/schedule-id m))
-                                   (:message/plain? m)
-                                   (assoc :plain? true)
-                                   (:message/notification-type m)
-                                   (assoc :notification/type
-                                          (:message/notification-type m))
-                                   (:message/notification-agent m)
-                                   (assoc :notification/agent
-                                          (:message/notification-agent m))
-                                   (:message/notification-task m)
-                                   (assoc :notification/task
-                                          (:message/notification-task m))
-                                   (:message/notification-elapsed m)
-                                   (assoc :notification/elapsed
-                                          (:message/notification-elapsed m))
-                                   (seq (:message/tool-uses m))
-                                   (assoc :tool-uses (:message/tool-uses m))
-                                   (seq (:message/activities m))
-                                   (assoc :activities (:message/activities m))
-                                   (seq (:message/reasoning m))
-                                   (assoc :reasoning (:message/reasoning m)))]
-                    (store/normalize-message-thread
-                     (cond-> {:id        (:message/id m)
-                              :from      (or (:message/from m)
-                                             (some-> (:message/source-user m) keyword))
-                              :to        (:message/to m)
-                              :content   (:message/content m)
-                              :ts        (some-> (:message/created-at m) .getTime)
-                              :role      (:message/role m)
-                              :metadata  metadata}
-                       (:message/in-reply-to m)
-                       (assoc :in-reply-to (:message/in-reply-to m))
-                       (:message/thread-root-id m)
-                       (assoc :thread-root-id (:message/thread-root-id m))
-                    ;; Surface structured tool-uses so rich frontends render an
-                    ;; agent's tool activity inline (same as the chat-ctx view).
-                       (seq (:message/tool-uses m))
-                       (assoc :tool-uses (:message/tool-uses m))
-                    ;; Surface the interleaved-thinking trace so seeding can feed
-                    ;; it back to reasoning models (MiniMax M2 / Kimi / DeepSeek).
-                       (seq (:message/reasoning m))
-                       (assoc :reasoning (:message/reasoning m))
-                       (:message/run-id m)
-                       (assoc-in [:metadata :run-id] (:message/run-id m))))))
+          (mapv entity->message
                 (vec (take-last (or limit 100) filtered)))))))
 
   (-store-run! [this room-id run]

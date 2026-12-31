@@ -1023,3 +1023,26 @@
           (is (= ids (mapv :id (spindel/value (messages/messages-signal room) 5000 []))))
           (finally (discourse/close-room! room))))
       (finally (dh/release conn)))))
+
+(deftest message-page-from-a-single-value
+  (let [[conn st] (mem-store)
+        a (random-uuid) b (random-uuid) other (random-uuid)]
+    (try
+      (doseq [room [:first :other]]
+        (store/-store-room! st room {:slug (name room) :title (name room)}))
+      (doseq [[room id ts] [[:first a 200] [:first b 100] [:other other 300]]]
+        (store/-store-message! st room {:id id :from :human :to :team :ts ts
+                                        :content "original" :metadata {:mentions #{:var}}}))
+      (let [db @conn
+            row (fn [id] [(:db/id (dh/entity db [:message/id id])) id])
+            old (into {} (map (juxt :id identity)) (store/-list-messages st :first {}))
+            rows (mapv row [a b a])]
+        (dh/transact conn [[:db/add (first (row a)) :message/content "edited"]])
+        (is (= (mapv old [a b a]) (dhs/messages-at db :first rows)))
+        (is (= "edited" (:content (first (dhs/messages-at @conn :first rows)))))
+        (is (= [] (dhs/messages-at db :first [])))
+        (doseq [invalid [[(row other)] [(row a) (row other)]
+                         [[(first (row a)) b]] [[99999999 a]]]]
+          (is (thrown? clojure.lang.ExceptionInfo (dhs/messages-at db :first invalid))))
+        (is (thrown? clojure.lang.ExceptionInfo (dhs/messages-at db :missing rows))))
+      (finally (dh/release conn)))))
