@@ -26,6 +26,12 @@
 ;; Default Models
 ;; ============================================================================
 
+(def ^:private astra-image-bounds
+  ;; 32px patches at 1.2 tokens each. Allow headroom above the low
+  ;; (512x512), high (2,500 patches) and original/auto (30,000) limits.
+  ;; https://developers.openai.com/api/docs/guides/images-vision
+  {"low" 1024 "high" 4096 :default 40000})
+
 (def default-models
   "Built-in model definitions — current-generation only.
 
@@ -350,6 +356,7 @@
 
    "gpt-6-astra"
    {:id "gpt-6-astra"
+    :image-token-bound astra-image-bounds
     :name "GPT-6 Astra"
     :provider :openai
     :api-type :openai-chat
@@ -381,6 +388,7 @@
 
    "gpt-6.2-astra"
    {:id "gpt-6.2-astra"
+    :image-token-bound astra-image-bounds
     :name "GPT-6.2 Astra"
     :provider :openai
     :api-type :openai-chat
@@ -391,6 +399,23 @@
     :default-reasoning-effort "medium"
     :instruction-role :developer
     :pricing {:input 8.0 :output 40.0 :cache-read 0.40 :cache-write 10.0}
+    :quirks {}}
+
+   "gpt-6.3-astra"
+   {:id "gpt-6.3-astra"
+    :image-token-bound astra-image-bounds
+    :name "GPT-6.3 Astra"
+    :provider :openai
+    :api-type :openai-chat
+    :capabilities #{:tools :vision :thinking :streaming :system-prompt :cache-control}
+    :context 1050000
+    :max-output 128000
+    :reasoning-efforts ["low" "medium" "high" "xhigh" "max"]
+    :default-reasoning-effort "medium"
+    :instruction-role :developer
+    :pricing {:input 8.0 :output 40.0 :cache-read 0.40 :cache-write 10.0}
+    :long-context {:above 272000
+                   :pricing {:input 16.0 :output 60.0 :cache-read 0.80 :cache-write 20.0}}
     :quirks {}}
 
    ;; ── OpenAI GPT-5.5 / 5.4 ─────────────────────────────────────────
@@ -531,6 +556,19 @@
     :max-output 128000
     :pricing {:input 0 :output 0}
     :list-price-of "gpt-6.2-astra"  ;; the API model its tokens are worth (notional cost)
+    :quirks {}}
+
+   "codex-subscription-astra-6.3"
+   {:id "codex-subscription-astra-6.3"
+    :reasoning-efforts ["low" "medium" "high" "xhigh" "max"]
+    :name "Codex GPT-6.3 Astra (subscription)"
+    :provider :codex-subscription
+    :api-type :openai-responses
+    :capabilities #{:tools :vision :system-prompt :thinking :streaming}
+    :context 272000
+    :max-output 128000
+    :pricing {:input 0 :output 0}
+    :list-price-of "gpt-6.3-astra"  ;; the API model its tokens are worth (notional cost)
     :quirks {}}
 
    "codex-subscription-luna-6"
@@ -1037,6 +1075,7 @@
                  "codex-luna" "codex-subscription-luna"
                  "codex-sol-6.1" "codex-subscription-sol-6.1"
                  "codex-sol-6.2" "codex-subscription-sol-6.2"
+                 "codex-astra-6.3" "codex-subscription-astra-6.3"
                  "codex-astra-6.2" "codex-subscription-astra-6.2"
                  "codex-luna-6" "codex-subscription-luna-6"
                  "codex-astra-6" "codex-subscription-astra-6"}))

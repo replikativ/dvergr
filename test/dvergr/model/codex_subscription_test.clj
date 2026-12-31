@@ -272,6 +272,7 @@
     (is (= "gpt-6.1-sol" (model-of "codex-subscription-sol-6.1")))
     (is (= "gpt-6-astra" (model-of "codex-subscription-astra-6")))
     (is (= "gpt-6.2-sol" (model-of "codex-subscription-sol-6.2")))
+    (is (= "gpt-6.3-astra" (model-of "codex-subscription-astra-6.3")))
     (is (= "gpt-6.2-astra" (model-of "codex-subscription-astra-6.2")))
     (is (= "gpt-5.6-luna" (model-of "codex-subscription-luna")) "the 5.6 id keeps its model")))
 
@@ -284,3 +285,13 @@
     (is (some? e))
     (is (= {:status 502 :wanted "gpt-6-luna" :served "gpt-5.6-luna"}
            (select-keys (ex-data e) [:status :wanted :served])))))
+
+(deftest native-output-limit-is-explicit-in-either-request-mode
+  (let [adapter (codex/create {:credentials ::fake})
+        request #(-> (provider/build-request adapter [{:role "user" :content "Test"}] %) :body)]
+    (doseq [parallel? [true false]
+            :let [opts {:model "codex-subscription-astra-6.3" :parallel-tool-calls parallel?}]]
+      (is (not (contains? (request opts) :max_output_tokens)))
+      (is (= 16 (:max_output_tokens (request (assoc opts :max-tokens 16)))))
+      (doseq [limit [0 15 16.5 "128" false]]
+        (is (thrown? clojure.lang.ExceptionInfo (request (assoc opts :max-tokens limit))))))))

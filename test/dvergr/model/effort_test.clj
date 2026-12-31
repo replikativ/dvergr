@@ -41,6 +41,8 @@
          (registry/resolve-candidate "codex-sol-6.1" :medium)))
   (is (= "codex-subscription-sol-6.2@medium"
          (registry/resolve-candidate "codex-sol-6.2" :medium)))
+  (is (= "codex-subscription-astra-6.3@high"
+         (registry/resolve-candidate "codex-astra-6.3" :high)))
   (is (= "codex-subscription-astra-6.2@high"
          (registry/resolve-candidate "codex-astra-6.2" :high)))
   (is (= "claude-code-sonnet@high"

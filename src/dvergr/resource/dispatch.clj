@@ -2,7 +2,8 @@
   "Dispatch reservations and admissions: the ledger commands of one governed
    model call, their settlement and their owner's reconciliation, through
    the lease API of `dvergr.resource.lifecycle`."
-  (:require [dvergr.model.registry :as registry]
+  (:require [dvergr.model.image-content :as image-content]
+            [dvergr.model.registry :as registry]
             [dvergr.resource :as resource]
             [dvergr.resource.lifecycle :as lifecycle]
             [dvergr.room.store :as store]
@@ -75,9 +76,8 @@
   "The output limit that bounds a dispatch of `model-def` (the executing
    model's registry entry) whose request enforces `requested` (nil when it
    sets none). Under a list-price scope a subscription request without its
-   own limit (Codex sends none) is bounded by the model's `:max-output`: the
-   provider never returns more than that, so the bound is sound without a
-   request field. Otherwise only the request's own limit counts."
+   own limit is bounded by the model's `:max-output`. Otherwise only the
+   request's own limit counts."
   [model-def requested]
   (or requested
       (when (and (:list-price? resource/*model-scope*) (:list-price-of model-def))
@@ -113,8 +113,7 @@
   4096)
 
 (def image-tokens
-  "Input tokens one image part may cost at most, whatever its encoded size:
-   providers scale an image to a bounded number of tiles."
+  "Fallback image allowance, in addition to the full serialized body."
   10000)
 
 (defn- content-parts
@@ -144,7 +143,7 @@
   (some (fn [m]
           (or (some (fn [k] (let [v (get m k)]
                               (and (string? v) (not (.startsWith ^String v "data:")))))
-                    [:url "url"])
+                    [:url "url" :image_url "image_url"])
               (some #(contains? m %) [:file_id "file_id"])
               (contains? unbounded-part-types (or (:type m) (get m "type")))))
         (content-parts body)))
@@ -153,6 +152,53 @@
   (count (filter (fn [m] (contains? #{"image" "image_url" "input_image"}
                                     (or (:type m) (get m "type"))))
                  (content-parts body))))
+
+(defn- inline-extent
+  "Count only the base64 characters in a validated inline image. The MIME
+   prefix, JSON syntax, detail and every other byte stay in the text bound."
+  [image bounds]
+  (when (and (map? image) (string? (:url image)))
+    (try
+      (let [[part] (image-content/parts [{:type "image_url" :image_url image}])]
+        {:bytes (count (:data part))
+         :tokens (get bounds (:detail part) (:default bounds))})
+      (catch clojure.lang.ExceptionInfo _ nil))))
+
+(defn- inline-images
+  "Only direct user content at the transport's image slots. Never discount
+   data in tools, arguments, message text, metadata or other providers."
+  [body provider bounds]
+  (let [messages (case provider
+                   :codex-subscription (:input body)
+                   :openai (:messages body)
+                   nil)]
+    (keep #(inline-extent % bounds)
+          (for [{:keys [role content type]} (when (vector? messages) messages)
+                :when (and (= "user" role) (vector? content)
+                           (or (= provider :openai) (= "message" type)))
+                part content]
+            (case provider
+              :codex-subscription (when (= "input_image" (:type part))
+                                    {:url (:image_url part) :detail (:detail part)})
+              :openai (when (= "image_url" (:type part)) (:image_url part))
+              nil)))))
+
+(defn- input-bound [model body body-bytes provider]
+  (let [n (image-count body)
+        bounds (:image-token-bound model)
+        known? (and (pos? n) (map? bounds) (pos-int? (:default bounds))
+                    (every? pos-int? (vals bounds))
+                    (= (:model body) (or (:base-model model) (:id model)))
+                    (#{:openai :codex-subscription} provider))
+        images (when known? (inline-images body provider bounds))
+        binary (reduce + 0 (map :bytes images))
+        fallback (if known? (:default bounds) image-tokens)]
+    (+ dispatch-overhead-tokens
+       (if (and (< binary body-bytes) (<= (count images) n))
+         (+ (- body-bytes binary)
+            (reduce + 0 (map :tokens images))
+            (* (- n (count images)) fallback))
+         (+ body-bytes (* n fallback))))))
 
 (defn- maps-of
   "Every map in request `body`, tool call arguments and tool definitions
@@ -200,7 +246,8 @@
   "A bound, in microdollars, of what a request costs: its `body-bytes` (a
    token is at least one byte, so an upper bound on its text input tokens),
    what a provider adds on its own (`dispatch-overhead-tokens`) and
-   `image-tokens` for each image part, at the highest input-side rate the
+   an allowance per image. For supported inline images the model's image
+   bound replaces the base64 payload. Use the highest input-side rate the
    request can be billed at; plus its enforced output limit `max-output`
    (reasoning included) at the output rate. Prices are USD per million
    tokens, so microdollars per token.
@@ -231,7 +278,7 @@
        (if (every? zero? (vals (registry/highest-pricing model-def)))
          0M
          (when (and (pos-int? max-output) (pos-int? body-bytes) (not (unbounded-content? body)))
-           (let [in-tokens (+ body-bytes dispatch-overhead-tokens (* image-tokens (image-count body)))
+           (let [in-tokens (input-bound model-def body body-bytes (or provider (:provider model-def)))
                  long (get model-def :long-context)
                  ;; as `pricing/rates` bills a rate a band does not list: a
                  ;; write at the band's input rate, an hour's at twice it.
@@ -472,6 +519,18 @@
           (or (resource/spend-wallet room run-id)
               (throw (ex-info "A money-governed Run has no microdollar wallet"
                               {:type ::unfunded-dispatch :run/id run-id})))))))
+
+(defn quote-bound
+  "Show a reservation and the current payer's own balance. Never draw from
+   a funding chain or reveal another wallet. The balance can change."
+  [bound]
+  (let [result {:reservation-microdollars bound}]
+    (if-let [{:keys [room wallet]} (when (and resource/*model-scope*
+                                              (not (:ungranted? resource/*model-scope*)))
+                                     (dispatch-payer))]
+      (let [left (resource/account-microdollars room wallet)]
+        (assoc result :wallet-microdollars left :fits-wallet? (<= bound left)))
+      result)))
 
 (defn refuse-ungranted!
   "Under a scope that was granted no money (`:ungranted?`: an observation

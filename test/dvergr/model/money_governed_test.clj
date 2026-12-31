@@ -11,6 +11,7 @@
             [dvergr.agent.run :as run]
             [dvergr.chat.schema :as schema]
             [dvergr.discourse :as d]
+            [dvergr.media.vision :as vision]
             [dvergr.model.api.claude-code :as claude-code]
             [dvergr.model.api.codex-subscription :as codex]
             [dvergr.model.api.openai :as openai]
@@ -759,3 +760,71 @@
         (is (= "governed ok" (:content response)))
         (is (= "" (cap)) "no output limit is set outside governance")
         (is (not (contains? response :usage-settled)))))))
+
+(deftest the-vision-quote-matches-the-reservation-without-spending
+  (let [provider (codex/create {:credentials (gateway/static-credentials :fixture {} #{"https://chatgpt.com"})})
+        raw (byte-array 479039)
+        opts {:model "codex-astra-6.3@high" :prompt "Count the straps" :detail "original"}]
+    (with-redefs [providers/ensure-initialized! (constantly nil)
+                  providers/providers (atom {:codex-subscription provider})]
+      (doseq [funds [500000M 1000M]]
+        (with-run {resource/microdollars funds} list-price
+          (fn [room run-id]
+            (let [seen (atom [])]
+              (binding [gateway/*request-fn* (fn [_]
+                                               (swap! seen conj (- funds (left room run-id)))
+                                               {:status 400})]
+                (let [{:keys [model reservation-microdollars wallet-microdollars fits-wallet?
+                              max-output-tokens output-limit-source]}
+                      (vision/estimate raw "image/png" opts)]
+                  (is (empty? @seen))
+                  (is (= [1024 :request] [max-output-tokens output-limit-source]))
+                  (is (= {:max-output-tokens 128000 :output-limit-source :model}
+                         (select-keys (chat/estimate [{:role "user" :content "Hi"}] (select-keys opts [:model]))
+                                      [:max-output-tokens :output-limit-source])))
+                  (is (= "codex-subscription-astra-6.3@high" model))
+                  (is (= funds wallet-microdollars (left room run-id)))
+                  (is (< 440000M reservation-microdollars 500000M))
+                  (is (= (> funds reservation-microdollars) fits-wallet?))
+                  (is (thrown? clojure.lang.ExceptionInfo (vision/describe raw "image/png" opts)))
+                  (is (= (if fits-wallet? [reservation-microdollars] []) @seen))
+                  (is (= funds (left room run-id))))))))))))
+
+(deftest native-cutoff-settles-final-usage-without-running-partial-tools
+  (let [provider (codex/create {:credentials (gateway/static-credentials :fixture {} #{"https://chatgpt.com"})})
+        messages [{:role "user" :content "Count"}]
+        opts {:model "codex-astra-6.3@high" :max-tokens 32}
+        funds 100000M
+        usage {:input_tokens 100 :output_tokens 32
+               :input_tokens_details {:cached_tokens 25 :cache_write_tokens 10}
+               :output_tokens_details {:reasoning_tokens 20}}]
+    (with-redefs [providers/ensure-initialized! (constantly nil)
+                  providers/providers (atom {:codex-subscription provider})]
+      (doseq [report [usage (dissoc usage :output_tokens) nil]]
+        (with-run {resource/microdollars funds} list-price
+          (fn [room run-id]
+            (let [held (:reservation-microdollars (chat/estimate messages opts))
+                  sse (apply str (map #(str "data: " (json/write-value-as-string %) "\n\n")
+                                      [{:type "response.output_item.done"
+                                        :item {:type "function_call" :name "write" :arguments "{"}}
+                                       {:type "response.incomplete"
+                                        :response {:model "gpt-6.3-astra" :usage report
+                                                   :incomplete_details {:reason "max_output_tokens"}}}]))]
+              (is (< 40960M held funds))
+              (binding [gateway/*request-fn*
+                        (fn [request]
+                          (is (= 32 (get (json/read-value (:body request)) "max_output_tokens")))
+                          (is (= held (- funds (left room run-id))))
+                          {:status 200 :body (ByteArrayInputStream. (.getBytes sse "UTF-8"))})]
+                (let [r (chat/chat messages opts)]
+                  (is (= :max-tokens (:stop-reason r)))
+                  (is (nil? (:tool-calls r)))
+                  (if (= usage report)
+                    (do
+                      (is (true? (:usage-settled r)))
+                      (is (= 20 (get-in r [:usage :reasoning-output-tokens])))
+                      ;; 65 fresh, 25 cached, 10 written, 32 output including reasoning.
+                      (is (= 1910M (- funds (left room run-id)))))
+                    (do
+                      (is (contains? r :usage-forfeited))
+                      (is (= held (- funds (left room run-id)))))))))))))))
