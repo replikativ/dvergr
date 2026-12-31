@@ -115,7 +115,7 @@
         ;; transaction predicates itself, not merely through Geschichte.
         ;; 0.8.1958 maintains the reverse schema incrementally (#1196): a new
         ;; database installs dvergr's full schema in linear time.
-        org.replikativ/datahike    {:mvn/version "0.8.2083"
+        org.replikativ/datahike    {:mvn/version "0.8.2087"
                                     :exclusions [is.simm/partial-cps]}
         ;; 0.1.37 provides conserved resource vectors, durable receipts, and
         ;; mandatory Datahike invariants for Run resource delegation.
@@ -136,11 +136,11 @@
         ;; engine-v2 3664bf9 (#37): the GC coordinator awaits adapter completion,
         ;; keeps registry entries on rejection and coordinates snapshot retention
         ;; with registry admission (the storage soak's abrupt-restart probe).
-        org.replikativ/yggdrasil   {:mvn/version "0.5.74"
+        org.replikativ/yggdrasil   {:mvn/version "0.5.78"
                                     :exclusions  [org.babashka/sci]}
 
         ;; Scriptum — CoW Lucene indices for fulltext search
-        org.replikativ/scriptum    {:mvn/version "0.1.38"
+        org.replikativ/scriptum    {:mvn/version "0.1.39"
                                     :exclusions [org.replikativ/yggdrasil]}
 
         ;; Briefkasten (local IMAP mirror) is OPTIONAL — it backs dvergr.intake.mail
@@ -152,7 +152,7 @@
         org.replikativ/hasch       {:mvn/version "0.4.105"}
         ;; Dvergr's drive blob store uses Konserve directly. Keep this aligned
         ;; with Datahike rather than relying on Datahike's transitive API.
-        org.replikativ/konserve    {:mvn/version "0.9.429"}
+        org.replikativ/konserve    {:mvn/version "0.9.431"}
 
         ;; tools.analyzer for code indexing
         org.clojure/tools.analyzer.jvm {:mvn/version "1.3.4"}
@@ -222,16 +222,16 @@
   :world-versions
   {:replace-paths ["src" "integration/world-versions"]
    :replace-deps {org.replikativ/spindel {:mvn/version "0.3.244"}
-                  org.replikativ/konserve {:mvn/version "0.9.429"}
-                  org.replikativ/yggdrasil {:mvn/version "0.5.74"}
+                  org.replikativ/konserve {:mvn/version "0.9.431"}
+                  org.replikativ/yggdrasil {:mvn/version "0.5.78"}
                   org.replikativ/datahike {:mvn/version "0.8.2080" :exclusions [is.simm/partial-cps]}
                   org.replikativ/geschichte {:mvn/version "0.1.108" :exclusions [is.simm/partial-cps]}}
    :jvm-opts ["-Xmx1g" "-Ddvergr.test.datahike=0.8.2080" "-Dspindel.missing-state=throw"]}
 
   :guarded-writer
-  {:override-deps {org.replikativ/datahike {:mvn/version "0.8.2083"
+  {:override-deps {org.replikativ/datahike {:mvn/version "0.8.2087"
                                             :exclusions [is.simm/partial-cps]}}
-   :jvm-opts ["-Ddvergr.test.datahike=0.8.2083" "-Ddvergr.test.guarded-writer=true"]}
+   :jvm-opts ["-Ddvergr.test.datahike=0.8.2087" "-Ddvergr.test.guarded-writer=true"]}
 
   ;; Exercise production sources and dependencies in their own JVM.
   :world-candidate
