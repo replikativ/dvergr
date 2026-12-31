@@ -250,24 +250,43 @@
        (some-> (:bus room#) bus/quiesce!)
        ~@body)))
 
-(defn post!
-  "Route a Message into the room. Safe to call from any thread. Returns once
-   the message is durable (for a Room with a store) and published.
+(defn pending-post?
+  "Is this message id still being committed? Check before reading the
+   durable message when a host needs to distinguish a retry from a new
+   command. This check alone does not reserve the id."
+  [room id]
+  (bus/pending-id? (:bus room) id))
 
-   The Room's lock covers only admission (the fence check and the place in
-   the Room's order); the durable write happens outside it, so concurrent
-   posts share one commit (group commit, `bus/post!`). Every other holder of
-   the Room's lock first waits for the admitted posts (`with-room-lock`), so
-   it still sees no post in flight."
+(defn admit-post!
+  "Order a post under the Room lock and start its durable write. Deref the
+   result outside the caller's admission lock to await publication or throw
+   the write error. Abandoning the result does not cancel an admitted post.
+   As with post!, the returned message describes the submitted request,
+   not proof that a retried id originally carried the same content."
   [room msg]
   (when (spindel/in-run?)
     (throw (ex-info "post! blocks: inside a body use dvergr.discourse/post"
                     {:type ::post-in-body :room (:id room)})))
   (let [[msg' done] (locking (:meta room)
                       (ensure-room-work-admitted! room :post msg)
-                      (route-and-log! room msg))]
-    (bus/await-post! (:bus room) done)
-    msg'))
+                      (route-and-log! room msg))
+        bus (:bus room)]
+    (bus/start-post! bus done)
+    (reify
+      clojure.lang.IPending
+      (isRealized [_] (realized? done))
+      clojure.lang.IDeref
+      (deref [_]
+        (when (spindel/in-run?)
+          (throw (ex-info "Await a posted message outside the body" {:type ::post-in-body})))
+        (bus/await-post! done)
+        msg'))))
+
+(defn post!
+  "Route a Message into the room. Returns once durable (for a Room with
+   a store) and published. Concurrent posters can share one commit."
+  [room msg]
+  @(admit-post! room msg))
 
 (defmacro post
   "`post!` from a body (a task or computation): the post blocks (the Room's

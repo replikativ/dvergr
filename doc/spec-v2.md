@@ -73,7 +73,11 @@ where both worlds are engine-related.
 reader can reach it; a store failure fails the post at the caller and nothing is delivered.
 
 **M2 Order.** The room log is one ordered history. Log order = admission order = post order (group commit:
-one committer at a time, batches append in admission order).
+one committer at a time, batches append in admission order). A host can call
+`admit-post!` to start the same write as `post!` and dereference its result after releasing
+its own admission lock. Stopping the wait leaves that write in the room order. A host
+that assigns meaning to command ids can check `pending-post?` before a durable lookup
+under its own admission lock. Only completion reports the outcome.
 
 **M3 Reading.** A reader holds a position; reading consumes nothing; every reader reaching a message
 sees it once and in log order. Nothing is redelivered.

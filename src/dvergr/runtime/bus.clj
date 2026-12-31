@@ -565,16 +565,29 @@
     (some (fn [[m _]] (when (= id (:id m)) m))
           (concat committing pending))))
 
+(defn pending-id?
+  "Whether an admitted id still has an outstanding commit promise."
+  [bus id]
+  (let [claim (get @(:ids bus) id)]
+    (and (some? claim) (not= :committed claim))))
+
+(defn start-post!
+  "Start the committer for an enqueued post even if nobody waits."
+  [bus done]
+  (when-not (realized? done) (schedule-commit! bus)))
+
 (defn await-post!
   "Wait until the post behind `done` is durable and on the log: throws when
    its durable append failed. The commit runs on the committer; an
    interrupted wait (a cancelled poster) stops waiting, while the commit
-   goes on for every poster of the batch."
-  [bus done]
-  (when-not (realized? done) (schedule-commit! bus))
-  (let [outcome @done]
-    (when (instance? Throwable outcome) (throw outcome))
-    nil))
+   goes on for every poster of the batch. Omit bus only after start-post!."
+  ([bus done]
+   (start-post! bus done)
+   (await-post! done))
+  ([done]
+   (let [outcome @done]
+     (when (instance? Throwable outcome) (throw outcome))
+     nil)))
 
 (defn quiesce!
   "Return once every post admitted so far is durable and on the log (or
