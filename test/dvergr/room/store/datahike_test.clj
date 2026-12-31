@@ -1023,3 +1023,53 @@
           (is (= ids (mapv :id (spindel/value (messages/messages-signal room) 5000 []))))
           (finally (discourse/close-room! room))))
       (finally (dh/release conn)))))
+
+(deftest message-page-from-a-single-value
+  (let [[conn st] (mem-store)
+        a (random-uuid) b (random-uuid) other (random-uuid)]
+    (try
+      (doseq [room [:first :other]]
+        (store/-store-room! st room {:slug (name room) :title (name room)}))
+      (doseq [[room id ts] [[:first a 200] [:first b 100] [:other other 300]]]
+        (store/-store-message! st room {:id id :from :human :to :team :ts ts
+                                        :content "original" :metadata {:mentions #{:var}}}))
+      (let [db @conn
+            row (fn [id] [(:db/id (dh/entity db [:message/id id])) id])
+            old (into {} (map (juxt :id identity)) (store/-list-messages st :first {}))
+            rows (mapv row [a b a])]
+        (dh/transact conn [[:db/add (first (row a)) :message/content "edited"]])
+        (is (= (mapv old [b a]) (dhs/list-messages-at db :first {})))
+        (is (= [(old a)] (dhs/list-messages-at db :first {:limit 1})))
+        (is (= [(old a)] (dhs/list-messages-at db :first {:since (java.util.Date. 100)})))
+        (is (= [] (dhs/list-messages-at db :first {:message-ids []})))
+        (is (nil? (dhs/list-messages-at db :missing {})))
+        (is (= (mapv old [a b a]) (dhs/messages-at db :first rows)))
+        (is (= "edited" (:content (first (dhs/messages-at @conn :first rows)))))
+        (is (= [] (dhs/messages-at db :first [])))
+        (doseq [invalid [[(row other)] [(row a) (row other)]
+                         [[(first (row a)) b]] [[99999999 a]]]]
+          (is (thrown? clojure.lang.ExceptionInfo (dhs/messages-at db :first invalid))))
+        (is (thrown? clojure.lang.ExceptionInfo (dhs/messages-at db :missing rows))))
+      (finally (dh/release conn)))))
+
+(deftest listing-pins-before-selection-and-hydration
+  (let [[conn st] (mem-store)
+        id (random-uuid)
+        reads (atom 0)]
+    (try
+      (store/-store-room! st :first {:slug "first" :title "First"})
+      (store/-store-message! st :first {:id id :from :human :to :team :ts 200
+                                        :content "original"})
+      ;; Commit immediately after sampling the live value. A second deref
+      ;; anywhere in the listing would now see a different revision.
+      (let [changing (reify clojure.lang.IDeref
+                       (deref [_]
+                         (let [db @conn]
+                           (when (= 1 (swap! reads inc))
+                             (dh/transact conn [[:db/add [:message/id id] :message/content "edited"]]))
+                           db)))
+            page (store/-list-messages (assoc st :conn changing) :first {:message-ids [id]})]
+        (is (= 1 @reads))
+        (is (= ["original"] (mapv :content page)))
+        (is (= ["edited"] (mapv :content (store/-list-messages st :first {})))))
+      (finally (dh/release conn)))))
