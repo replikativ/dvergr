@@ -115,7 +115,8 @@ by `:thread-root-id`.
 blocks the room. Control events go only to the peer bus.
 
 **M10 One entry path.** Every post goes through the room's admission (lock, fence, thread root,
-durability, append): host code calls `post!`, bodies call `post` (via `blocking`, H3). There is no
+durability, append). Host code calls `post!` or separates admission and completion with
+`admit-post!` (M2). Bodies call `post` (via `blocking`, H3). There is no
 second path to the log (no direct bus append, no unfenced reply) except history import (`append-log!`,
 on record, never delivered).
 
@@ -462,8 +463,11 @@ message. **S2** Each room has its own clock: a sleep task in the room's world, t
 minute boundary; it ends with the room. **S3** Code schedules run as owned tasks (`blocking` with
 the schedule's deadline), never as unowned futures (O1). **S4** Projections (messages, facts, the
 rooms tree) are signals/computations in their world; the host reads them with `observe!`/`value`;
-no projection holds a host registry entry that outlives its world. Stats
-are host reads over the stores, not projections.
+no projection holds a host registry entry that outlives its world. Stats and bounded history
+pages are host reads over the stores. A host can select and decode messages at one immutable
+Datahike value with `dvergr.room.store.datahike/messages-at`. The host owns the lifetime of
+that value, the page bounds and viewer authorization. Reading a page neither advances a
+participant position (M3, M5) nor subscribes to the live transcript.
 
 ---
 
@@ -491,7 +495,7 @@ in CI on every port step:
 | Stop work | owner cancel + join (K1, K3) | ~8 flags/atoms (Run `:cancelled?`, supervisor cancel, LLM `cancelled?`, process `:aborted`, background status, invocation `aborted?`, listener lifecycle, `spin-cancellation?` string matching) |
 | Deadlines | one race per operation (K5) | ~7: polled `:deadline-nanos`, double deadlines in programs, watchdog threads, hard `deref` timeouts, `comb/timeout` assuming cancel |
 | Native work | `offload`/`blocking` owned by a task (K4) | 5 owners: program supervisor FutureTasks, evaluation `start-task!`, invocation, `future-handle`, jobs `native-future` (+ tool futures, process latch) |
-| Message entry | `post!`/`post` (M10) | `bus/post!` bypass, `emit-reply!` without fence, `propose-merge!` direct post |
+| Message entry | Room admission via `admit-post!`, `post!` or `post` (M2, M10) | `bus/post!` bypass, `emit-reply!` without fence, `propose-merge!` direct post |
 | Dedup | message id at admission (M6) | the store-only dedup |
 | Memory that code keeps | the room's account (CP2) | the allocation cap of one evaluation, which counts garbage and stays for checkers only |
 | Read-ahead | per-participant marks set by the active handler (M5a) | a resume value threaded through every reply wrapper |
