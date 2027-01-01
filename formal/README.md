@@ -325,6 +325,15 @@ unchanged-store, read-view and receipt checks, and the balance snapshot at the f
 transfer or allocation commit. The model shares the draw's clock with its debit, so the draw's
 dates are excluded from that receipt comparison.
 
+Dispatch reservations now use the same store method as Run grants. The oracle
+interprets a reservation inside a frozen submit as an open followed immediately
+by the submit at one serialization point. It discards the tentative open on
+refusal, retains the acknowledgement state, and checks the wallet, refund edge
+and receipt together. A retry reopens the same wallet as a duplicate. The
+posting clock comes from submission, as for an ordinary transfer. Historical
+traces with a separate open still replay. This is a refinement checked by
+trace replay. The machine-checked `LedCmd.alloc` remains the Run command.
+
 Target replay also checks enabledness, supplied custody-scoped lease and phase snapshots,
 recorded seal legs by kind, endpoints and vector, supplied refund destinations, and zero
 markers for modeled capped charges. Replay checks conservation and receipt-derived balances

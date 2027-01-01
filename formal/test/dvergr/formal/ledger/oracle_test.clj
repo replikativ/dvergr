@@ -187,6 +187,28 @@
 (defn- post-fixture [n] (o/read-fixture (str post-dir "/" n ".edn")))
 (defn- tgt-events [fx cmd] (filter #(and (= :tgt (:op %)) (= cmd (:cmd %))) (:events fx)))
 
+(deftest atomic-reservation-replay
+  ;; Coalesce the historical open and submit. The lost ACK must replay as
+  ;; a duplicate. A refused submit must leave no wallet for the final seal.
+  (doseq [n ["reservation-reserve-lost-ack" "refused-reserve"]]
+    (let [fx (post-fixture n)
+          opens (filter #(= :reservation (get-in % [:wallet :purpose])) (:events fx))
+          {:keys [wallet acct]} (first opens)
+          events (vec (for [e (:events fx) :when (not (some #{e} opens))]
+                        (if (= (:id wallet) (get-in e [:xfer :dst]))
+                          (cond-> (assoc e :op :alloc :wallet wallet)
+                            (= :committed (:result e)) (assoc :acct acct))
+                          (cond-> e
+                            (and (:bal e) (= n "refused-reserve")) (update :bal dissoc (:id wallet))))))
+          trial (assoc fx :events events)
+          i (first-index trial #(= :reservation (get-in % [:wallet :purpose])))]
+      (is (some? i))
+      (doseq [model [o/baseline o/target]]
+        (is (= [] (:diffs (o/replay trial model))))
+        (is (seq (:diffs (o/replay (update-in trial [:events i :wallet :refund-to] inc) model))))
+        (is (seq (:diffs (o/replay (update-in trial [:events i :xfer :id] inc) model))))
+        (is (seq (:diffs (o/replay (update-in trial [:events i :acct] (fn [a] (when-not a acct))) model))))))))
+
 (defn- nothing-stranded
   "The target's final state of `fx`: the closable wallets (refund edges) and their reservations,
   each sealed (the wallets) and at zero in every commodity."

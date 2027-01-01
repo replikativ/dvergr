@@ -30,7 +30,8 @@
   that call Kontor on a connection) is reconstructed from its transaction. Identities are
   trace-local Nats (source 0, sink 1), as are wallet names and unit definitions (name and
   precision); amounts stay exact decimals; dates are epoch milliseconds."
-  (:require [clojure.java.io :as io]
+  (:require [clojure.java.basis :as basis]
+            [clojure.java.io :as io]
             [clojure.java.shell :as sh]
             [clojure.pprint :as pp]
             [clojure.string :as str]
@@ -779,21 +780,25 @@
   [raw]
   (distinct (keep (fn [e] (when (or (#{:call} (:ev e)) (and (= :tx (:ev e)) (seq (:items e)))) (:store e))) raw)))
 
-(def pins {:dvergr "9d53d5a3" :kontor "0.1.40" :datahike "0.8.1910"})
-
 (defn- git [& args]
   (let [{:keys [exit out]} (apply sh/sh "git" args)] (when (zero? exit) (str/trim out))))
 
 (def recorded-on
-  "The dvergr code a recording ran on: the harness head, and the fix commit it contains."
+  "Record the checkout and resolved dependencies used by this generator."
   (delay {:head (git "rev-parse" "--short" "HEAD")
-          :fix (some-> (git "merge-base" "HEAD" "fix/ledger-hold-and-return") (subs 0 8))}))
+          :dirty? (boolean (seq (git "status" "--porcelain" "--untracked-files=no")))}))
+
+(defn- pin [lib]
+  (let [dep (get-in (basis/current-basis) [:libs lib])]
+    (or (:mvn/version dep) (:git/sha dep) (when (:local/root dep) :local))))
 
 (defn fixture [scenario source raw sk]
   {:format 2
    :recorded-on @recorded-on
    :model "dvergr.formal.ledger (Stage 0a)"
-   :pins (assoc pins :dvergr (:fix @recorded-on))
+   :pins {:dvergr (:head @recorded-on)
+          :kontor (pin 'org.replikativ/kontor)
+          :datahike (pin 'org.replikativ/datahike)}
    :scenario scenario
    :source source
    ;; the physical ledgers the scenario wrote (one per Room store), and which one this is

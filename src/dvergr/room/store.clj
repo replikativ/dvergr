@@ -174,7 +174,8 @@
     "Install or idempotently re-install one conserved resource coordinate.")
 
   (-allocate-resource-wallet! [this wallet-spec transfer-spec]
-    "Atomically open a child wallet and grant its initial conserved vector.")
+    "Atomically open a live Run's wallet or a fresh dispatch reservation and
+     grant its initial conserved vector. A reservation refunds its payer.")
 
   (-resource-balance [this account]
     "Return the current conserved vector for a wallet/account ref.")
