@@ -11,6 +11,7 @@
             [dvergr.agent.experiment :as experiment]
             [dvergr.agent.roster :as roster]
             [dvergr.artifact :as artifact]
+            [dvergr.chat.persist :as persist]
             [dvergr.chat.schema :as schema]
             [dvergr.discourse :as discourse]
             [dvergr.rooms.messages :as messages]
@@ -424,6 +425,46 @@
   (let [[_conn st] (mem-store)]
     (contract/assert-non-finite-scorecard-aggregates-rejected!
      st :scorecard-overflow-datahike)))
+
+(deftest single-and-batch-writes-share-one-identity-decision
+  (let [[conn st] (mem-store)
+        room :mixed-writers
+        a {:id (random-uuid) :from :alice :content "batch"}
+        b {:id (random-uuid) :from :bob :content "second"}
+        winner (assoc a :content "single")
+        invalid (assoc b :metadata {:unsupported true})
+        persist! persist/persist-tx-result!
+        contexts (atom [])]
+    (try
+      (store/-store-room! st room {:title "Shared"})
+      (testing "a single post wins after the batch preflight but before commit"
+        (with-redefs [persist/persist-tx-result!
+                      (fn [c tx ctx]
+                        (swap! contexts conj ctx)
+                        (when (= :store-messages (:op ctx))
+                          (is (= :inserted (store/-store-message! st room winner))))
+                        (persist! c tx ctx))]
+          (is (= [:duplicate :inserted :duplicate :duplicate]
+                 (store/store-messages! st room [a b a invalid]))))
+        (is (= [{:op :store-messages :room-id room :msg-id [(:id a) (:id b)]}
+                {:op :store-message :room-id room :msg-id (:id a)}]
+               @contexts))
+        (is (= #{"single" "second"}
+               (set (map :content (store/-list-messages st room {}))))))
+      (testing "retries skip both schema work and validation of the losing envelope"
+        (let [tx (:max-tx @conn)]
+          (with-redefs [schema/ensure-tool-use-schemas! (fn [& _] (throw (ex-info "unexpected schema work" {})))]
+            (is (= :duplicate (store/-store-message! st room invalid)))
+            (is (= [:duplicate :duplicate] (store/store-messages! st room [invalid a])))
+            (is (= [] (store/store-messages! st room []))))
+          (is (= tx (:max-tx @conn)))))
+      (testing "a failed insert is not acknowledged as a duplicate on repetition"
+        (let [c (assoc a :id (random-uuid))]
+          (with-redefs [persist/persist-tx-result! (constantly false)]
+            (is (= :failed (store/-store-message! st room c)))
+            (is (= [:failed :duplicate :failed] (store/store-messages! st room [c a c]))))
+          (is (= :inserted (store/-store-message! st room c)))))
+      (finally (dh/release conn)))))
 
 (deftest concurrent-message-writes-are-atomically-first-write-wins
   (testing "the first committed immutable envelope cannot be overwritten"

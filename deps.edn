@@ -140,7 +140,7 @@
                                     :exclusions  [org.babashka/sci]}
 
         ;; Scriptum — CoW Lucene indices for fulltext search
-        org.replikativ/scriptum    {:mvn/version "0.1.39"
+        org.replikativ/scriptum    {:mvn/version "0.1.41"
                                     :exclusions [org.replikativ/yggdrasil]}
 
         ;; Briefkasten (local IMAP mirror) is OPTIONAL — it backs dvergr.intake.mail
