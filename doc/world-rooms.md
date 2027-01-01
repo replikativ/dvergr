@@ -116,6 +116,16 @@ A sync requires a current write grant, runs under canonical exclusion, and
 refreshes the application view. A private triage edit cannot send mail
 or touch IMAP. Shutdown joins sync before closing the host account.
 
+## Embedding a room
+
+A host can read a Room's identity (`:id`, `:incarnation`), its Spindel world
+(`:ctx`) and whether it has a store (`:store`). Use `discourse/participant-ids`
+to inspect addresses. Leave participant, bus and lifecycle state to Dvergr.
+For ephemeral host bookkeeping such as the last synchronized revision of a
+workspace, use the application atom from `dvergr.agent.workspace/host-state`.
+It is never merged, restored or used to decide access. Keep durable evidence
+in the relevant store.
+
 ## Using a Memory
 
 A host acquires the native providers once. A child inherits an immutable
@@ -165,6 +175,11 @@ Choose the version boundary before starting a read.
   or `messages-at` for ordered pairs of entity id and message UUID selected
   on that same value. The latter checks row identity and room membership.
   The host supplies audience checks and page bounds.
+* On the same pinned control DB, `dvergr.room.store.datahike/run-family-at`
+  returns a bounded tree of Run facts for that exact room, pruning fork
+  edges before limiting. `dvergr.agent.run/runs` still includes fork evidence
+  in a control room. Use `dvergr.scheduler.core/activity-at` on the room's
+  own DB for schedule activity. Live progress and authority are separate.
 
 A control database and a world map are independent. Joining them requires
 an explicit relationship such as a Run's recorded input commits. Neither
