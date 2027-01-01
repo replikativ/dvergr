@@ -159,6 +159,7 @@
   (let [path (paths/system-db-dir)]
     {:store {:backend :file :path path
              :id (store-ids/store-id path store-ids/path-derived-default-charset)}
+     :writer {:backend :self :writer-ownership :exclusive}
      :schema-flexibility :write}))
 
 (defonce ^:private conn-atom (atom nil))
@@ -197,24 +198,44 @@
            (completion/wait! completed)
            @result))))))
 
+(defn- close-system! [conn]
+  ;; This home owns the system store, including any other leases. A
+  ;; plain release can return while accepted transactions still commit.
+  ;; Retain a failed close for retry, even after a failed schema install.
+  ;; No reader may acquire this connection again.
+  (reset! conn-atom {:closing conn})
+  (d/release conn {:release-all? true :sync? true})
+  (reset! conn-atom nil))
+
+(defn- open-system! []
+  (when-let [closing (:closing @conn-atom)]
+    (close-system! closing))
+  ;; Even resolving the store id can create a file in this home.
+  (home-lock/hold!)
+  (let [c (cfg)]
+    (when-not (d/database-exists? c) (d/create-database c))
+    ;; The process-wide writer must not keep the first caller's bindings.
+    (let [conn (try (threads/call-unbound #(d/connect c))
+                    (catch clojure.lang.ExceptionInfo e
+                      (throw (store-ids/identity-mismatch-hint (get-in c [:store :path]) e))))]
+      (try
+        (transact! conn (vec (concat schema actor-schema assignment-schema
+                                     pricing-schema task-schema)))
+        (catch Throwable t
+          (try (close-system! conn)
+               (catch Throwable close-error
+                 (.addSuppressed close-error t)
+                 (throw close-error)))
+          (throw t)))
+      (reset! conn-atom {:ready conn})
+      conn)))
+
 (defn get-conn
   "The system-DB connection, creating + migrating the store on first use."
   []
-  (or @conn-atom
+  (or (:ready @conn-atom)
       (locking conn-lock
-        (or @conn-atom
-            (let [c (cfg)]
-              ;; the home's single writer: this process, or the open is refused
-              (home-lock/hold!)
-              (when-not (d/database-exists? c) (d/create-database c))
-              ;; without the caller's bindings: the writer of this process-wide
-              ;; connection would keep them (`threads/call-unbound`)
-              (let [conn (try (threads/call-unbound #(d/connect c))
-                              (catch clojure.lang.ExceptionInfo e
-                                (throw (store-ids/identity-mismatch-hint (get-in c [:store :path]) e))))]
-                (transact! conn (vec (concat schema actor-schema assignment-schema
-                                             pricing-schema task-schema)))
-                (reset! conn-atom conn)))))))
+        (or (:ready @conn-atom) (open-system!)))))
 
 (defn reset-conn!
   "Drop the cached system-DB connection so the next `get-conn` reconnects at the
@@ -228,9 +249,17 @@
    home was moved."
   []
   (locking conn-lock
-    (when-let [conn @conn-atom]
-      (try (d/release conn) (catch Throwable _ nil)))
-    (reset! conn-atom nil)))
+    (when-let [{:keys [ready closing]} @conn-atom]
+      (close-system! (or ready closing)))))
+
+(defn release-home!
+  "After all other home users have joined, close the system writer and
+   relinquish the home without a first open slipping between the two.
+   A failed close keeps the lock for a retry."
+  []
+  (locking conn-lock
+    (reset-conn!)
+    (home-lock/release!)))
 
 (defn- now [] (java.util.Date.))
 
