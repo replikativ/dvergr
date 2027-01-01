@@ -164,7 +164,9 @@
       (is (not (contains? (first plans) :code)))
       (is (= [{:id fire :schedule id :state :claimed :agent-id :ada
                :definition nil :intended at}] outstanding)))
-    (scheduler/cancel-schedule! *room* id)
+    (let [basis @conn]
+      (scheduler/cancel-schedule! *room* id)
+      (is (= [id] (mapv :id (:plans (scheduler/activity-at basis))))))
     (dh/transact conn [{:schedule.fire/id fire :schedule.fire/state :ready :schedule.fire/result "private"}])
     (let [{:keys [plans outstanding]} (scheduler/activity *room*)]
       (is (empty? plans))

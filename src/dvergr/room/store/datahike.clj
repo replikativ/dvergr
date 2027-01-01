@@ -568,7 +568,7 @@
        (:message/run-id m)
        (assoc-in [:metadata :run-id] (:message/run-id m))))))
 
-(defn- message-chat [db room-id]
+(defn- chat-eid [db room-id]
   (:db/id (dh/entity db [:room/slug (store/room-id->slug room-id)])))
 
 (defn messages-at
@@ -579,7 +579,7 @@
   [db room-id rows]
   (if (empty? rows)
     []
-    (let [chat (message-chat db room-id)
+    (let [chat (chat-eid db room-id)
           entities (dh/pull-many db (conj message-pull-pattern :message/chat)
                                  (mapv first rows))]
       (when-not (and chat (= (count rows) (count entities)))
@@ -654,7 +654,7 @@
     (when (and thread-root-id execution?)
       (throw (ex-info "Thread and execution message filters cannot be combined"
                       {:type :room-store/incompatible-message-filters})))
-    (when-let [chat (message-chat db room-id)]
+    (when-let [chat (chat-eid db room-id)]
       (let [n (or limit 100)
             ids (if execution?
                   (execution-eids db chat run-ids message-ids n)
@@ -783,6 +783,45 @@
 (defn- entity->run [entity]
   (cond-> entity
     (:run/caused-by entity) (update :run/caused-by set)))
+
+(defn- family-rows
+  "Breadth first, including the root. An exact room scope prunes whole
+   branches before the limit. Nil scope keeps all control-room evidence."
+  [db chat root-id limit scope pattern]
+  (let [query (cond-> '{:find [(pull ?r pattern) ?started ?id]
+                        :in [$ ?c [?parent-id ...] pattern]
+                        :where [[?r :run/chat ?c] [?r :run/parent ?parent-id]
+                                [?r :run/started-at ?started] [?r :run/id ?id]]}
+                scope (update :in conj '?scope)
+                scope (update :where conj '[?r :run/room ?scope]))
+        root (dh/entity db [:run/id root-id])]
+    (if (and (= chat (:db/id (:run/chat root)))
+             (or (nil? scope) (= scope (:run/room root))))
+      (loop [selected [(dh/pull db pattern (:db/id root))]
+             frontier [root-id]]
+        (let [remaining (- limit (count selected))]
+          (if (or (not (pos? remaining)) (empty? frontier))
+            selected
+            (let [rows (dh/q {:query query :args (cond-> [db chat frontier pattern] scope (conj scope))
+                              :order-by '[?started :desc ?id :asc] :limit remaining})
+                  children (mapv first rows)]
+              (recur (into selected children) (mapv :run/id children))))))
+      [])))
+
+(defn run-family-at
+  "Read one structural family on a caller-held control DB. The root counts
+   toward limit. Only follow parent edges within this exact room, excluding
+   forks and their descendants. Return display facts in breadth-first order
+   and whether another eligible row exists. The caller authorizes delivery."
+  [db room-id root-id limit]
+  (when-not (and (keyword? room-id) (uuid? root-id) (pos-int? limit))
+    (throw (ex-info "Expected a room keyword, Run UUID and positive limit"
+                    {:type :room-store/invalid-run-query})))
+  (let [rows (if-let [chat (chat-eid db room-id)]
+               (family-rows db chat root-id (inc limit) room-id
+                            [:run/id :run/actor :run/parent :run/status :run/settlement-status :run/reason])
+               [])]
+    {:rows (vec (take limit rows)) :limited? (> (count rows) limit)}))
 
 (defn- check-id [attempt-id check-key]
   (hasch/uuid [:dvergr/attempt-check attempt-id check-key]))
@@ -1538,7 +1577,7 @@
 
   (-message-thread-root [_ room-id message-id]
     (let [db @conn]
-      (when-let [chat (message-chat db room-id)]
+      (when-let [chat (chat-eid db room-id)]
         (let [message (dh/q '[:find (pull ?m [:message/id :message/in-reply-to
                                               :message/thread-root-id]) .
                               :in $ ?c ?mid
@@ -1591,61 +1630,27 @@
       (throw (ex-info "Structural Run queries do not combine with status/actor"
                       {:type :room-store/incompatible-run-filters
                        :root-run-id root-run-id :status status :actor actor})))
-    (let [slug (store/room-id->slug room-id)]
-      (if-let [ent (room-by-slug conn slug)]
+    (let [db @conn]
+      (if-let [chat (chat-eid db room-id)]
         (->> (cond
                parent-run-id
                (mapv first
                      (dh/q {:query '[:find (pull ?r pattern) ?started ?id-key
-                                     :in $ ?chat-id ?parent pattern
-                                     :where [?c :chat/id ?chat-id] [?r :run/chat ?c]
+                                     :in $ ?c ?parent pattern
+                                     :where [?r :run/chat ?c]
                                      [?r :run/parent ?parent] [?r :run/started-at ?started]
                                      [?r :run/id ?id] [(str ?id) ?id-key]]
-                            :args [@conn (:chat/id ent) parent-run-id run-pull-pattern]
+                            :args [db chat parent-run-id run-pull-pattern]
                             :order-by '[?started :desc ?id-key :desc]
                             :offset (or offset 0) :limit (or limit 100)}))
                root-run-id
-               (let [db @conn
-                     chat-id (:chat/id ent)
-                     n (or limit 100)
-                     root (dh/q '[:find (pull ?r pattern) .
-                                  :in $ ?chat-id ?root-id pattern
-                                  :where
-                                  [?c :chat/id ?chat-id]
-                                  [?r :run/chat ?c]
-                                  [?r :run/id ?root-id]]
-                                db chat-id root-run-id run-pull-pattern)]
-                 (if-not root
-                   []
-                   (loop [selected [root]
-                          frontier [root-run-id]]
-                     (let [remaining (- n (count selected))]
-                       (if (or (zero? remaining) (empty? frontier))
-                         selected
-                         (let [rows
-                               (dh/q
-                                {:query
-                                 '[:find (pull ?r pattern) ?started ?id
-                                   :in $ ?chat-id [?parent-id ...] pattern
-                                   :where
-                                   [?c :chat/id ?chat-id]
-                                   [?r :run/chat ?c]
-                                   [?r :run/parent ?parent-id]
-                                   [?r :run/started-at ?started]
-                                   [?r :run/id ?id]]
-                                 :args [db chat-id frontier run-pull-pattern]
-                                 :order-by '[?started :desc ?id :asc]
-                                 :limit remaining})
-                               children (mapv first rows)]
-                           (recur (into selected children)
-                                  (mapv :run/id children))))))))
+               (family-rows db chat root-run-id (or limit 100) nil run-pull-pattern)
                :else
                (dh/q '[:find [(pull ?r pattern) ...]
-                       :in $ ?chat-id pattern
+                       :in $ ?c pattern
                        :where
-                       [?c :chat/id ?chat-id]
                        [?r :run/chat ?c]]
-                     @conn (:chat/id ent) run-pull-pattern))
+                     db chat run-pull-pattern))
              (map entity->run)
              (filter #(if status (= status (:run/status %)) true))
              (filter #(if actor (= actor (:run/actor %)) true))

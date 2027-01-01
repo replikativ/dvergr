@@ -51,6 +51,35 @@
       :run/started-at now
       :run/updated-at now})))
 
+(deftest family-at-prunes-foreign-edges-before-limiting
+  (let [[conn st] (mem-store)
+        room :family-read
+        root (random-uuid)
+        local (random-uuid)
+        forks (repeatedly 32 random-uuid)
+        add (fn [id parent owner time]
+              {:run/id id :run/chat [:room/slug "family-read"] :run/parent parent
+               :run/room owner :run/started-at (java.util.Date. (long time))
+               :run/status :running :run/error "private"})]
+    (try
+      (store/-store-room! st room {:slug "family-read"})
+      (store-running-run! st room root)
+      (let [before @conn]
+        (dh/transact conn (into [(add local root room 1)
+                                 (add (random-uuid) (first forks) room 2)]
+                                (map #(add % root :fork 3)) forks))
+        (let [db @conn
+              family #(dhs/run-family-at db room root %)]
+          (is (= [root] (mapv :run/id (:rows (dhs/run-family-at before room root 2)))))
+          (is (= {:rows [] :limited? false} (dhs/run-family-at db room (first forks) 2)))
+          (is (:limited? (family 1)))
+          (is (false? (:limited? (family 2))))
+          (is (= [root local] (mapv :run/id (:rows (family 100)))))
+          (is (not-any? :run/error (:rows (family 100))))
+          (is (= 35 (count (store/-list-runs st room {:root-run-id root :limit 100}))))
+          (is (= 33 (count (store/-list-runs st room {:parent-run-id root :limit 100}))))))
+      (finally (dh/release conn)))))
+
 (defn- certified-attempt [run-id agent & [extra-metrics]]
   (let [definition
         (environment/make-environment
