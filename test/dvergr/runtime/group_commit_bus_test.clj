@@ -283,13 +283,44 @@
   (-list-rooms [_] (rstore/-list-rooms delegate))
   (-store-message! [_ room-id msg]
     ;; the message `hold?` picks waits for `release` before it is written
-    (when (hold? msg) (deliver entered true) @release)
+    (when (hold? msg) (deliver entered true) (deref release 15000 :timeout))
     (rstore/-store-message! delegate room-id msg))
   (-message-thread-root [_ room-id message-id] (rstore/-message-thread-root delegate room-id message-id))
   (-list-messages [_ room-id opts] (rstore/-list-messages delegate room-id opts))
   (-store-run! [_ room-id value] (rstore/-store-run! delegate room-id value))
   (-load-run [_ room-id run-id] (rstore/-load-run delegate room-id run-id))
   (-list-runs [_ room-id opts] (rstore/-list-runs delegate room-id opts)))
+
+(deftest admission-starts-a-write-without-a-waiter
+  (let [entered (promise) release (promise)
+        msg (d/message :customer :agent "first" nil {:role :user})
+        room (d/make-room {:ctx (rctx/world) :id (keyword (str "admit-" (random-uuid)))
+                           :store (->HoldingMessageStore (memory/make) #(= (:id msg) (:id %)) entered release)})]
+    (try
+      (let [handle (d/admit-post! room msg)]
+        (is (true? (deref entered 5000 false)))
+        (is (d/pending-post? room (:id msg)))
+        (is (not (realized? handle)))
+        (is (not-any? #(= (:id msg) (:id %)) (d/log room)))
+        (let [retry (d/admit-post! room msg)
+              reply (d/admit-post! room (d/reply :agent :customer "second" msg))]
+          (deliver release true)
+          (is (= (:id msg) (:thread-root-id @reply)))
+          (is (= (:id msg) (:id @handle) (:id @retry)))
+          (is (not (d/pending-post? room (:id msg))))
+          (is (realized? handle))
+          (is (= [(:id msg) (:id @reply)] (mapv :id (take-last 2 (d/log room)))))))
+      (finally (deliver release true) (d/close-room! room)))))
+
+(deftest a-failed-admission-releases-the-message-id
+  (let [room (d/make-room {:ctx (rctx/world) :id (keyword (str "admit-error-" (random-uuid))) :store (memory/make)})
+        bad (d/message :customer :agent "bad" nil {:role :user :not-a-modelled-key true})]
+    (try
+      (let [handle (d/admit-post! room bad)]
+        (is (thrown? Exception @handle))
+        (is (not (d/pending-post? room (:id bad))))
+        (is (= (:id bad) (:id (d/post! room (assoc bad :metadata {:role :user}))))))
+      (finally (d/close-room! room)))))
 
 (deftest a-reply-to-a-parent-still-being-written-finds-its-root
   (let [root (d/message :customer :agent "root" nil {:role :user})
