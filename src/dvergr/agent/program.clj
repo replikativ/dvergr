@@ -2566,10 +2566,13 @@
     :or {from :repl settlement :automatic}
     :as raw-opts}
    prepare-world! & [protocol {preset-id :id deadline-nanos :deadline-nanos resume :resume
+                               pending-stop? :pending-stop?
                                :as host-options}]]
   (host/refuse-in-body! "program/hire!" {})
   (when (and (contains? host-options :bases) (contains? host-options :checkpoints))
     (throw (ex-info "A hire takes :bases or :checkpoints, not both" {:type ::invalid-bases})))
+  (when-not (or (nil? pending-stop?) (instance? clojure.lang.Atom pending-stop?))
+    (throw (ex-info "Pending stop must be an atom" {:type ::invalid-pending-stop})))
   (when-not (or (nil? deadline-nanos) (integer? deadline-nanos))
     (throw (ex-info "Run deadline must be an absolute monotonic timestamp"
                     {:type ::invalid-deadline})))
@@ -2752,8 +2755,12 @@
                :world-finish world-finish
                :returned (atom nil) :deadline-at deadline-at :deadline-timer (atom nil)}
           started (try
-                    ;; the fork room's runtime owns the Run's work (O1, F9)
-                    (d/spawn-run-in! work-room #(run-task-body ctx))
+                    ;; The host sets the flag before requesting live cancellation.
+                    ;; Read after registration, before any task can enter. A stopped
+                    ;; hire still follows the ordinary host finish path (R7, R9).
+                    (if (and pending-stop? @pending-stop?)
+                      (do (run/cancel-room-run! (:id admission-room) id) nil)
+                      (d/spawn-run-in! work-room #(run-task-body ctx)))
                     (catch Throwable t
                       ;; Not started: nothing executed. The grant returns to
                       ;; where it came from, and the world is settled as failed.
@@ -2858,6 +2865,12 @@
    Run's world forks the workspace, under the owner's authority intersected
    with the caller's (`workspace-authority`); a hire that is not admitted
    releases it.
+
+   For cancellable startup supply :id and a fresh :pending-stop? atom in
+   host-options. Set the atom to true before calling cancel! with the room
+   and id. Never reset it. A request before live registration then prevents
+   task entry. The flag belongs to this attempt only and is neither part of
+   the operation fingerprint nor consulted on replay.
 
    Optional process-local host callbacks: `:on-text` takes a zero-based step
    and a provider text delta, `:take-guidance!` takes the next step number
