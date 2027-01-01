@@ -198,7 +198,11 @@ with the room (L2).
 family return is acknowledged once (`:run/family-return-ack`).
 
 **R7 Cancellation is a request.** Cancelling a Run requests interruption; the Run is cancelled when
-its task has joined (K3).
+its task has joined (K3). A host can own a pending hire before live registration. It sets
+the attempt’s stop flag before requesting live cancellation by room and Run ID. The launcher
+samples that flag after registration and before spawn. A stopped hire that has reached this
+point skips task entry and still goes through host settlement. A repeat of the operation only
+observes the recorded outcome.
 
 **R8 One deadline.** A Run has one monotonic deadline covering admission and execution (K5).
 

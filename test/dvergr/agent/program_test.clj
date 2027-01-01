@@ -132,6 +132,41 @@
             (#'program/completed-model-step-usage
              (assoc known :unreported-types #{:input-tokens :output-tokens}) :error false {:kind :model}))))))
 
+(deftest pending-hire-stop-prevents-spawn-and-returns-the-grant
+  (let [[room conn] (resource-test-room :pending-stop)
+        team (test-roster)
+        id (random-uuid)
+        op (random-uuid)
+        hire (fn [stop?]
+               (program/hire-prepared-in!
+                room room team :analyst
+                {:op-id op :task "work" :settlement :discard
+                 :resources {resource/microdollars 100M}}
+                nil nil {:id id :pending-stop? stop?}))]
+    (try
+      (ts/mint! room {:id (random-uuid) :resources {resource/microdollars 100M}})
+      (spindel/with-world (:ctx room)
+        (let [stop? (atom false)
+              spawned (atom false)
+              start run/start!
+              spawn d/spawn-run-in!]
+          (with-redefs [run/start! (fn [& args]
+                                     ;; The last instant at which the live lookup can miss.
+                                     (reset! stop? true)
+                                     (is (false? (program/cancel! room id)))
+                                     (apply start args))
+                        d/spawn-run-in! (fn [& args] (reset! spawned true) (apply spawn args))]
+            (let [handle (hire stop?)
+                  result (deref handle wait-ms ::timeout)]
+              (is (= :cancelled (:run/status result)))
+              (is (= :discarded (:run/settlement-status result)))
+              (is (= :cancel-requested (:run/reason (program/observe room handle))))
+              (is (= [id :cancelled] ((juxt :run/id :status) (hire (atom false)))))
+              (is (false? @spawned))))
+          (is (= {resource/microdollars 100M} (resource/balance room)))
+          (is (empty? (run/active-runs (:id room))))))
+      (finally (close-resource-test-room! room conn)))))
+
 (deftest expired-allocation-cannot-enter-candidate-with-delayed-engine-timer
   (let [[room conn] (resource-test-room :deadline-allocation)
         entered (promise) release (promise)
