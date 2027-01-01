@@ -51,6 +51,17 @@
       :run/started-at now
       :run/updated-at now})))
 
+(deftest borrowing-the-room-connection-resolves-only-its-own-store
+  (let [[conn st] (mem-store)
+        fork (dhs/lazy (constantly st) nil)]
+    (try
+      (is (nil? (store/room-connection {})))
+      (is (not (dhs/resolved? fork)))
+      (is (identical? conn (store/room-connection {:store fork})))
+      (is (dhs/resolved? fork))
+      (is (identical? conn (store/room-connection {:store st})))
+      (finally (dh/release conn)))))
+
 (deftest family-at-prunes-foreign-edges-before-limiting
   (let [[conn st] (mem-store)
         room :family-read

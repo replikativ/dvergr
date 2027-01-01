@@ -121,6 +121,9 @@ or touch IMAP. Shutdown joins sync before closing the host account.
 A host can read a Room's identity (`:id`, `:incarnation`), its Spindel world
 (`:ctx`) and whether it has a store (`:store`). Use `discourse/participant-ids`
 to inspect addresses. Leave participant, bus and lifecycle state to Dvergr.
+A trusted host can borrow the Room's own Datahike connection through
+`dvergr.room.store/room-connection` to install its application schema or
+pin a read. This forces a lazy store. Only the owner releases the connection.
 For ephemeral host bookkeeping such as the last synchronized revision of a
 workspace, use the application atom from `dvergr.agent.workspace/host-state`.
 It is never merged, restored or used to decide access. Keep durable evidence

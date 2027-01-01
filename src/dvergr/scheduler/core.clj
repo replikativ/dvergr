@@ -17,15 +17,11 @@
      (cancel-schedule! room schedule-id)"
   (:require [datahike.api :as d]
             [dvergr.room.registry :as rreg]
+            [dvergr.room.store :as store]
             [dvergr.scheduler.cron :as cron]
             [dvergr.scheduler.schema :as schema]
             [org.replikativ.spindel.core :as spindel])
   (:import [java.util Date]))
-
-(defn- room-conn
-  "The room's own datahike store connection (where :schedule/* live)."
-  [room]
-  (some-> room :store :conn))
 
 (defn current-room
   "The registered room whose world is the current one — i.e. the room a body
@@ -67,7 +63,7 @@
   {:pre [(keyword? agent-id)
          (or (string? task) (string? code))
          (or (pos-int? interval-ms) (map? schedule))]}
-  (let [conn (room-conn room)]
+  (let [conn (store/room-connection room)]
     (when-not conn
       (throw (ex-info "Room has no datahike store — cannot persist a schedule"
                       {:room (:id room)})))
@@ -94,7 +90,7 @@
   "Flag a schedule inactive in `room` (keeps the row). Returns :cancelled, or
    nil if the id is unknown / the room has no store."
   [room schedule-id]
-  (when-let [conn (room-conn room)]
+  (when-let [conn (store/room-connection room)]
     (when (d/q '[:find ?s . :in $ ?id :where [?s :schedule/id ?id]] @conn schedule-id)
       (d/transact conn [{:schedule/id schedule-id :schedule/active? false}])
       :cancelled)))
@@ -120,7 +116,7 @@
 (defn list-schedules
   "Active schedules in `room` as display maps (newest next-fire first)."
   [room]
-  (if-let [conn (room-conn room)]
+  (if-let [conn (store/room-connection room)]
     (->> (d/q '[:find [(pull ?s [*]) ...]
                 :where [?s :schedule/id _] [?s :schedule/active? true]]
               @conn)
@@ -171,4 +167,4 @@
 (defn activity
   "Read the room's current schedule activity. Use activity-at for a pinned DB."
   [room]
-  (activity-at (some-> (room-conn room) deref)))
+  (activity-at (some-> (store/room-connection room) deref)))
