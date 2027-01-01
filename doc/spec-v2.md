@@ -467,7 +467,10 @@ no projection holds a host registry entry that outlives its world. Stats and bou
 pages are host reads over the stores. A host can select and decode messages at one immutable
 Datahike value with `dvergr.room.store.datahike/messages-at`. The host owns the lifetime of
 that value, the page bounds and viewer authorization. Reading a page neither advances a
-participant position (M3, M5) nor subscribes to the live transcript.
+participant position (M3, M5) nor subscribes to the live transcript. A host may enroll
+Datahike dependency tracking in the existing `dvergr.room.ownership/acquire!` transaction.
+A failed acquisition cannot install or replace a selector. A dependency token proves
+nothing about access or ownership.
 
 ---
 
