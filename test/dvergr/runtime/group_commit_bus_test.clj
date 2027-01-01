@@ -344,6 +344,44 @@
             "the child's root is the parent's root, not the parent"))
       (finally (d/close-room! room)))))
 
+(deftest routing-failure-claims-no-prefix
+  (let [room (d/make-room {:id :bad-routing :ctx (rctx/world)})
+        first-msg (d/message :sender nil "first")
+        bad (d/message :sender nil "invalid" nil {:dvergr/recipients #{}})
+        later (d/message :sender nil "later")]
+    (try
+      (doseq [input [[bad first-msg] [first-msg bad] [first-msg bad later]
+                     (lazy-cat [first-msg] (throw (ex-info "input failed" {})))]]
+        (is (thrown? Exception (d/post-batch! room input)))
+        (is (not (d/pending-post? room (:id first-msg)))))
+      (d/post! room later)
+      (is (= [(:id later)] (mapv :id (d/messages room))))
+      (finally (d/close-room! room)))))
+
+(deftest a-prefix-is-invisible-to-the-committer-during-routing
+  (let [room (d/make-room {:id :routing-race :ctx (rctx/world)})
+        a (d/message :sender nil "a")
+        b (d/message :sender nil "b")
+        seen (promise)
+        messages (lazy-cat [a] (do (deliver seen (d/pending-post? room (:id a))) [b]))]
+    (try
+      (d/post-batch! room messages)
+      (is (false? @seen))
+      (finally (d/close-room! room)))))
+
+(deftest batch-replies-use-the-first-authoritative-parent
+  (let [room (d/make-room {:id :batch-roots :ctx (rctx/world)})
+        a (d/message :s nil "root")
+        b (d/message :s nil "child" (:id a))
+        c (d/message :s nil "grandchild" (:id b))
+        e (d/message :s nil "last" (:id c))]
+    (try
+      (d/post-batch! room [a b (assoc b :in-reply-to nil) c])
+      (d/post-batch! room [(assoc c :in-reply-to nil) e])
+      (is (= (mapv :id [a b c e]) (mapv :id (d/messages room))))
+      (is (every? #(= (:id a) (d/thread-root-id %)) (d/messages room)))
+      (finally (d/close-room! room)))))
+
 (deftest a-failing-batch-leaves-nothing-admitted
   (let [room (d/make-room {:ctx (rctx/world) :id (keyword (str "batch-fail-" (random-uuid))) :store (memory/make)})
         bad (d/message :customer :agent "bad" nil {:role :user :not-a-modelled-key true})
