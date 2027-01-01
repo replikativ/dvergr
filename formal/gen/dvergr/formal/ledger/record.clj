@@ -63,7 +63,7 @@
 (defn- attr
   "One attribute of an entity, nil when the schema lacks it (a store before its installation)."
   [db a eid]
-  (try (get (d/pull db [a] eid) a) (catch Throwable _ nil)))
+  (when (contains? (d/schema db) a) (get (d/pull db [a] eid) a)))
 
 (defn- owner-ref [db eid]
   (when eid
@@ -201,6 +201,7 @@
   "Every store protocol DatahikeStore implements: the wrapper delegates them, so a caller that
   also needs the Room side of the store (`allocate-run!` loads the Run) is unaffected."
   '[store/PRoomStore store/PRunCheckpointStore store/PMessageBatchStore store/PResourceReadView
+    store/PTopUps store/PFundingChain store/PWalletSeal store/PDispatchNotes
     store/PAttentionStore store/PAttemptStore store/PBoundedAttemptStore store/PReviewStore
     store/PFactFeed store/PScorecardStore store/PBoundedScorecardStore])
 
@@ -444,10 +445,10 @@
                       r)))]
     (cond->
      {(lc 'open-wallet!)
-      (fn [room wallet refund-to]
+      (fn [room wallet refund-to & [opts]]
         (locking tlock
           (let [ledger (ledger-of room)]
-            (try (let [r (open-wallet room wallet refund-to)]
+            (try (let [r (open-wallet room wallet refund-to opts)]
                    (tgt-emit! ledger {:op :fund :w wallet :to refund-to :result :committed})
                    r)
                  (catch clojure.lang.ExceptionInfo e
@@ -541,9 +542,9 @@
             (tgt-emit! ledger {:op :ledger :to (if (= :recover r) :recovering :open) :root root})
             r)))
       (lc 'recovered!)
-      (fn [ledger]
+      (fn [ledger & [room durable]]
         (locking tlock
-          (let [r (recovered ledger)]
+          (let [r (recovered ledger room durable)]
             (tgt-emit! ledger {:op :ledger :to :open})
             r)))
       (lc 'drain!)

@@ -19,6 +19,7 @@
             [dvergr.room.store :as store]
             [dvergr.room.store.datahike :as datahike-store]
             [dvergr.runtime.ctx :as rctx]
+            [dvergr.test-support :as support]
             [dvergr.system.forks :as forks]
             [kontor.actor :as actor]
             [kontor.governance :as kontor-governance]
@@ -71,7 +72,7 @@
   (with-ledger-room
     (fn [{:keys [room st]}]
       (resource/install-unit! room {:symbol dispatch :precision 0})
-      (resource/mint! room {:id (random-uuid) :resources {usd 100.25M dispatch 4M}})
+      (support/mint! room {:id (random-uuid) :resources {usd 100.25M dispatch 4M}})
       (let [w (random-uuid) v (random-uuid)]
         (open! st {:id w :purpose :world :refund-to (root-id room)})
         (xfer! st {:id (random-uuid) :kind :grant :source (root room) :destination (ref w)
@@ -101,7 +102,7 @@
   []
   (with-ledger-room
     (fn [{:keys [room st]}]
-      (resource/mint! room {:id (random-uuid) :resources {usd 50M}})
+      (support/mint! room {:id (random-uuid) :resources {usd 50M}})
       (let [w (random-uuid) g (random-uuid) h (random-uuid)
             e1 #inst "2026-11-22T10:00:00.000-00:00" e2 #inst "2026-11-22T11:00:00.000-00:00"
             grant {:id g :kind :grant :source (root room) :destination (ref w) :resources {usd 10.5M}
@@ -155,7 +156,7 @@
   (with-ledger-room
     (fn [{:keys [room conn chat]}]
       (resource/install-unit! room {:symbol dispatch :precision 0})
-      (resource/mint! room {:id (random-uuid) :resources {usd 20M dispatch 2M}})
+      (support/mint! room {:id (random-uuid) :resources {usd 20M dispatch 2M}})
       (let [running (run-entity! conn chat :running)
             ended (run-entity! conn chat :running)
             short (run-entity! conn chat :running)
@@ -214,7 +215,7 @@
       (resource/install-unit! room {:symbol dispatch :precision 0})
       (attempt #(resource/install-unit! room {:symbol dispatch :precision 2}))
       (attempt #(resource/install-unit! room {:symbol dispatch :name "Dispatches" :precision 2}))
-      (resource/mint! room {:id (random-uuid) :resources {usd 3M dispatch 1.5M}})
+      (support/mint! room {:id (random-uuid) :resources {usd 3M dispatch 1.5M}})
       (attempt #(resource/install-unit! room {:symbol dispatch :name "Dispatches" :precision 3}))
       (attempt #(resource/install-unit! room {:symbol dispatch :name "Dispatches" :precision 2}))
       ;; the Room's own unit, installed with a name; omitting it names the unit by its symbol
@@ -229,7 +230,7 @@
     (fn [{:keys [room conn st]}]
       (actor/register-actor! conn {:uid "ops" :name "Operations" :kind :system})
       (actor/register-actor! conn {:uid "audit" :name "Audit" :kind :system})
-      (resource/mint! room {:id (random-uuid) :resources {usd 20M} :actor "ops"})
+      (support/mint! room {:id (random-uuid) :resources {usd 20M}})
       (let [w (random-uuid) g (random-uuid) c (random-uuid)
             e1 #inst "2026-11-22T10:00:00.000-00:00"
             grant {:id g :kind :grant :source (root room) :destination (ref w) :resources {usd 5M}
@@ -251,7 +252,7 @@
   []
   (with-ledger-room
     (fn [{:keys [room]}]
-      (resource/mint! room {:id (random-uuid) :resources {usd 10M}})
+      (support/mint! room {:id (random-uuid) :resources {usd 10M}})
       (let [fst (#'forks/ledger-store room)
             fid (random-uuid)
             wid (forks/wallet-id fid)
@@ -317,7 +318,7 @@
             request! (requiring-resolve 'dvergr.model.gateway/request!)]
         (try
           (resource/install-unit! room {:symbol dispatch :name "Native model dispatch admission" :precision 0})
-          (resource/mint! room {:id (random-uuid) :resources {usd 10000M dispatch 2M}})
+          (support/mint! room {:id (random-uuid) :resources {usd 10000M dispatch 2M}})
           (let [child (d/fork-room room {:isolation :ctx :fork-opts {:grant {usd 6000M dispatch 1M}}})
                 wid (forks/wallet-id (:id (d/fork-handle child)))
                 owner (dispatch-acct/make-dispatch-owner)
@@ -349,7 +350,7 @@
   []
   (let [[room conn] ((requiring-resolve 'dvergr.resource.authority-test/ledger-room))]
     (try
-      (resource/mint! room {:id (random-uuid) :resources {usd 1000M}})
+      (support/mint! room {:id (random-uuid) :resources {usd 1000M}})
       (let [child (d/fork-room room {:isolation :ctx :fork-opts {:grant {usd 300M}}})
             wid (forks/wallet-id (:id (d/fork-handle child)))]
         (spindel/with-world (:ctx child) (resource/charge-spend! 300M))
@@ -366,7 +367,7 @@
   []
   (with-ledger-room
     (fn [{:keys [room conn chat]}]
-      (resource/mint! room {:id (random-uuid) :resources {usd 1000M}})
+      (support/mint! room {:id (random-uuid) :resources {usd 1000M}})
       (let [p (run-entity! conn chat :running)
             c (run-entity! conn chat :running)]
         (resource/allocate-run! room p nil {usd 600M})
@@ -437,40 +438,23 @@
 
 (def tests
   "[name source test-var], recorded on the ledger fix (9d53d5a3)"
-  [["ledger-view" "test/dvergr/resource/ledger_test.clj:86 view-is-pinned-and-balances-match-kontor"
-    'dvergr.resource.ledger-test/view-is-pinned-and-balances-match-kontor]
-   ["reservation-settlement-lost-ack" "test/dvergr/model/reservation_test.clj:103 settlement-lost-ack-retains-the-original-ledger-commands"
-    'dvergr.model.reservation-test/settlement-lost-ack-retains-the-original-ledger-commands]
-   ["reservation-reserve-lost-ack" "test/dvergr/model/reservation_test.clj:128 reserve-lost-ack-is-retained-and-does-not-become-provider-spend"
-    'dvergr.model.reservation-test/reserve-lost-ack-is-retained-and-does-not-become-provider-spend]
-   ["fork-grant-return" "test/dvergr/system/fork_lifecycle_test.clj:78 a-granted-fork-owns-a-wallet-and-returns-it"
-    'dvergr.system.fork-lifecycle-test/a-granted-fork-owns-a-wallet-and-returns-it]
-   ["fork-budgets" "test/dvergr/system/fork_lifecycle_test.clj:109 budgets-are-conserved-over-fork-merge-discard-and-stop"
-    'dvergr.system.fork-lifecycle-test/budgets-are-conserved-over-fork-merge-discard-and-stop]
-   ["fork-daemon-stop" "test/dvergr/system/fork_lifecycle_test.clj:221 a-daemon-stop-returns-fork-wallets-and-leaves-forks-to-boot"
-    'dvergr.system.fork-lifecycle-test/a-daemon-stop-returns-fork-wallets-and-leaves-forks-to-boot]
-   ["rt-owner-unwind" "test/dvergr/model/reservation_test.clj:149 original-owner-retains-a-call-after-unwind-and-seals-admission"
-    'dvergr.model.reservation-test/original-owner-retains-a-call-after-unwind-and-seals-admission]
-   ["rt-admission-ack-loss" "test/dvergr/model/reservation_test.clj:184 admission-only-ack-loss-retains-identity-without-ever-entering-http"
-    'dvergr.model.reservation-test/admission-only-ack-loss-retains-identity-without-ever-entering-http]
-   ["rt-refusal-refund" "test/dvergr/model/reservation_test.clj:209 refusal-refund-failure-closes-the-untransferred-response"
-    'dvergr.model.reservation-test/refusal-refund-failure-closes-the-untransferred-response]
-   ["rt-nested-calls" "test/dvergr/model/reservation_test.clj:255 nested-model-calls-have-independent-settlement-plans"
-    'dvergr.model.reservation-test/nested-model-calls-have-independent-settlement-plans]
-   ["rt-refused-settlement" "test/dvergr/model/reservation_test.clj:273 a-refused-settlement-command-remains-an-outstanding-obligation"
-    'dvergr.model.reservation-test/a-refused-settlement-command-remains-an-outstanding-obligation]
-   ["rt-answer-consumes" "test/dvergr/model/reservation_test.clj:378 the-answer-settles-its-reservation-by-consuming-its-cost"
-    'dvergr.model.reservation-test/the-answer-settles-its-reservation-by-consuming-its-cost]
-   ["rt-ambiguous" "test/dvergr/model/reservation_test.clj:470 an-ambiguous-dispatch-keeps-its-reservation"
-    'dvergr.model.reservation-test/an-ambiguous-dispatch-keeps-its-reservation]
-   ["rt-refused-dispatch" "test/dvergr/model/reservation_test.clj:481 a-refused-dispatch-returns-its-reservation-at-once"
-    'dvergr.model.reservation-test/a-refused-dispatch-returns-its-reservation-at-once]
-   ["at-charge-scope" "test/dvergr/resource/authority_test.clj:243 a-charge-scope-debits-each-charge-once"
-    'dvergr.resource.authority-test/a-charge-scope-debits-each-charge-once]
-   ["at-charge-race" "test/dvergr/resource/authority_test.clj:292 a-charge-takes-what-another-writer-left"
-    'dvergr.resource.authority-test/a-charge-takes-what-another-writer-left]
-   ["bt-reservations-settlements" "test/dvergr/agent/budget_test.clj:70 actual-reservations-settlements-and-charges-count-once"
-    'dvergr.agent.budget-test/actual-reservations-settlements-and-charges-count-once]])
+  [["ledger-view" 'dvergr.resource.ledger-test/view-is-pinned-and-balances-match-kontor]
+   ["reservation-settlement-lost-ack" 'dvergr.model.reservation-test/settlement-lost-ack-retains-the-original-ledger-commands]
+   ["reservation-reserve-lost-ack" 'dvergr.model.reservation-test/reserve-lost-ack-is-retained-and-does-not-become-provider-spend]
+   ["fork-grant-return" 'dvergr.system.fork-lifecycle-test/a-granted-fork-owns-a-wallet-and-returns-it]
+   ["fork-budgets" 'dvergr.system.fork-lifecycle-test/budgets-are-conserved-over-fork-merge-discard-and-stop]
+   ["fork-daemon-stop" 'dvergr.system.fork-lifecycle-test/a-daemon-stop-returns-wallets-and-closes-private-workspaces]
+   ["rt-owner-unwind" 'dvergr.model.reservation-test/original-owner-retains-a-call-after-unwind-and-seals-admission]
+   ["rt-admission-ack-loss" 'dvergr.model.reservation-test/admission-only-ack-loss-retains-identity-without-ever-entering-http]
+   ["rt-refusal-refund" 'dvergr.model.reservation-test/refusal-refund-failure-closes-the-untransferred-response]
+   ["rt-nested-calls" 'dvergr.model.reservation-test/nested-model-calls-have-independent-settlement-plans]
+   ["rt-refused-settlement" 'dvergr.model.reservation-test/a-refused-settlement-command-remains-an-outstanding-obligation]
+   ["rt-answer-consumes" 'dvergr.model.reservation-test/the-answer-settles-its-reservation-by-consuming-its-cost]
+   ["rt-ambiguous" 'dvergr.model.reservation-test/an-ambiguous-dispatch-keeps-its-reservation]
+   ["rt-refused-dispatch" 'dvergr.model.reservation-test/a-refused-dispatch-returns-its-reservation-at-once]
+   ["at-charge-scope" 'dvergr.resource.authority-test/a-charge-scope-debits-each-charge-once]
+   ["at-charge-race" 'dvergr.resource.authority-test/a-charge-takes-what-another-writer-left]
+   ["bt-reservations-settlements" 'dvergr.agent.budget-test/actual-reservations-settlements-and-charges-count-once]])
 
 (def written
   [["neg-vectors" "formal/gen scenarios/vectors" vectors]
@@ -489,6 +473,8 @@
 
 (defn- write-all! [dir name source raw]
   (let [sks (rec/stores raw)]
+    (when-not (seq sks)
+      (throw (ex-info "Scenario recorded no ledger" {:scenario name :source source})))
     (vec (for [[i sk] (map-indexed vector sks)]
            (rec/write-fixture! dir (if (= 1 (count sks)) name (str name "-" (inc i)))
                                (rec/fixture name source raw sk))))))
@@ -498,11 +484,14 @@
   ([dir] (generate! dir nil))
   ([dir only]
    (let [pick (fn [rows] (if (seq only) (filter #((set only) (first %)) rows) rows))]
-     (doseq [n (distinct (map (comp symbol namespace #(nth % 2)) tests))] (require n))
+     (doseq [n (distinct (map (comp symbol namespace second) tests))] (require n))
      (concat
-      (for [[name source v] (pick tests)
-            :let [{:keys [log counters]} (rec/run-test-var (resolve v))]]
-        (do (when (pos? (+ (:fail counters) (:error counters)))
+      (for [[name v] (pick tests)
+            :let [test-var (or (resolve v) (throw (ex-info "Missing recorded test" {:test v})))
+                  {:keys [file line]} (meta test-var)
+                  source (str "test/" file ":" line " " (clojure.core/name v))
+                  {:keys [log counters]} (rec/run-test-var test-var)]]
+        (do (when (or (zero? (:test counters)) (pos? (+ (:fail counters) (:error counters))))
               (throw (ex-info "a recorded test failed" {:test v :counters counters})))
             (write-all! dir name source log)))
       (for [[name source f] (pick written)]
