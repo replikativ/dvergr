@@ -380,3 +380,75 @@
                    (mapv #(dissoc % :room/id) (rooms/withheld-rooms)))
                 "the failure says which Room and why")
             (finally (daemon/stop! d))))))))
+
+(deftest exclusive-system-writer-handoff
+  (let [conn (sdb/get-conn)
+        release home-lock/release!
+        entered (promise) resume (promise) opened (promise)]
+    (is (= :exclusive (get-in @conn [:config :writer :writer-ownership])))
+    (with-redefs [home-lock/release! (fn []
+                                       (deliver entered true)
+                                       (deref resume 10000 nil)
+                                       (release))]
+      (let [stop (future (daemon/release-home!))]
+        (try
+          (is (true? (deref entered 5000 false)))
+          (is (thrown? Exception @conn))
+          (let [open (future (deliver opened true) (sdb/get-conn))]
+            (is (true? (deref opened 5000 false)))
+            (is (= :waiting (deref open 100 :waiting)))
+            (deliver resume true)
+            (is (nil? (deref stop 5000 :timeout)))
+            (is (identical? (deref open 10000 :timeout) (sdb/get-conn)))
+            (is (home-lock/held?)))
+          (finally (deliver resume true)))))
+    (daemon/release-home!)))
+
+(deftest failed-system-open-and-close-retain-ownership
+  (let [close dh/release
+        failed (promise)]
+    (with-redefs-fn {#'sdb/transact! (fn [& _] (throw (ex-info "schema" {})))
+                     #'dh/release (fn [conn _]
+                                    (deliver failed conn)
+                                    (throw (ex-info "close" {})))}
+      #(do
+         (is (thrown-with-msg? Exception #"close" (sdb/get-conn)))
+         (is (thrown-with-msg? Exception #"close" (daemon/release-home!)))
+         (is (home-lock/held?))))
+    (is (realized? failed))
+    (let [opts (atom nil)]
+      (with-redefs [dh/release (fn [conn options]
+                                 (reset! opts options)
+                                 (close conn options))]
+        (daemon/release-home!))
+      (is (= {:release-all? true :sync? true} @opts)))
+    (is (not (home-lock/held?)))
+    (is (thrown? Exception @(deref failed 1000 nil)))
+    (is (some? (sdb/get-conn)))
+    (daemon/release-home!)))
+
+(deftest system-writes-drain-before-home-release
+  (let [conn (sdb/get-conn)
+        entered (promise) resume (promise) releasing (promise)
+        release dh/release
+        id (random-uuid)
+        pending (dh/transact! conn [[:db.fn/call
+                                     (fn [_]
+                                       (deliver entered true)
+                                       (deref resume 15000 nil)
+                                       [{:party/id id}])]])]
+    (is (true? (deref entered 10000 false)))
+    (with-redefs [dh/release (fn [c opts]
+                               (deliver releasing true)
+                               (release c opts))]
+      (let [stop (future (daemon/release-home!))]
+        (try
+          (is (true? (deref releasing 5000 false)))
+          (is (= :waiting (deref stop 100 :waiting)))
+          (is (home-lock/held?))
+          (finally (deliver resume true)))
+        (is (nil? (deref stop 10000 :timeout)))))
+    (is (some? (:db-after @pending)))
+    (is (not (home-lock/held?)))
+    (is (= id (:party/id (dh/entity @(sdb/get-conn) [:party/id id]))))
+    (daemon/release-home!)))

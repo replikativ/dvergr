@@ -6,6 +6,7 @@
             [dvergr.substrate.datahike :as sdh]
             [dvergr.substrate.home-lock :as home-lock]
             [dvergr.substrate.paths :as paths]
+            [dvergr.substrate.store-ids :as store-ids]
             [dvergr.system.db :as sdb])
   (:import [java.nio ByteBuffer]
            [java.util.concurrent CountDownLatch TimeUnit]
@@ -20,8 +21,7 @@
     (sdb/reset-conn!)
     (try (f home)
          (finally
-           (home-lock/release!)
-           (sdb/reset-conn!)
+           (daemon/release-home!)
            (paths/set-home! previous)))))
 
 (defn- other-holder!
@@ -48,6 +48,7 @@
           (testing "a writable open is refused the same way"
             (is (= ::home-lock/home-locked
                    (:type (ex-data (try (sdb/get-conn) nil (catch clojure.lang.ExceptionInfo e e)))))))
+          (is (not (.exists (store-ids/id-file (paths/system-db-dir)))))
           (is (not (home-lock/held?)))
           (finally (.release lk) (.close ch))))
       (testing "once free, the first writable open takes it, for the process"
@@ -57,7 +58,7 @@
                (clojure.string/trim (slurp (home-lock/lock-file (.getCanonicalPath (java.io.File. home)))))))
         (home-lock/hold!)
         (is (home-lock/held?) "taking it again is idempotent")
-        (home-lock/release!)
+        (daemon/release-home!)
         (is (not (home-lock/held?)))))))
 
 (deftest a-released-home-keeps-no-writer-and-a-second-claimant-takes-it

@@ -161,6 +161,11 @@ data. Each is its own operation.
 **L7 Shutdown.** Daemon stop: stop ingress, ask every room to close, join each with the time left.
 Rooms that end `:stuck` are reported; the control world stays alive while any room is registered,
 and a later `stop!` resumes [Q4].
+The system database has one exclusive writer per home. Writable opens require
+the home lock. After other home users have joined, drain and release the system
+writer before releasing the lock, excluding another first open until handoff
+finishes. A close failure retains the home and must be retried. A failed schema
+installation cannot publish the connection to readers.
 
 **L7 proof agenda.** For one exact native Room store acquisition, prove that release starts
 only after fresh admission is sealed and every reserved use has physically exited or been
