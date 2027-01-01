@@ -29,6 +29,18 @@ specified in [Native Run families](design/native-run-family.md). Parent settleme
 waits for its admitted children and publication edges; terminal execution status
 alone is not that acknowledgement.
 
+A hired LLM Run opens its private working conversation with the system
+instructions and task together. The model also sees earlier messages on a
+follow-up. Those stay in their original Run. Resuming a checkpoint restores
+its captured prefix directly.
+
+When private chat persistence is enabled, the two opening messages share
+one Datahike transaction. A retry reuses both message IDs. After two failed
+attempts the in-memory dead-letter buffer holds the pair for inspection.
+The Run can continue with its working conversation. The buffer is bounded
+and does not survive restart. The room trigger, funding and checkpoints
+have separate durability rules.
+
 ## Durable shape
 
 ```clojure
