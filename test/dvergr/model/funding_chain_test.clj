@@ -12,6 +12,7 @@
             [dvergr.model.gateway :as gateway]
             [dvergr.model.reservation-test :as fixture]
             [dvergr.resource :as resource]
+            [dvergr.resource.allocation :as allocation]
             [dvergr.resource.dispatch :as dispatch]
             [dvergr.resource.lifecycle :as lifecycle]
             [dvergr.resource.lifecycle-support :as support]
@@ -114,6 +115,112 @@
   (:state (lifecycle/await-closed! room wallet 10000)))
 
 (def ^:private governed {:money-governed? true})
+
+(defn- fact-tx [db attr id]
+  (dh/q '[:find ?tx . :in $ ?a ?id :where [_ ?a ?id ?tx]] db attr id))
+
+(deftest allocation-commits-policy-with-wallet
+  (with-room
+    (fn [room conn runs]
+      (let [parent (allocated-run! room runs {resource/microdollars 50M} (assoc governed :list-price? true))
+            chain [parent]]
+        (doseq [amount [0M 10M]]
+          (let [id (start-run! room runs)
+                allocate #(resource/allocate-run! room id parent {resource/microdollars amount} {:draw-from chain})
+                submit gate/transact-with-validation
+                lost? (atom false)
+                before (:max-tx @conn)
+                result (with-redefs [gate/transact-with-validation
+                                     (fn [c tx]
+                                       (let [result (submit c tx)]
+                                         (if (and (identical? c conn) (dh/entity @conn (kontor/account-ref id))
+                                                  (compare-and-set! lost? false true))
+                                           (throw (IOException. "lost allocation acknowledgment"))
+                                           result)))]
+                         (allocate))
+                db @conn
+                wallet-tx (fact-tx db :kontor.resource-account/id id)
+                grant-tx (fact-tx db :kontor.resource-transfer/id (resource/allocation-id id))]
+            (is @lost?)
+            (is (= (inc before) wallet-tx (:max-tx db)))
+            (is (= wallet-tx (fact-tx db :dvergr.ledger-marker/id (allocation/policy-mark id :list-price?))))
+            (is (= wallet-tx (dh/q '[:find ?tx . :in $ ?id
+                                     :where [?w :kontor.resource-account/id ?id]
+                                     [?w :dvergr.resource-account/draw-from _ ?tx]] db id)))
+            (is (= (when (pos? amount) wallet-tx) grant-tx))
+            (is (= (when (pos? amount) :duplicate) (get-in result [:receipt :status])))
+            (is (= {:money-governed? true :list-price? true :draw-from chain}
+                   (resource/run-dispatch-policy room id)))
+            (is (= result (allocate)))
+            (is (= (:max-tx db) (:max-tx @conn)))
+            (is (= amount (md room id)))
+            (when (pos? amount)
+              (is (= :room-store/invalid-run-resource-allocation
+                     (:type (refusal #(resource/allocate-run! room id parent {} {:draw-from chain}))))))))
+        (is (= 40M (md room parent)))))))
+
+(deftest a-refused-allocation-leaves-no-policy
+  (with-room
+    (fn [room conn runs]
+      (let [id (start-run! room runs)]
+        (is (= :kontor.resource/insufficient
+               (:type (refusal #(resource/allocate-run! room id nil {resource/microdollars (inc minted)}
+                                                        (assoc governed :list-price? true))))))
+        (is (nil? (dh/entity @conn (kontor/account-ref id))))
+        (is (nil? (fact-tx @conn :kontor.resource-transfer/id (resource/allocation-id id))))
+        (is (= {:money-governed? false :list-price? false} (resource/run-dispatch-policy room id)))
+        (is (= minted (md room (root room))))))))
+
+(deftest first-grant-cannot-upgrade-a-concurrent-open
+  (with-room
+    (fn [room conn runs]
+      (doseq [policy [nil governed]]
+        (let [id (start-run! room runs)
+              submit gate/transact-with-validation
+              opened? (atom false)
+              ;; Force an identical bare account to appear between the
+              ;; allocator's read and submission, without a policy marker.
+              error (with-redefs [gate/transact-with-validation
+                                  (fn [c tx]
+                                    (when (and (identical? c conn) (compare-and-set! opened? false true))
+                                      (store/-open-resource-wallet!
+                                       (:store room) {:id id :owner [:run/id id] :purpose :run
+                                                      :name (str "Run " id) :refund-to (root room)}))
+                                    (submit c tx))]
+                      (refusal #(resource/allocate-run! room id nil {resource/microdollars 10M} policy)))]
+          (is @opened?)
+          (is (= (when policy ::resource/dispatch-policy-conflict) (:type error)))
+          (is (false? (:money-governed? (resource/run-dispatch-policy room id))))
+          (is (= (if policy 0M 10M) (md room id))))))))
+
+(deftest an-empty-wallet-checks-liveness-at-the-writer
+  (with-room
+    (fn [room conn runs]
+      (let [id (start-run! room runs)
+            submit gate/transact-with-validation
+            finished? (atom false)
+            error (with-redefs [gate/transact-with-validation
+                                (fn [c tx]
+                                  (when (and (identical? c conn) (compare-and-set! finished? false true))
+                                    (run/finish! id :completed))
+                                  (submit c tx))]
+                    (refusal #(resource/allocate-run! room id nil {} (assoc governed :draw-from [(root room)]))))]
+        (is @finished?)
+        (is (= :room-store/terminal-run-resource-allocation (:type error)))
+        (is (nil? (dh/entity @conn (kontor/account-ref id))))
+        (is (false? (:money-governed? (resource/run-dispatch-policy room id))))))))
+
+(deftest legacy-standalone-policy-is-preserved
+  (with-room
+    (fn [room conn runs]
+      (let [id (start-run! room runs)
+            marker (allocation/policy-mark id :money-governed?)]
+        (store/-mark! (:store room) marker)
+        (let [before (fact-tx @conn :dvergr.ledger-marker/id marker)]
+          (is (some? before))
+          (resource/allocate-run! room id nil {resource/microdollars 10M} governed)
+          (is (= before (fact-tx @conn :dvergr.ledger-marker/id marker)))
+          (is (:money-governed? (resource/run-dispatch-policy room id))))))))
 
 ;; ---------------------------------------------------------------------------
 ;; Pools

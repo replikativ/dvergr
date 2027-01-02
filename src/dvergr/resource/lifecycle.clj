@@ -514,7 +514,7 @@
     :kontor.resource/invalid-unit :kontor.resource/invalid-account
     :kontor.resource/account-not-found :kontor.resource/owner-not-found
     :room-store/terminal-run-resource-allocation :room-store/invalid-run-resource-allocation
-    :dvergr.resource.seal/violation
+    :dvergr.resource.seal/violation :dvergr.resource/dispatch-policy-conflict
     :dvergr.resource.ledger/invalid-purpose :dvergr.resource.ledger/purpose-conflict :dvergr.resource.ledger/refund-to-conflict})
 
 (defn- refusal?

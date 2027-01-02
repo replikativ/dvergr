@@ -34,7 +34,10 @@ Runs that can own a wallet. Four commands
   without an effective date is refused, and the posted date defaults to the effective date. A
   wallet that already exists exactly as the allocation asserts it (kind, purpose, name, and owner
   if one is named) does not stop it: Datahike re-asserts it as a no-op and the grant commits; any
-  other existing wallet is immutable history (exists);
+  other existing wallet is immutable history (exists). This model covers the initial grant.
+  It does not model dispatch-policy markers or draw-on-demand chains. An empty chain wallet
+  already has an allocation, unlike a bare pre-opened account. The implementation checks that
+  distinction and the policy in the writer (B3a, tested in `dvergr.model.funding-chain-test`);
 - **unit**: install a commodity (Kontor's `install-unit!`, an upsert of its name and precision):
   the same definition is a duplicate, another one is written while no receipt uses the commodity
   and refused (exists) once one does.

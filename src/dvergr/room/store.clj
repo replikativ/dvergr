@@ -176,14 +176,19 @@
    these operations, so they cannot mint authority or bypass the governor."
 
   (-open-resource-wallet! [this spec]
-    "Open or idempotently re-open a wallet from {:id :owner :name :purpose}.")
+    "Open or idempotently re-open a wallet from {:id :owner :name :purpose}.
+     For a Run, commit its optional :dispatch-policy (:money-governed? or
+     :list-price?) and :draw-from with the live Run's first open. Replay
+     may omit a policy but cannot add one or change a named chain.")
 
   (-install-resource-unit! [this spec]
     "Install or idempotently re-install one conserved resource coordinate.")
 
   (-allocate-resource-wallet! [this wallet-spec transfer-spec]
     "Atomically open a live Run's wallet or a fresh dispatch reservation and
-     grant its initial conserved vector. A reservation refunds its payer.
+     grant its initial conserved vector. A Run's policy follows the same
+     rule as -open-resource-wallet! in this transaction. A reservation
+     refunds its payer.
      The wallet and grant must match on every submission, including replay.
      A committed grant remains replayable after its Run has finished.")
 

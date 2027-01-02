@@ -6,6 +6,7 @@
    settle this authority: a child receives resources only through one governed
    Kontor transfer from its parent wallet."
   (:require [clojure.string :as str]
+            [dvergr.resource.allocation :as allocation]
             [dvergr.resource.lifecycle :as lifecycle]
             [dvergr.room.evidence :as evidence]
             [dvergr.room.registry :as rreg]
@@ -16,8 +17,7 @@
             [dvergr.model.pricing :as pricing]
             [dvergr.model.registry :as registry]
             [dvergr.substrate.load :as load])
-  (:import [java.nio.charset StandardCharsets]
-           [java.util UUID]))
+  (:import [java.util UUID]))
 
 (def microdollars
   "The initial numeraire coordinate. Other coordinates remain ordinary data and
@@ -43,14 +43,10 @@
    remain in Kontor's control store, never in this binding or a forked counter."
   nil)
 
-(defn- stable-id [value]
-  (UUID/nameUUIDFromBytes
-   (.getBytes (str value) StandardCharsets/UTF_8)))
-
 (defn room-wallet-id
   "Stable wallet UUID for a durable Room keyword."
   [room-id]
-  (stable-id (str "dvergr/resource/room|" room-id)))
+  (allocation/stable-id (str "dvergr/resource/room|" room-id)))
 
 (defn run-wallet-id
   "A Run's durable UUID is also its wallet identity."
@@ -58,7 +54,7 @@
   run-id)
 
 (defn allocation-id [run-id]
-  (stable-id (str "dvergr/resource/allocation|" run-id)))
+  (allocation/grant-id run-id))
 
 (defn resource-store!
   "The conserved-resource store of `room`: the evidence store of its control
@@ -259,8 +255,8 @@
                       {:type ::funding-chain-unsupported :room-id (:id room)})))
     st))
 
-(defn- pool-mark [pool-id] (stable-id [:dvergr/pool pool-id]))
-(defn- pool-close-mark [pool-id] (stable-id [:dvergr/pool-close pool-id]))
+(defn- pool-mark [pool-id] (allocation/stable-id [:dvergr/pool pool-id]))
+(defn- pool-close-mark [pool-id] (allocation/stable-id [:dvergr/pool-close pool-id]))
 
 (defn pool?
   "Was wallet uuid `wallet` opened as a pool of `room`'s ledger (`open-pool!`)?"
@@ -392,19 +388,7 @@
     (when (satisfies? store/PFundingChain st)
       (store/-funding-chain st wallet))))
 
-(defn- policy-mark
-  "The durable marker that Run `run-id`'s allocation opted into dispatch
-   policy `k` (`:money-governed?`, `:list-price?`)."
-  [run-id k]
-  (stable-id [:dvergr/run-dispatch-policy run-id k]))
-
 (def ^:private dispatch-policy-keys [:money-governed? :list-price?])
-
-(defn- recorded-policy
-  "`policy` as one marker: a list price without governed money is refused
-   (`effective-dispatch-policy`), so its marker says both."
-  [policy]
-  (some #(when (% policy) %) [:list-price? :money-governed?]))
 
 (defn run-dispatch-policy
   "The dispatch policy Run `run-id`'s allocation opted into (`allocate-run!`),
@@ -415,9 +399,7 @@
   [room run-id]
   (let [st (resource-store! room)
         chain (wallet-funding-chain room (run-wallet-id run-id))]
-    (cond-> (let [marked? #(store/-marked? st (policy-mark run-id %))
-                  list-price? (marked? :list-price?)]
-              {:list-price? list-price? :money-governed? (or list-price? (marked? :money-governed?))})
+    (cond-> (allocation/read-policy run-id #(store/-marked? st %))
       chain (assoc :draw-from chain))))
 
 (defn- effective-dispatch-policy
@@ -544,8 +526,8 @@
                        place of the wallet the Room funds Runs from. A
                        replay naming another is refused by the committed
                        transfer (an idempotency conflict).
-   The policy is recorded durably before the allocation commits (markers in
-   the ledger, `run-dispatch-policy`; the chain is written with the wallet),
+   The policy marker and any funding chain commit with the wallet and its
+   initial grant (read them with `run-dispatch-policy`),
    and a child of a Run that opted in inherits it (not the chain). A replay
    that asks for a policy or a chain the committed allocation was made
    without is refused (`::dispatch-policy-conflict`). The wallet, its
@@ -582,25 +564,10 @@
                         (some? (store/-resource-receipt resource-store (:id transfer)))
                         ;; an empty chain wallet: its chain is written with it
                         (some? (wallet-funding-chain room (run-wallet-id run-id))))]
-       (if committed?
-         ;; a committed allocation's policy was recorded before it: a replay
-         ;; asking for more cannot add it after its Run may have dispatched
-         (let [recorded (run-dispatch-policy room run-id)]
-           (doseq [k dispatch-policy-keys :when (and (k policy) (not (k recorded)))]
-             (throw (ex-info "The Run was allocated without this dispatch policy"
-                             {:type ::dispatch-policy-conflict :run/id run-id
-                              :requested policy :recorded recorded})))
-           (when (and chain (not= chain (:draw-from recorded)))
-             (throw (ex-info "The Run was allocated without this funding chain"
-                             {:type ::dispatch-policy-conflict :run/id run-id
-                              :requested chain :recorded recorded}))))
-         ;; recorded before the allocation commits, so no committed
-         ;; allocation of an opted-in Run is ever read without its policy
-         (when-let [k (recorded-policy policy)]
-           (store/-mark! resource-store (policy-mark run-id k))))
        {:wallet (kontor/account-ref (run-wallet-id run-id))
         :receipt (let [wallet-spec (cond-> {:id (run-wallet-id run-id)
                                             :purpose :run
+                                            :dispatch-policy (allocation/recorded-policy policy)
                                             :owner [:run/id run-id]
                                             :name (str "Run " run-id)
                                             ;; it refunds where its grant came from
@@ -648,7 +615,7 @@
 (defn cli-admission-id
   "The one admission debit of single-use Run `run-id`."
   [run-id]
-  (stable-id [:dvergr/cli-admission run-id]))
+  (allocation/stable-id [:dvergr/cli-admission run-id]))
 
 (defn claim-cli-entry!
   "Claim the one physical entry of single-use Run `run-id` (its admission
@@ -657,7 +624,7 @@
    entered before. Apart from the debit, so a debit replayed after a lost
    acknowledgement or a failure before the entry still enters once."
   [room run-id]
-  (= :marked (store/-mark! (resource-store! room) (stable-id [:dvergr/cli-entry run-id]))))
+  (= :marked (store/-mark! (resource-store! room) (allocation/stable-id [:dvergr/cli-entry run-id]))))
 
 (defn model-scope
   "Resolve opt-in dispatch authority from the original durable Run allocation
@@ -736,7 +703,7 @@
 (defn spend-debit-id
   "The debit id of the `n`th charge (from 1) in charge scope `scope`."
   [scope n]
-  (stable-id (pr-str [:dvergr/resource-spend scope n])))
+  (allocation/stable-id (pr-str [:dvergr/resource-spend scope n])))
 
 (defn- wallet-left [{:keys [room wallet]}]
   (get (balance room (kontor/account-ref wallet)) microdollars 0M))
@@ -1081,7 +1048,7 @@
   "The id of the draw into `wallet` from `source` for draw key `draw-key`
    (a dispatch's id and attempt), try `n`."
   [draw-key wallet source n]
-  (stable-id [:dvergr/draw draw-key wallet source n]))
+  (allocation/stable-id [:dvergr/draw draw-key wallet source n]))
 
 (defn- draw-once!
   "One draw of `amount` microdollars from `source` into `wallet` under `id`,
