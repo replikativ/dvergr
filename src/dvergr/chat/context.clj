@@ -232,24 +232,34 @@
     (record-usages! chat-ctx [(assoc (dissoc opts :settled?) :resource resource-type :amount amount)])
     result))
 
+(defn- priced-parts [model priced {:keys [prompt-tokens parts]}]
+  (let [included (set parts)
+        usages (for [part [:cache-read :cache-write :cache-write-1h :other-models :input :output]
+                     :let [{:keys [tokens microdollars]} (get-in priced [:components part])]
+                     :when (or (pos? (or tokens 0)) (contains? included part))]
+                 [part {:resource (pricing/component-resource-types part) :amount (or tokens 0)
+                        :model model :prompt-tokens prompt-tokens
+                        :cost (when (:priced? priced) microdollars)}])]
+    (vec usages)))
+
+(defn- count-parts! [chat-ctx usages settled?]
+  (into {}
+        (map (fn [[part {:keys [resource amount] :as usage}]]
+               [part (count-usage! chat-ctx resource amount (assoc usage :settled? settled?))]))
+        usages))
+
+(defn- account-parts! [chat-ctx usages settled?]
+  (record-usages! chat-ctx (map second usages))
+  (count-parts! chat-ctx usages settled?))
+
 (defn account-priced-usage!
   "Account one answer's usage, priced once (`dvergr.model.pricing/priced-usage`,
    carried on the response as `:priced`), part by part at the price each
    carries: nothing is priced again here. `opts`: `:settled?` (its settlement
    paid it), `:prompt-tokens`, `:parts` (which parts to account even at zero,
    default those with tokens). They are recorded together. Returns `{part result}`."
-  [chat-ctx model priced {:keys [settled? prompt-tokens parts]}]
-  (let [usages (for [part [:cache-read :cache-write :cache-write-1h :other-models :input :output]
-                     :let [{:keys [tokens microdollars]} (get-in priced [:components part])]
-                     :when (or (pos? (or tokens 0)) (contains? (set parts) part))]
-                 [part {:resource (pricing/component-resource-types part) :amount (or tokens 0)
-                        :model model :prompt-tokens prompt-tokens
-                        :cost (when (:priced? priced) microdollars)}])]
-    (record-usages! chat-ctx (map second usages))
-    (into {}
-          (map (fn [[part {:keys [resource amount] :as usage}]]
-                 [part (count-usage! chat-ctx resource amount (assoc usage :settled? settled?))]))
-          usages)))
+  [chat-ctx model priced opts]
+  (account-parts! chat-ctx (priced-parts model priced opts) (:settled? opts)))
 
 (defn account-tokens!
   "Account token usage in the chat.
@@ -274,12 +284,7 @@
     (when (seq missing)
       (swap! (selected chat-ctx :budget-signal) update :unreported-types (fnil into #{}) missing))))
 
-(defn account-answer!
-  "Account one model answer's usage in `chat-ctx` under `model`. A governed
-   call's settlement already paid it (`:usage-settled`): recorded and
-   counted, not charged again. Returns `{part result}`
-   (`account-priced-usage!`)."
-  [chat-ctx model {:keys [usage] :as response}]
+(defn- answer-parts! [chat-ctx model {:keys [usage] :as response}]
   (mark-usage-incomplete! chat-ctx (when-not (provider/incomplete-usage? response) usage))
   ;; what a subscription's answer is worth at list price is known per answer
   ;; only: a price band goes by one request, not by the budget's sum
@@ -290,10 +295,18 @@
   ;; settlement, else priced once here; cached input (inside :input-tokens)
   ;; and the writes kept an hour at their own rates; an unpriced model's
   ;; usage is recorded without a price
-  (account-priced-usage!
-   chat-ctx model (or (:priced response) (pricing/priced-usage model usage))
-   {:settled? (boolean (:usage-settled response)) :prompt-tokens (:input-tokens usage)
+  (priced-parts
+   model (or (:priced response) (pricing/priced-usage model usage))
+   {:prompt-tokens (:input-tokens usage)
     :parts (cond-> [] (:input-tokens usage) (conj :input) (:output-tokens usage) (conj :output))}))
+
+(defn account-answer!
+  "Account one model answer's usage in `chat-ctx` under `model`. A governed
+   call's settlement already paid it (`:usage-settled`): recorded and
+   counted, not charged again. Returns `{part result}`
+   (`account-priced-usage!`)."
+  [chat-ctx model response]
+  (account-parts! chat-ctx (answer-parts! chat-ctx model response) (:usage-settled response)))
 
 (defn- message-entity [chat-ctx message]
   (let [opts (assoc message :chat-id (:chat-id chat-ctx))]
@@ -306,10 +319,47 @@
   ;; Room contexts delegate durability to the bus. Private chats retry the
   ;; same entities together, without generating new IDs on a lost ack.
   (when-let [conn (:db-conn chat-ctx)]
-    (when-not (false? (:durable? chat-ctx))
-      (persist/persist-tx! conn fresh
-                           {:op (if (next fresh) :initial-messages :add-message)
-                            :msg-id (:message/id (peek fresh))}))))
+    (when (and (seq fresh) (not (false? (:durable? chat-ctx))))
+      (persist/private-messages! conn fresh))))
+
+(defn- append-event!
+  "Co-publish private messages with their evidence. On failure keep the
+   original independent policies for evidence and message delivery. A room
+   fold leaves message publication to the bus."
+  [chat-ctx make-messages evidence submit!]
+  (let [conn (:db-conn chat-ctx)
+        messages (try
+                   (mapv #(message-entity chat-ctx %) (make-messages))
+                   (catch Throwable t
+                     ;; A serialization error cannot erase usage or leave
+                     ;; a completed tool marked as running.
+                     (when evidence (submit! conn evidence))
+                     (throw t)))
+        durable? (and conn (not (false? (:durable? chat-ctx))))
+        combined? (and durable? evidence (seq messages)
+                       (persist/try-with-messages! conn evidence messages))]
+    (when (and evidence (not combined?)) (submit! conn evidence))
+    (when (seq messages)
+      (append! chat-ctx messages (when-not combined? messages)))))
+
+(defn record-answer!
+  "Record one model response and the messages it produced. Only a settled
+   response can count usage before writing it: no wallet debit remains."
+  [chat-ctx model response make-messages]
+  (let [parts (answer-parts! chat-ctx model response)
+        paid? (:usage-settled response)
+        tx (when (and paid? (:db-conn chat-ctx) (not (false? (:durable? chat-ctx))))
+             (:tx (acct/prepare-usages (:chat-id chat-ctx) (map second parts))))]
+    (append-event! chat-ctx
+                   #(make-messages (if tx
+                                     (count-parts! chat-ctx parts true)
+                                     (account-parts! chat-ctx parts paid?)))
+                   tx #(dh/transact %1 [%2]))))
+
+(defn add-tool-results!
+  "Publish a complete result group with the last call's completion, if any."
+  [chat-ctx messages completion submit!]
+  (append-event! chat-ctx (constantly messages) completion submit!))
 
 (defn add-initial-messages!
   "Start a private exchange in one signal update and one transaction.

@@ -188,32 +188,35 @@
         (log/warn :agent/tool-call-persist-error "Failed to persist tool-call start" {:error e})
         nil))))
 
-(defn- record-tool-call-end!
-  "Complete the record `call-id` with the call's `result`: status, outcome,
-   duration, authorization, and when it ended."
-  [conn call-id result duration-ms]
+(defn- tool-completion [call-id result duration-ms]
   (try
     (let [error? (= :error (:type result))
           {:keys [decision sources subject-type subject-id action
                   resource-type resource-id grant-id]}
           (:authorization result)]
-      (dh/transact conn
-                   [(cond-> {:tool-call/id call-id
-                             :tool-call/result (pr-str (select-keys result [:type :content :error]))
-                             :tool-call/duration-ms duration-ms
-                             :tool-call/error? error?
-                             :tool-call/status (if error? :error :completed)
-                             :tool-call/ended-at (java.util.Date.)}
-                      decision (assoc :tool-call/authorization-decision decision)
-                      sources (assoc :tool-call/authorization-source sources)
-                      subject-type (assoc :tool-call/authorization-subject-type subject-type)
-                      subject-id (assoc :tool-call/authorization-subject-id (str subject-id))
-                      action (assoc :tool-call/authorization-action action)
-                      resource-type (assoc :tool-call/authorization-resource-type resource-type)
-                      resource-id (assoc :tool-call/authorization-resource-id (str resource-id))
-                      grant-id (assoc :tool-call/authorization-grant-id (str grant-id)))]))
+      (cond-> {:tool-call/id call-id
+               :tool-call/result (pr-str (select-keys result [:type :content :error]))
+               :tool-call/duration-ms duration-ms
+               :tool-call/error? error?
+               :tool-call/status (if error? :error :completed)
+               :tool-call/ended-at (java.util.Date.)}
+        decision (assoc :tool-call/authorization-decision decision)
+        sources (assoc :tool-call/authorization-source sources)
+        subject-type (assoc :tool-call/authorization-subject-type subject-type)
+        subject-id (assoc :tool-call/authorization-subject-id (str subject-id))
+        action (assoc :tool-call/authorization-action action)
+        resource-type (assoc :tool-call/authorization-resource-type resource-type)
+        resource-id (assoc :tool-call/authorization-resource-id (str resource-id))
+        grant-id (assoc :tool-call/authorization-grant-id (str grant-id))))
     (catch Exception e
-      (log/warn :agent/tool-call-persist-error "Failed to persist tool-call result" {:error e}))))
+      (log/warn :agent/tool-call-persist-error "Failed to persist tool-call result" {:error e})
+      nil)))
+
+(defn- submit-completion! [conn completion]
+  (when completion
+    (try (dh/transact conn [completion])
+         (catch Exception e
+           (log/warn :agent/tool-call-persist-error "Failed to persist tool-call result" {:error e})))))
 
 (defn summarizer-model
   "The model a compaction of a chat summarizes with: its `compaction-model`,
@@ -428,6 +431,26 @@
       (try (f)
            (finally (signal (- (System/nanoTime) start)))))))
 
+(defn- answer-messages
+  [{:keys [content tool-calls reasoning usage]} turn-number {:keys [input output]}]
+  (let [alerts (for [result [input output] :when (:threshold-crossed? result)]
+                 {:role :system :important? true
+                  :content (str "⚠️ BUDGET ALERT: " (:threshold-message result))})]
+    (cond-> (vec alerts)
+      (or (not (str/blank? content)) (seq tool-calls))
+      (conj {:role :assistant
+             :content (if (empty? content) (str "Tool calls: " (mapv :name tool-calls)) content)
+             :reasoning reasoning
+             ;; Sanitize before persistence. A malformed tool call would
+             ;; otherwise poison every subsequent replay.
+             :tool-uses (when (seq tool-calls)
+                          (mapv (fn [tc]
+                                  (let [{:keys [id name input]} (quirks/sanitize-tool-call tc)]
+                                    {:tool-use/id id :tool-use/name name :tool-use/input input}))
+                                tool-calls))
+             :tokens (:output-tokens usage)
+             :turn-number turn-number}))))
+
 (defn- run-model-step!
   "The model call of `run-agent-turn!` and what follows it: its answer
    accounted, its tool calls executed."
@@ -453,7 +476,7 @@
                        #(chat-ctx/mark-usage-incomplete! chat-ctx nil)))))
 
           ;; Extract from new response format
-        {:keys [content tool-calls usage stop-reason reasoning]} response
+        {:keys [content tool-calls usage stop-reason]} response
           ;; Charge and attribute the execution id returned by model.chat.
         model (or (:model response) model)
         _ (log/info :agent/llm-response "LLM response received" {:stop-reason stop-reason
@@ -478,49 +501,10 @@
         content     (or (:content reply-hook) content)
         reply-notes (:notes reply-hook)
 
-          ;; Account for token usage and capture threshold warnings. A
-          ;; governed call's settlement already paid it (`:usage-settled`):
-          ;; recorded and counted, not charged again.
-        results (chat-ctx/account-answer! chat-ctx model response)
-        input-result (:input results)
-        output-result (:output results)
-
-          ;; Inject threshold warnings as system messages
-        _ (doseq [result [input-result output-result]
-                  :when (:threshold-crossed? result)]
-            (chat-ctx/add-system-note! chat-ctx
-                                       (str "⚠️ BUDGET ALERT: " (:threshold-message result))
-                                       :important? true))
-
+        _ (chat-ctx/record-answer! chat-ctx model response
+                                   #(answer-messages (assoc response :content content) turn-number %))
         _ (when (and (seq tool-calls) *run-activity*)
             (vswap! *run-activity* assoc :acted? true))
-
-          ;; Add assistant message if there's content
-        _ (when (or (not (str/blank? content)) (seq tool-calls))
-            (chat-ctx/add-message! chat-ctx
-                                   {:role :assistant
-                                    :content (if (empty? content)
-                                               (str "Tool calls: " (mapv :name tool-calls))
-                                               content)
-                                      ;; Interleaved-thinking trace, fed back to
-                                      ;; the model next turn (see openai provider).
-                                    :reasoning reasoning
-                                      ;; Sanitize BEFORE persisting: a leaked
-                                      ;; GLM envelope in the name or a nil
-                                      ;; argument map, once durable, makes every
-                                      ;; later turn replay an invalid tool_call
-                                      ;; and 400 forever (bricks the room). This
-                                      ;; is the load-bearing guard.
-                                    :tool-uses (when (seq tool-calls)
-                                                 (mapv (fn [tc]
-                                                         (let [{:keys [id name input]}
-                                                               (quirks/sanitize-tool-call tc)]
-                                                           {:tool-use/id id
-                                                            :tool-use/name name
-                                                            :tool-use/input input}))
-                                                       tool-calls))
-                                    :tokens (:output-tokens usage)
-                                    :turn-number turn-number}))
 
           ;; Surface embedder reply notes (e.g. unresolvable links) as system
           ;; messages the agent reads next turn — same channel as budget alerts.
@@ -544,6 +528,7 @@
               ;; mid-batch cancel stops dispatching further calls — any
               ;; remaining tools get a synthetic :cancelled result so the
               ;; LLM history stays coherent (one result per tool_use_id).
+            call-count (count tool-calls)
             results (reduce
                      (fn [acc {:keys [id name input]}]
                        (let [cancelled? (and cancel? (cancel?))]
@@ -566,14 +551,17 @@
                                             (observe-stage on-stage :tool #(tools/execute name input (assoc ctx :tool-use-id id))))
                                           (catch Throwable t
                                             (when call-id
-                                              (record-tool-call-end! conn call-id
-                                                                     {:type :error :error (or (ex-message t) (str t))}
-                                                                     (- (System/currentTimeMillis) start-time)))
+                                              (submit-completion!
+                                               conn (tool-completion call-id {:type :error :error (or (ex-message t) (str t))}
+                                                                     (- (System/currentTimeMillis) start-time))))
                                             (throw t)))
-                                 duration-ms (- (System/currentTimeMillis) start-time)]
-                             (when call-id
-                               (record-tool-call-end! conn call-id result duration-ms))
-                             (conj acc {:id id :result result :duration-ms duration-ms})))))
+                                 duration-ms (- (System/currentTimeMillis) start-time)
+                                 completion (when call-id (tool-completion call-id result duration-ms))
+                                 last? (= (inc (count acc)) call-count)]
+                             ;; Never leave an earlier call running while another executes.
+                             (when-not last? (submit-completion! conn completion))
+                             (conj acc {:id id :result result :duration-ms duration-ms
+                                        :completion (when last? completion)})))))
                      []
                      tool-calls)
 
@@ -584,15 +572,13 @@
                                                                                results)
                                                                   :turn turn-number})]
 
-          ;; Add tool results to chat
-        (doseq [{:keys [id result]} results]
-          (chat-ctx/add-message! chat-ctx
-                                 {:role :tool-result
-                                  :tool-use-id id
-                                  :content (or (:content result)
-                                               (:error result)
-                                               (pr-str result))
-                                  :turn-number turn-number}))
+        (chat-ctx/add-tool-results!
+         chat-ctx
+         (for [{:keys [id result]} results]
+           {:role :tool-result :tool-use-id id
+            :content (or (:content result) (:error result) (pr-str result))
+            :turn-number turn-number})
+         (:completion (peek results)) submit-completion!)
           ;; Loop bound: if the agent is repeating the SAME tool call with the
           ;; same args and making no progress, stop the auto-continue cycle
           ;; instead of spinning until budget runs out. History stays coherent
