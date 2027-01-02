@@ -165,6 +165,24 @@
         (is (nil? (store/-resource-receipt st (:id grant))))
         (is (= 10000M (left room run-id)))))))
 
+(deftest replay-binds-the-grant-to-its-own-reservation
+  (with-funded-run
+    2M 10000M
+    (fn [room run-id]
+      (binding [dispatch/*dispatches* (atom []) dispatch/*dispatch-bound* 2000M]
+        (let [a (dispatch/reserve-dispatch!)
+              b (dispatch/reserve-dispatch!)
+              wallet {:id (:wallet a) :purpose :reservation :refund-to run-id}
+              allocate! #(store/-allocate-resource-wallet! (:store room) %1 %2)]
+          (try
+            (is (= :duplicate (:status (allocate! wallet (:reserve-command a)))))
+            ;; Both halves are genuine, but they never committed as a pair.
+            (is (thrown? clojure.lang.ExceptionInfo (allocate! wallet (:reserve-command b))))
+            (is (thrown? clojure.lang.ExceptionInfo
+                         (allocate! (dissoc wallet :refund-to) (:reserve-command a))))
+            (is (= 6000M (left room run-id)))
+            (finally (dispatch/settle-dispatches! nil))))))))
+
 (deftest reserve-lost-ack-is-retained-and-does-not-become-provider-spend
   (with-funded-run
     1M 10000M

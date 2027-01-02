@@ -385,42 +385,46 @@
                              :attempt/id (:attempt/id attempt-entity)})))))
       [entity])))
 
+(defn- invalid-grant [{:keys [id purpose]} transfer-id]
+  (ex-info "Invalid initial resource grant"
+           {:type (if (= purpose :reservation)
+                    :room-store/invalid-reservation-allocation
+                    :room-store/invalid-run-resource-allocation)
+            :wallet/id id :transfer/id transfer-id}))
+
+(defn- assert-grant-pair!
+  "Check the relationship before either replay or submission. Two genuine
+   ledger entries need not belong to the same allocation."
+  [{:keys [id owner purpose refund-to draw-from] :as wallet} transfer]
+  (when-not (and (= :grant (:kind transfer))
+                 (= (resource/account-ref id) (:destination transfer))
+                 (case purpose
+                   :reservation (and (nil? owner) (nil? draw-from) (uuid? refund-to)
+                                     (= (resource/account-ref refund-to) (:source transfer)))
+                   :run (= [:run/id id] owner)
+                   false))
+    (throw (invalid-grant wallet (:id transfer)))))
+
 (defn- assert-initial-grant
-  "Validate against the transaction's basis. A concurrent receipt aborts the
-   write so the adapter can check the complete replay through Kontor. A Run
-   must still be live at its first grant. A reservation has no Run of its own,
-   and must be a fresh wallet refunding precisely its payer."
-  [db {:keys [id owner purpose refund-to draw-from]} transfer-spec]
-  (let [transfer-id (:id transfer-spec)
-        destination (resource/account-ref id)
-        run-id (when (and (vector? owner) (= :run/id (first owner))) (second owner))
-        run (when run-id (dh/entity db owner))]
-    (when (dh/entity db [:kontor.resource-transfer/id transfer-id])
-      (throw (ex-info "Allocation receipt appeared concurrently"
-                      {:type :room-store/concurrent-resource-allocation
-                       :run/id run-id
-                       :transfer/id transfer-id})))
-    (when-not (and (= :grant (:kind transfer-spec))
-                   (= destination (:destination transfer-spec))
-                   (if (= purpose :reservation)
-                     (and (nil? owner) (nil? draw-from) (uuid? refund-to)
-                          (= (resource/account-ref refund-to) (:source transfer-spec))
-                          (not (dh/entity db destination))
-                          (not (dh/entity db [:run/id id])))
-                     run))
-      (throw (ex-info "Invalid initial resource grant"
-                      {:type (if (= purpose :reservation)
-                               :room-store/invalid-reservation-allocation
-                               :room-store/invalid-run-resource-allocation)
-                       :run/id run-id
-                       :transfer/id transfer-id})))
-    (when (and run (contains? store/terminal-run-statuses (:run/status run)))
-      (throw (ex-info "A terminal Run cannot receive its first resource grant"
-                      {:type :room-store/terminal-run-resource-allocation
-                       :run/id run-id
-                       :run/status (:run/status run)
-                       :transfer/id transfer-id})))
-    []))
+  "Only the first grant needs freshness or liveness at the transaction's
+   basis. A concurrent receipt sends us back through the replay check."
+  [db {:keys [id owner purpose] :as wallet} transfer-id]
+  (when (dh/entity db [:kontor.resource-transfer/id transfer-id])
+    (throw (ex-info "Allocation receipt appeared concurrently"
+                    {:type :room-store/concurrent-resource-allocation
+                     :wallet/id id :transfer/id transfer-id})))
+  (if (= purpose :reservation)
+    (when (or (dh/entity db (resource/account-ref id)) (dh/entity db [:run/id id]))
+      (throw (invalid-grant wallet transfer-id)))
+    (let [run (dh/entity db owner)]
+      (when-not run (throw (invalid-grant wallet transfer-id)))
+      (when (contains? store/terminal-run-statuses (:run/status run))
+        (throw (ex-info "A terminal Run cannot receive its first resource grant"
+                        {:type :room-store/terminal-run-resource-allocation
+                         :run/id id
+                         :run/status (:run/status run)
+                         :transfer/id transfer-id})))))
+  [])
 
 (def ^:private message-pull-pattern
   '[:db/id :message/id :message/role :message/content
@@ -2187,6 +2191,7 @@
     (resource/install-unit! conn spec))
 
   (-allocate-resource-wallet! [_ wallet-spec transfer-spec]
+    (assert-grant-pair! wallet-spec transfer-spec)
     (if-let [existing (resource/receipt conn (:id transfer-spec))]
       ;; Let Kontor compare the complete semantic command so an id collision is
       ;; never mistaken for a successful replay.
@@ -2194,7 +2199,7 @@
           (resource/transfer! conn transfer-spec))
       (try
         (let [guard [[:db.fn/call assert-initial-grant
-                      wallet-spec transfer-spec]]
+                      wallet-spec (:id transfer-spec)]]
               ;; As in Kontor's transfer!, date dispatch postings at submission
               ;; (funding can take time). Generated dates do not bind replay.
               grant (cond-> transfer-spec
