@@ -105,6 +105,12 @@ sink. The replay identity also covers the source.
   payloads with two explicit dates through `forks/ledger-store` to exercise duplicates and
   conflicts. Fresh dates reflect the historical implementation. Current `grant!` deliberately
   omits the date, and current `return!` requests a wallet close.
+- **Dispatch settlement.** The recording store exposes individual commands. Stage 0b therefore
+  exercises the fallback with an acknowledgement per transfer. The Datahike store can commit a
+  reservation's consume and return with its note in one transaction. That implementation exposes
+  only the endpoints of these steps. The model does not prove the atomic grouping or note identity.
+  The reservation tests check co-publication, lost acknowledgement, replay and conflicts against
+  Datahike directly.
 - **Stage 0b premises** include B1 payer authority (stage 2,
   resource.clj:303-331); the creation fence after a final return (`sys-fenced`, stage 2/3, B2);
   progress: the store eventually acknowledges and the reconcilers' retry loops keep running

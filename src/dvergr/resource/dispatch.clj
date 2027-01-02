@@ -359,12 +359,14 @@
 (defn- dispatch-record [id]
   (some #(when (= id (:id %)) %) @*dispatches*))
 
+(defn- command-state [key] (keyword (str (name key) "-state")))
+
 (defn- submit-dispatch-command!
   "Retain the exact intent until the ledger acknowledges it. Only Kontor's
    synchronous insufficient-balance rejection proves a definite refusal."
   [id key payer]
   (let [record (dispatch-record id) command (get record key)
-        state-key (keyword (str (name key) "-state"))]
+        state-key (command-state key)]
     (when (and command (not (#{:acknowledged :refused} (get record state-key))))
       (update-dispatch! id assoc state-key :submitted)
       (try
@@ -612,28 +614,44 @@
      :forfeit-command (when (= :forfeit kind)
                         (command :dvergr/forfeit :consume kontor/sink-account amount))}))
 
-(defn- note-dispatch!
-  "Record what the ledger's transfers do not say about settled record `r`
-   that reserved: the model it called, the usage it settled and how it ended
-   (`store/PDispatchNotes`, read by `dvergr.resource.statement`). Part of
-   its settlement: a note the store did not acknowledge leaves the record
-   unsettled, to be settled again."
-  [{:keys [id wallet amount payer facts reserved-at settlement reserve-command reserve-command-state] :as r}]
-  (when (and reserve-command (= :acknowledged reserve-command-state)
-             (not= :acknowledged (:note-state r)))
+(defn- dispatch-note [{:keys [id wallet amount payer facts reserved-at settlement excess-paid]}]
+  (cond-> (merge facts {:dispatch id :payer (:wallet payer) :run (:run-id payer)
+                        :reservation wallet :reserved amount :at reserved-at
+                        :outcome (:kind settlement)})
+    (:usage settlement) (assoc :usage (:usage settlement))
+    (pos? (or (:excess settlement) 0M))
+    (assoc :excess (:excess settlement)
+           :unpaid (max 0M (- (:excess settlement) (or excess-paid 0M))))))
+
+(def ^:private settlement-keys [:settle-command :release-command :forfeit-command])
+
+(defn- submit-settlement! [{:keys [id payer settlement reserve-command-state note-state] :as r}]
+  (when (= :acknowledged reserve-command-state)
+    (let [st (resource/resource-store! (:room payer))
+          ks (filterv r settlement-keys)
+          states (mapv command-state ks)]
+      ;; A submitted group must replay as a group. Never fold separately
+      ;; submitted legs into one either. An excess needs a later capped
+      ;; debit before its note can say how much went unpaid.
+      (if (or (= :submitted note-state)
+              (and (zero? (:excess settlement)) (not-any? r states)
+                   (satisfies? store/PDispatchSettlement st)))
+        (let [mark! #(update-dispatch! id merge (zipmap (conj states :note-state) (repeat %)))]
+          (mark! :submitted)
+          (try
+            (store/-settle-dispatch! st (mapv r ks) (dispatch-note r))
+            (mark! :acknowledged)
+            (catch Throwable error
+              (throw (ex-info "Model dispatch accounting requires reconciliation"
+                              {:type ::dispatch-accounting-failed :dispatch id :phase :settlement} error)))))
+        (doseq [key ks] (submit-dispatch-command! id key payer))))))
+
+(defn- note-dispatch! [{:keys [id payer reserve-command-state note-state] :as r}]
+  (when (and (= :acknowledged reserve-command-state) (not= :acknowledged note-state))
     (let [st (resource/resource-store! (:room payer))]
       (when (satisfies? store/PDispatchNotes st)
         (try
-          (store/-note-dispatch!
-           st (cond-> (merge {:dispatch id :payer (:wallet payer) :run (:run-id payer)
-                              :reservation wallet :reserved amount :at reserved-at
-                              :outcome (:kind settlement)}
-                             facts)
-                (:usage settlement) (assoc :usage (:usage settlement))
-                (pos? (or (:excess settlement) 0M)) (assoc :excess (:excess settlement))
-                ;; what of the excess the wallet could not pay
-                (pos? (or (:excess settlement) 0M))
-                (assoc :unpaid (max 0M (- (:excess settlement) (or (:excess-paid r) 0M))))))
+          (store/-note-dispatch! st (dispatch-note r))
           (update-dispatch! id assoc :note-state :acknowledged)
           (catch Throwable error
             (throw (ex-info "Model dispatch accounting requires reconciliation"
@@ -648,8 +666,7 @@
       (when (:admission-command r)
         (submit-dispatch-command! id :admission-command admission-payer))
       (when-not (= :refused (:reserve-command-state (dispatch-record id)))
-        (doseq [key [:settle-command :release-command :forfeit-command]]
-          (submit-dispatch-command! id key payer))
+        (submit-settlement! (dispatch-record id))
         ;; the bound was too low (zero, for a record that reserved nothing):
         ;; the provider was paid, so the rest of the cost comes from the
         ;; paying wallet, what is left of it, which first draws what it

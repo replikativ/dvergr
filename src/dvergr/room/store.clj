@@ -215,6 +215,13 @@
   (-dispatch-notes [this payer]
     "The notes of the dispatches wallet uuid `payer` paid, in no order."))
 
+(defprotocol PDispatchSettlement
+  "A ledger that can publish one reservation's final transfers and its
+   dispatch note together. The caller has already frozen the commands."
+  (-settle-dispatch! [this transfers note]
+    "Commit the consume and/or return and the note atomically. Replaying
+     the same group changes nothing. Never acknowledge a partial match."))
+
 (defprotocol PTopUps
   "Money paid into the ledger from outside (`dvergr.resource/pay-in!`): a
    mint that names who paid it in and why."

@@ -2244,6 +2244,10 @@
   store/PResourceReadView
   (-resource-read-view [{:keys [conn]}] (resource-ledger/read-view conn))
 
+  store/PDispatchSettlement
+  (-settle-dispatch! [{:keys [conn]} transfers note]
+    (resource-ledger/settle-dispatch! conn transfers note))
+
   store/PDispatchNotes
   (-note-dispatch! [{:keys [conn]} note] (resource-ledger/note-dispatch! conn note))
   (-dispatch-notes [{:keys [conn]} payer] (resource-ledger/dispatch-notes @conn payer))

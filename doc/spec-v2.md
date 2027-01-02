@@ -386,7 +386,10 @@ child in one ledger transfer with an idempotent id; the remainder returns after 
 quiescence.
 
 **B3 Attenuation and accountability.** A child never spends more than it was granted; every spend
-names the world and Run that spent it.
+names the world and Run that spent it. A dispatch freezes its settlement before submitting it.
+A store that commits the reservation transfers and dispatch note together acknowledges them as
+one unit. Recovery retries the same unit, without re-entering the provider. A capped debit for
+excess spend remains a separate obligation (see `doc/dispatch-settlement.md`).
 
 **B4 Who grants.** Whoever creates a funded world grants: dvergr's fork, discard and resume
 wrappers; foerster's inference when given an authority. A world nobody funded spends nothing.

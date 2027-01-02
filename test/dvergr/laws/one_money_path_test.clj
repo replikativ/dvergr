@@ -506,20 +506,20 @@
         (testing "a settlement that kept failing during the judge's call is settled before the judge's wallet closes"
           (reset! entered [])
           (let [job (start-run! room nil 100000M governed)
-                submit @#'dispatch/submit-dispatch-command!
+                submit @#'dispatch/submit-settlement!
                 failing? (atom true)
                 failed (atom 0)]
             ;; every submission of the settlement fails while the judge
             ;; works; only the reconciliation after it can settle the call
             (reset! asked #(reset! failing? false))
             (binding [lifecycle/*close-await-ms* 5000]
-              (with-redefs-fn {#'dispatch/submit-dispatch-command!
-                               (fn [id key payer]
-                                 (if (and (= :settle-command key) @failing?)
+              (with-redefs-fn {#'dispatch/submit-settlement!
+                               (fn [{:keys [id settle-command] :as record}]
+                                 (if (and settle-command @failing?)
                                    (do (swap! failed inc)
                                        (throw (ex-info "Model dispatch accounting requires reconciliation"
-                                                       {:type ::dispatch/dispatch-accounting-failed :dispatch id :phase key})))
-                                   (submit id key payer)))}
+                                                       {:type ::dispatch/dispatch-accounting-failed :dispatch id :phase :settlement})))
+                                   (submit record)))}
                 (fn []
                   (let [result (judge! job (* 3 bound))
                         [judge] (judge-runs room job)
