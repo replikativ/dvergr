@@ -13,6 +13,7 @@
    Call with the daemon execution context bound."
   (:require [clojure.string]
             [dvergr.room.registry :as rreg]
+            [dvergr.room.store :as store]
             [dvergr.discourse :as d]
             [dvergr.actors :as actors]
             [dvergr.chat.compaction :as compaction]
@@ -20,12 +21,6 @@
             [dvergr.model.registry :as registry]
             [dvergr.agent.room-context :as room-context]
             [datahike.api :as dh]))
-
-(defn- room-conn
-  "A room's OWN msgs-store datahike conn — where its cost ledger now lives
-   (RF5 S4). Read straight off the Room value."
-  [room]
-  (some-> room :store :conn))
 
 (defn age-str
   "Compact human age of a timestamp (ms), e.g. \"5m ago\". nil → nil."
@@ -119,7 +114,7 @@
 (defn room-stats
   "Stats map for one Room. Call with the daemon ctx bound."
   [room]
-  (let [conn   (room-conn room)
+  (let [conn   (store/room-connection room)
         msgs   (d/messages room {:limit 5000})
         rid    (:id room)
         agents (agent-list room)
@@ -152,4 +147,4 @@
      ;; and transient askers don't inflate the rollup.
      :agents-online (count (actors/online-actors))
      ;; RF5 S4: cost is per-room now — fan out over each room's own ledger.
-     :cost-dollars  (reduce + 0.0 (keep #(total-cost-dollars (room-conn %)) rooms))}))
+     :cost-dollars  (reduce + 0.0 (keep #(total-cost-dollars (store/room-connection %)) rooms))}))

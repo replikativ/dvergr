@@ -118,7 +118,9 @@ blocks the room. Control events go only to the peer bus.
 durability, append). Host code calls `post!` or separates admission and completion with
 `admit-post!` (M2). Bodies call `post` (via `blocking`, H3). There is no
 second path to the log (no direct bus append, no unfenced reply) except history import (`append-log!`,
-on record, never delivered).
+on record, never delivered). `post-batch!` resolves thread roots and validates routing
+for all entries before admitting any. After admission each id has its own durable outcome.
+A store failure can leave a committed prefix. A malformed address cannot.
 
 **M11 Asks.** An ask takes its reply position before posting; race/quorum losers lose demand and
 asks they created are cancelled.

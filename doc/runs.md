@@ -143,7 +143,7 @@ with it; `:run/room` is the room it was hired and admitted in.
   of its own funds no Run (`:dvergr.resource/unfunded-world`). A child is
   funded from its parent Run's wallet as everywhere. The wallet is on the
   control room's ledger and returns there when the Run ends.
-  A host using `program/hire-prepared-in!` can instead pass
+  A host using `program/hire-in!` can instead pass
   `:allocation {:money-governed? true :draw-from [(resource/funding-wallet room)]}`
   in host options and omit initial resources. Both direct and setup hires
   then own an initially empty wallet. Each reservation checks the funding

@@ -1,28 +1,8 @@
 (ns dvergr.core
-  "Public API facade for dvergr.
-
-   Re-exports the most-used vars from the underlying namespaces so a
-   single require gives you the working vocabulary:
-
-     (require '[dvergr.core :as d])
-
-     (def room (d/room :my-room (dvergr.runtime.ctx/world)))
-     (d/join room (d/llm-agent {:id :coder :spec spec}))
-     (d/post! room (d/message :you :coder \"hello\"))
-
-   Durable Runs (an LLM agent's turns, tasks, jobs) are re-exported too:
-   `runs`, `run` (`(run room run-id)` loads a stored one), `active-runs`,
-   `watch-runs!`, `unwatch-runs!`, `cancel-run!` (`dvergr.agent.run`).
-
-   For deeper APIs reach into the underlying namespaces directly:
-
-     dvergr.discourse                — Room + participant + ask/fan-out/race
-     dvergr.discourse.llm            — llm-agent constructor
-     dvergr.discourse.generation     — GenerationHandle + adapters
-     dvergr.runtime.bus                      — pub/sub routing kernel
-     dvergr.participant.context      — ParticipantContext
-     dvergr.discourse.personas       — researcher, coder, reviewer
-     dvergr.agent.run                — the Run lifecycle"
+  "Compatibility aliases for existing callers. Prefer the defining
+   namespaces in new code. These aliases capture function values at load
+   time. Start with dvergr.discourse/make-room and close-room! at the REPL.
+   See dvergr.agent.program for hiring and dvergr.agent.run for Run state."
   (:require [dvergr.discourse]
             [dvergr.discourse.llm]
             [dvergr.discourse.generation]

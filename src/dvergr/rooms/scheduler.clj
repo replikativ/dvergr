@@ -26,6 +26,7 @@
             [dvergr.substrate.systems :as systems]
             [dvergr.runtime.clock :as clock]
             [dvergr.room.registry :as rreg]
+            [dvergr.room.store :as store]
             [dvergr.sandbox :as sandbox]
             [dvergr.scheduler.occurrence :as occurrence]
             [org.replikativ.spindel.core :as spindel]
@@ -38,12 +39,6 @@
 ;; record per Room incarnation (a replacement gets its own), dropped when the
 ;; incarnation's scope ends (`room-scope/on-end!`) or the room unregisters.
 (defonce ^:private room-schedulers (atom {}))
-
-(defn- room-conn
-  "The room's own msgs-store datahike connection (where :schedule/* live).
-   Read straight off the Room value — no execution context needed."
-  [room]
-  (some-> room :store :conn))
 
 (defn- due-schedules
   "Active schedules whose materialized next-fire is at or before `now`.
@@ -94,7 +89,7 @@
                                           {:role :assistant :source :scheduler
                                            :schedule-id (:schedule.fire/schedule receipt)})
                             :id id :thread-root-id id))
-    (occurrence/published! (room-conn room) receipt)))
+    (occurrence/published! (store/room-connection room) receipt)))
 
 (defn- evaluate-task! [room aid s]
   (spindel/task
@@ -107,7 +102,7 @@
 (defn- fire-hosted! [h room s now]
   (let [funds (when-let [allocation (:schedule-resources h)] (allocation room s))]
     (world/fire!
-     h (room-conn room) s now funds
+     h (store/room-connection room) s now funds
      (fn [{:keys [run-id receipt]}]
        (budget/with-spend-scope
          (budget/spending (budget/spend-wallet room run-id) [::schedule (:schedule.fire/id receipt)])
@@ -136,10 +131,10 @@
               (fn []
                 (when-let [ready (fire-hosted! h room s now)]
                   (when (world/active? h) (publish! room ready))))))
-           (when-let [receipt (host/blocking (occurrence/claim! (room-conn room) (:id room) s now))]
+           (when-let [receipt (host/blocking (occurrence/claim! (store/room-connection room) (:id room) s now))]
              (let [line (spindel/await (evaluate-task! room (:schedule/agent-id s) s))]
                (host/blocking
-                (when-let [ready (occurrence/save-result! (room-conn room) receipt line)]
+                (when-let [ready (occurrence/save-result! (store/room-connection room) receipt line)]
                   (publish! room ready))))))))
      (catch Throwable t
        (log/warn :scheduler/code-error "Code handoff failed"
@@ -155,7 +150,7 @@
     (dh/transact conn [(occurrence/advance s now)])))
 
 (defn- dispatch-due! [room now]
-  (when-let [conn (room-conn room)]
+  (when-let [conn (store/room-connection room)]
     (doseq [receipt (occurrence/outstanding @conn :ready)]
       (try (publish! room receipt)
            (catch Throwable t

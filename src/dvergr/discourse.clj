@@ -199,14 +199,14 @@
 
 (declare conversation-id)
 
-(defn- route-and-log!
-  "Admit msg to the room's bus (group commit). Once committed it is on the
-   room's log, where every matching :to / :type view reads it.
+(defn- route-message
+  "Resolve a message before claiming its id. Existing parents take precedence
+   over an unverified retry in this batch.
 
    `Message` records carry no :type — they default to :user/message so
    capability subscriptions on `[:type :user/message]` route them. Plain
    maps pass through unchanged so callers can tag freely."
-  [room msg]
+  [room msg earlier]
   (let [;; Thread membership is authoritative at the Room boundary. Clients need
         ;; only name the immediate parent; if it is available in the live log or
         ;; durable store, derive its ancestor root and override any stale/client-
@@ -222,7 +222,8 @@
                       root (or (some-> live-parent thread-root-id)
                                (when-let [store (:store room)]
                                  (rstore/-message-thread-root
-                                  store (conversation-id room) parent-id)))]
+                                  store (conversation-id room) parent-id))
+                               (some-> (get earlier parent-id) thread-root-id))]
                   (if root
                     (assoc msg :thread-root-id root)
                     msg))
@@ -231,6 +232,10 @@
         msg' (if (and (instance? Message msg) (nil? (:type msg)))
                (assoc msg :type :user/message)
                msg)]
+    msg'))
+
+(defn- route-and-log! [room msg]
+  (let [msg' (route-message room msg nil)]
     ;; admitted here, in post order; durable and published by the caller's
     ;; `bus/await-post!` outside the Room's lock (group commit)
     [msg' (bus/enqueue! (:bus room) msg')]))
@@ -296,6 +301,12 @@
   [room msg]
   `(host/blocking (post! ~room ~msg)))
 
+(defn participant-ids
+  "The currently joined addresses, including reserved participants.
+   A snapshot for inspection. Joining still decides address conflicts."
+  [room]
+  (set (some-> room :participants deref keys)))
+
 (defn room-target
   "The canonical addressing target for user input into `room`, derived from
    its participants: the single agent participant (reserved `:_…` ids dropped)
@@ -309,30 +320,38 @@
    from the room (not from UI state) is what prevents the echo-loop class where
    broadcast input feeds an agent that is also subscribed to `[:to nil]`."
   [room]
-  (let [agents (->> (some-> room :participants deref keys)
+  (let [agents (->> (participant-ids room)
                     (remove #(str/starts-with? (name %) "_")))]
     (when (= 1 (count agents)) (first agents))))
 
 (defn post-batch!
   "Route msgs into the room in order, through the room's admission as
    `post!` (M10): the fence, the thread root, the `:type` stamp, durability
-   and the append. Admitted together under the Room's lock, so they share a
-   group commit. Returns the posted messages."
+   and the append. Routing errors reject the entire input before admission.
+   Once admitted each message has its own durable outcome. Returns the posted
+   messages after all have settled, or throws the first error."
   [room msgs]
   (when (spindel/in-run?)
     (throw (ex-info "post-batch! blocks: inside a body use dvergr.discourse/post"
                     {:type ::post-in-body :room (:id room)})))
-  (let [routed (locking (:meta room)
-                 (ensure-room-work-admitted! room :post-batch)
-                 ;; one by one: a message replying to an earlier one of the
-                 ;; batch finds it admitted and takes its thread root
-                 (mapv #(route-and-log! room %) msgs))
-        ;; every message is seen through before the first error is thrown,
-        ;; so none is left admitted with no one to commit it
-        errors (vec (keep (fn [[_ done]] (try (bus/await-post! (:bus room) done) nil (catch Throwable t t)))
-                          routed))]
+  (let [bus (:bus room)
+        [routed dones]
+        (locking (:meta room)
+          (ensure-room-work-admitted! room :post-batch)
+          ;; No prefix may escape to an already running committer while routing.
+          (let [[rows _] (reduce (fn [[rows earlier] msg]
+                                   (let [row (route-message room msg earlier)
+                                         id (:id row)]
+                                     [(conj rows row)
+                                      (if (or (nil? id) (contains? earlier id))
+                                        earlier
+                                        (assoc earlier id row))]))
+                                 [[] {}] msgs)]
+            [rows (bus/enqueue-all! bus rows)]))
+        errors (vec (keep (fn [done] (try (bus/await-post! bus done) nil (catch Throwable t t)))
+                          dones))]
     (when-let [e (first errors)] (throw e))
-    (mapv first routed)))
+    routed))
 
 (defn log
   "Return the room's full message log (vector). Mirrors `bus/log`. Host
