@@ -58,18 +58,15 @@
         calls (atom [])
         captured-prefix (atom nil)
         resumed-input (atom nil)
-        clock (atom (System/currentTimeMillis))
+        clock (java.util.Date.)
         create-message! chat-schema/create-message-entity!]
-    ;; The real message factory still creates IDs and validates message/tool
-    ;; schemas. Only timestamps are made strictly increasing: load-messages
-    ;; sorts by Date alone, and timestamp ties must not obscure this distinct
-    ;; late-input probe. No provider, persistence, checkpoint, Run admission
-    ;; or world settlement implementation is substituted.
+    ;; Force a timestamp tie across the prompt pair and the next separate
+    ;; write. Reload must reconstruct the exact order seen by the model.
     (with-redefs [providers/ensure-initialized! (constantly nil)
                   chat-schema/create-message-entity!
                   (fn [conn opts]
                     (assoc (create-message! conn opts)
-                           :message/created-at (java.util.Date. (long (swap! clock inc)))))
+                           :message/created-at clock))
                   chat-agent/run-agent-turn!
                   (fn [chat-ctx opts]
                     (let [step (:turn-number opts)]
@@ -108,11 +105,19 @@
             (is (= @captured-prefix original)
                 "The incoming prefix at the stopped step equals the durable pre-append prefix")
             (is (= [:system :user :assistant] (mapv :message/role original)))
+            (let [tx (fn [msg]
+                       (dh/q '[:find ?tx . :in $ ?id
+                               :where [?m :message/id ?id ?tx]]
+                             @conn (:message/id msg)))
+                  [system user answer] (mapv tx original)]
+              (is (some? system))
+              (is (= system user))
+              (is (some? answer))
+              (is (not= user answer)))
             (let [last-ms (apply max (map #(.getTime ^java.util.Date (:message/created-at %)) original))
                   late (assoc (chat-schema/create-message-entity!
                                conn {:chat-id old-chat :role :user :content "arrived after the checkpoint"})
                               :message/created-at (java.util.Date. (long (inc last-ms))))]
-              (swap! clock max (inc last-ms))
               (dh/transact conn [late])
               (is (= (conj original (first (prefix [late])))
                      (prefix (chat-context/load-messages conn old-chat)))

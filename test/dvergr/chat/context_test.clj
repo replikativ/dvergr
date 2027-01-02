@@ -2,6 +2,7 @@
   "Integration tests for ChatContext budget tracking."
   (:require [clojure.test :refer [deftest is testing]]
             [dvergr.chat.context :as ctx]
+            [dvergr.chat.persist :as persist]
             [datahike.api :as dh]
             [dvergr.agent.room-context :as rc]
             [dvergr.discourse :as d]
@@ -200,6 +201,47 @@
                               :important? true})
       (let [msg (first (ctx/get-messages chat))]
         (is (:message/important? msg))))))
+
+(deftest initial-exchange-retries-together-without-copying-earlier-messages
+  (with-chat [chat {:with-sci? false}]
+    (let [conn (:db-conn chat)
+          earlier {:message/id (random-uuid) :message/role :assistant :message/content "previous"}
+          write dh/transact
+          writes (atom [])]
+      (with-redefs [dh/transact (fn [c tx]
+                                  (let [report (write c tx)]
+                                    (when (and (identical? c conn) (:message/id (first tx))
+                                               (= 1 (count (swap! writes conj tx))))
+                                      (throw (ex-info "lost acknowledgement" {})))
+                                    report))]
+        (ctx/add-initial-messages! chat {:role :system :content "instructions"}
+                                   [earlier] {:role :user :content "continue"}))
+      (let [[system previous user :as visible] (ctx/get-messages chat)]
+        (is (= 3 (count visible)))
+        (is (= earlier previous))
+        (is (= [[system user] [system user]] @writes))
+        (is (= (mapv :message/id [system user])
+               (mapv :message/id (ctx/load-messages conn (:chat-id chat)))))))))
+
+(deftest initial-exchange-respects-the-message-durability-policy
+  (with-chat [chat {:with-sci? false}]
+    (let [write dh/transact
+          start! #(ctx/add-initial-messages! % {:role :system :content "instructions"}
+                                             [] {:role :user :content "task"})
+          attempts (atom 0)]
+      (with-redefs [persist/dead-letters (atom [])
+                    dh/transact (fn [c tx]
+                                  (if (identical? c (:db-conn chat))
+                                    (do (swap! attempts inc)
+                                        (throw (ex-info "writer unavailable" {})))
+                                    (write c tx)))]
+        (start! (assoc chat :durable? false))
+        (is (zero? @attempts))
+        (is (= [:system :user] (mapv :message/role (ctx/get-messages chat))))
+        (ctx/replace-messages! chat [])
+        (start! chat)
+        (is (= 2 @attempts))
+        (is (= [(ctx/get-messages chat)] (mapv :tx-data @persist/dead-letters)))))))
 
 (deftest status-management-test
   (testing "Initial status is active"

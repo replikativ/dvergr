@@ -1148,13 +1148,10 @@
     (if resumed
       (chat-context/replace-messages! chat-ctx resumed)
       (let [[system user] (initial-messages instructions task)
-            before (remove #(= :system (:message/role %)) (::before rc))]
-        (chat-context/add-message! chat-ctx system)
-        ;; a follow-up: what was said before, under this Run's instructions
-        (when (seq before)
-          (chat-context/replace-messages! chat-ctx (into (vec (chat-context/get-messages chat-ctx)) before)))
-        (chat-context/add-message! chat-ctx (-> (cond-> user (seq before) (update :content follow-up))
-                                                (update :content with-access (::access rc))))))
+            before (remove #(= :system (:message/role %)) (::before rc))
+            user (-> (cond-> user (seq before) (update :content follow-up))
+                     (update :content with-access (::access rc)))]
+        (chat-context/add-initial-messages! chat-ctx system before user)))
     ;; Pin the exchange inputs once. The dispatch and cancellation checks
     ;; themselves run on every entry, even when the Run resumes.
     (let [mode (get-in agent [:agent/program :execution-mode])
