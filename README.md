@@ -236,11 +236,28 @@ Runnable scenarios live in [`examples/`](examples/)
 (`clj -M:examples -m scenario-auditor`); the [room cookbook](doc/room-cookbook.md)
 walks through them.
 
+For a host that needs to release its own lock before waiting for publication,
+split `post!` into admission and completion. Inside a Spindel task use
+`d/post` so waiting leaves the world free. For durable agent work see
+[Runs and replay](doc/runs.md).
+
+<!-- test:repl -->
+```clojure
+(require '[dvergr.discourse :as d] '[dvergr.runtime.ctx :as ctx])
+(let [room (d/make-room {:id :notes :ctx (ctx/world)})]
+  (try
+    (let [posted (d/admit-post! room (d/message :me nil "Ready"))]
+      @posted
+      (mapv :content (d/messages room)))
+    (finally (d/close-room! room))))
+;; => ["Ready"]
+```
+
 ## Building blocks
 
 | Namespace | What it provides |
 |---|---|
-| `dvergr.core` | Public facade — re-exports the most-used vars |
+| `dvergr.core` | Compatibility aliases. Use the defining namespaces for new code and REPL reloads. |
 | `dvergr.discourse` | Room, participant, post!, ask, fork-room, merge-room |
 | `dvergr.room.communication` | Join reviewed SCI programs to a room |
 | `dvergr.room.resident` | Drive a continuous program directly from the host |

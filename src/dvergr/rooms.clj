@@ -205,7 +205,7 @@
   "Create a new room: Datahike entity AND discourse.Room registration.
 
    The discourse Room is built with a DatahikeStore so every message
-   posted via `discourse/post!` (or this ns's `post-message!`) is
+   posted via `discourse/post!` is
    persisted to the same `:message/*` schema that's been the store
    format all along.
 

@@ -703,7 +703,7 @@ exchange after restart.
 
 A host can wake a model coordinator parked on its hires. Pass a per-Run
 `:guidance-ready?` atom and the existing `:take-guidance!` operation to
-`hire-prepared-in!`. Set the flag after committing the input. The callback
+`hire-in!`. Set the flag after committing the input. The callback
 supplies the text at the next boundary. Optional `:on-wait` receives true
 on parking and false on normal wake. Terminal status supersedes this
 projection on cancellation or failure.

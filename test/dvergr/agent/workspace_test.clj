@@ -60,6 +60,18 @@
 (def ^:private read-back
   (sci "(defn main [_] [(some-> (resolve 'user/x) deref) (slurp \"/out/value.edn\")])"))
 
+(deftest host-state-follows-only-the-open-workspace
+  (with-room!
+    (fn [r]
+      (let [a (ws/open! r :worker) b (ws/open! r :worker)]
+        (swap! (ws/host-state a) assoc ::basis "revision")
+        (is (= "revision" (::basis @(ws/host-state (:workspace/id a)))))
+        (is (= {} @(ws/host-state b)))
+        (is (= a (ws/lookup a)))
+        (ws/discard! a)
+        (is (thrown? clojure.lang.ExceptionInfo (ws/host-state a)))
+        (is (= {} @(ws/host-state b)))))))
+
 (deftest a-completed-run-fast-forwards-its-workspace
   (with-room!
     (fn [r]

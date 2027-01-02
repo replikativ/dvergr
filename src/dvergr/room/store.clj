@@ -23,6 +23,14 @@
   (:require [clojure.edn :as edn]
             [clojure.string :as str]))
 
+(defn room-connection
+  "Borrow the Datahike connection of this Room's own message store, or nil
+   when the store has none. Resolves a lazy store. For trusted hosts adding
+   their own facts or pinning a read, within the Room lifetime. The caller
+   must not release it. Use the Room APIs for Dvergr writes."
+  [room]
+  (some-> room :store :conn))
+
 (defn validate-run-query!
   "Direct-child pagination is a separate mode from recursive/status queries."
   [{:keys [parent-run-id root-run-id status actor offset limit]}]
