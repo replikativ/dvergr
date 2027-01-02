@@ -399,6 +399,13 @@ does not spend returns there, cells the account or the amount does not cover do 
 money enters a ledger only by a top-up that names who paid it in and why
 (`dvergr.resource/pay-in!`).
 
+**B4a Paid admission.** A trusted host can commit a named top-up and one journal entry
+together through `dvergr.resource/pay-in!`. The control Room writer checks the workflow's
+active generation, fresh slot and payment identity. Neither half commits on refusal.
+Replay requires the current owner, matching payment and the same entry. A standalone
+payment cannot prove admission. A duplicate confirms the earlier commit and gives no
+permission to start work again. An outside book still owns its own hold and recovery.
+
 **B5 Escrow.** Dropped: dvergr opens no savepoint session; a resumed Run is funded by an ordinary
 allocation (R11).
 

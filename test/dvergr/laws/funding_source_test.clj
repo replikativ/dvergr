@@ -31,11 +31,13 @@
             [dvergr.resource :as resource]
             [dvergr.resource.ledger :as resource-ledger]
             [dvergr.resource.statement :as statement]
+            [dvergr.room.ownership :as ownership]
             [dvergr.room.registry :as rreg]
             [dvergr.room.store :as room-store]
             [dvergr.room.store.datahike :as datahike-store]
             [dvergr.runtime.ctx :as rctx]
             [dvergr.test-support :as ts]
+            [kontor.gate :as gate]
             [kontor.governance :as kontor-governance]
             [kontor.resource.identity :as kontor]
             [org.replikativ.spindel.core :as spindel])
@@ -163,6 +165,65 @@
 
 ;; ---------------------------------------------------------------------------
 ;; No job starts without a source
+
+(deftest a-host-can-pay-in-with-one-owned-journal-entry
+  (with-ledger-room :paid-admission
+    (fn [room]
+      (let [conn (room-store/room-connection room)
+            workflow (random-uuid)
+            basis (random-uuid)
+            attrs [:host/slot :host/workflow :host/event]
+            _ (ownership/install! conn)
+            _ (dh/transact conn (mapv (fn [a t] (cond-> {:db/ident a :db/valueType t :db/cardinality :db.cardinality/one}
+                                                  (= a :host/slot) (assoc :db/unique :db.unique/value)))
+                                      attrs [:db.type/uuid :db.type/uuid :db.type/string]))
+            ticket (ownership/acquire! conn workflow basis nil)
+            payment {:id (random-uuid) :microdollars 100M :who "operator" :why "held"}
+            entry {:conn conn :ticket ticket :attributes attrs :slot (random-uuid) :event "event"}
+            submit #(resource/pay-in! room %1 %2)
+            before (:max-tx @conn)]
+        (is (= :committed (:status (submit payment entry))))
+        (is (= (inc before) (:max-tx @conn)))
+        (is (= "event" (:host/event (dh/entity @conn [:host/slot (:slot entry)]))))
+        (is (= (:db/id (dh/entity @conn [:host/slot (:slot entry)]))
+               (datahike-store/pay-in-entry-at @conn (:id payment))))
+        (is (= :duplicate (:status (submit payment entry))))
+        (is (some? (refusal #(resource/pay-in! room payment))))
+        (doseq [other [(assoc entry :event "other") (assoc entry :slot (random-uuid))
+                       (assoc entry :conn (atom @conn))]]
+          (is (some? (refusal #(submit payment other)))))
+        (doseq [other [(assoc payment :id (random-uuid)) (assoc payment :who "different")
+                       (assoc payment :why "other") (assoc payment :microdollars 200M)]]
+          (is (some? (refusal #(submit other entry)))))
+        (is (= (inc before) (:max-tx @conn)))
+        (let [other (assoc payment :id (random-uuid))
+              fresh (assoc entry :slot (random-uuid))
+              next-ticket (ownership/acquire! conn workflow basis (:generation ticket))]
+          (is (some? (refusal #(submit other fresh))) "a replaced writer")
+          (is (some? (refusal #(submit payment entry))) "even for an exact replay")
+          (is (= :duplicate (:status (submit payment (assoc entry :ticket next-ticket)))))
+          (is (some? (refusal #(submit other (assoc fresh :ticket next-ticket :attributes (reverse attrs))))))
+          (is (= 100M (source-left room)))
+          (is (= :committed (:status (resource/pay-in! room other))))
+          (is (some? (refusal #(submit other (assoc fresh :ticket next-ticket))))
+              "a standalone receipt cannot admit the missing event")
+          (is (nil? (dh/entity @conn [:host/slot (:slot fresh)])))
+          (is (= 200M (source-left room)))
+          ;; A different slot wins after the first receipt read. Even an
+          ;; identical payment does not allow the loser to append its row.
+          (let [pay (assoc payment :id (random-uuid))
+                loser (assoc fresh :ticket next-ticket)
+                winner (assoc loser :slot (random-uuid))
+                send! gate/transact-with-validation]
+            (with-redefs [gate/transact-with-validation
+                          (fn [c tx]
+                            (with-redefs [gate/transact-with-validation send!]
+                              (submit pay winner))
+                            (send! c tx))]
+              (is (some? (refusal #(submit pay loser)))))
+            (is (nil? (dh/entity @conn [:host/slot (:slot loser)])))
+            (is (= :duplicate (:status (submit pay winner))))
+            (is (= 300M (source-left room)))))))))
 
 (deftest d8-a-job-that-grants-money-names-its-source-and-amount-or-does-not-start
   (with-ledger-room :law-fs-no-source
@@ -544,7 +605,7 @@
                      (mapcat #(file-seq (io/file %)))
                      (filter #(re-find #"\.cljc?$" (.getName ^java.io.File %))))
           minting (->> files
-                       (filter #(re-find #"resource/mint!|kontor/mint!|:kind :mint|-top-up! " (slurp %)))
+                       (filter #(re-find #"resource/mint!|kontor/mint!|:kind :mint|-top-up!\s" (slurp %)))
                        (map #(str/replace (.getPath ^java.io.File %) "\\" "/"))
                        set)]
       (is (= #{"src/dvergr/resource.clj"               ; mint! (the primitive) and pay-in!

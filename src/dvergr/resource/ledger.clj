@@ -4,6 +4,7 @@
   (:require [clojure.edn :as edn]
             [datahike.api :as d]
             [dvergr.resource.seal :as seal]
+            [dvergr.room.ownership :as ownership]
             [dvergr.room.store.governance :as governance]
             [kontor.gate :as gate]
             [kontor.resource :as kontor]))
@@ -26,6 +27,8 @@
    ;; a top-up (`top-up!`): who paid money into the ledger and why, on the
    ;; mint itself
    {:db/ident :dvergr.top-up/who :db/valueType :db.type/string
+    :db/cardinality :db.cardinality/one}
+   {:db/ident :dvergr.top-up/entry :db/valueType :db.type/ref
     :db/cardinality :db.cardinality/one}
    {:db/ident :dvergr.top-up/why :db/valueType :db.type/string
     :db/cardinality :db.cardinality/one}])
@@ -237,36 +240,69 @@
 ;; ---------------------------------------------------------------------------
 ;; Top-ups: the mints that say who paid in and why
 
-(defn- top-up-of
-  "The who and why recorded with transfer `id` in `db`, or nil when it is not
-   a top-up."
-  [db id]
-  (when-let [[who why] (d/q '[:find [?who ?why] :in $ ?id
-                              :where [?t :kontor.resource-transfer/id ?id]
-                              [?t :dvergr.top-up/who ?who] [?t :dvergr.top-up/why ?why]]
-                            db id)]
-    {:who who :why why}))
+(defn- check-entry!
+  "Only a fresh journal entity. No caller-supplied transaction forms,
+   tempids, refs or identity upserts can join a mint."
+  [db {:keys [ticket attributes slot event]}]
+  (ownership/check! db ticket)
+  (let [[key workflow text] attributes
+        valid? (fn [a type unique]
+                 (let [attr (d/entity db a)]
+                   (and (= type (:db/valueType attr))
+                        (= :db.cardinality/one (:db/cardinality attr))
+                        (= unique (:db/unique attr)))))]
+    (when-not (and (uuid? slot) (string? event) (vector? attributes)
+                   (= 3 (count attributes)) (every? qualified-keyword? attributes)
+                   (distinct? key workflow text)
+                   (valid? key :db.type/uuid :db.unique/value)
+                   (valid? workflow :db.type/uuid nil)
+                   (valid? text :db.type/string nil))
+      (throw (ex-info "Invalid journal slot, workflow or event" {:type ::invalid-entry})))
+    nil))
+
+(defn- owned-row [{:keys [ticket slot event] [key workflow text] :attributes}]
+  {key slot workflow (:workflow ticket) text event})
+
+(defn- check-append [db id {:keys [attributes slot] :as entry}]
+  (check-entry! db entry)
+  (when (or (d/entity db [:kontor.resource-transfer/id id])
+            (d/entity db [(first attributes) slot]))
+    (throw (ex-info "Payment or journal slot already exists"
+                    {:type ::kontor/idempotency-conflict :id id})))
+  [])
+
+(defn- check-payment! [db {:keys [id who why entry]}]
+  (let [tx (d/entity db [:kontor.resource-transfer/id id])
+        recorded (:dvergr.top-up/entry tx)]
+    (when entry (check-entry! db entry))
+    (when-not (and (= who (:dvergr.top-up/who tx)) (= why (:dvergr.top-up/why tx))
+                   (if entry
+                     (and recorded (every? (fn [[a v]] (= v (get recorded a))) (owned-row entry)))
+                     (nil? recorded)))
+      (throw (ex-info "A top-up's id names a different payment or journal entry"
+                      {:type ::kontor/idempotency-conflict :id id})))))
 
 (defn top-up!
   "Commit `spec` (`:id :destination :resources :who :why`) as a `:mint` that
    names who paid it in and why, in one transaction through the Kontor gate:
    no top-up is on the ledger without them. A replay of the same top-up (id,
-   amount, who and why) returns `:status :duplicate`; an id committed as
+   amount, who, why and journal entry) returns `:status :duplicate`; an id committed as
    anything else is an idempotency conflict."
-  [conn {:keys [id who why] :as spec}]
-  (let [transfer (-> (dissoc spec :who :why) (assoc :kind :mint :source kontor/source-account))
+  [conn {:keys [id who why entry] :as spec}]
+  (let [transfer (-> (dissoc spec :who :why :entry) (assoc :kind :mint :source kontor/source-account))
         replay (fn []
-                 (when-not (= {:who who :why why} (top-up-of @conn id))
-                   (throw (ex-info "A top-up's id names a transfer that is not this top-up"
-                                   {:type ::kontor/idempotency-conflict :id id})))
+                 (check-payment! @conn spec)
                  (kontor/transfer! conn transfer))]
     (if (kontor/receipt conn id)
       (replay)
       (let [now (java.util.Date.)]
         (try
           (gate/transact-with-validation
-           conn (conj (kontor/transfer-tx-data (assoc transfer :tx-tempid "top-up" :effective-date now :posted-at now))
-                      {:db/id "top-up" :dvergr.top-up/who who :dvergr.top-up/why why}))
+           conn (into (if entry [[:db.fn/call check-append id entry]
+                                 (assoc (owned-row entry) :db/id "journal-entry")] [])
+                      (conj (kontor/transfer-tx-data (assoc transfer :tx-tempid "top-up" :effective-date now :posted-at now))
+                            (cond-> {:db/id "top-up" :dvergr.top-up/who who :dvergr.top-up/why why}
+                              entry (assoc :dvergr.top-up/entry "journal-entry")))))
           (assoc (kontor/receipt conn id) :status :committed)
           (catch Throwable error
             (if (kontor/receipt conn id) (replay) (throw error))))))))
