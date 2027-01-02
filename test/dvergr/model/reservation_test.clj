@@ -20,6 +20,7 @@
             [dvergr.model.api.anthropic]
             [dvergr.resource :as resource]
             [dvergr.resource.dispatch :as dispatch]
+            [dvergr.resource.ledger :as ledger]
             [dvergr.resource.lifecycle :as lifecycle]
             [dvergr.runtime.ctx :as rctx]
             [dvergr.room.store :as store]
@@ -123,6 +124,81 @@
                 (doseq [[_ attempts] (group-by :id @commands)]
                   (is (apply = attempts) "Replay keeps the exact command, including audit timestamps")))))))
       (is (= 47600M (left room run-id))))))
+
+(deftest one-receipt-for-the-whole-settlement
+  (with-funded-run
+    2M 20000M
+    (fn [room run-id]
+      (let [st (:store room) conn (:conn st)
+            settle ledger/settle-dispatch!]
+        (doseq [after? [false true]]
+          (binding [gateway/*request-fn* (constantly {:status 200})
+                    dispatch/*dispatches* (atom [])
+                    dispatch/*dispatch-bound* 5000M]
+            (gateway/request! request)
+            (let [attempts (atom []) before (left room run-id)]
+              (with-redefs [ledger/settle-dispatch!
+                            (fn [conn legs note]
+                              (swap! attempts conj [legs note])
+                              (if (= 1 (count @attempts))
+                                (do (when after? (settle conn legs note))
+                                    (throw (IOException. "Unknown settlement outcome")))
+                                (settle conn legs note)))]
+                (is (thrown? clojure.lang.ExceptionInfo (dispatch/settle-dispatches! 1200M)))
+                (let [[legs note] (first @attempts)
+                      receipts (fn [] (dh/q '[:find ?id ?tx :in $ ?dispatch
+                                              :where [?n :dvergr.dispatch/id ?dispatch ?tx]
+                                              [?t :kontor.resource-transfer/id ?id ?tx]]
+                                            @conn (:dispatch note)))]
+                  (is (= [:consume :return] (mapv :kind legs)))
+                  (is (= (if after? 2 0) (count (receipts))))
+                  (is (= (if after? (+ before 3800M) before) (left room run-id)))
+                  (is (not (:settled? (first @dispatch/*dispatches*))))
+                  ;; Reconciliation has no new usage. Both transfers and the
+                  ;; note must still be the frozen ones, on either failure.
+                  (dispatch/settle-dispatches! nil)
+                  (is (= [[legs note] [legs note]] @attempts))
+                  (is (= (set (map :id legs)) (set (map first (receipts)))))
+                  (is (= (+ before 3800M) (left room run-id)))
+                  (let [head @conn]
+                    (doseq [[xs n] [[(subvec legs 0 1) note]
+                                    [(assoc-in legs [0 :effective-date] (java.util.Date. 0)) note]
+                                    [legs (assoc note :model "changed")]
+                                    [(assoc-in legs [0 :id] (random-uuid)) note]]]
+                      (is (thrown? clojure.lang.ExceptionInfo (settle conn xs n))))
+                    (is (identical? head @conn))))))))
+        (is (= 17600M (left room run-id)))))))
+
+(deftest concurrent-settlement-replay-cannot-split-the-receipt
+  (with-funded-run
+    1M 10000M
+    (fn [room run-id]
+      (binding [dispatch/*dispatches* (atom []) dispatch/*dispatch-bound* 5000M
+                gateway/*request-fn* (constantly {:status 200})]
+        (gateway/request! request)
+        (let [st (:store room) conn (:conn st)
+              commit ledger/settle-dispatch!]
+          (with-redefs [ledger/settle-dispatch!
+                        (fn [conn legs note]
+                          (let [before @conn
+                                bad (assoc-in legs [1 :destination] kontor.resource/sink-account)
+                                root (resource/root-wallet room)
+                                redirected (assoc-in legs [1 :destination] (kontor.resource/account-ref root))]
+                            (is (thrown? clojure.lang.ExceptionInfo (commit conn bad note)))
+                            (is (thrown? clojure.lang.ExceptionInfo
+                                         (commit conn redirected (assoc note :payer root))))
+                            (is (thrown? clojure.lang.ExceptionInfo
+                                         (commit conn (subvec legs 0 1) (assoc note :reserved 1000M))))
+                            (is (identical? before @conn))
+                            (let [gate (java.util.concurrent.CyclicBarrier. 2)
+                                  race #(do (.await gate 5 java.util.concurrent.TimeUnit/SECONDS)
+                                            (commit conn legs note))
+                                  other (future (race))]
+                              (is (= #{:committed :duplicate} (set [(race) (deref other 10000 :timeout)]))))
+                            :committed))]
+            (dispatch/settle-dispatches! 1000M))
+          (is (= 9000M (left room run-id)))
+          (is (= 1 (count (store/-dispatch-notes st run-id)))))))))
 
 (deftest reservation-wallet-and-grant-commit-together
   (with-funded-run

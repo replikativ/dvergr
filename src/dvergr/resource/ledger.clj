@@ -38,14 +38,93 @@
                :where [?e :dvergr.dispatch/payer ?payer] [?e :dvergr.dispatch/note ?n]]
              db payer)))
 
+(defn- dispatch-entity [{:keys [dispatch payer] :as note}]
+  {:dvergr.dispatch/id dispatch :dvergr.dispatch/payer payer
+   :dvergr.dispatch/note (pr-str note)})
+
+(defn- insert-note [db entity]
+  ;; The unique identity would otherwise upsert over an earlier dispatch.
+  (when (d/entity db [:dvergr.dispatch/id (:dvergr.dispatch/id entity)])
+    (throw (ex-info "Dispatch already recorded" {:type ::dispatch-exists})))
+  [entity])
+
 (defn note-dispatch!
-  "Record `note` of dispatch `(:dispatch note)` paid by wallet `(:payer
-   note)` in ledger `conn`, once: the first note of a dispatch stays."
-  [conn {:keys [dispatch payer] :as note}]
-  (when-not (d/q '[:find ?e . :in $ ?id :where [?e :dvergr.dispatch/id ?id]] @conn dispatch)
-    (d/transact conn [{:dvergr.dispatch/id dispatch :dvergr.dispatch/payer payer
-                       :dvergr.dispatch/note (pr-str note)}]))
+  "Record a standalone note once. The first note of a dispatch stays."
+  [conn {:keys [dispatch] :as note}]
+  (try
+    (d/transact conn [[:db.fn/call insert-note (dispatch-entity note)]])
+    (catch Throwable error
+      (when-not (d/entity @conn [:dvergr.dispatch/id dispatch]) (throw error))))
   :noted)
+
+(defn- replay-settlement! [conn transfers {:keys [dispatch] :as note}]
+  ;; Match the whole group before asking Kontor to check each command's
+  ;; route, amount and audit fields. Never submit a missing leg on replay.
+  (let [db @conn
+        prior (d/entity db [:dvergr.dispatch/id dispatch])
+        ids (d/q '[:find [?id ...] :in $ ?dispatch
+                   :where [?n :dvergr.dispatch/id ?dispatch ?tx]
+                   [?t :kontor.resource-transfer/id ?id ?tx]] db dispatch)]
+    (when-not (and (= note (edn/read-string (:dvergr.dispatch/note prior)))
+                   (= (count ids) (count transfers))
+                   (= (set ids) (set (map :id transfers))))
+      (throw (ex-info "Dispatch settlement conflicts with its receipt"
+                      {:type ::kontor/idempotency-conflict :dispatch dispatch})))
+    (doseq [transfer transfers] (kontor/transfer! conn transfer))
+    :duplicate))
+
+(def money
+  "The commodity symbol of money on the ledger (`dvergr.resource/microdollars`)."
+  "microUSD")
+
+(defn- check-settlement! [transfers {:keys [dispatch reservation payer outcome reserved]}]
+  ;; This operation may only distribute one reservation between the sink
+  ;; and the payer. Kontor still validates and posts the conserved amount.
+  (let [routes {:consume kontor/sink-account :return (kontor/account-ref payer)}
+        kinds (mapv :kind transfers)]
+    (when-not (and (case outcome
+                     :forfeit (= [:consume] kinds)
+                     :release (= [:return] kinds)
+                     :settle (#{[:consume] [:return] [:consume :return]} kinds)
+                     false)
+                   (every? (fn [{:keys [source destination kind resources]}]
+                             (and (= source (kontor/account-ref reservation))
+                                  (= destination (routes kind))
+                                  (= #{money} (set (keys resources))))) transfers)
+                   (== reserved (reduce + (map #(get-in % [:resources money]) transfers))))
+      (throw (ex-info "Invalid reservation settlement" {:type ::invalid-settlement :dispatch dispatch})))))
+
+(defn- settlement-note [db {:keys [reservation payer reserved dispatch] :as note}]
+  ;; Check the original grant on the writer's snapshot. A caller cannot
+  ;; redirect a return by changing both the note and the transfer.
+  (let [tx (insert-note db (dispatch-entity note))
+        account (kontor/account-ref reservation)
+        wallet (d/entity db account)]
+    (when-not (and (= :reservation (:dvergr.resource-account/purpose wallet))
+                   (= payer (get-in wallet [:dvergr.resource-account/refund-to :kontor.resource-account/id]))
+                   (== reserved (get (kontor/balance (delay db) account) money 0M)))
+      (throw (ex-info "Settlement does not match the funded reservation"
+                      {:type ::invalid-settlement :dispatch dispatch})))
+    tx))
+
+(defn settle-dispatch!
+  "Post the frozen reservation transfers and their evidence in one report."
+  [conn transfers {:keys [dispatch] :as note}]
+  (check-settlement! transfers note)
+  (let [now (java.util.Date.)
+        legs (mapcat (fn [i transfer]
+                       (kontor/transfer-tx-data
+                        (assoc transfer :tx-tempid (str "dispatch-leg-" i)
+                               :posted-at (or (:posted-at transfer) now))))
+                     (range) transfers)]
+    (try
+      (gate/transact-with-validation
+       conn (into [[:db.fn/call settlement-note note]] legs))
+      :committed
+      (catch Throwable error
+        (if (d/entity @conn [:dvergr.dispatch/id dispatch])
+          (replay-settlement! conn transfers note)
+          (throw error))))))
 
 (defn ensure-schema! [conn]
   (when-let [missing (seq (remove #(d/entity @conn (:db/ident %)) schema))]
@@ -94,10 +173,6 @@
         (throw (ex-info "Resource purpose must classify a new wallet atomically"
                         {:type ::invalid-purpose :account eid}))))
     report))
-
-(def money
-  "The commodity symbol of money on the ledger (`dvergr.resource/microdollars`)."
-  "microUSD")
 
 (defn validate-money-mint!
   "No money is created unseen: a `:mint` that posts `money` is a top-up, the

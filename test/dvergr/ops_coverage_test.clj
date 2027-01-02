@@ -32,6 +32,9 @@
    :-install-resource-unit!     :runtime
    :-allocate-resource-wallet!  :runtime
    :-transfer-resources!        :runtime
+   :-settle-dispatch!           :runtime
+   :-note-dispatch!             :runtime
+   :-dispatch-notes             :internal
    :-resource-balance     {:read-by #{:room/wallet}}
    :-resource-receipt     :internal
    :-mark!                :runtime
@@ -57,7 +60,8 @@
    :-operation-scope      :runtime})
 
 (def ^:private protocols
-  [store/PRoomStore store/PResourceStore store/PResourceReadView store/PTopUps store/PAttentionStore
+  [store/PRoomStore store/PResourceStore store/PResourceReadView store/PDispatchSettlement store/PDispatchNotes
+   store/PTopUps store/PAttentionStore
    store/PAttemptStore store/PScorecardStore
    store/POperationStore])
 

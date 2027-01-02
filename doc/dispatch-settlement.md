@@ -16,10 +16,14 @@ the HTTP function is invoked. Reconciliation never invokes that function.
    acknowledgement does not mean failure to commit.
 2. Retry sends the exact original command. It cannot generate a new admission,
    change a timestamp or recompute an amount from a later balance.
-3. Settlement plans freeze before the first settlement transfer. A successful
-   priced answer can require both a hold transfer and a return; acknowledging
-   one does not acknowledge the other. Recovery with no new usage resumes the
-   original plan. Different priced usage cannot replace it.
+3. Settlement plans freeze before the first settlement transfer. When a
+   reservation covers the cost, Datahike commits the charge, any return and
+   the dispatch note together. A lost acknowledgement replays the whole
+   group. Both the note and the exact set of transfer receipts must match.
+   Stores without atomic settlement acknowledge each command separately.
+   Excess spend also uses separate commands because the note must report
+   what the later capped debit paid. Recovery resumes the original plan
+   even without new usage. Different priced usage cannot replace it.
 4. A definitely refused reservation/admission is distinct from a refused
    mandatory settlement command. The latter remains an obligation.
 5. A request that never entered HTTP can return its monetary reservation after
