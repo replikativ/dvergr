@@ -149,13 +149,13 @@ jobs:
             .circleci/test-namespaces.sh > target/test-split/all.txt
             circleci tests split --split-by=timings --timings-type=classname \
               target/test-split/all.txt > target/test-split/mine.txt
+            # Kaocha normally reports the seed only after a failure. A hung
+            # test never reaches that summary, so print its order up front.
+            echo "Kaocha seed: ${CIRCLE_BUILD_NUM}"
             DVERGR_TEST_ALL_NAMESPACES=target/test-split/all.txt \
             DVERGR_TEST_NAMESPACES=target/test-split/mine.txt \
             DVERGR_TEST_JUNIT=test-results/kaocha/results.xml \
-              clojure -M:test
-          # The dots reporter may produce no newline while a compilation-heavy
-          # namespace runs. Keep CircleCI's inactivity watchdog above the
-          # suite's bounded test waits; assertion failures still exit normally.
+              clojure -M:test --seed "${CIRCLE_BUILD_NUM}" --reporter kaocha.report/documentation
           no_output_timeout: 20m
       - store_test_results:
           path: test-results
