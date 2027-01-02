@@ -123,7 +123,7 @@
         ;; the room's :book system (dvergr.substrate.kontor-book).
         ;; 0.1.40 exposes canonical resource account identities without loading
         ;; database initialization into model/gateway-only clients.
-        org.replikativ/kontor      {:mvn/version "0.1.43"}
+        org.replikativ/kontor      {:mvn/version "0.1.45"}
 
         ;; Yggdrasil — CoW branching for git and Datahike
         ;; 0.3.46 merges a diverged Geschichte overlay three-way (#24): a fork
