@@ -405,26 +405,20 @@
                    false))
     (throw (invalid-grant wallet (:id transfer)))))
 
-(defn- assert-initial-grant
-  "Only the first grant needs freshness or liveness at the transaction's
-   basis. A concurrent receipt sends us back through the replay check."
-  [db {:keys [id owner purpose] :as wallet} transfer-id]
+(defn- initial-grant-tx-data
+  "Check liveness or freshness and emit any Run policy at the writer.
+   A concurrent receipt sends us back through the replay check."
+  [db {:keys [id purpose] :as wallet} transfer-id]
   (when (dh/entity db [:kontor.resource-transfer/id transfer-id])
     (throw (ex-info "Allocation receipt appeared concurrently"
                     {:type :room-store/concurrent-resource-allocation
                      :wallet/id id :transfer/id transfer-id})))
-  (if (= purpose :reservation)
-    (when (or (dh/entity db (resource/account-ref id)) (dh/entity db [:run/id id]))
-      (throw (invalid-grant wallet transfer-id)))
-    (let [run (dh/entity db owner)]
-      (when-not run (throw (invalid-grant wallet transfer-id)))
-      (when (contains? store/terminal-run-statuses (:run/status run))
-        (throw (ex-info "A terminal Run cannot receive its first resource grant"
-                        {:type :room-store/terminal-run-resource-allocation
-                         :run/id id
-                         :run/status (:run/status run)
-                         :transfer/id transfer-id})))))
-  [])
+  (if (= purpose :run)
+    (resource-ledger/initial-run-tx-data db wallet transfer-id)
+    (do
+      (when (or (dh/entity db (resource/account-ref id)) (dh/entity db [:run/id id]))
+        (throw (invalid-grant wallet transfer-id)))
+      [])))
 
 (def ^:private message-pull-pattern
   '[:db/id :message/id :message/role :message/content
@@ -2203,7 +2197,7 @@
       (do (resource-ledger/assert-wallet! conn wallet-spec)
           (resource/transfer! conn transfer-spec))
       (try
-        (let [guard [[:db.fn/call assert-initial-grant
+        (let [guard [[:db.fn/call initial-grant-tx-data
                       wallet-spec (:id transfer-spec)]]
               ;; As in Kontor's transfer!, date dispatch postings at submission
               ;; (funding can take time). Generated dates do not bind replay.

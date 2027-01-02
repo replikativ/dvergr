@@ -388,6 +388,13 @@ quiescence.
 **B3 Attenuation and accountability.** A child never spends more than it was granted; every spend
 names the world and Run that spent it.
 
+**B3a Run allocation.** The control ledger checks that the Run is live when it first allocates
+its wallet. The wallet, its effective dispatch policy (including inherited restrictions), any
+funding chain and any initial grant commit together. An empty wallet that draws on demand has
+no grant receipt. Refusal adds no policy. A retry may omit a policy but cannot add one, change
+a named chain or switch between an empty and a funded allocation. A committed allocation
+remains replayable after the Run ends.
+
 **B4 Who grants.** Whoever creates a funded world grants: dvergr's fork, discard and resume
 wrappers; foerster's inference when given an authority. A world nobody funded spends nothing.
 This holds for top-level cells too: an evaluation refuses a candidate that calls models that

@@ -3,7 +3,9 @@
    Kontor remains the only authority for balances and governed transfers."
   (:require [clojure.edn :as edn]
             [datahike.api :as d]
+            [dvergr.resource.allocation :as allocation]
             [dvergr.resource.seal :as seal]
+            [dvergr.room.store :as store]
             [dvergr.room.store.governance :as governance]
             [kontor.gate :as gate]
             [kontor.resource :as kontor]))
@@ -155,16 +157,59 @@
           edn/read-string
           vec))
 
-(defn- assert-purpose! [db {:keys [id purpose draw-from] :as spec}]
+(defn- assert-policy! [db id dispatch-policy]
+  (when dispatch-policy
+    (let [recorded (allocation/read-policy id #(marked? db %))]
+      (when-not (true? (get recorded dispatch-policy))
+        (throw (ex-info "The Run was allocated without this dispatch policy"
+                        {:type :dvergr.resource/dispatch-policy-conflict :run/id id
+                         :requested dispatch-policy :recorded recorded}))))))
+
+(defn initial-run-tx-data
+  "Writer check and policy tx-data for a first Run wallet, with or without
+   a grant. Kontor account ids upsert, so freshness matters even when the
+   account fields would be unchanged. A prior standalone marker survives."
+  [db {:keys [id owner dispatch-policy draw-from]} transfer-id]
+  (let [run (d/entity db [:run/id id])]
+    (when-not (and run (= owner [:run/id id])
+                   (contains? #{nil :money-governed? :list-price?} dispatch-policy))
+      (throw (ex-info "Invalid initial Run wallet"
+                      {:type :room-store/invalid-run-resource-allocation
+                       :wallet/id id :transfer/id transfer-id})))
+    (when (contains? store/terminal-run-statuses (:run/status run))
+      (throw (ex-info "A terminal Run cannot open its wallet"
+                      {:type :room-store/terminal-run-resource-allocation
+                       :run/id id :run/status (:run/status run) :transfer/id transfer-id})))
+    (cond
+      ;; The ledger model permits granting to an identical pre-opened
+      ;; account. A chain wallet, however, already has its allocation.
+      (d/entity db (kontor/account-ref id))
+      (do
+        (when (or (nil? transfer-id) (seq draw-from) (funding-chain db id))
+          (throw (ex-info "The Run wallet already has an allocation"
+                          {:type :room-store/invalid-run-resource-allocation
+                           :wallet/id id :transfer/id transfer-id})))
+        (assert-policy! db id dispatch-policy)
+        [])
+
+      dispatch-policy
+      (let [marker (allocation/policy-mark id dispatch-policy)]
+        (if (marked? db marker) [] [{:dvergr.ledger-marker/id marker}]))
+
+      :else [])))
+
+(defn- assert-purpose! [db {:keys [id purpose draw-from dispatch-policy] :as spec}]
   (let [{actual :dvergr.resource-account/purpose refund :dvergr.resource-account/refund-to}
         (d/pull db [:dvergr.resource-account/purpose
                     {:dvergr.resource-account/refund-to [:kontor.resource-account/id]}]
                 (kontor/account-ref id))]
-    ;; a replay naming a funding chain names the one recorded
-    (when (and (seq draw-from) (not= (vec draw-from) (funding-chain db id)))
-      (throw (ex-info "Resource wallet funding chain conflicts with its immutable one"
-                      {:type ::draw-from-conflict :id id :requested (vec draw-from)
-                       :actual (funding-chain db id)})))
+    (when (= :run purpose) (assert-policy! db id dispatch-policy))
+    (when (seq draw-from)
+      (let [chain (funding-chain db id)]
+        (when-not (= (vec draw-from) chain)
+          (throw (ex-info "Resource wallet funding chain conflicts with its immutable one"
+                          {:type (if (= :run purpose) :dvergr.resource/dispatch-policy-conflict ::draw-from-conflict)
+                           :id id :requested (vec draw-from) :actual chain})))))
     (when-not (= purpose actual)
       (throw (ex-info "Resource wallet purpose conflicts with its immutable classification"
                       {:type ::purpose-conflict :id id :requested purpose :actual actual})))
@@ -181,12 +226,17 @@
     (throw (ex-info "Dvergr resource wallet requires an explicit purpose"
                     {:type ::invalid-purpose :id id :purpose (:purpose spec)})))
   (if (d/entity @conn (kontor/account-ref id))
-    (do
-      (assert-purpose! @conn spec)
+    (let [db @conn]
+      (assert-purpose! db spec)
+      (when (and (= :run (:purpose spec)) (seq (:draw-from spec))
+                 (d/entity db [:kontor.resource-transfer/id (allocation/grant-id id)]))
+        (throw (ex-info "A funded Run cannot replay as an empty allocation"
+                        {:type :room-store/invalid-run-resource-allocation :wallet/id id})))
       ;; Kontor verifies the requested owner on replay.
       (kontor/open-account! conn spec))
     (try
-      (gate/transact-with-validation conn (account-tx-data spec))
+      (let [guard (if (= :run (:purpose spec)) [[:db.fn/call initial-run-tx-data spec nil]] [])]
+        (gate/transact-with-validation conn (into guard (account-tx-data spec))))
       (kontor/account-ref id)
       (catch Throwable error
         (if (d/entity @conn (kontor/account-ref id))
