@@ -235,6 +235,27 @@ no one else can name, and nothing is recorded for it.
   operation without a Run (`runner/run!`), who may administer the home.
   `op_status` decides on that record.
 
+## Durable evidence within a model step
+
+A private conversation can write the assistant message and its usage rows
+together once the model dispatch has settled. The writer adds those rows to
+the current chat total in the same transaction. That total reports usage.
+The wallet remains the authority for spending. An unsettled answer still
+records usage before a separate debit. A room fold leaves durable message
+publication to the bus.
+
+Each tool records its start before execution. Earlier calls finish before
+the next tool starts. The last completion can share a transaction with
+the ordered result messages. If a tool throws, its error is recorded
+immediately. Cancellation still supplies a result for each skipped call.
+
+These groups reduce writes. They do not define a new recovery protocol.
+If a combined write fails without a visible receipt, usage is still required,
+tool analytics remain best effort, and messages use the usual retry and
+dead-letter policy. Retrying persistence never runs a tool or model again.
+Room publication, the checkpoint between steps and the terminal Run receipt
+remain separate.
+
 ## How a turn ends
 
 Cancellation and failed exchanges suppress intermediate assistant text

@@ -249,12 +249,7 @@
 ;; Ledger Operations
 ;; ============================================================================
 
-(defn record-usages!
-  "Record what one event consumed: a ledger row for each of `usages`, maps of
-   `:resource`, `:amount` and the options of `record-usage!`, and the
-   `:chat/budget-used` rollup, in one transaction. Returns `record-usage!`'s
-   result for each."
-  [conn chat-id usages]
+(defn- usage-rows [chat-id usages]
   (let [now (java.util.Date.)
         rows (vec (for [{:keys [resource amount model provider tool metadata prompt-tokens] :as usage} usages
                         ;; `:cost`, a price the usage already has (nil: unpriced,
@@ -275,17 +270,36 @@
                       provider (assoc :ledger/provider provider)
                       tool (assoc :ledger/tool tool)
                       metadata (assoc :ledger/metadata (pr-str metadata)))))]
-    (when (seq rows)
-      (let [prior-used (or (d/q '[:find ?u .
-                                  :in $ ?cid
-                                  :where
-                                  [?c :chat/id ?cid]
-                                  [?c :chat/budget-used ?u]]
-                                @conn chat-id)
-                           0)]
-        (d/transact conn (conj rows {:db/id [:chat/id chat-id]
-                                     :chat/budget-used (transduce (map :ledger/cost-microdollars) + (long prior-used) rows)}))))
-    (mapv (fn [row] {:ledger-id (:ledger/id row) :cost-microdollars (:ledger/cost-microdollars row)}) rows)))
+    rows))
+
+(defn- post-usages [db chat-id rows]
+  ;; The rollup must include earlier writers that committed while this
+  ;; command was in the queue. A retry carries the same immutable row ids.
+  (when-not (d/entity db [:ledger/id (:ledger/id (first rows))])
+    (let [chat [:chat/id chat-id]
+          prior (or (:chat/budget-used (d/entity db chat)) 0)]
+      (conj rows {:db/id chat
+                  :chat/budget-used (transduce (map :ledger/cost-microdollars) + prior rows)}))))
+
+(defn prepare-usages
+  "Prepare one chat usage event once. Its rows and rollup can share the
+   transaction with the message they describe."
+  [chat-id usages]
+  (when-let [rows (not-empty (usage-rows chat-id usages))]
+    {:tx [:db.fn/call post-usages chat-id rows] :rows rows}))
+
+(defn record-usages!
+  "Record what one event consumed: a ledger row for each of `usages`, maps of
+   `:resource`, `:amount` and the options of `record-usage!`, and the
+   `:chat/budget-used` rollup, in one transaction. Returns `record-usage!`'s
+   result for each."
+  [conn chat-id usages]
+  (if-let [{:keys [tx rows]} (prepare-usages chat-id usages)]
+    (do (d/transact conn [tx])
+        (mapv (fn [row] {:ledger-id (:ledger/id row)
+                         :cost-microdollars (:ledger/cost-microdollars row)})
+              rows))
+    []))
 
 (defn record-usage!
   "Record resource consumption in the ledger.

@@ -86,6 +86,10 @@
       (with-redefs [agent/messages->api-format (fn [messages _ _] messages)
                     model-chat/chat (fn [& _] (assoc (response "") :tool-calls calls))
                     tools/execute (fn [_ _ tool-ctx]
+                                    (when (= "call-b" (:tool-use-id tool-ctx))
+                                      (is (= :completed
+                                             (dh/q '[:find ?s . :where [?c :tool-call/tool-use-id "call-a"]
+                                                     [?c :tool-call/status ?s]] @(:db-conn ctx)))))
                                     (swap! observed conj (:tool-use-id tool-ctx))
                                     {:type :success :content "done"
                                      :authorization {:decision :authorized
@@ -98,10 +102,116 @@
                                            :tool-ctx {:tool-use-id "stale"}
                                            :auto-compact? false :turn-number 0})))
         (is (= ["call-a" "call-b"] @observed))
+        (is (= @observed (keep :message/tool-use-id
+                               (chat-ctx/load-messages (:db-conn ctx) (:chat-id ctx)))))
+        (is (= (set @observed)
+               (set (dh/q '[:find [?id ...] :where [?c :tool-call/tool-use-id "call-b"]
+                            [?c :tool-call/status :completed ?tx]
+                            [?m :message/tool-use-id ?id ?tx]] @(:db-conn ctx)))))
         (is (= [:provider :provider :tool :tool :tool :tool] (map first @stages)))
         (doseq [[[_ start] [_ end]] (partition 2 @stages)]
           (is (nil? start))
           (is (nat-int? end))))
+      (finally (close-chat! ctx)))))
+
+(deftest concurrent-usage-rolls-up-on-the-writer
+  (let [ctx (make-chat "concurrent-usage")
+        conn (:db-conn ctx) id (:chat-id ctx)
+        write dh/transact
+        gate (java.util.concurrent.CyclicBarrier. 2)
+        record #(accounting/record-usage! conn id :tool-invoke 1 :cost %)]
+    (try
+      (with-redefs [dh/transact (fn [c tx]
+                                  (when (identical? c conn)
+                                    (.await gate 5 java.util.concurrent.TimeUnit/SECONDS))
+                                  (write c tx))]
+        (let [a (future (record 19)) b (record 23)]
+          (is (= 19 (:cost-microdollars (deref a 5000 nil))))
+          (is (= 23 (:cost-microdollars b)))))
+      (is (= 42 (:chat/budget-used (dh/entity @conn [:chat/id id]))
+             (accounting/get-total-cost conn id)))
+      (finally (close-chat! ctx)))))
+
+(deftest settled-answer-evidence-survives-write-failures
+  (doseq [mode [:normal :lost-ack :before :fallback-lost-ack :bus]]
+    (let [ctx (assoc (make-chat "settled-answer") :durable? (not= mode :bus))
+          conn (:db-conn ctx)
+          write dh/transact
+          attempts (atom 0)
+          lost? (atom false)
+          reply {:usage-settled true :usage {:input-tokens 2 :output-tokens 1}}
+          message {:role :assistant :content "answer"
+                   :tool-uses [{:tool-use/id "one" :tool-use/name "clojure_eval"
+                                :tool-use/input {:code "(+ 1 2)"}}]}]
+      (try
+        (with-redefs [dh/transact
+                      (fn [c tx]
+                        (if (and (identical? c conn) (vector? (first tx))
+                                 (:message/id (second tx)))
+                          (do (swap! attempts inc)
+                              (when-not (#{:before :fallback-lost-ack} mode) (write c tx))
+                              (when-not (= :normal mode) (throw (ex-info "interrupted" {}))))
+                          (let [report (write c tx)]
+                            (when (and (= :fallback-lost-ack mode)
+                                       (seq (dh/q '[:find ?m :where [?m :message/role :assistant]] @conn))
+                                       (compare-and-set! lost? false true))
+                              (throw (ex-info "lost fallback acknowledgement" {})))
+                            report)))]
+          (chat-ctx/record-answer! ctx "claude-sonnet-4-5" reply (constantly [message])))
+        (let [db @conn
+              rows (dh/q '[:find ?l ?tx :where [?l :ledger/id _ ?tx]] db)
+              messages (dh/q '[:find ?m ?tx :where [?m :message/id _ ?tx]] db)]
+          (is (= (= :fallback-lost-ack mode) @lost?))
+          (is (= 2 (count rows)))
+          (is (= 21 (:used (chat-ctx/get-budget ctx))
+                 (:chat/budget-used (dh/entity db [:chat/id (:chat-id ctx)]))))
+          (is (= 1 (count (chat-ctx/get-messages ctx))))
+          (if (= :bus mode)
+            (do (is (zero? @attempts)) (is (empty? messages)))
+            (do (is (= 1 @attempts (count messages)))
+                (is (= 1 (dh/q '[:find (count ?t) . :where [?t :tool-use/id "one"]] db)))
+                (when-not (#{:before :fallback-lost-ack} mode)
+                  (is (apply = (map second (concat rows messages))))))))
+        (finally (close-chat! ctx))))))
+
+(deftest failed-answer-preparation-keeps-the-usage
+  (let [ctx (make-chat "malformed-answer")
+        conn (:db-conn ctx)
+        id (:chat-id ctx)]
+    (try
+      (is (thrown? IllegalArgumentException
+                   (chat-ctx/record-answer!
+                    ctx "claude-sonnet-4-5"
+                    {:usage-settled true :usage {:input-tokens 2 :output-tokens 1}}
+                    (fn [_] (throw (IllegalArgumentException. "malformed reply"))))))
+      (is (empty? (chat-ctx/get-messages ctx)))
+      (is (= 21 (accounting/get-total-cost conn id)))
+      (let [{:keys [tx]} (accounting/prepare-usages id [{:resource :tool-invoke :amount 1 :cost 2}])]
+        (dh/transact conn [tx])
+        (dh/transact conn [tx])
+        (is (= 23 (accounting/get-total-cost conn id)
+               (:chat/budget-used (dh/entity @conn [:chat/id id])))))
+      (finally (close-chat! ctx)))))
+
+(deftest failed-tool-analytics-never-drop-the-result-or-repeat-the-tool
+  (let [ctx (make-chat "tool-fallback") write dh/transact
+        calls (atom 0) rejected (atom 0)]
+    (try
+      (with-redefs [agent/messages->api-format (fn [messages _ _] messages)
+                    model-chat/chat (fn [& _] (assoc (response "")
+                                                     :tool-calls [{:id "one" :name "fixture" :input {}}]))
+                    tools/execute (fn [& _] (swap! calls inc) {:type :success :content "worked"})
+                    dh/transact (fn [c tx]
+                                  (if (= :completed (:tool-call/status (first tx)))
+                                    (do (swap! rejected inc) (throw (ex-info "analytics unavailable" {})))
+                                    (write c tx)))]
+        (is (= :continue (agent/run-agent-turn! ctx {:provider :test :model "stub" :tools {}
+                                                     :auto-compact? false :turn-number 0}))))
+      (is (= 1 @calls))
+      (is (= 2 @rejected) "combined write, then standalone analytics")
+      (is (= ["worked"] (mapv :message/content
+                              (filter #(= :tool-result (:message/role %))
+                                      (chat-ctx/load-messages (:db-conn ctx) (:chat-id ctx))))))
       (finally (close-chat! ctx)))))
 
 (deftest provider-usage-is-accounted-once-with-model-pricing

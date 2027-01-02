@@ -7,7 +7,7 @@
    throwable and SILENTLY log-dropped it (message loss, no surfacing, no retry),
    with which path ran selected by a `:durable?` boolean set elsewhere.
 
-   `persist-tx!` is the single seam both call: attempt → retry once (transient
+   `persist-tx!` handles standalone writes and fallback: attempt → retry once (transient
    lock/contention, e.g. a write-lock held for a moment) → on a second failure
    surface LOUDLY at :error and dead-letter the payload. It never throws and
    never silently drops."
@@ -57,3 +57,31 @@
   ([conn tx-data] (persist-tx! conn tx-data {}))
   ([conn tx-data ctx]
    (boolean (persist-tx-result! conn tx-data ctx))))
+
+(defn- insert-private [db messages]
+  ;; A :message/id upsert alone would append a second set of anonymous
+  ;; :tool-use components after a lost acknowledgement.
+  (if (d/entity db [:message/id (:message/id (first messages))]) [] messages))
+
+(defn private-messages!
+  "Retry the same private append, including any nested tool components."
+  [conn messages]
+  (persist-tx! conn (if (some :message/tool-uses messages)
+                      [[:db.fn/call insert-private messages]]
+                      messages)
+               {:op (if (next messages) :add-messages :add-message)
+                :msg-id (:message/id (peek messages))}))
+
+(defn try-with-messages!
+  "Try one private turn write. All message IDs are fresh, so finding
+   the first after an exception acknowledges the whole transaction.
+   Otherwise the caller must submit the evidence independently and
+   use the usual message retry policy."
+  [conn evidence messages]
+  (try
+    (d/transact conn (into [evidence] messages))
+    true
+    (catch Exception error
+      (log/warn :persist/turn-write "Checking a failed turn write"
+                {:exception (.getName (class error))})
+      (some? (d/entity @conn [:message/id (:message/id (first messages))])))))
