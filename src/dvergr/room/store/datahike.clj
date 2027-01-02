@@ -568,8 +568,70 @@
        (:message/run-id m)
        (assoc-in [:metadata :run-id] (:message/run-id m))))))
 
+(defn- room-entity [db room-id]
+  (dh/entity db [:room/slug (store/room-id->slug room-id)]))
+
+(defn- fresh-messages
+  "Keep the first envelope for each ID missing from this snapshot. Retries
+   skip schema work and validation. The writer still arbitrates races."
+  [db msgs]
+  (second
+   (reduce (fn [[seen fresh :as acc] {:keys [id] :as msg}]
+             (if (contains? seen id)
+               acc
+               [(conj seen id)
+                (if (dh/entity db [:message/id id]) fresh (conj fresh msg))]))
+           [#{} []] msgs)))
+
+(defn- message-statuses
+  "Only the first occurrence claims an insert. A failed ID stays failed at
+   every position, including repeats. IDs skipped at preflight are duplicates."
+  [db write-id fresh msgs]
+  (let [statuses (into {} (map (fn [{:keys [id]}] [id (write-status db write-id id)])) fresh)]
+    (first
+     (reduce (fn [[out remaining] {:keys [id]}]
+               (let [s (get remaining id :duplicate)]
+                 [(conj out s) (if (= :inserted s) (dissoc remaining id) remaining)]))
+             [[] statuses] msgs))))
+
+(defn- write-messages!
+  "Single and grouped posts share the same preflight snapshot, conditional
+   transaction and receipt handling. Keep the operation shape for dead letters."
+  [{:keys [conn] :as store} room-id msgs op]
+  (let [db @conn
+        chat-id (:chat/id (room-entity db room-id))
+        fresh (when chat-id (fresh-messages db msgs))]
+    (cond
+      (nil? chat-id)
+      (do
+        (log/error :room-store/datahike-missing-room "messages for unknown room — not persisted (dropped)"
+                   (if (= op :store-message)
+                     {:room-id room-id :msg-id (:id (first msgs))}
+                     {:room-id room-id :msg-ids (mapv :id msgs)}))
+        (mapv (constantly :failed) msgs))
+
+      (empty? fresh)
+      (mapv (constantly :duplicate) msgs)
+
+      :else
+      (do
+        (doseq [m fresh]
+          (schema/ensure-tool-use-schemas! conn (get-in m [:metadata :tool-uses])))
+        (let [touch {:db/id [:chat/id chat-id] :chat/updated-at (java.util.Date.)}
+              write-id (random-uuid)
+              tx (mapv (fn [m]
+                         (let [entity (message->entity chat-id m write-id)]
+                           [:db.fn/call store-message-if-absent entity touch (external-run store entity)]))
+                       fresh)
+              ctx {:op op :room-id room-id
+                   :msg-id (if (= op :store-message) (:id (first fresh)) (mapv :id fresh))}
+              report (persist/persist-tx-result! conn tx ctx)]
+          ;; Both acknowledgements may be lost. Only this write ID can
+          ;; attribute an already committed message to this call.
+          (message-statuses (or (:db-after report) @conn) write-id fresh msgs))))))
+
 (defn- chat-eid [db room-id]
-  (:db/id (dh/entity db [:room/slug (store/room-id->slug room-id)])))
+  (:db/id (room-entity db room-id)))
 
 (defn messages-at
   "Decode a page of [entity-id message-uuid] pairs selected from one Datahike
@@ -1544,36 +1606,7 @@
          vec))
 
   (-store-message! [this room-id msg]
-    (let [slug (store/room-id->slug room-id)]
-      (if-let [ent (room-by-slug conn slug)]
-        ;; An exact retry cannot need schema work: its durable entity already
-        ;; exists. Decide this first so registry drift cannot turn an otherwise
-        ;; idempotent retry into an unrelated schema failure. The transaction
-        ;; function below remains the authority for concurrent first writers.
-        (if (dh/entity @conn [:message/id (:id msg)])
-          :duplicate
-          (let [_ (schema/ensure-tool-use-schemas!
-                   conn (get-in msg [:metadata :tool-uses]))
-                chat-id (:chat/id ent)
-                write-id (random-uuid)
-                entity  (message->entity chat-id msg write-id)]
-          ;; One durability policy (surface + retry-once + dead-letter) instead
-          ;; of the old catch-and-silently-drop — a lost message is now visible
-          ;; and recoverable, not swallowed at :warn. The transaction function
-          ;; makes the idempotence decision inside Datahike's write serialization.
-            (let [report
-                  (persist/persist-tx-result!
-                   conn
-                   [[:db.fn/call store-message-if-absent
-                     entity
-                     {:db/id [:chat/id chat-id]
-                      :chat/updated-at (java.util.Date.)}
-                     (external-run this entity)]]
-                   {:op :store-message :room-id room-id :msg-id (:id msg)})]
-              (write-status (or (:db-after report) @conn) write-id (:id msg)))))
-        (do
-          (log/error :room-store/datahike-missing-room "message for unknown room — not persisted (dropped)" {:room-id room-id :msg-id (:id msg)})
-          :failed))))
+    (first (write-messages! this room-id [msg] :store-message)))
 
   (-message-thread-root [_ room-id message-id]
     (let [db @conn]
@@ -1814,42 +1847,7 @@
 
   store/PMessageBatchStore
   (-store-messages! [this room-id msgs]
-    (let [slug (store/room-id->slug room-id)]
-      (if-let [ent (room-by-slug conn slug)]
-        ;; As -store-message!, for several messages in ONE transaction: each
-        ;; first-write-wins in the writer, in order. Concurrent posts to a Room
-        ;; share a commit instead of queueing one commit apiece.
-        (let [db @conn
-              chat-id (:chat/id ent)
-              ;; a repeated id in one batch is written once (its first)
-              fresh (->> msgs (remove #(dh/entity db [:message/id (:id %)]))
-                         (reduce (fn [[seen out] m] (if (seen (:id m)) [seen out] [(conj seen (:id m)) (conj out m)]))
-                                 [#{} []])
-                         second)]
-          (if (empty? fresh)
-            (mapv (constantly :duplicate) msgs)
-            (do
-              (doseq [m fresh]
-                (schema/ensure-tool-use-schemas! conn (get-in m [:metadata :tool-uses])))
-              (let [touch {:db/id [:chat/id chat-id] :chat/updated-at (java.util.Date.)}
-                    write-id (random-uuid)
-                    report (persist/persist-tx-result!
-                            conn
-                            (vec (for [m fresh]
-                                   (let [entity (message->entity chat-id m write-id)]
-                                     [:db.fn/call store-message-if-absent entity touch (external-run this entity)])))
-                            {:op :store-messages :room-id room-id :msg-id (mapv :id fresh)})]
-                (let [after (or (:db-after report) @conn)
-                      statuses (into {} (map (fn [{:keys [id]}]
-                                               [id (write-status after write-id id)])) fresh)]
-                  ;; A repeated ID claims its insert at its first position.
-                  (first (reduce (fn [[out remaining] {:keys [id]}]
-                                   (let [s (get remaining id :duplicate)]
-                                     [(conj out s) (if (= :inserted s) (dissoc remaining id) remaining)]))
-                                 [[] statuses] msgs)))))))
-        (do
-          (log/error :room-store/datahike-missing-room "messages for unknown room — not persisted (dropped)" {:room-id room-id :msg-ids (mapv :id msgs)})
-          (mapv (constantly :failed) msgs)))))
+    (write-messages! this room-id msgs :store-messages))
 
   store/PAttemptStore
 
