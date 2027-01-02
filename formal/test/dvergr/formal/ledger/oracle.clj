@@ -79,9 +79,11 @@
 
 (defn- generated?
   "Kontor generated date `k` of this transfer's receipt: a transfer through the store that
-  omitted it (`transfer!` fills it from its clock; the allocation path has none)."
+  omitted it. Run allocations alone default the posting date to the effective date."
   [e k]
-  (and (= :store (:via e)) (= :xfer (:op e)) (not (contains? (:xfer e) k))))
+  (and (= :store (:via e))
+       (or (= :xfer (:op e)) (and (= :alloc (:op e)) (= :reservation (get-in e [:wallet :purpose]))))
+       (not (contains? (:xfer e) k))))
 
 (defn- clock
   "The transfer's clock: Kontor's reading as its receipt records it (checked by `window-diffs`);
@@ -230,7 +232,7 @@
 (defn- sys-diffs
   "The model's step for event e against what its store calls recorded."
   [s coms evs e nested res l l']
-  (let [stores (filter #(= :xfer (:op %)) nested)
+  (let [stores (filter #(#{:xfer :alloc} (:op %)) nested)
         commits (filter #(and (= :committed (:result %)) (#{:xfer :alloc} (:op %))) nested)
         last-commit (last commits)]
     (concat
@@ -380,6 +382,36 @@
         (when (and (:dest e) (not= (:dest e) (tgt/tgt-dest t w)))
           [{:seal-dest {:process (:dest e) :model (tgt/tgt-dest t w)}}]))))))
 
+(defn- dispatch-step
+  "An atomic reservation is an open and a frozen submit at one serialization
+  point. Keep the submit's acknowledgement state even on refusal, but discard
+  the tentative account unless the transfer commits. Historical traces have
+  a separate open. LedCmd.alloc remains specific to live Runs."
+  [{:keys [step led name]} s y e cmd nested]
+  (if-let [a (when (and (= :submit (:cmd e)) (= :reserve (:slot e)))
+               (first (filter #(= :alloc (:op %)) nested)))]
+    (let [w (:wallet a) x (:xfer a)
+          state (if (= name :target) (:sys y) y)
+          record (first (filter #(= (:disp e) (:id %)) (:disps state)))
+          frozen (first (filter #(= (slots :reserve) (:slot %)) (:cmds record)))
+          [opened o] (step y [0 [1 (wallet w)]])
+          [submitted r] (step opened cmd)
+          res (nth sys-results r)
+          committed? (= :committed res)
+          valid? (and (= 1 (count nested)) (= :reservation (:purpose w)) (nil? (:owner w))
+                      (= (:x frozen) (xfer s x)) (= :grant (:kind x))
+                      (= (:id w) (:dst x) (:resv record)) (= (:refund-to w) (:src x) (:payer record))
+                      (= committed? (some? (:acct a)))
+                      (or (not committed?) (= w (dissoc (:acct a) :kind)))
+                      (= (if (= res :duplicate) :duplicate :committed) (nth sys-results o)))
+          y' (cond
+               committed? submitted
+               (= name :target) (tgt/tgt-with-sys submitted (sys/sys-set-led (:sys submitted) (led y)))
+               :else (sys/sys-set-led submitted (led y)))]
+      [y' r (concat (when-not valid? [{:reservation {:wallet w :grant x :open (nth sys-results o)}}])
+                    (when (:acct a) (acct-diffs (led y') a)))])
+    (step y cmd)))
+
 (defn replay
   "Replay fixture `fx` through `model` (`baseline` by default, or `target`); returns
   {:events n :compared n :scale s :diffs [...]}. A difference names the event index, its op
@@ -449,9 +481,10 @@
             (= :sys (:op e))
             (let [nested (get nested-of (:n e))
                   cmd (sys-command s e nested)
-                  [y' r] (step y cmd)
+                  [y' r grant-diffs] (dispatch-step model s y e cmd nested)
                   res (nth sys-results r)
                   d (concat
+                     grant-diffs
                      (sys-diffs s coms orig e nested res l (led y'))
                      (when (and tgt? (not (tgt/tgt-enabled y [0 cmd]))) [{:not-enabled (:cmd e)}])
                      ;; a capped debit that found nothing: its zero outcome, as the ledger's marker

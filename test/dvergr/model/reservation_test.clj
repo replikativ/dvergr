@@ -88,7 +88,8 @@
         wrapped (reify store/PResourceStore
                   (-open-resource-wallet! [_ spec] (store/-open-resource-wallet! st spec))
                   (-install-resource-unit! [_ spec] (store/-install-resource-unit! st spec))
-                  (-allocate-resource-wallet! [_ wallet transfer] (store/-allocate-resource-wallet! st wallet transfer))
+                  (-allocate-resource-wallet! [_ wallet transfer]
+                    (fault #(store/-allocate-resource-wallet! st wallet transfer) transfer))
                   (-resource-balance [_ account] (store/-resource-balance st account))
                   (-resource-receipt [_ id] (store/-resource-receipt st id))
                   (-mark! [_ id] (store/-mark! st id))
@@ -123,26 +124,90 @@
                   (is (apply = attempts) "Replay keeps the exact command, including audit timestamps")))))))
       (is (= 47600M (left room run-id))))))
 
+(deftest reservation-wallet-and-grant-commit-together
+  (with-funded-run
+    1M 10000M
+    (fn [room run-id]
+      (let [conn (get-in room [:store :conn])]
+        (binding [dispatch/*dispatches* (atom []) dispatch/*dispatch-bound* 5000M]
+          (let [{:keys [wallet reserve-command]} (dispatch/reserve-dispatch!)]
+            (is (some? (dh/q '[:find ?tx . :in $ ?wallet ?transfer
+                               :where [?a :kontor.resource-account/id ?wallet ?tx]
+                               [?t :kontor.resource-transfer/id ?transfer ?tx]]
+                             @conn wallet (:id reserve-command))))
+            (is (= 5000M (left room run-id)))
+            (dispatch/settle-dispatches! nil)))
+        (binding [dispatch/*dispatches* (atom []) dispatch/*dispatch-bound* 20000M]
+          (is (thrown? clojure.lang.ExceptionInfo (dispatch/reserve-dispatch!)))
+          (let [{:keys [wallet reserve-command reserve-command-state]} (first @dispatch/*dispatches*)]
+            (is (= :refused reserve-command-state))
+            (is (nil? (dh/entity @conn (kontor.resource/account-ref wallet))))
+            (is (nil? (store/-resource-receipt (:store room) (:id reserve-command))))
+            (dispatch/settle-dispatches! nil)
+            (is (= 10000M (left room run-id)))))))))
+
+(deftest reservation-grants-cannot-repurpose-another-wallet
+  (with-funded-run
+    1M 10000M
+    (fn [room run-id]
+      (let [id (random-uuid)
+            wallet {:id id :purpose :reservation :refund-to run-id}
+            grant {:id (random-uuid) :kind :grant :effective-date (java.util.Date.)
+                   :source (kontor.resource/account-ref run-id)
+                   :destination (kontor.resource/account-ref id)
+                   :resources {resource/microdollars 1000M}}
+            st (:store room)]
+        (doseq [invalid [(assoc wallet :owner [:run/id run-id])
+                         (assoc wallet :refund-to (resource/room-wallet-id (:id room)))]]
+          (is (thrown? clojure.lang.ExceptionInfo (store/-allocate-resource-wallet! st invalid grant))))
+        (store/-open-resource-wallet! st wallet)
+        (is (thrown? clojure.lang.ExceptionInfo (store/-allocate-resource-wallet! st wallet grant)))
+        (is (nil? (store/-resource-receipt st (:id grant))))
+        (is (= 10000M (left room run-id)))))))
+
+(deftest replay-binds-the-grant-to-its-own-reservation
+  (with-funded-run
+    2M 10000M
+    (fn [room run-id]
+      (binding [dispatch/*dispatches* (atom []) dispatch/*dispatch-bound* 2000M]
+        (let [a (dispatch/reserve-dispatch!)
+              b (dispatch/reserve-dispatch!)
+              wallet {:id (:wallet a) :purpose :reservation :refund-to run-id}
+              allocate! #(store/-allocate-resource-wallet! (:store room) %1 %2)]
+          (try
+            (is (= :duplicate (:status (allocate! wallet (:reserve-command a)))))
+            ;; Both halves are genuine, but they never committed as a pair.
+            (is (thrown? clojure.lang.ExceptionInfo (allocate! wallet (:reserve-command b))))
+            (is (thrown? clojure.lang.ExceptionInfo
+                         (allocate! (dissoc wallet :refund-to) (:reserve-command a))))
+            (is (= 6000M (left room run-id)))
+            (finally (dispatch/settle-dispatches! nil))))))))
+
 (deftest reserve-lost-ack-is-retained-and-does-not-become-provider-spend
   (with-funded-run
     1M 10000M
     (fn [room run-id]
-      (binding [dispatch/*dispatches* (atom []) dispatch/*dispatch-bound* 5000M]
-        (let [fail? (atom true) entered (atom 0)]
-          (with-transfer-fault room
-            (fn [commit! _command]
-              (let [result (commit!)]
-                (when (compare-and-set! fail? true false)
-                  (throw (IOException. "Reserve committed; acknowledgement lost")))
-                result))
-            (fn []
-              (binding [gateway/*request-fn* (fn [_] (swap! entered inc) {:status 200})]
-                (is (thrown? clojure.lang.ExceptionInfo (gateway/request! request))))
-              (is (zero? @entered))
-              (is (seq @dispatch/*dispatches*))
-              (dispatch/settle-dispatches! nil)
-              (is (= 10000M (left room run-id)))
-              (is (= 1M (get (resource/run-balance room run-id) resource/model-dispatches))))))))))
+      (doseq [failure [:before-commit :after-commit]]
+        (binding [dispatch/*dispatches* (atom []) dispatch/*dispatch-bound* 5000M]
+          (let [fail? (atom true) entered (atom 0) grants (atom [])]
+            (with-transfer-fault room
+              (fn [commit! command]
+                (when (= :grant (:kind command)) (swap! grants conj command))
+                (if (compare-and-set! fail? true false)
+                  (do (when (= failure :after-commit) (commit!))
+                      (throw (IOException. "Reserve outcome unknown")))
+                  (commit!)))
+              (fn []
+                (binding [gateway/*request-fn* (fn [_] (swap! entered inc) {:status 200})]
+                  (is (thrown? clojure.lang.ExceptionInfo (gateway/request! request))))
+                (is (zero? @entered))
+                (is (seq @dispatch/*dispatches*))
+                (is (= (if (= failure :after-commit) 5000M 10000M) (left room run-id)))
+                (dispatch/settle-dispatches! nil)
+                (is (= 2 (count @grants)))
+                (is (= (first @grants) (second @grants)))
+                (is (= 10000M (left room run-id)))
+                (is (= 1M (get (resource/run-balance room run-id) resource/model-dispatches)))))))))))
 
 (deftest original-owner-retains-a-call-after-unwind-and-seals-admission
   (with-funded-run

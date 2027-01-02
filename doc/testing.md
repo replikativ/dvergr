@@ -58,11 +58,15 @@ the failed execution and search for `FAIL in` or `ERROR in`. To replay it
 at the same commit, download that execution's `test-split/all.txt` and
 `test-split/mine.txt` from the job artifacts. Put them in `/tmp` and run
 the last command in the example above. This reproduces the namespace
-selection. Use the logged seed if you also need the same test order.
+selection. To replay the order as well, append `--seed` with the number
+printed after `Kaocha seed` at the start of that execution. CI uses
+`--reporter kaocha.report/documentation` to print the namespace and test
+name as each begins. If the job times out before the summary, the last
+name helps locate where progress stopped.
 
 ## Reading the dots
 
-Kaocha prints `.` for a passing assertion, `F` for a failed assertion,
+Locally, Kaocha prints `.` for a passing assertion, `F` for a failed assertion,
 `E` for an error and `P` for a pending report. A single test can fail
 more than one assertion. Pending reports do not fail the check. They
 also give no evidence that the skipped behavior works.

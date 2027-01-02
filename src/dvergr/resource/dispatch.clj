@@ -368,7 +368,13 @@
     (when (and command (not (#{:acknowledged :refused} (get record state-key))))
       (update-dispatch! id assoc state-key :submitted)
       (try
-        (store/-transfer-resources! (resource/resource-store! (:room payer)) command)
+        (let [st (resource/resource-store! (:room payer))]
+          (if (= :reserve-command key)
+            (store/-allocate-resource-wallet!
+             st {:id (:wallet record) :purpose :reservation :name (str "dispatch " id)
+                 :refund-to (:wallet payer)}
+             command)
+            (store/-transfer-resources! st command)))
         (update-dispatch! id assoc state-key :acknowledged)
         (catch Throwable error
           (when (and (#{:reserve-command :admission-command} key)
@@ -415,12 +421,6 @@
       (when-let [{:keys [room run-id]} resource/*model-scope*]
         (when run-id {:room room :wallet (resource/run-wallet-id run-id)}))))
 
-(defn- open-dispatch-wallet! [room spec]
-  (try (store/-open-resource-wallet! (resource/resource-store! room) spec)
-       (catch Throwable error
-         (throw (ex-info "Model dispatch wallet requires reconciliation"
-                         {:type ::dispatch-accounting-failed :phase :open-wallet :wallet (:id spec)} error)))))
-
 (def reserve-attempts
   "How often a reservation of a Run with a funding chain is drawn for and
    tried: a reservation refused after its draw (another writer, a child's
@@ -466,7 +466,7 @@
               :else (refuse! error))))))))
 
 (defn- reserve!
-  "Publish reservation identity BEFORE either wallet creation or transfer."
+  "Publish the reservation identity before submitting its atomic opening grant."
   [{:keys [room wallet] :as payer} amount payers]
   (let [id (UUID/randomUUID)
         reservation (stable-id [:dvergr/reservation id])
@@ -478,9 +478,6 @@
                                   :destination (kontor/account-ref reservation)
                                   :effective-date (java.util.Date.) :resources {resource/microdollars amount}}}]
     (publish-dispatch! record payers)
-    (open-dispatch-wallet! room
-                           {:id reservation :purpose :reservation :name (str "dispatch " id)
-                            :refund-to wallet})
     (if chain
       (reserve-drawing! id payer amount chain)
       ;; a grant is a hard ceiling: the ledger refuses, atomically, the
@@ -646,10 +643,7 @@
   (let [{:keys [payer admission-payer reserve-command reserve-command-state] :as r} (dispatch-record id)]
     (when-not (:settled? r)
       (when (and reserve-command (not= :refused reserve-command-state))
-        ;; Wallet creation may itself have lost its acknowledgement.
-        (open-dispatch-wallet! (:room payer)
-                               {:id (:wallet r) :purpose :reservation :name (str "dispatch " id)
-                                :refund-to (:wallet payer)})
+        ;; An unknown outcome replays the same wallet and grant together.
         (submit-dispatch-command! id :reserve-command payer))
       (when (:admission-command r)
         (submit-dispatch-command! id :admission-command admission-payer))

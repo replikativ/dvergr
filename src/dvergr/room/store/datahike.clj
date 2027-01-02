@@ -385,48 +385,46 @@
                              :attempt/id (:attempt/id attempt-entity)})))))
       [entity])))
 
-(defn- assert-run-allocation-live
-  "Transaction guard coupling a Run's first grant to its durable lifecycle.
+(defn- invalid-grant [{:keys [id purpose]} transfer-id]
+  (ex-info "Invalid initial resource grant"
+           {:type (if (= purpose :reservation)
+                    :room-store/invalid-reservation-allocation
+                    :room-store/invalid-run-resource-allocation)
+            :wallet/id id :transfer/id transfer-id}))
 
-   A receipt which appeared after the caller's optimistic read deliberately
-   aborts this transaction. The adapter then re-enters Kontor's complete
-   replay check, so a colliding command can never masquerade as a duplicate.
-   Existing receipts take that replay path before this function is invoked and
-   therefore remain replayable after the Run has terminated. The account and
-   transfer datoms remain adjacent top-level operations, so Kontor's complete
-   validation machinery still sees them before this guard and those operations
-   commit as one transaction.
+(defn- assert-grant-pair!
+  "Check the relationship before either replay or submission. Two genuine
+   ledger entries need not belong to the same allocation."
+  [{:keys [id owner purpose refund-to draw-from] :as wallet} transfer]
+  (when-not (and (= :grant (:kind transfer))
+                 (= (resource/account-ref id) (:destination transfer))
+                 (case purpose
+                   :reservation (and (nil? owner) (nil? draw-from) (uuid? refund-to)
+                                     (= (resource/account-ref refund-to) (:source transfer)))
+                   :run (= [:run/id id] owner)
+                   false))
+    (throw (invalid-grant wallet (:id transfer)))))
 
-   This establishes the terminal-first boundary: a first grant cannot serialize
-   after terminal state. If the grant commits first, ordinary Run lifecycle code
-   remains responsible for returning or consuming it before finishing."
-  [db wallet-spec transfer-spec]
-  (let [transfer-id (:id transfer-spec)
-        owner       (:owner wallet-spec)
-        run-id      (when (and (vector? owner)
-                               (= :run/id (first owner)))
-                      (second owner))
-        run         (and run-id (dh/entity db owner))]
-    (when (dh/entity db [:kontor.resource-transfer/id transfer-id])
-      (throw (ex-info "Run allocation receipt appeared concurrently"
-                      {:type :room-store/concurrent-resource-allocation
-                       :run/id run-id
-                       :transfer/id transfer-id})))
-    (when-not (and run
-                   (= :grant (:kind transfer-spec))
-                   (= [:kontor.resource-account/id (:id wallet-spec)]
-                      (:destination transfer-spec)))
-      (throw (ex-info "Run allocation does not identify its durable Run"
-                      {:type :room-store/invalid-run-resource-allocation
-                       :run/id run-id
-                       :transfer/id transfer-id})))
-    (when (contains? store/terminal-run-statuses (:run/status run))
-      (throw (ex-info "A terminal Run cannot receive its first resource grant"
-                      {:type :room-store/terminal-run-resource-allocation
-                       :run/id run-id
-                       :run/status (:run/status run)
-                       :transfer/id transfer-id})))
-    []))
+(defn- assert-initial-grant
+  "Only the first grant needs freshness or liveness at the transaction's
+   basis. A concurrent receipt sends us back through the replay check."
+  [db {:keys [id owner purpose] :as wallet} transfer-id]
+  (when (dh/entity db [:kontor.resource-transfer/id transfer-id])
+    (throw (ex-info "Allocation receipt appeared concurrently"
+                    {:type :room-store/concurrent-resource-allocation
+                     :wallet/id id :transfer/id transfer-id})))
+  (if (= purpose :reservation)
+    (when (or (dh/entity db (resource/account-ref id)) (dh/entity db [:run/id id]))
+      (throw (invalid-grant wallet transfer-id)))
+    (let [run (dh/entity db owner)]
+      (when-not run (throw (invalid-grant wallet transfer-id)))
+      (when (contains? store/terminal-run-statuses (:run/status run))
+        (throw (ex-info "A terminal Run cannot receive its first resource grant"
+                        {:type :room-store/terminal-run-resource-allocation
+                         :run/id id
+                         :run/status (:run/status run)
+                         :transfer/id transfer-id})))))
+  [])
 
 (def ^:private message-pull-pattern
   '[:db/id :message/id :message/role :message/content
@@ -2198,18 +2196,25 @@
     (resource/install-unit! conn spec))
 
   (-allocate-resource-wallet! [_ wallet-spec transfer-spec]
+    (assert-grant-pair! wallet-spec transfer-spec)
     (if-let [existing (resource/receipt conn (:id transfer-spec))]
       ;; Let Kontor compare the complete semantic command so an id collision is
       ;; never mistaken for a successful replay.
       (do (resource-ledger/assert-wallet! conn wallet-spec)
           (resource/transfer! conn transfer-spec))
       (try
-        (let [guard [[:db.fn/call assert-run-allocation-live
-                      wallet-spec transfer-spec]]
+        (let [guard [[:db.fn/call assert-initial-grant
+                      wallet-spec (:id transfer-spec)]]
+              ;; As in Kontor's transfer!, date dispatch postings at submission
+              ;; (funding can take time). Generated dates do not bind replay.
+              grant (cond-> transfer-spec
+                      (and (= :reservation (:purpose wallet-spec))
+                           (nil? (:posted-at transfer-spec)))
+                      (assoc :posted-at (java.util.Date.)))
               tx-data (into guard
                             (concat
                              (resource-ledger/account-tx-data wallet-spec)
-                             (resource/transfer-tx-data transfer-spec)))]
+                             (resource/transfer-tx-data grant)))]
           (kontor-gate/transact-with-validation conn tx-data))
         (assoc (resource/receipt conn (:id transfer-spec)) :status :committed)
         (catch Throwable error
