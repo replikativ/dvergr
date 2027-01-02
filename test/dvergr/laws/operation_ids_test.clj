@@ -276,6 +276,28 @@
 (defn- prepare-a [_room] nil)
 (defn- prepare-b [_room] nil)
 
+(deftest public-host-hire-distinguishes-execution-from-replay
+  (let [room (d/make-room {:id :op-host :ctx (rctx/world) :store (memory/make)})
+        team (roster/make-agent (roster/make-roster) {:id :worker :program {:kind :echo}})
+        id (random-uuid)
+        opts {:id id :on-stage (operation/named ::stage (fn [_ _]))}
+        hire #(program/hire-in! room room team :worker {:task "work" :op-id id} %)]
+    (try
+      (spindel/with-world (:ctx room)
+        (doseq [invalid [{:resume {}} {:id (random-uuid)} {:on-stage (fn [_ _])}
+                         {:allocation {:from (random-uuid)}}]]
+          (is (thrown? clojure.lang.ExceptionInfo (hire invalid))))
+        (let [h (hire opts)]
+          (is (program/run-handle? h))
+          (is (= :completed (:run/status (deref h wait-ms nil))))
+          (let [again (hire opts)]
+            (is (not (program/run-handle? again)))
+            (is (= id (program/run-id h) (program/run-id again))))
+          (is (thrown? clojure.lang.ExceptionInfo
+                       (hire (assoc opts :on-stage (operation/named ::other (fn [_ _]))))))
+          (is (= 1 (count (run/runs room))))))
+      (finally (d/close-room! room)))))
+
 (deftest what-the-host-gives-a-hire-is-part-of-its-arguments
   (let [room (d/make-room {:id :op-ids-hire-host :ctx (rctx/world) :store (memory/make)})
         team (roster/make-agent (roster/make-roster {:id :op-team})

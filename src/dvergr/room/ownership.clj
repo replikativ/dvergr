@@ -45,13 +45,16 @@
 (defn acquire!
   "Nil expected opens an inactive workflow. Only a trusted supervisor should
    pass the exact active generation to replace a worker. Never retry by
-   refreshing expected automatically."
-  [conn workflow basis expected]
-  (when-not (and (uuid? workflow) (uuid? basis) (or (nil? expected) (uuid? expected)))
-    (refuse! ::invalid workflow))
-  (let [generation (random-uuid)]
-    (dh/transact conn [[:db.fn/call activate workflow basis expected generation]])
-    {:workflow workflow :generation generation}))
+   refreshing expected automatically. A host can pass Datahike transaction
+   options, e.g. to enroll :track-dependencies on the acquisition write."
+  ([conn workflow basis expected] (acquire! conn workflow basis expected {}))
+  ([conn workflow basis expected tx-options]
+   (when-not (and (uuid? workflow) (uuid? basis) (or (nil? expected) (uuid? expected)))
+     (refuse! ::invalid workflow))
+   (let [generation (random-uuid)]
+     (dh/transact conn {:tx-data [[:db.fn/call activate workflow basis expected generation]]
+                        :tx-options tx-options})
+     {:workflow workflow :generation generation})))
 
 (defn check! [db {:keys [workflow generation]}]
   (when-not (and generation (= generation (active db workflow))) (refuse! ::stale workflow))

@@ -460,6 +460,12 @@
                        :current-world-id (some-> w spindel/world-id)})))
     handle))
 
+(defn run-handle?
+  "True for the live handle returned by a new hire. A replay returns the
+   operation record instead. Both identify a Run via run-id."
+  [value]
+  (instance? RunHandle value))
+
 (defn run-id "The durable Run UUID represented by `handle`." [handle]
   (:run/id handle))
 
@@ -1142,13 +1148,10 @@
     (if resumed
       (chat-context/replace-messages! chat-ctx resumed)
       (let [[system user] (initial-messages instructions task)
-            before (remove #(= :system (:message/role %)) (::before rc))]
-        (chat-context/add-message! chat-ctx system)
-        ;; a follow-up: what was said before, under this Run's instructions
-        (when (seq before)
-          (chat-context/replace-messages! chat-ctx (into (vec (chat-context/get-messages chat-ctx)) before)))
-        (chat-context/add-message! chat-ctx (-> (cond-> user (seq before) (update :content follow-up))
-                                                (update :content with-access (::access rc))))))
+            before (remove #(= :system (:message/role %)) (::before rc))
+            user (-> (cond-> user (seq before) (update :content follow-up))
+                     (update :content with-access (::access rc)))]
+        (chat-context/add-initial-messages! chat-ctx system before user)))
     ;; Pin the exchange inputs once. The dispatch and cancellation checks
     ;; themselves run on every entry, even when the Run resumes.
     (let [mode (get-in agent [:agent/program :execution-mode])
@@ -3036,6 +3039,11 @@
         speaker-source (assoc :speaker-source speaker-source)
         true (merge bounds))))))
 
+(def ^:private hire-host-keys
+  (into #{:checkpoints :speaker-source :operations :id :allocation
+          :on-text :on-stage :on-wait :take-guidance! :guidance-ready?}
+        delegation/host-option-keys))
+
 (defn hire-in!
   "Start one AgentDef execution with separate control and work parents.
 
@@ -3071,15 +3079,33 @@
                    operation keys narrowing the table the owner derives).
    - `:op-id`      an operation id (uuid): the Run is hired once per id; a
                    repeat returns the operation's record, with `:run/id`
-                   (`hire-prepared-in!`, `dvergr.room.operation`)
+                   (`dvergr.room.operation`)
+   Trusted host options only (never forward client options):
+   - :id may equal the globally fresh :op-id to align a host journal and
+     its Run. Otherwise omit it and Dvergr assigns the Run id.
+   - :allocation is a dispatch policy for resource/allocate-run!, including
+     :money-governed?, :list-price? and :draw-from.
+   - :on-text [step delta], :on-wait [waiting?], :on-stage [stage elapsed-ns]
+     (nil on entry), :take-guidance! [step] and its :guidance-ready? atom.
+     Use operation/named for callbacks under an :op-id. Keep observers
+     nonblocking. Child Runs do not inherit these hooks.
+   Use run-handle? to distinguish fresh work from an operation replay.
+
    Built-in program kinds are deterministic `:scripted` / `:echo`, pinned
    `:sci` source entrypoints and the bounded `:llm` model/tool loop. (No simulation or replay
    interpreter exists; one would implement the same boundary.)"
   ([control-room world-parent roster agent-ref opts]
    (hire-in! control-room world-parent roster agent-ref opts {}))
   ([control-room world-parent roster agent-ref opts host-options]
-   (when-let [unknown (seq (remove (conj (set delegation/host-option-keys) :checkpoints :speaker-source :operations) (keys host-options)))]
+   (when-let [unknown (seq (remove hire-host-keys (keys host-options)))]
      (throw (ex-info "Unknown host hiring capabilities" {:unknown (set unknown)})))
+   (when (and (contains? host-options :id)
+              (not (and (uuid? (:id host-options)) (= (:id host-options) (:op-id opts)))))
+     (throw (ex-info "An explicit Run id must match the operation UUID" {:type ::invalid-run-id})))
+   (when (contains? host-options :allocation)
+     (let [policy (:allocation host-options)]
+       (when-not (and (map? policy) (every? #{:money-governed? :list-price? :draw-from} (keys policy)))
+         (throw (ex-info "Expected a dispatch allocation policy" {:type ::invalid-allocation})))))
    (when (contains? host-options :operations)
      (when-not (and (contains? opts :workspace) (set? (:operations host-options))
                     (every? keyword? (:operations host-options)))

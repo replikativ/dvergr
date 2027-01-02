@@ -295,6 +295,32 @@
    {:settled? (boolean (:usage-settled response)) :prompt-tokens (:input-tokens usage)
     :parts (cond-> [] (:input-tokens usage) (conj :input) (:output-tokens usage) (conj :output))}))
 
+(defn- message-entity [chat-ctx message]
+  (let [opts (assoc message :chat-id (:chat-id chat-ctx))]
+    (if-let [conn (:db-conn chat-ctx)]
+      (schema/create-message-entity! conn opts)
+      (schema/create-message-entity opts))))
+
+(defn- append! [chat-ctx visible fresh]
+  (swap! (selected chat-ctx :messages-signal) into visible)
+  ;; Room contexts delegate durability to the bus. Private chats retry the
+  ;; same entities together, without generating new IDs on a lost ack.
+  (when-let [conn (:db-conn chat-ctx)]
+    (when-not (false? (:durable? chat-ctx))
+      (persist/persist-tx! conn fresh
+                           {:op (if (next fresh) :initial-messages :add-message)
+                            :msg-id (:message/id (peek fresh))}))))
+
+(defn add-initial-messages!
+  "Start a private exchange in one signal update and one transaction.
+   Earlier messages of a follow-up are visible to the model but belong to
+   the previous Run. Only the new instructions and task are persisted."
+  [chat-ctx system before user]
+  (let [system (message-entity chat-ctx system)
+        user (message-entity chat-ctx user)
+        fresh [system user]]
+    (append! chat-ctx (if (seq before) (conj (into [system] before) user) fresh) fresh)))
+
 (defn add-message!
   "Add a message to the chat.
 
@@ -305,26 +331,10 @@
      chat-ctx - ChatContext
      message - Map with :role, :content, :tokens, etc."
   [chat-ctx message]
-  (let [opts (assoc message :chat-id (:chat-id chat-ctx))
-        msg-entity (if-let [conn (:db-conn chat-ctx)]
-                     (schema/create-message-entity! conn opts)
-                     (schema/create-message-entity opts))]
-    ;; Update the reactive signal
-    (swap! (selected chat-ctx :messages-signal) conj msg-entity)
-
-    ;; Persist to datahike (durable) — UNLESS this ctx delegates durability to
-    ;; the room store (`:durable? false`, set by dvergr.agent.room-context).
-    ;; In the room model the room's bus persists each message inside `post!`
-    ;; (its `:durable-append!` hook), the single durable writer for the
-    ;; conversation; re-writing message entities under the chat-id would be a
-    ;; redundant second write. Provider usage is accounted separately; the
-    ;; budget is reconstructed from that ledger on restore.
-    (when-let [conn (:db-conn chat-ctx)]
-      (when-not (false? (:durable? chat-ctx))
-        (persist/persist-tx! conn [msg-entity]
-                             {:op :add-message :msg-id (:message/id msg-entity)})))
-
-    msg-entity))
+  (let [entity (message-entity chat-ctx message)
+        fresh [entity]]
+    (append! chat-ctx fresh fresh)
+    entity))
 
 (defn add-system-note!
   "Inject a system note the agent reads on its NEXT turn — the single seam for
@@ -591,7 +601,8 @@
 
 (defn load-messages
   "Load persisted messages for `chat-id` from datahike, ordered by
-   :message/created-at. Returns a vector of entity maps in the same
+   creation time. Break ties by transaction, with the system prompt first
+   within the opening pair. Returns a vector of entity maps in the same
    shape `add-message!` writes — empty vector if the chat row is
    absent or the connection is nil.
 
@@ -602,17 +613,19 @@
     []
     (try
       (let [db @db-conn
-            results (dh/q '[:find ?m ?ts
+            results (dh/q '[:find ?m ?tx
                             :in $ ?cid
                             :where
                             [?c :chat/id ?cid]
                             [?m :message/chat ?c]
-                            [?m :message/created-at ?ts]]
-                          db chat-id)
-            ordered (sort-by second results)]
-        (mapv (fn [[eid _]]
-                (dh/pull db '[*] eid))
-              ordered))
+                            [?m :message/created-at _ ?tx]]
+                          db chat-id)]
+        (->> results
+             (map (fn [[eid tx]] [(dh/pull db '[*] eid) tx]))
+             (sort-by (fn [[msg tx]]
+                        [(:message/created-at msg) tx
+                         (if (= :system (:message/role msg)) 0 1) (:db/id msg)]))
+             (mapv first)))
       (catch Exception e
         (log/warn :chat-ctx/load-messages-error "Failed to load persisted messages" {:chat-id chat-id :error (.getMessage e)})
         []))))

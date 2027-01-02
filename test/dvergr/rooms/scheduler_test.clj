@@ -14,6 +14,7 @@
             [dvergr.scheduler.cron :as cron]
             [dvergr.rooms.scheduler :as rsched]
             [dvergr.discourse :as d]
+            [dvergr.room.store :as store]
             [dvergr.room.store.datahike :as store-dh]
             [dvergr.runtime.ctx :as rctx]
             [dvergr.runtime.clock :as clock]
@@ -91,7 +92,7 @@
 (deftest forked-schedule-definitions-are-inert-before-any-io
   (doseq [marker [{:forked-from :parent} {:forked-from nil} {:run-world? true}]]
     (let [room {:id (keyword (str (random-uuid))) :meta (atom marker)}]
-      (with-redefs-fn {#'rsched/room-conn (fn [_] (throw (AssertionError. "Fork scheduler read its store")))}
+      (with-redefs-fn {#'store/room-connection (fn [_] (throw (AssertionError. "Fork scheduler read its store")))}
         #(do (is (nil? (rsched/fire-due! room (java.util.Date.))))
              (is (nil? (rsched/start-room-scheduler! room)))
              (is (not (contains? @@#'rsched/room-schedulers (:id room)))))))))
@@ -447,5 +448,5 @@
               (is (empty? (occurrence/outstanding @conn :ready)))
               (is (= 1 (count (occurrence/outstanding @conn :published))))
               (is (contains? (contents room) "done")))))))
-    (with-redefs [rsched/room-conn (fn [_] (throw (AssertionError. "read after unload")))]
+    (with-redefs [store/room-connection (fn [_] (throw (AssertionError. "read after unload")))]
       (is (nil? (rsched/fire-due! @closed at))))))

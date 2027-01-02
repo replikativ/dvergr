@@ -347,7 +347,7 @@ graph TD
 | `actors` + `actors/transport` | L6 | durable actor identity table; PActorTransport impls |
 | `ops` | L6 | central operations spec — one data map; MCP/Telegram surfaces derived (datahike-spec pattern) |
 | `security/allowlist` | L6 | Telegram user allowlist access control |
-| `core` | L7 | public API facade (re-exports discourse/llm/personas/bus) |
+| `core` | L7 | compatibility aliases (use discourse and agent.program directly for new code) |
 | `mcp/{server,json_rpc,http,surface,repl}` | L7 | TCP/stdio MCP server + JSON-RPC/MCP dispatch; Streamable HTTP; profiles, toolsets and result encoding; the REPL's `dvergr.ops` (doc/mcp.md) |
 | `cli/main` (src-clients) | L7 | CLI entry point: daemon + nREPL (+ MCP) |
 | `web/apps` | L7 | a ring handler serving a room's `app/` directory as a static app (Simmis mounts it) |

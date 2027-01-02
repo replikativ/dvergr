@@ -16,7 +16,7 @@
 
 (deftest review-at-the-repl
   (testing "A custom participant and an echo reply in the requested order"
-    (is (= [["Ready" "echo: Draft A"]] (run-page "README.md"))))
+    (is (= [["Ready" "echo: Draft A"] ["Ready"]] (run-page "README.md"))))
   (testing "Assignments survive preference changes"
     (let [[reviews _ assignments echo :as results] (run-page "doc/getting-started.md")]
       (is (= 4 (count results)))

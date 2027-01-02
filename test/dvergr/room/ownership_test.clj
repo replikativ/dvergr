@@ -1,6 +1,7 @@
 (ns dvergr.room.ownership-test
   (:require [clojure.test :refer [deftest is]]
             [datahike.api :as dh]
+            [datahike.dependency-tracking :as deps]
             [dvergr.room.ownership :as own]))
 
 (deftest concurrent-replacement-and-conditional-release
@@ -44,4 +45,24 @@
           (is (nil? (own/active @conn workflow)))
           (is (thrown-with-msg? Exception #"stale" (claim old)))
           (is (not= old (:generation (claim nil))))))
+      (finally (dh/release conn) (dh/delete-database cfg)))))
+
+(deftest tracking-follows-the-successful-acquisition
+  (let [cfg {:store {:backend :memory :id (random-uuid)} :schema-flexibility :write}
+        _ (dh/create-database cfg)
+        conn (dh/connect cfg)
+        workflow (random-uuid) basis (random-uuid)
+        selector {:attributes #{:delivery/active}}
+        claim #(own/acquire! conn workflow basis %1 {:track-dependencies {::active %2}})]
+    (try
+      (own/install! conn)
+      (let [ticket (claim nil selector)
+            token (deps/token @conn ::active selector)]
+        (is (some? token))
+        (is (thrown-with-msg? Exception #"already-open" (claim nil nil)))
+        (is (identical? token (deps/token @conn ::active selector)))
+        (own/release! conn ticket)
+        (is (not (deps/valid? token @conn ::active selector)))
+        (claim nil nil)
+        (is (nil? (deps/token @conn ::active))))
       (finally (dh/release conn) (dh/delete-database cfg)))))

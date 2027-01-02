@@ -3,11 +3,11 @@
    transcript (render shape), seeded once and kept current by a fold over the
    room's log.
 
-   This is the shared projection every frontend (simmis, adapters) reads — no
-   per-client bus subscription, no per-render store re-read, no race. It is
-   distinct from the per-[room,agent] working ctxs in `dvergr.agent.room-context`
-   (those carry an agent's POV roles + private tool scratch); this is the room's
-   conversation as everyone sees it (global roles, including tool-activity rows).
+   Frontends that need a live transcript share the signal, including
+   tool-activity rows. For paged history a host such as Simmis selects
+   and decodes rows at one store value and applies its viewer policy.
+   Neither view is the agent's private working context in
+   `dvergr.agent.room-context`.
 
    The signal and its fold live in the room's world, owned by the room's
    scope: they end when the room closes. The fold is a task that

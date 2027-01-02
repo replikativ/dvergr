@@ -88,6 +88,14 @@
           (sort-by :opened-at)
           (mapv public)))))
 
+(defn host-state
+  "An atom of application data owned by the trusted host for this open
+   workspace. Use namespaced keys. It is local to this process, excluded
+   from listings, Run forks and adoption. It conveys no authority. Discard
+   references when the workspace closes."
+  [ws]
+  (:host-state (entry! ws)))
+
 (defn room-of
   "The fork Room the workspace holds (its world and stores), for inspection
    and for hiring into it."
@@ -130,6 +138,7 @@
        (swap! (:meta fork) assoc :workspace/id id :workspace/actor actor)
        (let [entry {:id id :actor actor :room-id (:id room) :world-id (:id fork) :key nil
                     :capability-id (random-uuid) :default? (boolean default?)
+                    :host-state (atom {})
                     :authority (select-keys opts authority-keys)
                     :state :open :opened-at (System/nanoTime)}]
          (let [[old new] (swap-vals! registry

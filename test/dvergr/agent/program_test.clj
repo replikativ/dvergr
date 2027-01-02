@@ -2966,8 +2966,8 @@
         (with-redefs [providers/ensure-initialized! (constantly nil)
                       chat-agent/run-agent-turn! turn]
           (spindel/with-world (:ctx room)
-            (let [h (program/hire-prepared-in!
-                     room room team :lead {:task "coordinate" :resources grant} nil nil
+            (let [h (program/hire-in!
+                     room room team :lead {:task "coordinate" :resources grant}
                      {:guidance-ready? signal
                       :on-wait #(when % (deliver parked true))
                       :take-guidance! (fn [_] (first (reset-vals! guidance nil)))})]
