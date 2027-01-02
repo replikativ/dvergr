@@ -2,6 +2,7 @@
   "One writer per home: the first writable open takes the home's exclusive
    lock, and a second claimant is refused with the holder's pid."
   (:require [clojure.test :refer [deftest is testing]]
+            [datahike.api :as d]
             [dvergr.orchestration.daemon :as daemon]
             [dvergr.substrate.datahike :as sdh]
             [dvergr.substrate.home-lock :as home-lock]
@@ -20,8 +21,7 @@
     (sdb/reset-conn!)
     (try (f home)
          (finally
-           (home-lock/release!)
-           (sdb/reset-conn!)
+           (daemon/release-home!)
            (paths/set-home! previous)))))
 
 (defn- other-holder!
@@ -57,7 +57,7 @@
                (clojure.string/trim (slurp (home-lock/lock-file (.getCanonicalPath (java.io.File. home)))))))
         (home-lock/hold!)
         (is (home-lock/held?) "taking it again is idempotent")
-        (home-lock/release!)
+        (daemon/release-home!)
         (is (not (home-lock/held?)))))))
 
 (deftest a-released-home-keeps-no-writer-and-a-second-claimant-takes-it
@@ -114,3 +114,66 @@
             (is (not-any? #(or (= ::timeout %) (instance? Throwable %)) conns)
                 (pr-str (filter #(instance? Throwable %) conns)))
             (is (= 1 (count (set (map #(System/identityHashCode %) conns)))))))))))
+
+(deftest a-home-drains-accepted-writes-before-unlocking
+  (with-home
+    (fn [_]
+      (let [conn (sdb/get-conn)
+            before @conn
+            id (random-uuid)
+            entered (promise)
+            finish (promise)
+            closing (promise)
+            release d/release
+            write (d/transact! conn
+                               [[:db.fn/call (fn [_]
+                                               (deliver entered true)
+                                               (when-not (deref finish 20000 nil)
+                                                 (throw (ex-info "Timed out awaiting stop" {})))
+                                               [{:system/id id :system/type :kb}])]])]
+        (is (= :exclusive (get-in before [:config :writer :writer-ownership])))
+        (is (true? (deref entered 10000 nil)))
+        (is (identical? before @conn))
+        (with-redefs [d/release (fn [c opts]
+                                  (deliver closing opts)
+                                  (release c opts))]
+          (let [stop (future (daemon/release-home!) :done)]
+            (try
+              (is (true? (:sync? (deref closing 10000 nil))))
+              (is (home-lock/held?))
+              (is (not (realized? stop)))
+              (is (= ::sdb/closing
+                     (deref (future (try (sdb/get-conn)
+                                         (catch clojure.lang.ExceptionInfo e (:type (ex-data e)))))
+                            3000 :blocked)))
+              (finally (deliver finish true)))
+            (is (:db-after (deref write 10000 nil)))
+            (is (= :done (deref stop 10000 nil)))))
+        (is (not (home-lock/held?)))
+        (is (= id (:system/id (sdb/system-by-id id))))))))
+
+(deftest a-failed-drain-keeps-the-home-claimed
+  (with-home
+    (fn [_]
+      (sdb/get-conn)
+      (with-redefs [d/release (fn [_ _] (throw (ex-info "Drain failed" {})))]
+        (is (thrown-with-msg? clojure.lang.ExceptionInfo #"Drain failed" (daemon/release-home!))))
+      (is (home-lock/held?))
+      (is (= ::sdb/closing (:type (ex-data (try (sdb/get-conn)
+                                                (catch clojure.lang.ExceptionInfo e e))))))
+      (daemon/release-home!)
+      (is (not (home-lock/held?))))))
+
+(deftest an-existing-registry-adopts-the-home-writer
+  (with-home
+    (fn [_]
+      (let [id (random-uuid)
+            cfg @#'sdb/cfg]
+        (with-redefs-fn {#'sdb/cfg #(dissoc (cfg) :writer)}
+          (fn []
+            (let [conn (sdb/get-conn)]
+              (is (= :shared (get-in @conn [:config :writer :writer-ownership])))
+              (d/transact conn [{:system/id id :system/type :kb}]))))
+        (daemon/release-home!)
+        (is (= :exclusive (get-in @(sdb/get-conn) [:config :writer :writer-ownership])))
+        (is (= id (:system/id (sdb/system-by-id id))))))))

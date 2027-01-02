@@ -159,6 +159,9 @@
   (let [path (paths/system-db-dir)]
     {:store {:backend :file :path path
              :id (store-ids/store-id path store-ids/path-derived-default-charset)}
+     ;; Only the home owner opens this private store. Reads take the
+     ;; published value in memory instead of reopening the head on disk.
+     :writer {:backend :self :writer-ownership :exclusive}
      :schema-flexibility :write}))
 
 (defonce ^:private conn-atom (atom nil))
@@ -197,40 +200,55 @@
            (completion/wait! completed)
            @result))))))
 
+(defn reset-conn!
+  "Drain the private system writer. A failed close leaves the home claimed
+   and the connection unavailable until reset is retried."
+  []
+  (locking conn-lock
+    (when-let [conn (or (:open @conn-atom) (:closing @conn-atom))]
+      (reset! conn-atom {:closing conn})
+      (d/release conn {:release-all? true :sync? true})
+      (reset! conn-atom nil))))
+
+(defn release-home!
+  "After other stores have stopped, drain the system DB and give up the
+   home in the same critical section as first open."
+  []
+  (locking conn-lock
+    (reset-conn!)
+    (home-lock/release!)))
+
+(defn- current-conn []
+  ;; A transaction being drained must not wait behind its own shutdown.
+  (let [{:keys [open closing]} @conn-atom]
+    (when closing
+      (throw (ex-info "The system database is still closing" {:type ::closing})))
+    open))
+
+(defn- open-conn! []
+  (home-lock/hold!)
+  (let [c (cfg)
+        _ (when-not (d/database-exists? c) (d/create-database c))
+        ;; Keep caller bindings out of the long-lived writer.
+        conn (try (threads/call-unbound #(d/connect c))
+                  (catch clojure.lang.ExceptionInfo e
+                    (throw (store-ids/identity-mismatch-hint (get-in c [:store :path]) e))))]
+    (try
+      (transact! conn (vec (concat schema actor-schema assignment-schema
+                                   pricing-schema task-schema)))
+      (catch Throwable t
+        (reset! conn-atom {:closing conn})
+        (reset-conn!)
+        (throw t)))
+    (reset! conn-atom {:open conn})
+    conn))
+
 (defn get-conn
   "The system-DB connection, creating + migrating the store on first use."
   []
-  (or @conn-atom
+  (or (current-conn)
       (locking conn-lock
-        (or @conn-atom
-            (let [c (cfg)]
-              ;; the home's single writer: this process, or the open is refused
-              (home-lock/hold!)
-              (when-not (d/database-exists? c) (d/create-database c))
-              ;; without the caller's bindings: the writer of this process-wide
-              ;; connection would keep them (`threads/call-unbound`)
-              (let [conn (try (threads/call-unbound #(d/connect c))
-                              (catch clojure.lang.ExceptionInfo e
-                                (throw (store-ids/identity-mismatch-hint (get-in c [:store :path]) e))))]
-                (transact! conn (vec (concat schema actor-schema assignment-schema
-                                             pricing-schema task-schema)))
-                (reset! conn-atom conn)))))))
-
-(defn reset-conn!
-  "Drop the cached system-DB connection so the next `get-conn` reconnects at the
-   *current* `paths/system-db-dir`, and claims the home's lock again. A stop
-   calls it before it releases the home (`daemon/release-home!`); tests that
-   re-root `dvergr.substrate.paths` to an isolated temp dir call it after
-   `paths/set-home!`, so they neither read nor pollute the real `.dvergr`.
-
-   Releases the connection: Datahike caches connections by store id, so an
-   unreleased one would be handed out again for the same id, also after the
-   home was moved."
-  []
-  (locking conn-lock
-    (when-let [conn @conn-atom]
-      (try (d/release conn) (catch Throwable _ nil)))
-    (reset! conn-atom nil)))
+        (or (current-conn) (open-conn!)))))
 
 (defn- now [] (java.util.Date.))
 
