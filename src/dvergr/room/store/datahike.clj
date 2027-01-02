@@ -569,6 +569,12 @@
 (defn- chat-eid [db room-id]
   (:db/id (dh/entity db [:room/slug (store/room-id->slug room-id)])))
 
+(defn pay-in-entry-at
+  "Journal entity id committed with a host pay-in on this Room snapshot,
+   or nil for an absent or standalone payment. Read-only recovery evidence."
+  [db id]
+  (some-> (dh/entity db [:kontor.resource-transfer/id id]) :dvergr.top-up/entry :db/id))
+
 (defn messages-at
   "Decode a page of [entity-id message-uuid] pairs selected from one Datahike
    room snapshot. Preserve input order and duplicates. Reject a missing or
@@ -2249,7 +2255,13 @@
   (-dispatch-notes [{:keys [conn]} payer] (resource-ledger/dispatch-notes @conn payer))
 
   store/PTopUps
-  (-top-up! [{:keys [conn]} spec] (resource-ledger/top-up! conn spec))
+  (-top-up!
+    ([{:keys [conn]} spec] (resource-ledger/top-up! conn spec))
+    ([{:keys [conn]} spec entry]
+     (when-not (identical? conn (:conn entry))
+       (throw (ex-info "Journal and payment must share the Room writer"
+                       {:type :room-store/wrong-journal})))
+     (resource-ledger/top-up! conn (assoc spec :entry (dissoc entry :conn)))))
   (-top-ups [{:keys [conn]}] (resource-ledger/top-ups @conn))
 
   store/PFundingChain

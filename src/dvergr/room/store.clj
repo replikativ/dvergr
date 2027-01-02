@@ -218,10 +218,11 @@
 (defprotocol PTopUps
   "Money paid into the ledger from outside (`dvergr.resource/pay-in!`): a
    mint that names who paid it in and why."
-  (-top-up! [this spec]
+  (-top-up! [this spec] [this spec entry]
     "Commit the top-up `spec` (`:id :destination :resources :who :why`): one
      `:mint` with its who and why, in one transaction. A replay of the same
-     top-up changes nothing; returns the receipt.")
+     top-up changes nothing; returns the receipt. With an owned journal
+     entry, commit both or neither and bind replay to the same entry.")
   (-top-ups [this]
     "The ledger's top-ups, oldest first: `{:id :who :why :at :account
      :resources}`."))

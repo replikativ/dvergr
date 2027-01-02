@@ -171,16 +171,7 @@
                       {:type ::top-ups-unsupported :room-id (:id room)})))
     st))
 
-(defn pay-in!
-  "Trusted host operation, and the one place money enters a Room's ledger:
-   pay `:microdollars` into `room`'s development account as one top-up, a
-   mint that names who paid it in (`:who`) and why (`:why`), both non-blank
-   text, in the same transaction. `:id` is the caller's stable uuid (default
-   a fresh one): a replay of the same top-up pays in once, an id used for
-   another is refused. A caller whose money is kept in another book (a
-   company's budget) posts its side there and passes that posting's id.
-   Never exposed inside SCI. Returns the receipt with `:who` and `:why`."
-  [room {:keys [id who why] amount :microdollars}]
+(defn- payment [room {:keys [id who why] amount :microdollars}]
   (let [id (or id (UUID/randomUUID))
         text? #(and (string? %) (not (str/blank? %)))]
     (when-not (uuid? id)
@@ -189,12 +180,35 @@
       (throw (ex-info "A top-up pays in a positive amount" {:type ::invalid-top-up :microdollars amount})))
     (when-not (and (text? who) (text? why))
       (throw (ex-info "A top-up names who pays in and why" {:type ::invalid-top-up :who who :why why})))
-    (-> (store/-top-up! (top-up-store room)
-                        {:id id
-                         :destination (kontor/account-ref (development-account room))
-                         :resources {microdollars (bigdec amount)}
-                         :who (str/trim who) :why (str/trim why)})
-        (assoc :who (str/trim who) :why (str/trim why)))))
+    {:id id :destination (kontor/account-ref (development-account room))
+     :resources {microdollars (bigdec amount)}
+     :who (str/trim who) :why (str/trim why)}))
+
+(defn pay-in!
+  "Trusted host operation, and the one place money enters a Room's ledger:
+   pay `:microdollars` into `room`'s development account as one top-up, a
+   mint that names who paid it in (`:who`) and why (`:why`), both non-blank
+   text, in the same transaction. `:id` is the caller's stable uuid (default
+   a fresh one): a replay of the same top-up pays in once, an id used for
+   another is refused. A caller whose money is kept in another book (a
+   company's budget) posts its side there and passes that posting's id.
+   Never exposed inside SCI. Returns the receipt with `:who` and `:why`.
+
+   A trusted workflow host may supply a third argument to append one
+   journal entry with the payment. Pass an explicit payment id and
+   {:conn conn :ticket ticket :attributes [slot-key workflow-key event-key]
+    :slot uuid :event string}. These are the control Room connection,
+   its current ownership ticket, and three host attributes (unique-value
+   UUID, UUID and string). Replay checks the entry too. A duplicate
+   confirms existing evidence only and never authorizes another launch."
+  ([room spec]
+   (let [p (payment room spec)]
+     (merge (store/-top-up! (top-up-store room) p) (select-keys p [:who :why]))))
+  ([room spec entry]
+   (when-not (and (:id spec) (map? entry))
+     (throw (ex-info "A journal payment requires an id and entry" {:type ::invalid-top-up})))
+   (let [p (payment room spec)]
+     (merge (store/-top-up! (top-up-store room) p entry) (select-keys p [:who :why])))))
 
 (defn top-ups
   "The top-ups of `room`'s ledger, oldest first: `{:id :who :why :at
